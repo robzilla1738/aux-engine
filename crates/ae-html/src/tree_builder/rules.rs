@@ -2,7 +2,10 @@
 //!
 //! Spec: WHATWG HTML §13.2.6.4.1–§13.2.6.4.23 and §13.2.6.5.
 
-use super::{InsertionMode, ProcessResult as R, Scope, SplitStatus, TreeBuilder, TreeToken};
+use super::{
+    InsertionMode, MAX_OPEN_ELEMENTS_DEPTH, ProcessResult as R, Scope, SplitStatus, TreeBuilder,
+    TreeToken,
+};
 use crate::dom::Namespace;
 use crate::tokenizer::{TagToken, TokenizerState};
 
@@ -175,7 +178,9 @@ impl TreeBuilder<'_> {
         self.set_frameset_ok(false);
         self.set_mode(InsertionMode::InTemplate);
         self.template_modes().push(InsertionMode::InTemplate);
-        if self.should_attach_declarative_shadow(&tag) {
+        if self.should_attach_declarative_shadow(&tag)
+            && self.open_elements.len() < MAX_OPEN_ELEMENTS_DEPTH - 1
+        {
             let Some(host) = self.adjusted_current_node() else {
                 self.insert_element_for(tag);
                 return R::Done;

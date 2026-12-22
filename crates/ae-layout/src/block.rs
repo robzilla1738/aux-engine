@@ -214,7 +214,13 @@ pub(crate) fn layout_block(
     ctx: &BlockContext<'_>,
     exclusions: &mut ExclusionSpace,
 ) -> Result<LaidBox, LayoutError> {
-    layout_block_contents(element, ctx, exclusions, None)
+    match layout_block_contents(element, ctx, exclusions, None) {
+        Err(LayoutError::Unsupported { .. }) if crate::error::fallback_enabled() => {
+            crate::error::record_fallback();
+            Ok(empty_box())
+        }
+        other => other,
+    }
 }
 
 /// Spec: CSS 2.2 §9.2.1.1. An anonymous block contains the portion
@@ -915,7 +921,7 @@ pub(crate) fn fragment_box(fragment: Fragment) -> LaidBox {
     }
 }
 
-fn empty_box() -> LaidBox {
+pub(crate) fn empty_box() -> LaidBox {
     LaidBox {
         fragment: Fragment::new(
             FragmentKind::Block,

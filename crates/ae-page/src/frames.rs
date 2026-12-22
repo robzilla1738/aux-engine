@@ -192,37 +192,39 @@ pub(crate) fn insert_connected_frame_intrinsics(
     }
 }
 fn collect_frame_viewports(
-    fragment: &Fragment,
+    root: &Fragment,
     styles: &StyleMap,
     frames: &HashMap<NodeSlot, LoadedFrame>,
     out: &mut Vec<(NodeSlot, f64, f64)>,
 ) {
-    if let Some(slot) = fragment.node
-        && frames.contains_key(&slot)
-    {
-        let pad = |prop: &str| match styles.style(slot).and_then(|s| s.get(prop)) {
-            Some(PropertyValue::LengthPercentage(ae_css::values::LengthPercentage::Length(
-                val,
-                unit,
-            ))) => unit.to_px_absolute(*val).unwrap_or(0.0).max(0.0),
-            _ => 0.0,
-        };
-        let w = (fragment.rect.width
-            - fragment.border.left
-            - fragment.border.right
-            - pad("padding-left")
-            - pad("padding-right"))
-        .max(0.0);
-        let h = (fragment.rect.height
-            - fragment.border.top
-            - fragment.border.bottom
-            - pad("padding-top")
-            - pad("padding-bottom"))
-        .max(0.0);
-        out.push((slot, w, h));
-    }
-    for child in &fragment.children {
-        collect_frame_viewports(child, styles, frames, out);
+    let mut stack = vec![root];
+    while let Some(fragment) = stack.pop() {
+        if let Some(slot) = fragment.node
+            && frames.contains_key(&slot)
+        {
+            let pad = |prop: &str| match styles.style(slot).and_then(|s| s.get(prop)) {
+                Some(PropertyValue::LengthPercentage(
+                    ae_css::values::LengthPercentage::Length(val, unit),
+                )) => unit.to_px_absolute(*val).unwrap_or(0.0).max(0.0),
+                _ => 0.0,
+            };
+            let w = (fragment.rect.width
+                - fragment.border.left
+                - fragment.border.right
+                - pad("padding-left")
+                - pad("padding-right"))
+            .max(0.0);
+            let h = (fragment.rect.height
+                - fragment.border.top
+                - fragment.border.bottom
+                - pad("padding-top")
+                - pad("padding-bottom"))
+            .max(0.0);
+            out.push((slot, w, h));
+        }
+        for child in fragment.children.iter().rev() {
+            stack.push(child);
+        }
     }
 }
 

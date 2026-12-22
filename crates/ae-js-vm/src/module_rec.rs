@@ -676,28 +676,28 @@ fn push_decl_exports(stmt: &Stmt, exports: &mut Vec<ExportRec>) {
 }
 
 fn bound(decl: &ae_js_syntax::VarDecl, names: &mut Vec<String>) {
-    fn walk(binding: &ae_js_syntax::Binding, names: &mut Vec<String>) {
+    let mut stack = vec![&decl.binding];
+    while let Some(binding) = stack.pop() {
         match binding {
             ae_js_syntax::Binding::Ident(name) => names.push(name.clone()),
             ae_js_syntax::Binding::Array { elements, rest } => {
-                for element in elements.iter().flatten() {
-                    walk(&element.binding, names);
-                }
                 if let Some(rest) = rest {
-                    walk(rest, names);
+                    stack.push(rest);
+                }
+                for element in elements.iter().rev().flatten() {
+                    stack.push(&element.binding);
                 }
             }
             ae_js_syntax::Binding::Object { props, rest } => {
-                for prop in props {
-                    walk(&prop.binding, names);
-                }
                 if let Some(rest) = rest {
-                    walk(rest, names);
+                    stack.push(rest);
+                }
+                for prop in props.iter().rev() {
+                    stack.push(&prop.binding);
                 }
             }
         }
     }
-    walk(&decl.binding, names);
 }
 
 struct RequestEdges {
@@ -884,7 +884,7 @@ fn resolve_imports(modules: &[PreparedModule]) -> Result<(), ResolveError> {
             if import.local.is_empty() || import.namespace || import.import == SOURCE_BINDING {
                 continue;
             }
-            match resolve_export(modules, import.request, &import.import, &mut Vec::new())? {
+            match resolve_export(modules, import.request, &import.import) {
                 ExportResolution::Found(_) => {}
                 ExportResolution::Ambiguous => {
                     return Err(ResolveError {
@@ -915,7 +915,7 @@ fn resolve_imports(modules: &[PreparedModule]) -> Result<(), ResolveError> {
                 let _ = request;
                 continue;
             }
-            match resolve_export(modules, *request, import, &mut Vec::new())? {
+            match resolve_export(modules, *request, import) {
                 ExportResolution::Found(_) => {}
                 ExportResolution::Ambiguous => {
                     return Err(ResolveError {
@@ -944,100 +944,102 @@ enum ExportResolution {
     Ambiguous,
 }
 
-/// Resolves `name` exported by `module`.
+/// Resolves `name` exported by `module` iteratively so deep re-export chains
+/// cannot overflow the call stack.
 fn resolve_export(
     modules: &[PreparedModule],
-    module: usize,
-    name: &str,
-    stack: &mut Vec<(usize, String)>,
-) -> Result<ExportResolution, ResolveError> {
-    if stack
-        .iter()
-        .any(|(seen, seen_name)| *seen == module && seen_name == name)
-    {
-        return Ok(ExportResolution::Missing);
-    }
-    if ae_base::stack::exhausted() {
-        return Err(ResolveError {
-            message: ae_base::stack::EXHAUSTED_MESSAGE.to_owned(),
-        });
-    }
-    stack.push((module, name.to_owned()));
-    let result = resolve_export_inner(modules, module, name, stack)?;
-    stack.pop();
-    Ok(result)
-}
-
-fn resolve_export_inner(
-    modules: &[PreparedModule],
-    module: usize,
-    name: &str,
-    stack: &mut Vec<(usize, String)>,
-) -> Result<ExportResolution, ResolveError> {
-    let record = &modules[module];
-    for export in &record.exports {
-        match export {
-            ExportRec::Local {
-                name: exported,
-                local,
-            } if exported == name => {
-                return Ok(ExportResolution::Found(ResolvedBinding {
-                    module,
-                    local: local.clone(),
-                }));
-            }
-            ExportRec::Indirect {
-                name: exported,
-                import,
-                request,
-            } if exported == name => {
-                if import == SOURCE_BINDING {
-                    return Ok(ExportResolution::Found(ResolvedBinding {
-                        module: *request,
-                        local: SOURCE_BINDING.to_owned(),
-                    }));
-                }
-                return resolve_export(modules, *request, import, stack);
-            }
-            ExportRec::StarAs {
-                name: exported,
-                request,
-                deferred,
-            } if exported == name => {
-                return Ok(ExportResolution::Found(ResolvedBinding {
-                    module: *request,
-                    local: if *deferred {
-                        "*deferred-namespace*".to_owned()
-                    } else {
-                        "*namespace*".to_owned()
-                    },
-                }));
-            }
-            _ => {}
-        }
-    }
+    start_module: usize,
+    start_name: &str,
+) -> ExportResolution {
+    let mut visited = BTreeSet::new();
+    let mut work = vec![(start_module, start_name.to_owned())];
     let mut found: Option<ResolvedBinding> = None;
-    for export in &record.exports {
-        let ExportRec::Star { request } = export else {
-            continue;
-        };
-        if name == "default" {
-            continue;
-        }
-        match resolve_export(modules, *request, name, stack)? {
-            ExportResolution::Missing => {}
-            ExportResolution::Ambiguous => return Ok(ExportResolution::Ambiguous),
-            ExportResolution::Found(binding) => {
-                if let Some(previous) = &found
-                    && (previous.module != binding.module || previous.local != binding.local)
-                {
-                    return Ok(ExportResolution::Ambiguous);
-                }
-                found = Some(binding);
+    let mut root_phase = true;
+
+    while let Some((mut module, mut name)) = work.pop() {
+        let matched = loop {
+            if !visited.insert((module, name.clone())) {
+                break None;
             }
+            let record = &modules[module];
+            let mut next_indirect = None;
+            let mut direct = None;
+            for export in &record.exports {
+                match export {
+                    ExportRec::Local {
+                        name: exported,
+                        local,
+                    } if exported == &name => {
+                        direct = Some(ResolvedBinding {
+                            module,
+                            local: local.clone(),
+                        });
+                        break;
+                    }
+                    ExportRec::Indirect {
+                        name: exported,
+                        import,
+                        request,
+                    } if exported == &name => {
+                        if import == SOURCE_BINDING {
+                            direct = Some(ResolvedBinding {
+                                module: *request,
+                                local: SOURCE_BINDING.to_owned(),
+                            });
+                        } else {
+                            next_indirect = Some((*request, import.clone()));
+                        }
+                        break;
+                    }
+                    ExportRec::StarAs {
+                        name: exported,
+                        request,
+                        deferred,
+                    } if exported == &name => {
+                        direct = Some(ResolvedBinding {
+                            module: *request,
+                            local: if *deferred {
+                                "*deferred-namespace*".to_owned()
+                            } else {
+                                "*namespace*".to_owned()
+                            },
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(binding) = direct {
+                break Some(binding);
+            }
+            if let Some((next_module, next_name)) = next_indirect {
+                module = next_module;
+                name = next_name;
+                continue;
+            }
+            if name != "default" {
+                for export in &record.exports {
+                    if let ExportRec::Star { request } = export {
+                        work.push((*request, name.clone()));
+                    }
+                }
+            }
+            break None;
+        };
+        if let Some(binding) = matched {
+            if root_phase {
+                return ExportResolution::Found(binding);
+            }
+            if let Some(previous) = &found
+                && (previous.module != binding.module || previous.local != binding.local)
+            {
+                return ExportResolution::Ambiguous;
+            }
+            found = Some(binding);
         }
+        root_phase = false;
     }
-    Ok(found.map_or(ExportResolution::Missing, ExportResolution::Found))
+    found.map_or(ExportResolution::Missing, ExportResolution::Found)
 }
 
 /// Spec: ECMA-262 §10.4.6.11, GetModuleNamespace. Exclude ambiguous
@@ -1047,12 +1049,10 @@ pub(crate) fn namespace_exports(
     module: usize,
 ) -> Result<Vec<(String, ResolvedBinding)>, ResolveError> {
     let mut names = BTreeSet::new();
-    collect_exported_names(modules, module, &mut names, &mut Vec::new());
+    collect_exported_names(modules, module, &mut names);
     let mut exports = Vec::with_capacity(names.len());
     for name in names {
-        if let ExportResolution::Found(binding) =
-            resolve_export(modules, module, &name, &mut Vec::new())?
-        {
+        if let ExportResolution::Found(binding) = resolve_export(modules, module, &name) {
             exports.push((name, binding));
         }
     }
@@ -1060,34 +1060,28 @@ pub(crate) fn namespace_exports(
     Ok(exports)
 }
 
-fn collect_exported_names(
-    modules: &[PreparedModule],
-    module: usize,
-    names: &mut BTreeSet<String>,
-    stack: &mut Vec<usize>,
-) {
-    if stack.contains(&module) {
-        return;
-    }
-    stack.push(module);
-    for export in &modules[module].exports {
-        match export {
-            ExportRec::Local { name, .. }
-            | ExportRec::Indirect { name, .. }
-            | ExportRec::StarAs { name, .. } => {
-                names.insert(name.clone());
-            }
-            ExportRec::Star { request } => {
-                let before = names.clone();
-                collect_exported_names(modules, *request, names, stack);
-                names.remove("default");
-                for kept in before {
-                    names.insert(kept);
+fn collect_exported_names(modules: &[PreparedModule], root: usize, names: &mut BTreeSet<String>) {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![(root, false)];
+    while let Some((module, via_star)) = stack.pop() {
+        if !visited.insert((module, via_star)) {
+            continue;
+        }
+        for export in &modules[module].exports {
+            match export {
+                ExportRec::Local { name, .. }
+                | ExportRec::Indirect { name, .. }
+                | ExportRec::StarAs { name, .. } => {
+                    if !via_star || name != "default" {
+                        names.insert(name.clone());
+                    }
+                }
+                ExportRec::Star { request } => {
+                    stack.push((*request, true));
                 }
             }
         }
     }
-    stack.pop();
 }
 
 /// The resolved target of a named import. Namespace imports are not included.
@@ -1098,7 +1092,7 @@ pub(crate) fn resolved_import(
     modules: &[PreparedModule],
     import: &ImportRec,
 ) -> Result<ResolvedBinding, ResolveError> {
-    match resolve_export(modules, import.request, &import.import, &mut Vec::new())? {
+    match resolve_export(modules, import.request, &import.import) {
         ExportResolution::Found(binding) => Ok(binding),
         ExportResolution::Ambiguous => Err(ResolveError {
             message: format!("ambiguous export '{}'", import.import),

@@ -106,3 +106,25 @@ fn serializer_and_tree_dump_handle_10k_programmatic_dom_on_8mib_stack() -> TestR
     }
     Ok(())
 }
+
+#[test]
+fn declarative_shadow_templates_capped_at_512() -> TestResult {
+    let depth = 5_000;
+    let input = format!(
+        "<!doctype html><html><body>{}x{}</body></html>",
+        "<div><template shadowrootmode=open>".repeat(depth),
+        "</template></div>".repeat(depth),
+    );
+    let result = run_on_8mib(move || {
+        let parsed = parse_document(&input).map_err(|e| e.to_string())?;
+        let d = max_depth(&parsed.document);
+        let _ser = serialize_document(&parsed.document);
+        let _dump = parsed.document.html5lib_tree_dump();
+        Ok(d)
+    })?;
+    assert!(
+        result <= 512,
+        "expected declarative shadow root depth <= 512, got {result}"
+    );
+    Ok(())
+}

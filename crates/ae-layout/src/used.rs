@@ -349,92 +349,156 @@ pub(crate) fn resolve(
     resolve_with_fonts(style, inherited, None)
 }
 
+fn resolve_margin_edges(style: &ComputedStyle) -> Result<Edges<Specified>, LayoutError> {
+    use crate::error::or_fallback_with;
+    let zero_len = || Specified::Length(LengthPercentage::Length(0.0, LengthUnit::Px));
+    Ok(Edges {
+        top: or_fallback_with(read_size(style, "margin-top", false), zero_len)?,
+        right: or_fallback_with(read_size(style, "margin-right", false), zero_len)?,
+        bottom: or_fallback_with(read_size(style, "margin-bottom", false), zero_len)?,
+        left: or_fallback_with(read_size(style, "margin-left", false), zero_len)?,
+    })
+}
+
+fn resolve_padding_edges(style: &ComputedStyle) -> Result<Edges<LengthPercentage>, LayoutError> {
+    use crate::error::or_fallback_with;
+    let zero_len = || LengthPercentage::Length(0.0, LengthUnit::Px);
+    Ok(Edges {
+        top: or_fallback_with(read_padding(style, "padding-top"), zero_len)?,
+        right: or_fallback_with(read_padding(style, "padding-right"), zero_len)?,
+        bottom: or_fallback_with(read_padding(style, "padding-bottom"), zero_len)?,
+        left: or_fallback_with(read_padding(style, "padding-left"), zero_len)?,
+    })
+}
+
+fn resolve_border_edges(
+    style: &ComputedStyle,
+    font_size: f64,
+    root_font_size: f64,
+) -> Result<Edges<f64>, LayoutError> {
+    use crate::error::or_fallback_with;
+    Ok(Edges {
+        top: or_fallback_with(
+            border_width(style, "top", font_size, root_font_size),
+            || 0.0,
+        )?,
+        right: or_fallback_with(
+            border_width(style, "right", font_size, root_font_size),
+            || 0.0,
+        )?,
+        bottom: or_fallback_with(
+            border_width(style, "bottom", font_size, root_font_size),
+            || 0.0,
+        )?,
+        left: or_fallback_with(
+            border_width(style, "left", font_size, root_font_size),
+            || 0.0,
+        )?,
+    })
+}
+
+fn resolve_inset_edges(style: &ComputedStyle) -> Result<Edges<Specified>, LayoutError> {
+    use crate::error::or_fallback_with;
+    Ok(Edges {
+        top: or_fallback_with(read_size(style, "top", false), || Specified::Auto)?,
+        right: or_fallback_with(read_size(style, "right", false), || Specified::Auto)?,
+        bottom: or_fallback_with(read_size(style, "bottom", false), || Specified::Auto)?,
+        left: or_fallback_with(read_size(style, "left", false), || Specified::Auto)?,
+    })
+}
+
 pub(crate) fn resolve_with_fonts(
     style: &ComputedStyle,
     inherited: &Inherited,
     fonts: Option<&ae_text::FontSet>,
 ) -> Result<UsedStyle, LayoutError> {
+    use crate::error::or_fallback_with;
+
     reject_unimplemented(style)?;
-    let font_size = resolve_font_size(style, inherited)?;
+    let font_size = or_fallback_with(resolve_font_size(style, inherited), || inherited.font_size)?;
     let root_font_size = if inherited.is_root {
         font_size
     } else {
         style.root_font_size_px.unwrap_or(inherited.root_font_size)
     };
-    let weight = resolve_weight(style, inherited.font_weight)?;
+    let weight = or_fallback_with(resolve_weight(style, inherited.font_weight), || {
+        inherited.font_weight
+    })?;
     let font = FontQuery {
         families: font_families(style),
         weight,
-        italic: font_italic(style)?,
-        stretch: font_stretch(style)?,
+        italic: or_fallback_with(font_italic(style), || false)?,
+        stretch: or_fallback_with(font_stretch(style), || 100.0)?,
         size_px: font_size,
-        direction: direction(style)?,
-        unicode_bidi: unicode_bidi(style)?,
+        direction: or_fallback_with(direction(style), || inherited.direction)?,
+        unicode_bidi: or_fallback_with(unicode_bidi(style), || UnicodeBidi::Normal)?,
         lang: None,
         variations: Vec::new(),
     };
+    let zero_len = || LengthPercentage::Length(0.0, LengthUnit::Px);
     let mut used = UsedStyle {
-        display: display_of(style)?,
-        position: position_of(style)?,
-        float_side: float_of(style)?,
-        clear: clear_of(style)?,
+        display: or_fallback_with(display_of(style), || Display::Block)?,
+        position: or_fallback_with(position_of(style), || Position::Static)?,
+        float_side: or_fallback_with(float_of(style), || None)?,
+        clear: or_fallback_with(clear_of(style), || Clear::None)?,
         direction: font.direction,
-        box_sizing: box_sizing_of(style)?,
-        width: read_size(style, "width", false)?,
-        height: read_size(style, "height", false)?,
+        box_sizing: or_fallback_with(box_sizing_of(style), || BoxSizing::ContentBox)?,
+        width: or_fallback_with(read_size(style, "width", false), || Specified::Auto)?,
+        height: or_fallback_with(read_size(style, "height", false), || Specified::Auto)?,
         aspect_ratio: aspect_ratio_of(style),
-        min_width: read_size(style, "min-width", false)?,
-        max_width: max_size(style, "max-width")?,
-        min_height: read_size(style, "min-height", false)?,
-        max_height: max_size(style, "max-height")?,
-        margin: Edges {
-            top: read_size(style, "margin-top", false)?,
-            right: read_size(style, "margin-right", false)?,
-            bottom: read_size(style, "margin-bottom", false)?,
-            left: read_size(style, "margin-left", false)?,
-        },
-        padding: Edges {
-            top: read_padding(style, "padding-top")?,
-            right: read_padding(style, "padding-right")?,
-            bottom: read_padding(style, "padding-bottom")?,
-            left: read_padding(style, "padding-left")?,
-        },
-        border: Edges {
-            top: border_width(style, "top", font_size, root_font_size)?,
-            right: border_width(style, "right", font_size, root_font_size)?,
-            bottom: border_width(style, "bottom", font_size, root_font_size)?,
-            left: border_width(style, "left", font_size, root_font_size)?,
-        },
-        line_height: line_height_of(style, font_size, root_font_size)?,
-        white_space: white_space_of(style)?,
-        word_break: word_break_of(style)?,
-        overflow_wrap: overflow_wrap_of(style)?,
-        text_align: text_align_of(style)?,
-        text_transform: text_transform_of(style)?,
-        letter_spacing: spacing(style, "letter-spacing", font_size, root_font_size)?,
-        word_spacing: spacing(style, "word-spacing", font_size, root_font_size)?,
-        text_indent: read_padding(style, "text-indent")?,
-        inset: Edges {
-            top: read_size(style, "top", false)?,
-            right: read_size(style, "right", false)?,
-            bottom: read_size(style, "bottom", false)?,
-            left: read_size(style, "left", false)?,
-        },
-        overflow: overflow_of(style)?,
-        break_before: break_mode(style, "break-before", "page-break-before")?,
-        break_after: break_mode(style, "break-after", "page-break-after")?,
-        break_inside: break_mode(style, "break-inside", "page-break-inside")?,
-        orphans: line_count(style, "orphans")?,
-        widows: line_count(style, "widows")?,
-        tab_size: tab_size_of(style, font_size, root_font_size)?,
-        container: container_kind_of(style)?,
-        container_names: container_names_of(style)?,
-        columns: columns_of(style, font_size, root_font_size)?,
-        shape_outside: shape_outside_of(style)?,
-        shape_margin: shape_margin_of(style)?,
+        min_width: or_fallback_with(read_size(style, "min-width", false), || Specified::Auto)?,
+        max_width: or_fallback_with(max_size(style, "max-width"), || Specified::None)?,
+        min_height: or_fallback_with(read_size(style, "min-height", false), || Specified::Auto)?,
+        max_height: or_fallback_with(max_size(style, "max-height"), || Specified::None)?,
+        margin: resolve_margin_edges(style)?,
+        padding: resolve_padding_edges(style)?,
+        border: resolve_border_edges(style, font_size, root_font_size)?,
+        line_height: or_fallback_with(line_height_of(style, font_size, root_font_size), || None)?,
+        white_space: or_fallback_with(white_space_of(style), || WhiteSpace::Normal)?,
+        word_break: or_fallback_with(word_break_of(style), || WordBreak::Normal)?,
+        overflow_wrap: or_fallback_with(overflow_wrap_of(style), || OverflowWrap::Normal)?,
+        text_align: or_fallback_with(text_align_of(style), || TextAlign::Start)?,
+        text_transform: or_fallback_with(text_transform_of(style), || None)?,
+        letter_spacing: or_fallback_with(
+            spacing(style, "letter-spacing", font_size, root_font_size),
+            || 0.0,
+        )?,
+        word_spacing: or_fallback_with(
+            spacing(style, "word-spacing", font_size, root_font_size),
+            || 0.0,
+        )?,
+        text_indent: or_fallback_with(read_padding(style, "text-indent"), zero_len)?,
+        inset: resolve_inset_edges(style)?,
+        overflow: or_fallback_with(overflow_of(style), || OverflowAxes::Visible)?,
+        break_before: or_fallback_with(
+            break_mode(style, "break-before", "page-break-before"),
+            || BreakMode::Auto,
+        )?,
+        break_after: or_fallback_with(
+            break_mode(style, "break-after", "page-break-after"),
+            || BreakMode::Auto,
+        )?,
+        break_inside: or_fallback_with(
+            break_mode(style, "break-inside", "page-break-inside"),
+            || BreakMode::Auto,
+        )?,
+        orphans: or_fallback_with(line_count(style, "orphans"), || 2)?,
+        widows: or_fallback_with(line_count(style, "widows"), || 2)?,
+        tab_size: or_fallback_with(tab_size_of(style, font_size, root_font_size), || 8.0)?,
+        container: or_fallback_with(container_kind_of(style), || None)?,
+        container_names: or_fallback_with(container_names_of(style), Vec::new)?,
+        columns: or_fallback_with(columns_of(style, font_size, root_font_size), || {
+            ColumnSpec {
+                count: None,
+                width: None,
+                fill: ColumnFill::Balance,
+            }
+        })?,
+        shape_outside: or_fallback_with(shape_outside_of(style), || ShapeOutside::None)?,
+        shape_margin: or_fallback_with(shape_margin_of(style), zero_len)?,
         shape_image_threshold: shape_image_threshold_of(style),
         font,
-        features: font_features(style)?,
+        features: or_fallback_with(font_features(style), BTreeMap::new)?,
         font_size,
         root_font_size,
     };
@@ -1824,7 +1888,13 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         if let Some(value) = style.get(name) {
             match value {
                 PropertyValue::Keyword(keyword) if allowed.contains(&keyword.as_str()) => {}
-                other => return Err(LayoutError::unsupported(name, &other.serialize())),
+                other => {
+                    if crate::error::fallback_enabled() {
+                        crate::error::record_fallback();
+                    } else {
+                        return Err(LayoutError::unsupported(name, &other.serialize()));
+                    }
+                }
             }
         }
     }

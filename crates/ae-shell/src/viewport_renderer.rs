@@ -3857,7 +3857,8 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
                 DisplayCommand::BeginLayer
                 | DisplayCommand::BeginClipLayer
                 | DisplayCommand::BeginAlphaMask => depth += 1,
-                DisplayCommand::EndLayer { filter, .. } => {
+                DisplayCommand::EndLayer { filter, .. }
+                | DisplayCommand::EndBlendLayer { filter, .. } => {
                     paint_pad_px = paint_pad_px.max(filter_blur_pad(*filter));
                     depth = depth.saturating_sub(1);
                 }
@@ -3906,6 +3907,17 @@ fn filter_blur_pad(filter: LayerFilter) -> u32 {
             let pad = (radius * 3.0).ceil() as u32;
             pad.saturating_add(1)
         }
+        LayerFilter::DropShadow { dx, dy, blur, .. } => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let blur_pad = if blur.is_finite() && blur > 0.0 {
+                (blur * 3.0).ceil() as u32
+            } else {
+                0
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let off_pad = dx.abs().max(dy.abs()).ceil().max(0.0) as u32;
+            blur_pad.saturating_add(off_pad).saturating_add(1)
+        }
         _ => 0,
     }
 }
@@ -3917,7 +3929,9 @@ fn command_blur_pad(cmd: &DisplayCommand) -> u32 {
             .map(|f| filter_blur_pad(*f))
             .max()
             .unwrap_or(0),
-        DisplayCommand::EndLayer { filter, .. } => filter_blur_pad(*filter),
+        DisplayCommand::EndLayer { filter, .. } | DisplayCommand::EndBlendLayer { filter, .. } => {
+            filter_blur_pad(*filter)
+        }
         _ => 0,
     }
 }
@@ -3954,6 +3968,7 @@ fn command_bounds(cmd: &DisplayCommand) -> Option<Rect> {
         }
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::EndBlendLayer { .. }
         | DisplayCommand::BeginClipLayer
         | DisplayCommand::BeginAlphaMask
         | DisplayCommand::EndAlphaMask => None,

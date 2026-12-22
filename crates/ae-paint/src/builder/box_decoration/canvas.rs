@@ -91,6 +91,7 @@ impl<'a> Canvas<'a> {
             diagnostics,
             &mut clips,
             items,
+            false,
         );
         // The painting area covers the canvas, while the positioning area
         // remains the root's padding box, even for a body-supplied image.
@@ -122,6 +123,7 @@ impl<'a> Canvas<'a> {
             diagnostics,
             items,
             &mut clips,
+            false,
         );
     }
 }

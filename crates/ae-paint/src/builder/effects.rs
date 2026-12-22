@@ -74,7 +74,7 @@ use ae_css::values::{
     LengthPercentage, ValueContext, parse_angle, resolve_math_number_or_percentage,
 };
 use ae_layout::PhysicalRect;
-use ae_raster::{AffineTransform, Rect};
+use ae_raster::{AffineTransform, BlendMode, FillRule, Path, Rect};
 use ae_style::ComputedStyle;
 
 use super::paint_rect;
@@ -85,7 +85,7 @@ use crate::properties::{
 use clip::clip_path_plan;
 use clip::clip_plan;
 use clip::radius_plan;
-use filter::blend_mode_unsupported;
+pub(crate) use clip::resolve_geometry_box;
 use filter::effect_plan;
 #[cfg(test)]
 use filter::filter_value;
@@ -183,21 +183,21 @@ enum TransformPlan {
 /// Resolved group-effect input for one box.
 #[derive(Debug, Clone, PartialEq)]
 enum EffectPlan {
-    /// Opaque and unfiltered: no effect node.
+    /// Opaque, unfiltered, normal blend mode: no effect node.
     Identity,
-    /// A group with the given opacity and ordered filters.
+    /// A group with the given opacity, ordered filters, and blend mode.
     Group {
         /// Group opacity in `[0, 1]`.
         opacity: f32,
         /// Filters applied when the group is composited (innermost to outermost).
         filters: Vec<FilterEffect>,
+        /// CSS `mix-blend-mode` operator applied on the outermost node.
+        blend_mode: BlendMode,
     },
-    /// A value this phase cannot represent; paint under it is suppressed.
-    Unsupported,
 }
 
-/// Resolved overflow clip for one box.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Resolved overflow clip or `clip-path` for one box.
+#[derive(Debug, Clone, PartialEq)]
 enum ClipPlan {
     /// No clipping; `overflow` is `visible` on both axes.
     None,
@@ -217,7 +217,14 @@ enum ClipPlan {
         /// Per-corner `(rx, ry)` radii in CSS pixels.
         radii: [(f32, f32); 4],
     },
-    /// A value this phase cannot represent; descendant paint is suppressed.
+    /// Arbitrary vector `clip-path` (`circle`, `ellipse`, `polygon`, `path`).
+    Path {
+        /// Vector clip path in document space.
+        path: Path,
+        /// Fill rule (`nonzero` or `evenodd`).
+        fill_rule: FillRule,
+    },
+    /// A value this phase cannot represent; counted without dropping descendants.
     Unsupported,
 }
 
@@ -243,26 +250,22 @@ pub(crate) struct FragmentProperties {
     effect: EffectPlan,
     clip: ClipPlan,
     clip_path: ClipPlan,
-    radius: RadiusPlan,
     pub(crate) has_backdrop_filter: bool,
-    backdrop_unsupported: bool,
-    blend_unsupported: bool,
 }
 
 impl FragmentProperties {
-    /// Whether this box's own items must be dropped.
-    fn suppresses_own(&self) -> bool {
-        matches!(self.transform, TransformPlan::Unsupported)
-            || matches!(self.effect, EffectPlan::Unsupported)
-            || matches!(self.clip_path, ClipPlan::Unsupported)
+    /// Unsupported paint values are counted honestly and never drop the box
+    /// or its subtree (R15 gate).
+    const fn suppresses_own() -> bool {
+        false
     }
 
-    /// Whether every painted descendant must be dropped.
-    fn suppresses_children(&self) -> bool {
-        self.suppresses_own() || matches!(self.clip, ClipPlan::Unsupported)
+    /// Unsupported paint values never drop painted descendants (R15 gate).
+    const fn suppresses_children() -> bool {
+        false
     }
 
-    /// Whether this box's real authored transform, opacity/filter, or
+    /// Whether this box's real authored transform, opacity/filter/blend, or
     /// `backdrop-filter` establishes a stacking context (ignoring identity
     /// nodes forced for compositor animation retargeting).
     pub(crate) fn creates_effect_stacking_context(&self) -> bool {
@@ -309,12 +312,20 @@ pub fn resolve_animated_property_values(
     };
     let (opacity, filter) = match effect_plan(style, &ctx, &mut diag) {
         EffectPlan::Identity => (1.0, FilterEffect::None),
-        EffectPlan::Group { opacity, filters } => match filters.as_slice() {
-            [] => (opacity, FilterEffect::None),
-            [single] => (opacity, *single),
-            _ => return None,
-        },
-        EffectPlan::Unsupported => return None,
+        EffectPlan::Group {
+            opacity,
+            filters,
+            blend_mode,
+        } => {
+            if blend_mode != BlendMode::Normal {
+                return None;
+            }
+            match filters.as_slice() {
+                [] => (opacity, FilterEffect::None),
+                [single] => (opacity, *single),
+                _ => return None,
+            }
+        }
     };
     Some((local, opacity, filter))
 }
@@ -354,24 +365,17 @@ pub(crate) fn resolve(
     if backdrop_unsupported {
         diagnostics.unsupported_backdrop_filters += 1;
     }
-    let blend_unsupported = blend_mode_unsupported(style);
-    if blend_unsupported {
-        diagnostics.unsupported_blend_modes += 1;
-    }
 
     let radius = radius_plan(style, fragment_rect, &ctx);
     let clip = clip_plan(style, fragment_rect, border, radius, diagnostics);
-    let clip_path = clip_path_plan(style, fragment_rect, &ctx);
+    let clip_path = clip_path_plan(style, fragment_rect, border, &ctx);
 
     FragmentProperties {
         transform,
         effect,
         clip,
         clip_path,
-        radius,
         has_backdrop_filter,
-        backdrop_unsupported,
-        blend_unsupported,
     }
 }
 
@@ -408,8 +412,8 @@ pub(crate) fn install(
     let mut installed = Installed {
         own: parent,
         children: parent,
-        suppress_own: plan.suppresses_own(),
-        suppress_children: plan.suppresses_children(),
+        suppress_own: FragmentProperties::suppresses_own(),
+        suppress_children: FragmentProperties::suppresses_children(),
     };
     if suppressed {
         installed.suppress_own = true;
@@ -426,67 +430,68 @@ pub(crate) fn install(
         TransformPlan::Identity | TransformPlan::Unsupported => None,
     };
     if let Some(local) = local_transform {
-        let Ok(id) = trees.transforms.insert(parent.transform, local) else {
+        if let Ok(id) = trees.transforms.insert(parent.transform, local) {
+            installed.own.transform = id;
+            diagnostics.transform_nodes += 1;
+        } else {
             diagnostics.property_node_failures += 1;
-            installed.suppress_own = true;
-            installed.suppress_children = true;
-            return installed;
-        };
-        installed.own.transform = id;
-        diagnostics.transform_nodes += 1;
+        }
     }
 
-    if let EffectPlan::Group { opacity, filters } = &plan.effect {
+    if let EffectPlan::Group {
+        opacity,
+        filters,
+        blend_mode,
+    } = &plan.effect
+    {
         let mut current = parent.effect;
         if filters.is_empty() {
-            let Ok(id) = trees.effects.insert(current, *opacity, FilterEffect::None) else {
+            if let Ok(id) =
+                trees
+                    .effects
+                    .insert_full(current, *opacity, FilterEffect::None, *blend_mode, None)
+            {
+                current = id;
+                diagnostics.effect_nodes += 1;
+            } else {
                 diagnostics.property_node_failures += 1;
-                installed.suppress_own = true;
-                installed.suppress_children = true;
-                installed.own = parent;
-                installed.children = parent;
-                return installed;
-            };
-            current = id;
-            diagnostics.effect_nodes += 1;
+            }
         } else {
             // Spec: CSS Filter Effects 1 §6 — filter functions execute in
             // declaration order (first function sees the element's pixels
-            // first; last function runs last, followed by element `opacity`).
-            // Effect tree chains execute inner-to-outer (both in
-            // `direct_transfers` and nested `BeginLayer`/`EndLayer` scopes),
-            // so insert the last filter outermost (carrying `*opacity`) and
-            // the first filter innermost (`installed.own.effect`).
+            // first; last function runs last, followed by element `opacity`
+            // and `mix-blend-mode`).
             for (idx, filter) in filters.iter().rev().enumerate() {
                 let node_opacity = if idx == 0 { *opacity } else { 1.0 };
-                let Ok(id) = trees.effects.insert(current, node_opacity, *filter) else {
-                    diagnostics.property_node_failures += 1;
-                    installed.suppress_own = true;
-                    installed.suppress_children = true;
-                    installed.own = parent;
-                    installed.children = parent;
-                    return installed;
+                let node_blend = if idx == 0 {
+                    *blend_mode
+                } else {
+                    BlendMode::Normal
                 };
-                current = id;
-                diagnostics.effect_nodes += 1;
+                if let Ok(id) =
+                    trees
+                        .effects
+                        .insert_full(current, node_opacity, *filter, node_blend, None)
+                {
+                    current = id;
+                    diagnostics.effect_nodes += 1;
+                } else {
+                    diagnostics.property_node_failures += 1;
+                }
             }
         }
         installed.own.effect = current;
     } else if force_nodes && matches!(plan.effect, EffectPlan::Identity) {
-        let Ok(id) = trees.effects.insert(parent.effect, 1.0, FilterEffect::None) else {
+        if let Ok(id) = trees.effects.insert(parent.effect, 1.0, FilterEffect::None) {
+            installed.own.effect = id;
+            diagnostics.effect_nodes += 1;
+        } else {
             diagnostics.property_node_failures += 1;
-            installed.suppress_own = true;
-            installed.suppress_children = true;
-            installed.own = parent;
-            installed.children = parent;
-            return installed;
-        };
-        installed.own.effect = id;
-        diagnostics.effect_nodes += 1;
+        }
     }
 
     installed.children = installed.own;
-    if let Some(shape) = clip_shape_of(plan.clip_path) {
+    if let Some(shape) = clip_shape_of(&plan.clip_path, trees, diagnostics) {
         if let Ok(id) = trees
             .clips
             .insert(installed.own.clip, installed.own.transform, shape)
@@ -496,12 +501,9 @@ pub(crate) fn install(
             diagnostics.clip_nodes += 1;
         } else {
             diagnostics.property_node_failures += 1;
-            installed.suppress_own = true;
-            installed.suppress_children = true;
-            return installed;
         }
     }
-    let Some(shape) = clip_shape_of(plan.clip) else {
+    let Some(shape) = clip_shape_of(&plan.clip, trees, diagnostics) else {
         return installed;
     };
     // The clip lives in the box's own paint space, so it is transformed by the box's own
@@ -515,18 +517,36 @@ pub(crate) fn install(
         diagnostics.clip_nodes += 1;
     } else {
         diagnostics.property_node_failures += 1;
-        installed.suppress_children = true;
     }
     installed
 }
 
-fn clip_shape_of(plan: ClipPlan) -> Option<ClipShape> {
+fn clip_shape_of(
+    plan: &ClipPlan,
+    trees: &mut PaintPropertyTrees,
+    diagnostics: &mut PropertyDiagnostics,
+) -> Option<ClipShape> {
     match plan {
         ClipPlan::None | ClipPlan::Unsupported => None,
-        ClipPlan::Rect(rect) => Some(ClipShape::Rect(rect)),
-        ClipPlan::Rounded { rect, radius } => Some(ClipShape::RoundedRect { rect, radius }),
-        ClipPlan::Elliptical { rect, radii } => {
-            Some(ClipShape::EllipticalRoundedRect { rect, radii })
+        ClipPlan::Rect(rect) => Some(ClipShape::Rect(*rect)),
+        ClipPlan::Rounded { rect, radius } => Some(ClipShape::RoundedRect {
+            rect: *rect,
+            radius: *radius,
+        }),
+        ClipPlan::Elliptical { rect, radii } => Some(ClipShape::EllipticalRoundedRect {
+            rect: *rect,
+            radii: *radii,
+        }),
+        ClipPlan::Path { path, fill_rule } => {
+            if let Ok(id) = trees.clips.insert_path(path.clone()) {
+                Some(ClipShape::Path {
+                    id,
+                    fill_rule: *fill_rule,
+                })
+            } else {
+                diagnostics.property_node_failures += 1;
+                None
+            }
         }
     }
 }

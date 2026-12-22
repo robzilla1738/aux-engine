@@ -1460,7 +1460,17 @@ impl HybridRasterizer {
                     let layer = self.alloc_layer(layer_bounds[idx])?;
                     stack.push(layer);
                 }
+                DisplayCommand::EndBlendLayer { .. } => {
+                    return Err(RasterError::Unsupported(
+                        "GPU backend does not yet support CSS blend-mode layers".into(),
+                    ));
+                }
                 DisplayCommand::EndLayer { opacity, filter } => {
+                    if matches!(filter, LayerFilter::DropShadow { .. }) {
+                        return Err(RasterError::Unsupported(
+                            "GPU backend does not yet support drop-shadow() filter".into(),
+                        ));
+                    }
                     self.flush_rects(&mut target.buffer, &mut stack, root_bounds, &mut rect_batch)?;
                     let layer = stack.pop().ok_or_else(|| {
                         RasterError::Validation("opacity layer ended before it began".into())
@@ -2631,6 +2641,11 @@ impl HybridRasterizer {
                         work = self.run_gpu_blur(&work, sw, sh, r, true, true, true)?;
                     }
                 }
+                LayerFilter::DropShadow { .. } => {
+                    return Err(RasterError::Unsupported(
+                        "GPU backend does not yet support backdrop drop-shadow() filter".into(),
+                    ));
+                }
                 LayerFilter::None => {}
                 other => {
                     let (fkind, famt) = encode_layer_filter(other);
@@ -2855,7 +2870,7 @@ fn active_buffer_mut<'a>(
 
 fn encode_layer_filter(filter: LayerFilter) -> (u32, f32) {
     match filter {
-        LayerFilter::None | LayerFilter::Blur { .. } => (0, 0.0),
+        LayerFilter::None | LayerFilter::Blur { .. } | LayerFilter::DropShadow { .. } => (0, 0.0),
         LayerFilter::Invert { amount } => (1, amount),
         LayerFilter::Grayscale { amount } => (2, amount),
         LayerFilter::Brightness { amount } => (3, amount),
@@ -3440,7 +3455,10 @@ fn compute_layer_bounds(
                 drawn: None,
                 has_backdrop: false,
             }),
-            DisplayCommand::EndLayer { opacity, filter } => {
+            DisplayCommand::EndLayer { opacity, filter }
+            | DisplayCommand::EndBlendLayer {
+                opacity, filter, ..
+            } => {
                 let top = stack
                     .pop()
                     .filter(|t| t.kind == PendingKind::Effect)
@@ -3451,6 +3469,13 @@ fn compute_layer_bounds(
                     LayerFilter::Blur { radius } => {
                         u32::try_from(blur_box_radius(radius)?.saturating_mul(3))
                             .unwrap_or(u32::MAX)
+                    }
+                    LayerFilter::DropShadow { dx, dy, blur, .. } => {
+                        let bpad = u32::try_from(blur_box_radius(blur)?.saturating_mul(3))
+                            .unwrap_or(u32::MAX);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let opad = dx.abs().max(dy.abs()).ceil().max(0.0) as u32;
+                        bpad.saturating_add(opad)
                     }
                     _ => 0,
                 };

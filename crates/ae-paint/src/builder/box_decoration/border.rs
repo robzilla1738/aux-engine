@@ -36,13 +36,17 @@ use ae_layout::FragmentKind;
 use ae_raster::Path;
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
-/// Resolved border style this phase can paint.
+/// Resolved border style (CSS Backgrounds 3 §4.2, all 8 visible styles).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::builder) enum BorderStyle {
     Solid,
     Double,
     Dashed,
     Dotted,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
 }
 
 /// One paintable border side.
@@ -500,6 +504,10 @@ fn style_spec_keyword(keyword: &str) -> StyleSpec {
         "double" => StyleSpec::Style(BorderStyle::Double),
         "dashed" => StyleSpec::Style(BorderStyle::Dashed),
         "dotted" => StyleSpec::Style(BorderStyle::Dotted),
+        "groove" => StyleSpec::Style(BorderStyle::Groove),
+        "ridge" => StyleSpec::Style(BorderStyle::Ridge),
+        "inset" => StyleSpec::Style(BorderStyle::Inset),
+        "outset" => StyleSpec::Style(BorderStyle::Outset),
         _ => StyleSpec::Unsupported,
     }
 }
@@ -744,29 +752,6 @@ fn column_rule_color(computed: &ComputedStyle) -> Option<Rgba> {
         Some(_) => None,
     }
 }
-/// Emits border items for a box, or counts why it cannot.
-pub(in crate::builder) fn emit_borders(
-    kind: &FragmentKind,
-    rect: BoxRect,
-    corners: Corners,
-    computed: &ComputedStyle,
-    slot: NodeSlot,
-    diagnostics: &mut BuildDiagnostics,
-    items: &mut Vec<DisplayItem>,
-) {
-    let sides = resolve_sides(computed, diagnostics);
-    emit_borders_with_sides(
-        kind,
-        rect,
-        corners,
-        sides,
-        computed,
-        slot,
-        diagnostics,
-        items,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(in crate::builder) fn emit_borders_with_sides(
     kind: &FragmentKind,
@@ -817,6 +802,137 @@ pub(in crate::builder) fn emit_borders_with_sides(
             for band in dash_bands(rect, Edges::all(uniform.width), uniform.style) {
                 push_solid_band(band, uniform.color, Count::Border, slot, diagnostics, items);
             }
+        }
+        BorderStyle::Groove | BorderStyle::Ridge | BorderStyle::Inset | BorderStyle::Outset => {
+            emit_bevel_border(
+                rect,
+                Edges::all(uniform.width),
+                uniform.style,
+                uniform.color,
+                slot,
+                diagnostics,
+                items,
+            );
+        }
+    }
+}
+
+/// Derives darkened and lightened bevel colors for CSS 3D border styles.
+fn bevel_colors(color: Rgba) -> (Rgba, Rgba) {
+    let scale = |c: f32, factor: f32, lift: f32| (c * factor + lift).clamp(0.0, 1.0);
+    let lum = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    let dark = if lum < 0.15 {
+        Rgba {
+            r: scale(color.r, 1.0, 0.2),
+            g: scale(color.g, 1.0, 0.2),
+            b: scale(color.b, 1.0, 0.2),
+            a: color.a,
+        }
+    } else {
+        Rgba {
+            r: scale(color.r, 0.55, 0.0),
+            g: scale(color.g, 0.55, 0.0),
+            b: scale(color.b, 0.55, 0.0),
+            a: color.a,
+        }
+    };
+    let light = if lum > 0.85 {
+        Rgba {
+            r: scale(color.r, 0.8, 0.0),
+            g: scale(color.g, 0.8, 0.0),
+            b: scale(color.b, 0.8, 0.0),
+            a: color.a,
+        }
+    } else {
+        Rgba {
+            r: scale(color.r, 0.55, 0.45),
+            g: scale(color.g, 0.55, 0.45),
+            b: scale(color.b, 0.55, 0.45),
+            a: color.a,
+        }
+    };
+    if lum < 0.15 || lum > 0.85 {
+        (light.min_pair(dark), light.max_pair(dark))
+    } else {
+        (dark, light)
+    }
+}
+
+trait RgbaPairOrd {
+    fn min_pair(self, other: Rgba) -> Rgba;
+    fn max_pair(self, other: Rgba) -> Rgba;
+}
+
+impl RgbaPairOrd for Rgba {
+    fn min_pair(self, other: Rgba) -> Rgba {
+        let la = 0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b;
+        let lb = 0.2126 * other.r + 0.7152 * other.g + 0.0722 * other.b;
+        if la <= lb { self } else { other }
+    }
+    fn max_pair(self, other: Rgba) -> Rgba {
+        let la = 0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b;
+        let lb = 0.2126 * other.r + 0.7152 * other.g + 0.0722 * other.b;
+        if la >= lb { self } else { other }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_bevel_border(
+    rect: BoxRect,
+    widths: Edges<f64>,
+    style: BorderStyle,
+    color: Rgba,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let (dark, light) = bevel_colors(color);
+    let inner = rect.inset(widths);
+    let push_band = |outer: BoxRect,
+                     inner_b: BoxRect,
+                     side: Side,
+                     rgba: Rgba,
+                     items: &mut Vec<DisplayItem>,
+                     diag: &mut BuildDiagnostics| {
+        if let Some(lin) = linear_color(rgba) {
+            let mut builder = Path::builder();
+            if closed_polygon(&mut builder, &side_quad(outer, inner_b, side)).is_ok() {
+                items.push(fill_item(slot, builder.finish(), lin));
+                diag.border_items += 1;
+            }
+        }
+    };
+    let (outer_tl, outer_br, inner_tl, inner_br) = match style {
+        BorderStyle::Inset => (dark, light, dark, light),
+        BorderStyle::Outset => (light, dark, light, dark),
+        BorderStyle::Groove => (dark, light, light, dark),
+        _ => (light, dark, dark, light),
+    };
+    if matches!(style, BorderStyle::Groove | BorderStyle::Ridge) {
+        let half = Edges {
+            top: widths.top * 0.5,
+            right: widths.right * 0.5,
+            bottom: widths.bottom * 0.5,
+            left: widths.left * 0.5,
+        };
+        let mid = rect.inset(half);
+        for (side, oc, ic) in [
+            (Side::Top, outer_tl, inner_tl),
+            (Side::Right, outer_br, inner_br),
+            (Side::Bottom, outer_br, inner_br),
+            (Side::Left, outer_tl, inner_tl),
+        ] {
+            push_band(rect, mid, side, oc, items, diagnostics);
+            push_band(mid, inner, side, ic, items, diagnostics);
+        }
+    } else {
+        for (side, c) in [
+            (Side::Top, outer_tl),
+            (Side::Right, outer_br),
+            (Side::Bottom, outer_br),
+            (Side::Left, outer_tl),
+        ] {
+            push_band(rect, inner, side, c, items, diagnostics);
         }
     }
 }
@@ -908,6 +1024,37 @@ fn emit_split_borders(
             continue;
         };
         if border.style != BorderStyle::Solid {
+            if matches!(
+                border.style,
+                BorderStyle::Groove | BorderStyle::Ridge | BorderStyle::Inset | BorderStyle::Outset
+            ) {
+                let (dark, light) = bevel_colors(border.color);
+                let top_left = matches!(side, Side::Top | Side::Left);
+                let chosen = match border.style {
+                    BorderStyle::Inset | BorderStyle::Groove => {
+                        if top_left {
+                            dark
+                        } else {
+                            light
+                        }
+                    }
+                    _ => {
+                        if top_left {
+                            light
+                        } else {
+                            dark
+                        }
+                    }
+                };
+                if let Some(lin) = linear_color(chosen) {
+                    let mut builder = Path::builder();
+                    if closed_polygon(&mut builder, &side_quad(rect, inner, side)).is_ok() {
+                        items.push(fill_item(slot, builder.finish(), lin));
+                        diagnostics.border_items += 1;
+                        continue;
+                    }
+                }
+            }
             // A split ring needs the uniform ring path to repeat a dash or double
             // band around all four corners.
             diagnostics.unsupported_border_styles += 1;
@@ -1343,6 +1490,17 @@ pub(in crate::builder) fn emit_outline(
             for band in dash_bands(inner, Edges::all(width), style) {
                 push_solid_band(band, color, Count::Outline, slot, diagnostics, items);
             }
+        }
+        BorderStyle::Groove | BorderStyle::Ridge | BorderStyle::Inset | BorderStyle::Outset => {
+            emit_bevel_border(
+                outer,
+                Edges::all(width),
+                style,
+                color,
+                slot,
+                diagnostics,
+                items,
+            );
         }
     }
 }

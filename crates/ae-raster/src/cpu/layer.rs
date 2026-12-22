@@ -1,6 +1,7 @@
 use super::REFERENCE_FLATTEN_TOLERANCE;
 use super::SrgbBlender;
 use super::composite_srgb;
+use super::filter::apply_drop_shadow;
 use super::filter::apply_layer_filter;
 use super::filter::blur_box_radius;
 use super::filter::blur_layer;
@@ -9,9 +10,13 @@ use super::glyph::union_span;
 use super::path::visit_path_coverage;
 use crate::RasterError;
 use crate::color::PremulLinearColor;
+use crate::color::blend_srgb;
+use crate::color::srgb_decode;
+use crate::color::srgb_encode;
 use crate::geometry::Rect;
 use crate::path::FillRule;
 use crate::path::Path;
+use crate::scene::BlendMode;
 use crate::scene::DisplayCommand;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PixelBounds {
@@ -50,6 +55,23 @@ impl PixelBounds {
             y0: self.y0.saturating_sub(pad),
             x1: self.x1.saturating_add(pad).min(width),
             y1: self.y1.saturating_add(pad).min(height),
+        }
+    }
+
+    fn expand_sides(
+        self,
+        left: u32,
+        top: u32,
+        right: u32,
+        bottom: u32,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            x0: self.x0.saturating_sub(left),
+            y0: self.y0.saturating_sub(top),
+            x1: self.x1.saturating_add(right).min(width),
+            y1: self.y1.saturating_add(bottom).min(height),
         }
     }
 }
@@ -307,6 +329,7 @@ fn command_pixel_bounds(
         }
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::EndBlendLayer { .. }
         | DisplayCommand::BeginClipLayer
         | DisplayCommand::EndClipLayer { .. }
         | DisplayCommand::BeginAlphaMask
@@ -376,19 +399,42 @@ pub(super) fn compute_layer_bounds(
             DisplayCommand::BeginAlphaMask => {
                 push_pending_layer(&mut stack, idx, PendingLayerKind::AlphaMask);
             }
-            DisplayCommand::EndLayer { opacity, filter } => {
+            DisplayCommand::EndLayer { opacity, filter }
+            | DisplayCommand::EndBlendLayer {
+                opacity, filter, ..
+            } => {
                 let top = pop_pending_layer(&mut stack, PendingLayerKind::Effect, "opacity")?;
-                let pad = match *filter {
+                let (left, top_pad, right, bottom) = match *filter {
                     crate::scene::LayerFilter::Blur { radius } => {
                         let box_radius = blur_box_radius(radius)?;
-                        u32::try_from(box_radius.saturating_mul(3)).unwrap_or(u32::MAX)
+                        let pad = u32::try_from(box_radius.saturating_mul(3)).unwrap_or(u32::MAX);
+                        (pad, pad, pad, pad)
                     }
-                    _ => 0,
+                    crate::scene::LayerFilter::DropShadow { dx, dy, blur, .. } => {
+                        let box_radius = blur_box_radius(blur)?;
+                        let pad = u32::try_from(box_radius.saturating_mul(3)).unwrap_or(u32::MAX);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let lx = (-dx).max(0.0).ceil() as u32;
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let rx = dx.max(0.0).ceil() as u32;
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let ty = (-dy).max(0.0).ceil() as u32;
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let by = dy.max(0.0).ceil() as u32;
+                        (
+                            pad.saturating_add(lx),
+                            pad.saturating_add(ty),
+                            pad.saturating_add(rx),
+                            pad.saturating_add(by),
+                        )
+                    }
+                    _ => (0, 0, 0, 0),
                 };
                 let effective = if *opacity <= 0.0 {
                     None
                 } else {
-                    top.drawn.map(|b| b.expand(pad, width, height))
+                    top.drawn
+                        .map(|b| b.expand_sides(left, top_pad, right, bottom, width, height))
                 };
                 result[top.begin_idx] = effective;
                 if let Some(parent) = stack.last_mut() {
@@ -522,6 +568,7 @@ pub(super) fn composite_top_layer(
     stack: &mut Vec<LayerSurface>,
     opacity: f32,
     filter: crate::scene::LayerFilter,
+    blend_mode: BlendMode,
     blender: &mut SrgbBlender,
 ) -> Result<(), RasterError> {
     if stack.len() < 2 {
@@ -548,11 +595,20 @@ pub(super) fn composite_top_layer(
     else {
         return Ok(());
     };
-    // A blur reads the whole composited layer, so it runs once over the layer
-    // buffer before the per-pixel composite (Filter Effects 1 §8.3).
+    // Layer-wide filters (`blur()`, `drop-shadow()`) read the whole composited
+    // layer before the per-pixel composite (Filter Effects 1 §§8.3, 9).
     let per_pixel_filter = match filter {
         crate::scene::LayerFilter::Blur { radius } => {
             blur_layer(&mut layer.pixels, layer.width, layer.height, radius)?;
+            crate::scene::LayerFilter::None
+        }
+        crate::scene::LayerFilter::DropShadow {
+            dx,
+            dy,
+            blur,
+            color,
+        } => {
+            apply_drop_shadow(&mut layer, dx, dy, blur, color)?;
             crate::scene::LayerFilter::None
         }
         other => other,
@@ -587,10 +643,71 @@ pub(super) fn composite_top_layer(
                 b: filtered.b * opacity,
                 a: filtered.a * opacity,
             };
-            *dst = blender.blend(scaled, *dst);
+            *dst = if blend_mode == BlendMode::Normal {
+                blender.blend(scaled, *dst)
+            } else {
+                composite_blend_srgb(scaled, *dst, blend_mode)
+            };
         }
     }
     Ok(())
+}
+
+/// Composites `src` over `dst` in gamma-encoded sRGB using CSS Compositing and
+/// Blending Level 1 §5.1 general blend compositing:
+/// `Cr = (1 - ab) * Cs + ab * B(Cb, Cs)`.
+fn composite_blend_srgb(
+    src: PremulLinearColor,
+    dst: PremulLinearColor,
+    mode: BlendMode,
+) -> PremulLinearColor {
+    if src.a <= 0.0 {
+        return dst;
+    }
+    if dst.a <= 0.0 {
+        let sa = src.a.clamp(0.0, 1.0);
+        return PremulLinearColor {
+            r: src.r.clamp(0.0, sa),
+            g: src.g.clamp(0.0, sa),
+            b: src.b.clamp(0.0, sa),
+            a: sa,
+        };
+    }
+    let sa = src.a.clamp(0.0, 1.0);
+    let da = dst.a.clamp(0.0, 1.0);
+    let inv_src_a = 1.0 / sa;
+    let inv_dst_a = 1.0 / da;
+    let cs = (
+        srgb_encode(src.r * inv_src_a).clamp(0.0, 1.0),
+        srgb_encode(src.g * inv_src_a).clamp(0.0, 1.0),
+        srgb_encode(src.b * inv_src_a).clamp(0.0, 1.0),
+    );
+    let cb = (
+        srgb_encode(dst.r * inv_dst_a).clamp(0.0, 1.0),
+        srgb_encode(dst.g * inv_dst_a).clamp(0.0, 1.0),
+        srgb_encode(dst.b * inv_dst_a).clamp(0.0, 1.0),
+    );
+    let b = blend_srgb(cb, cs, mode);
+    let cr = (
+        (1.0 - da) * cs.0 + da * b.0,
+        (1.0 - da) * cs.1 + da * b.1,
+        (1.0 - da) * cs.2 + da * b.2,
+    );
+    let dst_weight = da * (1.0 - sa);
+    let out_a = sa + dst_weight;
+    if out_a <= 0.0 {
+        return transparent();
+    }
+    let inv_out_a = 1.0 / out_a;
+    let out_r = (cr.0 * sa + cb.0 * dst_weight) * inv_out_a;
+    let out_g = (cr.1 * sa + cb.1 * dst_weight) * inv_out_a;
+    let out_b = (cr.2 * sa + cb.2 * dst_weight) * inv_out_a;
+    PremulLinearColor {
+        r: srgb_decode(out_r.clamp(0.0, 1.0)) * out_a,
+        g: srgb_decode(out_g.clamp(0.0, 1.0)) * out_a,
+        b: srgb_decode(out_b.clamp(0.0, 1.0)) * out_a,
+        a: out_a,
+    }
 }
 
 /// A transparent premultiplied linear color.

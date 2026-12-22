@@ -3,7 +3,9 @@
 //! Spec: Aux Engine SPEC §13 (Paint Property Trees); Chromium `PaintNG` design
 //! invariants for Transform/Clip/Effect/Scroll tree separation (clean-room implementation).
 
-use ae_raster::{AffineTransform, Point, Rect};
+use std::sync::Arc;
+
+use ae_raster::{AffineTransform, BlendMode, FillRule, Image, LinearColor, Path, Point, Rect};
 
 macro_rules! tree_id {
     ($name:ident) => {
@@ -191,6 +193,14 @@ pub enum ClipShape {
         /// Per-corner `(rx, ry)` radii in CSS pixels.
         radii: [(f32, f32); 4],
     },
+    /// Arbitrary vector clip path stored inside [`ClipTree`]'s side table so
+    /// [`ClipShape`] and [`ClipNode`] remain compact and `Copy`.
+    Path {
+        /// Dense path index in [`ClipTree`].
+        id: u32,
+        /// Fill rule (`nonzero` or `evenodd`).
+        fill_rule: FillRule,
+    },
 }
 
 /// Clip property node.
@@ -208,6 +218,7 @@ pub struct ClipNode {
 #[derive(Debug, Clone)]
 pub struct ClipTree {
     nodes: Vec<ClipNode>,
+    paths: Vec<Path>,
 }
 
 impl Default for ClipTree {
@@ -220,7 +231,27 @@ impl ClipTree {
     /// Creates a tree with an effectively infinite root represented as no clip.
     #[must_use]
     pub fn new() -> Self {
-        Self { nodes: vec![] }
+        Self {
+            nodes: vec![],
+            paths: vec![],
+        }
+    }
+
+    /// Registers an arbitrary vector path for [`ClipShape::Path`].
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] if the path table overflows `u32`.
+    pub fn insert_path(&mut self, path: Path) -> Result<u32, PaintError> {
+        let id = u32::try_from(self.paths.len())
+            .map_err(|_| PaintError::Validation("clip path table exceeds u32 capacity".into()))?;
+        self.paths.push(path);
+        Ok(id)
+    }
+
+    /// Looks up a registered vector clip path by id.
+    #[must_use]
+    pub fn path(&self, id: u32) -> Option<&Path> {
+        self.paths.get(id as usize)
     }
 
     /// Inserts a clip node. [`ClipNodeId::ROOT`] is invalid for this tree; use
@@ -336,6 +367,28 @@ pub enum FilterEffect {
         /// Multiplier (`1` is identity).
         amount: f32,
     },
+    /// `drop-shadow(dx dy blur color)` (CSS Filter Effects 1 §9).
+    DropShadow {
+        /// Horizontal offset in CSS pixels.
+        dx: f32,
+        /// Vertical offset in CSS pixels.
+        dy: f32,
+        /// Gaussian blur standard deviation in CSS pixels.
+        blur: f32,
+        /// Linear-light straight-alpha shadow color.
+        color: LinearColor,
+    },
+}
+
+/// Pre-composited group alpha mask attached to an [`EffectNode`].
+///
+/// Spec: CSS Masking Module Level 1 §§5, 7.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupMask {
+    /// Straight-alpha RGBA8 mask image (composited via `DestinationIn` alpha).
+    pub image: Arc<Image>,
+    /// Mask coverage rectangle in document coordinates (`mask-clip` area).
+    pub rect: Rect,
 }
 
 /// Effect property node.
@@ -347,12 +400,17 @@ pub struct EffectNode {
     pub opacity: f32,
     /// Filter effect applied by this node.
     pub filter: FilterEffect,
+    /// CSS `mix-blend-mode` operator applied when compositing onto parent.
+    pub blend_mode: BlendMode,
+    /// Optional index into [`EffectTree`]'s group mask table.
+    pub mask_id: Option<u32>,
 }
 
 /// Paint effect tree.
 #[derive(Debug, Clone)]
 pub struct EffectTree {
     nodes: Vec<EffectNode>,
+    masks: Vec<GroupMask>,
 }
 
 impl Default for EffectTree {
@@ -370,8 +428,28 @@ impl EffectTree {
                 parent: None,
                 opacity: 1.0,
                 filter: FilterEffect::None,
+                blend_mode: BlendMode::Normal,
+                mask_id: None,
             }],
+            masks: vec![],
         }
+    }
+
+    /// Registers a [`GroupMask`] for attachment to an [`EffectNode`].
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] if the mask table overflows `u32`.
+    pub fn insert_mask(&mut self, mask: GroupMask) -> Result<u32, PaintError> {
+        let id = u32::try_from(self.masks.len())
+            .map_err(|_| PaintError::Validation("effect mask table exceeds u32 capacity".into()))?;
+        self.masks.push(mask);
+        Ok(id)
+    }
+
+    /// Looks up a registered group mask by id.
+    #[must_use]
+    pub fn mask(&self, id: u32) -> Option<&GroupMask> {
+        self.masks.get(id as usize)
     }
 
     /// Updates an existing effect node's opacity and filter in place (for
@@ -429,6 +507,21 @@ impl EffectTree {
         opacity: f32,
         filter: FilterEffect,
     ) -> Result<EffectNodeId, PaintError> {
+        self.insert_full(parent, opacity, filter, BlendMode::Normal, None)
+    }
+
+    /// Inserts an effect child node with an explicit blend mode and optional group mask.
+    ///
+    /// # Errors
+    /// Returns errors for invalid parent, invalid opacity, or capacity overflow.
+    pub fn insert_full(
+        &mut self,
+        parent: EffectNodeId,
+        opacity: f32,
+        filter: FilterEffect,
+        blend_mode: BlendMode,
+        mask_id: Option<u32>,
+    ) -> Result<EffectNodeId, PaintError> {
         self.node(parent)?;
         validate_opacity(opacity)?;
         let id =
@@ -439,6 +532,8 @@ impl EffectTree {
             parent: Some(parent),
             opacity,
             filter,
+            blend_mode,
+            mask_id,
         });
         Ok(id)
     }

@@ -395,6 +395,7 @@ fn replaced_image_border_radius_and_object_fit_clip_to_content_box() -> Result<(
         images: Some(&store),
         text: &mut text,
         canvas_source: None,
+        group_masked: false,
     };
     let mut diagnostics = BuildDiagnostics::default();
     let mut items = Vec::new();

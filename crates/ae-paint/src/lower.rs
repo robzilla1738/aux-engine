@@ -285,7 +285,7 @@ impl LowerCaches {
         let mut resolved = resolve_clip(item, trees)?;
         if has_scale {
             resolved.rect = resolved.rect.map(|r| scale_tx.transform_rect_bounds(r));
-            for (_, path) in &mut resolved.complex {
+            for (_, path, _) in &mut resolved.complex {
                 *path = path.transformed(scale_tx);
             }
         }
@@ -338,6 +338,7 @@ fn lower_with(
                 item.effect,
                 &resolved_clip.complex,
                 resolved_clip.rect,
+                scale_tx,
                 trees,
                 &layers,
                 &mut commands,
@@ -361,18 +362,30 @@ fn lower_with(
             &mut commands,
         )?;
     }
-    close_scopes(&mut cursor, 0, trees, &mut commands)?;
+    close_scopes(&mut cursor, 0, scale_tx, trees, &mut commands)?;
     if has_scale {
         for command in &mut commands {
             match command {
-                DisplayCommand::EndLayer {
-                    filter: LayerFilter::Blur { radius },
-                    ..
-                } => *radius *= scale_f32,
+                DisplayCommand::EndLayer { filter, .. }
+                | DisplayCommand::EndBlendLayer { filter, .. } => match filter {
+                    LayerFilter::Blur { radius } => *radius *= scale_f32,
+                    LayerFilter::DropShadow { dx, dy, blur, .. } => {
+                        *dx *= scale_f32;
+                        *dy *= scale_f32;
+                        *blur *= scale_f32;
+                    }
+                    _ => {}
+                },
                 DisplayCommand::BackdropFilter { filters, .. } => {
                     for filter in filters {
-                        if let LayerFilter::Blur { radius } = filter {
-                            *radius *= scale_f32;
+                        match filter {
+                            LayerFilter::Blur { radius } => *radius *= scale_f32,
+                            LayerFilter::DropShadow { dx, dy, blur, .. } => {
+                                *dx *= scale_f32;
+                                *dy *= scale_f32;
+                                *blur *= scale_f32;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -390,6 +403,7 @@ enum OpenScope {
     Clip {
         id: ClipNodeId,
         path: Path,
+        fill_rule: FillRule,
         outer_rect: Option<Rect>,
     },
 }
@@ -921,9 +935,12 @@ fn isolates(node: EffectNode, count: usize) -> bool {
     if count == 0 {
         return false;
     }
+    if node.blend_mode != ae_raster::BlendMode::Normal || node.mask_id.is_some() {
+        return true;
+    }
     match node.filter {
-        // A blur must see its children already composited, so it isolates.
-        FilterEffect::Blur { .. } => count > 0,
+        // Blur and drop-shadow must see children already composited.
+        FilterEffect::Blur { .. } | FilterEffect::DropShadow { .. } => count > 0,
         // One paint item can take a color transfer on its own color.
         // Several items must be composited before the transfer, so they need a layer.
         FilterEffect::Invert { .. }
@@ -953,11 +970,13 @@ fn baked_opacity(
     Ok(opacity)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_scopes(
     cursor: &mut LayerCursor,
     effect: EffectNodeId,
-    complex_clips: &[(ClipNodeId, Path)],
+    complex_clips: &[(ClipNodeId, Path, FillRule)],
     outer_rect: Option<Rect>,
+    scale_tx: AffineTransform,
     trees: &PaintPropertyTrees,
     layers: &HashSet<EffectNodeId>,
     commands: &mut Vec<DisplayCommand>,
@@ -968,10 +987,11 @@ fn sync_scopes(
             wanted.push(OpenScope::Effect(id));
         }
     }
-    for (idx, (clip_id, path)) in complex_clips.iter().enumerate() {
+    for (idx, (clip_id, path, fill_rule)) in complex_clips.iter().enumerate() {
         wanted.push(OpenScope::Clip {
             id: *clip_id,
             path: path.clone(),
+            fill_rule: *fill_rule,
             outer_rect: if idx == 0 { outer_rect } else { None },
         });
     }
@@ -981,7 +1001,7 @@ fn sync_scopes(
         .zip(wanted.iter())
         .take_while(|(open, next)| open == next)
         .count();
-    close_scopes(cursor, keep, trees, commands)?;
+    close_scopes(cursor, keep, scale_tx, trees, commands)?;
     for scope in wanted.into_iter().skip(cursor.stack.len()) {
         match &scope {
             OpenScope::Effect(id) => {
@@ -1005,6 +1025,7 @@ fn sync_scopes(
 fn close_scopes(
     cursor: &mut LayerCursor,
     keep: usize,
+    scale_tx: AffineTransform,
     trees: &PaintPropertyTrees,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
@@ -1016,17 +1037,40 @@ fn close_scopes(
             OpenScope::Effect(id) => {
                 cursor.closed_effects.insert(id);
                 let node = trees.effects.node(id)?;
-                commands.push(DisplayCommand::EndLayer {
-                    opacity: node.opacity,
-                    filter: raster_filter(node.filter),
-                });
+                if let Some(mask_id) = node.mask_id
+                    && let Some(mask) = trees.effects.mask(mask_id)
+                {
+                    commands.push(DisplayCommand::BeginAlphaMask);
+                    commands.push(DisplayCommand::Image {
+                        rect: scale_tx.transform_rect_bounds(mask.rect),
+                        image: Arc::clone(&mask.image),
+                        opacity: 1.0,
+                        clip: None,
+                    });
+                    commands.push(DisplayCommand::EndAlphaMask);
+                }
+                if node.blend_mode == ae_raster::BlendMode::Normal {
+                    commands.push(DisplayCommand::EndLayer {
+                        opacity: node.opacity,
+                        filter: raster_filter(node.filter),
+                    });
+                } else {
+                    commands.push(DisplayCommand::EndBlendLayer {
+                        opacity: node.opacity,
+                        filter: raster_filter(node.filter),
+                        blend_mode: node.blend_mode,
+                    });
+                }
             }
             OpenScope::Clip {
-                path, outer_rect, ..
+                path,
+                fill_rule,
+                outer_rect,
+                ..
             } => {
                 commands.push(DisplayCommand::EndClipLayer {
                     path,
-                    fill_rule: FillRule::NonZero,
+                    fill_rule,
                     clip: outer_rect,
                 });
             }
@@ -1047,6 +1091,17 @@ fn raster_filter(filter: FilterEffect) -> LayerFilter {
         FilterEffect::Sepia { amount } => LayerFilter::Sepia { amount },
         FilterEffect::HueRotate { degrees } => LayerFilter::HueRotate { degrees },
         FilterEffect::Opacity { amount } => LayerFilter::Opacity { amount },
+        FilterEffect::DropShadow {
+            dx,
+            dy,
+            blur,
+            color,
+        } => LayerFilter::DropShadow {
+            dx,
+            dy,
+            blur,
+            color,
+        },
     }
 }
 
@@ -1710,7 +1765,7 @@ fn lower_gradient_rect(
 
 struct ResolvedClip {
     rect: Option<Rect>,
-    complex: Vec<(ClipNodeId, Path)>,
+    complex: Vec<(ClipNodeId, Path, FillRule)>,
 }
 
 fn rect_quad_path(rect: Rect, transform: AffineTransform) -> Result<Path, PaintError> {
@@ -1856,16 +1911,32 @@ fn resolve_clip(
                 });
             }
             ClipShape::Rect(rect) => {
-                complex.push((id, rect_quad_path(rect, transform)?));
+                complex.push((id, rect_quad_path(rect, transform)?, FillRule::NonZero));
             }
             ClipShape::RoundedRect { rect, radius } => {
                 complex.push((
                     id,
                     rounded_rect_clip_path(rect, [(radius, radius); 4], transform)?,
+                    FillRule::NonZero,
                 ));
             }
             ClipShape::EllipticalRoundedRect { rect, radii } => {
-                complex.push((id, rounded_rect_clip_path(rect, radii, transform)?));
+                complex.push((
+                    id,
+                    rounded_rect_clip_path(rect, radii, transform)?,
+                    FillRule::NonZero,
+                ));
+            }
+            ClipShape::Path {
+                id: path_id,
+                fill_rule,
+            } => {
+                let Some(path) = trees.clips.path(path_id) else {
+                    return Err(PaintError::Validation(format!(
+                        "invalid clip path {path_id}"
+                    )));
+                };
+                complex.push((id, path.transformed(transform), fill_rule));
             }
         }
     }

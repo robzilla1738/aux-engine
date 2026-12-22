@@ -200,7 +200,20 @@ fn rasterize_to_surface(scene: &DisplayScene) -> Result<LayerSurface, RasterErro
                 )?);
             }
             DisplayCommand::EndLayer { opacity, filter } => {
-                composite_top_layer(&mut stack, *opacity, *filter, &mut blender)?;
+                composite_top_layer(
+                    &mut stack,
+                    *opacity,
+                    *filter,
+                    crate::BlendMode::Normal,
+                    &mut blender,
+                )?;
+            }
+            DisplayCommand::EndBlendLayer {
+                opacity,
+                filter,
+                blend_mode,
+            } => {
+                composite_top_layer(&mut stack, *opacity, *filter, *blend_mode, &mut blender)?;
             }
             DisplayCommand::EndClipLayer {
                 path,
@@ -356,6 +369,7 @@ fn draw_command(
         }
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::EndBlendLayer { .. }
         | DisplayCommand::BeginClipLayer
         | DisplayCommand::EndClipLayer { .. }
         | DisplayCommand::BeginAlphaMask

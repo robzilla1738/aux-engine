@@ -498,11 +498,10 @@ fn transparent_border_color_paints_nothing() -> TestResult {
 fn unsupported_border_style_is_counted_not_painted() -> TestResult {
     let root_style = styles(&[("padding", "0px"), ("height", "10px")]);
     let tree = layout_document(&root_style, Vec::new())?;
-    // `groove` is a valid computed style that layout refuses, so only the paint
-    // side table carries it.
+    // `groove` is now painted (R15); unknown style keyword stays counted and unpainted.
     let painted = styles(&[
         ("border-top-width", "4px"),
-        ("border-top-style", "groove"),
+        ("border-top-style", "bogus-style"),
         ("border-top-color", TOP_COLOR),
     ]);
     let all = fragments(&tree);

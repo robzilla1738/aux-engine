@@ -355,6 +355,82 @@ pub enum DisplayCommand {
     BeginAlphaMask,
     /// Applies the top alpha mask buffer (`DestinationIn`) onto the underlying layer.
     EndAlphaMask,
+    /// Filters the current layer, then composites it onto the parent with a CSS
+    /// `mix-blend-mode` operator (Compositing and Blending Level 1 §§5, 9–10).
+    EndBlendLayer {
+        /// Group opacity in `[0, 1]`, applied after `filter`.
+        opacity: f32,
+        /// Filter applied to the isolated group.
+        filter: LayerFilter,
+        /// Non-destructive CSS blend mode operator.
+        blend_mode: BlendMode,
+    },
+}
+
+/// CSS Compositing and Blending Level 1 §10 blend modes.
+///
+/// Spec: Compositing and Blending Level 1 §§9–10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BlendMode {
+    /// Default source-over compositing with no color blending.
+    #[default]
+    Normal,
+    /// Multiplies backdrop and source channel values.
+    Multiply,
+    /// Complements, multiplies, and complements back.
+    Screen,
+    /// Multiply on dark backdrops, screen on light backdrops.
+    Overlay,
+    /// Selects the darker of backdrop and source.
+    Darken,
+    /// Selects the lighter of backdrop and source.
+    Lighten,
+    /// Brightens the backdrop to reflect the source.
+    ColorDodge,
+    /// Darkens the backdrop to reflect the source.
+    ColorBurn,
+    /// Overlay with source and backdrop swapped.
+    HardLight,
+    /// Softened dark/light contrast blend.
+    SoftLight,
+    /// Absolute difference of backdrop and source.
+    Difference,
+    /// Lower-contrast difference blend.
+    Exclusion,
+    /// Source hue with backdrop saturation and luminosity.
+    Hue,
+    /// Source saturation with backdrop hue and luminosity.
+    Saturation,
+    /// Source hue and saturation with backdrop luminosity.
+    Color,
+    /// Source luminosity with backdrop hue and saturation.
+    Luminosity,
+}
+
+impl BlendMode {
+    /// Parses a CSS `<blend-mode>` keyword (case-insensitive ASCII).
+    #[must_use]
+    pub fn from_css(keyword: &str) -> Option<Self> {
+        Some(match keyword.to_ascii_lowercase().as_str() {
+            "normal" => Self::Normal,
+            "multiply" => Self::Multiply,
+            "screen" => Self::Screen,
+            "overlay" => Self::Overlay,
+            "darken" => Self::Darken,
+            "lighten" => Self::Lighten,
+            "color-dodge" => Self::ColorDodge,
+            "color-burn" => Self::ColorBurn,
+            "hard-light" => Self::HardLight,
+            "soft-light" => Self::SoftLight,
+            "difference" => Self::Difference,
+            "exclusion" => Self::Exclusion,
+            "hue" => Self::Hue,
+            "saturation" => Self::Saturation,
+            "color" => Self::Color,
+            "luminosity" => Self::Luminosity,
+            _ => return None,
+        })
+    }
 }
 
 /// Filter applied to one isolated layer before its opacity composite.
@@ -414,6 +490,20 @@ pub enum LayerFilter {
         /// Opacity multiplier.
         amount: f32,
     },
+    /// `drop-shadow(dx dy blur color)` (CSS Filter Effects 1 §9).
+    ///
+    /// Takes the source alpha, tints with `color`, blurs by standard deviation
+    /// `blur`, offsets by `(dx, dy)`, and composites the source over the shadow.
+    DropShadow {
+        /// Horizontal shadow offset in pixels.
+        dx: f32,
+        /// Vertical shadow offset in pixels.
+        dy: f32,
+        /// Gaussian blur standard deviation in pixels (`>= 0`).
+        blur: f32,
+        /// Straight-alpha linear-light shadow color.
+        color: LinearColor,
+    },
 }
 
 impl DisplayCommand {
@@ -432,6 +522,7 @@ impl DisplayCommand {
             | Self::EndClipLayer { clip, .. } => *clip,
             Self::BeginLayer
             | Self::EndLayer { .. }
+            | Self::EndBlendLayer { .. }
             | Self::BeginClipLayer
             | Self::BeginAlphaMask
             | Self::EndAlphaMask => None,
@@ -576,6 +667,7 @@ fn validate_command(command: &DisplayCommand) -> Result<(), RasterError> {
         } => validate_image_command(*rect, Some(*tile), image, *opacity, *clip)?,
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::EndBlendLayer { .. }
         | DisplayCommand::BeginClipLayer
         | DisplayCommand::BeginAlphaMask
         | DisplayCommand::EndAlphaMask => {}
@@ -715,6 +807,19 @@ fn validate_layer_filter(filter: LayerFilter) -> Result<(), RasterError> {
                 ));
             }
         }
+        LayerFilter::DropShadow {
+            dx,
+            dy,
+            blur,
+            color,
+        } => {
+            if !dx.is_finite() || !dy.is_finite() || !blur.is_finite() || blur < 0.0 {
+                return Err(RasterError::Validation(
+                    "drop-shadow() offsets must be finite and blur must be non-negative".into(),
+                ));
+            }
+            LinearColor::new(color.r, color.g, color.b, color.a)?;
+        }
     }
     Ok(())
 }
@@ -733,7 +838,10 @@ fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> 
             DisplayCommand::BeginLayer => {
                 stack.push(OpenLayer::Effect);
             }
-            DisplayCommand::EndLayer { opacity, filter } => {
+            DisplayCommand::EndLayer { opacity, filter }
+            | DisplayCommand::EndBlendLayer {
+                opacity, filter, ..
+            } => {
                 if stack.pop() != Some(OpenLayer::Effect) {
                     return Err(RasterError::Validation(
                         "opacity layer ended before it began".into(),

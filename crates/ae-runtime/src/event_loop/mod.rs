@@ -671,4 +671,39 @@ mod tests {
         policy.note_wake(200);
         assert_eq!(policy.align_wakeup_ms(250), 1_200);
     }
+
+    #[test]
+    fn timed_idle_callback_preempts_busy_timers_while_unbounded_waits() -> TestResult {
+        let mut event_loop = EventLoop::new()?;
+        event_loop.window().eval(
+            "var events = [];
+             var rem = 4;
+             var scheduled = false;
+             function busy() {
+               var start = performance.now();
+               if (!scheduled) {
+                 scheduled = true;
+                 requestIdleCallback(function (d) {
+                   events.push('idle:' + d.didTimeout + ':' + rem);
+                 });
+                 requestIdleCallback(function (d) {
+                   events.push('timed:' + d.didTimeout + ':' + (d.timeRemaining() === 0) + ':' + (rem > 0));
+                 }, { timeout: 30 });
+               }
+               while (performance.now() - start < 15) {}
+               if (rem > 0) {
+                 rem -= 1;
+                 setTimeout(busy, 0);
+               }
+             }
+             setTimeout(busy, 0);",
+        )?;
+        let report = event_loop.pump(32)?;
+        assert!(!report.exhausted, "{report:?}");
+        assert_eq!(
+            event_loop.window().eval("events.join('|')")?.value,
+            "timed:true:true:true|idle:false:0"
+        );
+        Ok(())
+    }
 }

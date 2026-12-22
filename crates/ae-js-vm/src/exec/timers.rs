@@ -66,6 +66,14 @@ pub struct TimerOutcome {
     pub errors: Vec<String>,
 }
 
+/// Whether an idle callback record's optional timeout has expired on either the
+/// virtual timer clock (`now`) or the high-resolution clock (`perf_now`).
+#[allow(clippy::cast_precision_loss)]
+fn idle_timeout_expired(timeout_deadline: f64, timeout_perf: f64, now: i64, perf_now: f64) -> bool {
+    (timeout_deadline >= 0.0 && (now as f64) >= timeout_deadline)
+        || (timeout_perf.is_finite() && timeout_perf >= 0.0 && perf_now >= timeout_perf)
+}
+
 /// Web IDL signed 32-bit `long` conversion for a timer delay, clamped to a
 /// non-negative millisecond count (WHATWG HTML §8.6.1, ECMA-262 §7.1.6).
 fn delay_ms(number: f64) -> i64 {
@@ -507,10 +515,13 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Index of the pending idle callback with the smallest `id <= max_id`.
+    /// When `expired_only` is `Some((now, perf_now))`, only callbacks whose
+    /// timeout option has already expired are eligible.
     fn idle_next_index(
         &mut self,
         idle_queue: Val<'gc>,
         max_id: f64,
+        expired_only: Option<(i64, f64)>,
     ) -> Result<Option<usize>, Fail<'gc>> {
         let length = self.timer_len(idle_queue)?;
         let mut best: Option<(usize, f64)> = None;
@@ -522,6 +533,13 @@ impl<'gc> Interp<'gc> {
             let id = self.timer_number(record, "id")?;
             if id > max_id {
                 continue;
+            }
+            if let Some((now, perf_now)) = expired_only {
+                let timeout_deadline = self.timer_number(record, "timeout")?;
+                let timeout_perf = self.timer_number(record, "timeoutPerf")?;
+                if !idle_timeout_expired(timeout_deadline, timeout_perf, now, perf_now) {
+                    continue;
+                }
             }
             match best {
                 Some((_, best_id)) if id >= best_id => {}
@@ -569,14 +587,25 @@ impl<'gc> Interp<'gc> {
             }
             let timeout_deadline = self.timer_number(record, "timeout")?;
             let timeout_perf = self.timer_number(record, "timeoutPerf")?;
-            #[allow(clippy::cast_precision_loss)]
-            let expired = (timeout_deadline >= 0.0 && (now as f64) >= timeout_deadline)
-                || (timeout_perf.is_finite() && timeout_perf >= 0.0 && perf_now >= timeout_perf);
-            if expired {
+            if idle_timeout_expired(timeout_deadline, timeout_perf, now, perf_now) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Reports a timer or idle callback exception to `Window`'s error handler
+    /// and appends its formatted description to `outcome.errors`.
+    fn report_callback_error(
+        &mut self,
+        reason: Val<'gc>,
+        outcome: &mut TimerOutcome,
+    ) -> Result<(), Fail<'gc>> {
+        let rooted = self.root_native(reason);
+        let _ = self.dom_report_error(rooted.get(self))?;
+        let reported = self.fail_to_vm(Fail::Throw(rooted.get(self)));
+        outcome.errors.push(reported.to_string());
+        Ok(())
     }
 
     /// The earliest pending deadline, if any.
@@ -682,12 +711,7 @@ impl<'gc> Interp<'gc> {
                 vm.timer_nesting = prev_nesting;
                 match call_outcome {
                     Ok(_) => {}
-                    Err(Fail::Throw(reason)) => {
-                        let rooted = vm.root_native(reason);
-                        let _ = vm.dom_report_error(rooted.get(vm))?;
-                        let reported = vm.fail_to_vm(Fail::Throw(rooted.get(vm)));
-                        outcome.errors.push(reported.to_string());
-                    }
+                    Err(Fail::Throw(reason)) => vm.report_callback_error(reason, &mut outcome)?,
                     Err(fail @ Fail::Host(_)) => return Err(fail),
                 }
                 if repeating {
@@ -731,6 +755,7 @@ impl<'gc> Interp<'gc> {
                 let max_idle_id = vm.timer_number(idle_queue.get(vm), "next")? - 1.0;
                 let idle_end_ms = vm.performance.now_ms() + IDLE_PERIOD_MAX_MS;
                 let mut deadline_slot = vm.native_slot(Val::undef());
+                let has_due_timer = vm.timers_only_next_deadline()?.is_some_and(|d| d <= now);
                 while outcome.fired < TIMER_PUMP_LIMIT {
                     if outcome.fired > 0
                         && (vm
@@ -740,7 +765,11 @@ impl<'gc> Interp<'gc> {
                     {
                         break;
                     }
-                    let Some(index) = vm.idle_next_index(idle_queue.get(vm), max_idle_id)? else {
+                    let perf_now = vm.performance.now_ms();
+                    let expired_only = has_due_timer.then_some((now, perf_now));
+                    let Some(index) =
+                        vm.idle_next_index(idle_queue.get(vm), max_idle_id, expired_only)?
+                    else {
                         break;
                     };
                     let current = vm.get_str(idle_queue.get(vm), &index.to_string())?;
@@ -751,11 +780,8 @@ impl<'gc> Interp<'gc> {
                     vm.set_str(idle_queue.get(vm), &index.to_string(), Val::undef(), true)?;
                     let timeout_deadline = vm.timer_number(record.get(vm), "timeout")?;
                     let timeout_perf = vm.timer_number(record.get(vm), "timeoutPerf")?;
-                    #[allow(clippy::cast_precision_loss)]
-                    let did_timeout = (timeout_deadline >= 0.0 && (now as f64) >= timeout_deadline)
-                        || (timeout_perf.is_finite()
-                            && timeout_perf >= 0.0
-                            && vm.performance.now_ms() >= timeout_perf);
+                    let did_timeout =
+                        idle_timeout_expired(timeout_deadline, timeout_perf, now, perf_now);
                     let deadline_val =
                         vm.new_idle_deadline(registry.get(vm), did_timeout, idle_end_ms)?;
                     deadline_slot.set(vm, deadline_val);
@@ -771,8 +797,7 @@ impl<'gc> Interp<'gc> {
                     match call_outcome {
                         Ok(_) => {}
                         Err(Fail::Throw(reason)) => {
-                            let reported = vm.fail_to_vm(Fail::Throw(reason));
-                            outcome.errors.push(reported.to_string());
+                            vm.report_callback_error(reason, &mut outcome)?;
                         }
                         Err(fail @ Fail::Host(_)) => return Err(fail),
                     }

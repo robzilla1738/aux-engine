@@ -34,7 +34,10 @@ use crate::cache::{
     is_partial_storable, is_storable, now_unix, partial_response_store_allowed,
 };
 use crate::cookies::{CookieRequest, CookieStore, parse_set_cookie};
-use crate::h2::{H2Connection, H2Event, H2Role, request_headers};
+use crate::h2::{
+    CLIENT_INITIAL_CONN_WINDOW, CLIENT_INITIAL_STREAM_WINDOW, H2Connection, H2Event,
+    request_headers,
+};
 use crate::headers::{HeaderName, Headers};
 use crate::hpack::HpackField;
 use crate::partition::{ConnectionKey, NetworkPartitionKey};
@@ -72,8 +75,8 @@ const DOCUMENT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 /// transparently by [`ae_codec`].
 const DEFAULT_ACCEPT_ENCODING: &str = "gzip, deflate, br";
 
-/// Hard cap on decompressed HTTP response payload bytes.
-const MAX_DECODED_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Hard cap on decompressed HTTP response payload bytes (256 MiB).
+const MAX_DECODED_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Whether `method` names a document-like retrieval (`GET` or `HEAD`).
 ///
@@ -1878,7 +1881,10 @@ impl HttpClient {
             }
             let outcome = match protocol {
                 NegotiatedProtocol::Http2 => {
-                    let connection = Box::new(H2Connection::new(H2Role::Client));
+                    let connection = Box::new(H2Connection::with_client_windows(
+                        CLIENT_INITIAL_STREAM_WINDOW,
+                        CLIENT_INITIAL_CONN_WINDOW,
+                    ));
                     self.h2_round_trip_checked(
                         transport,
                         connection,
@@ -2388,14 +2394,17 @@ impl HttpClient {
                 ));
             }
         }
-        let end_stream = request.body.is_empty();
+        let mut upload_offset = 0usize;
+        let mut upload_done = request.body.is_empty();
         let stream_id = connection
-            .start_stream(fields, end_stream)
+            .start_stream(fields, upload_done)
             .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
-        if !end_stream {
-            connection
-                .send_data(stream_id, &request.body, true)
+        if !upload_done {
+            let sent = connection
+                .send_data_partial(stream_id, &request.body[upload_offset..], true)
                 .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
+            upload_offset += sent;
+            upload_done = upload_offset >= request.body.len();
         }
         let pending = connection.take_output();
         let (read_budget, write_budget) =
@@ -2418,7 +2427,8 @@ impl HttpClient {
         let mut headers = Headers::new();
         let mut body = Vec::new();
         let mut goaway = false;
-        let mut buf = [0u8; 16_384];
+        let mut unacked_consumed = 0u32;
+        let mut buf = vec![0u8; 65_536];
         loop {
             let (read_budget, write_budget) =
                 stage_budgets(self.timeouts, deadline).map_err(|e| (e, RetryEligibility::None))?;
@@ -2442,9 +2452,6 @@ impl HttpClient {
             let events = connection
                 .receive(&buf[..n])
                 .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
-            // Honestly release flow-control credit for consumed bytes (RFC 9113
-            // §6.9): the body is moved into application-owned memory here, so the
-            // connection's buffered credit can return to the peer.
             let consumed: u32 = events
                 .iter()
                 .map(|event| match event {
@@ -2452,11 +2459,7 @@ impl HttpClient {
                     _ => 0,
                 })
                 .sum();
-            if consumed > 0 {
-                connection
-                    .release_incoming_data(stream_id, consumed)
-                    .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
-            }
+            unacked_consumed = unacked_consumed.saturating_add(consumed);
             let done = match Self::process_h2_response_events(
                 &events,
                 stream_id,
@@ -2471,10 +2474,52 @@ impl HttpClient {
                     return Err((err, eligibility));
                 }
             };
+            // Honestly release flow-control credit for consumed bytes (RFC 9113
+            // §6.9), batching WINDOW_UPDATE frames to roughly a quarter window
+            // (and always flushing on completion so pooled connections never leak).
+            let release_threshold = u32::try_from(
+                (connection
+                    .local_stream_window_target(stream_id)
+                    .unwrap_or(65_535)
+                    / 4)
+                .clamp(16_384, 4 * 1024 * 1024),
+            )
+            .unwrap_or(16_384);
+            if unacked_consumed > 0 && ((done && !goaway) || unacked_consumed >= release_threshold)
+            {
+                connection
+                    .release_incoming_data(stream_id, unacked_consumed)
+                    .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
+                unacked_consumed = 0;
+            }
+            // Wait for peer WINDOW_UPDATE / SETTINGS_INITIAL_WINDOW_SIZE frames
+            // before sending the next slice of an upload body.
+            if !upload_done && !done {
+                let sent = connection
+                    .send_data_partial(stream_id, &request.body[upload_offset..], true)
+                    .map_err(|e| (ClientError::Http2(e), RetryEligibility::None))?;
+                upload_offset += sent;
+                upload_done = upload_offset >= request.body.len();
+            }
             let out = connection.take_output();
             if !out.is_empty() && (!done || !goaway) {
-                let _ = transport.write_all(&out);
-                let _ = transport.flush();
+                if !upload_done || !done {
+                    transport.write_all(&out).map_err(|e| {
+                        (
+                            io_to_client(&e, TimeoutStage::Write, deadline),
+                            io_retry_eligibility(&e),
+                        )
+                    })?;
+                    transport.flush().map_err(|e| {
+                        (
+                            io_to_client(&e, TimeoutStage::Write, deadline),
+                            io_retry_eligibility(&e),
+                        )
+                    })?;
+                } else {
+                    let _ = transport.write_all(&out);
+                    let _ = transport.flush();
+                }
             }
             if done {
                 let reusable = if goaway {
@@ -4201,8 +4246,10 @@ mod fetch_client_tests {
         std::sync::Arc<rustls::ClientConfig>,
     )> {
         use std::sync::Arc;
-        let cert_bytes = crate::test_tls_fixture::pem_block_bytes(crate::test_tls_fixture::TEST_CERT_PEM);
-        let key_bytes = crate::test_tls_fixture::pem_block_bytes(crate::test_tls_fixture::TEST_KEY_PEM);
+        let cert_bytes =
+            crate::test_tls_fixture::pem_block_bytes(crate::test_tls_fixture::TEST_CERT_PEM);
+        let key_bytes =
+            crate::test_tls_fixture::pem_block_bytes(crate::test_tls_fixture::TEST_KEY_PEM);
         let cert = rustls::pki_types::CertificateDer::from(cert_bytes.clone());
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(key_bytes),
@@ -4226,9 +4273,9 @@ mod fetch_client_tests {
     }
 
     fn run_h2_upload_with_65535_window(body_len: usize) -> TestResult<()> {
-        use std::io::{Read, Write};
         use crate::client::{NegotiatedProtocol, Timeouts};
         use crate::hpack::HpackField;
+        use std::io::{Read, Write};
         let (server_cfg, client_cfg) = h2_test_configs()?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
@@ -4243,7 +4290,8 @@ mod fetch_client_tests {
             }
             // Enforce the RFC 9113 default 65,535-byte window strictly on both
             // connection and stream levels so the client must wait for WINDOW_UPDATE.
-            let mut decoder = crate::h2::H2FrameDecoder::new(crate::h2::MAX_FRAME_SIZE_DEFAULT as usize);
+            let mut decoder =
+                crate::h2::H2FrameDecoder::new(crate::h2::MAX_FRAME_SIZE_DEFAULT as usize);
             let mut hpack_dec = crate::hpack::HpackDecoder::default();
             let mut hpack_enc = crate::hpack::HpackEncoder::new(4096);
             // Send empty SETTINGS (leaves INITIAL_WINDOW_SIZE at 65,535).
@@ -4300,7 +4348,8 @@ mod fetch_client_tests {
                                 .into());
                             }
                             for &byte in &frame.payload {
-                                let expected = ((received.wrapping_mul(31)) & 0xFF) as u8;
+                                let expected = u8::try_from((received.wrapping_mul(31)) & 0xFF)
+                                    .unwrap_or_default();
                                 if byte != expected {
                                     return Err(std::io::Error::other(format!(
                                         "payload mismatch at byte {received}: got {byte}, expected {expected}"
@@ -4375,7 +4424,7 @@ mod fetch_client_tests {
         };
         let url = format!("https://{addr}/upload");
         let payload: Vec<u8> = (0..body_len)
-            .map(|i| ((i.wrapping_mul(31)) & 0xFF) as u8)
+            .map(|i| u8::try_from((i.wrapping_mul(31)) & 0xFF).unwrap_or_default())
             .collect();
         let mut request = FetchRequest::get(&url, partition()?);
         request.method = "POST".to_owned();
@@ -4403,14 +4452,15 @@ mod fetch_client_tests {
 
     #[test]
     fn h2_download_100_mib_succeeds() -> TestResult<()> {
-        use std::io::{Read, Write};
         use crate::client::{NegotiatedProtocol, Timeouts};
         use crate::h2::{H2Connection, H2Event, H2Role};
         use crate::hpack::HpackField;
+        use std::io::{Read, Write};
         const TOTAL: usize = 100 * 1024 * 1024;
         let (server_cfg, client_cfg) = h2_test_configs()?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || -> TestResult<()> {
             let (stream, _) = listener.accept()?;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -4475,6 +4525,9 @@ mod fetch_client_tests {
                     tls.flush()?;
                 }
             }
+            // Wait until the client finishes reading before closing so unread
+            // trailing WINDOW_UPDATE frames cannot trigger a TCP RST.
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
             tls.conn.send_close_notify();
             let _ = tls.flush();
             Ok(())
@@ -4493,10 +4546,12 @@ mod fetch_client_tests {
         let response = http.fetch(&FetchRequest::get(
             &format!("https://{addr}/big"),
             partition()?,
-        ))?;
+        ));
+        let _ = done_tx.send(());
         server
             .join()
             .map_err(|_| std::io::Error::other("server panicked"))??;
+        let response = response?;
         assert_eq!(response.protocol, NegotiatedProtocol::Http2);
         assert_eq!(response.status, 200);
         assert_eq!(response.body.len(), TOTAL);

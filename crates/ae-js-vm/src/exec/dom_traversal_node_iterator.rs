@@ -341,7 +341,7 @@ impl<'gc> Interp<'gc> {
     /// host-internal bulk setters (`textContent`, `innerHTML`) whose removals
     /// never re-enter the VM one node at a time.
     pub(crate) fn dom_pre_remove_children(&mut self, parent: u64) -> Result<(), Fail<'gc>> {
-        if self.dom_active_traversers.is_empty() {
+        if self.dom_live_node_iterators.is_empty() && self.dom_active_traversers.is_empty() {
             return Ok(());
         }
         for child in self.dom_host_call(|host| host.child_nodes(parent))? {
@@ -361,7 +361,7 @@ impl<'gc> Interp<'gc> {
         parent: u64,
         child: u64,
     ) -> Result<(), Fail<'gc>> {
-        if self.dom_active_traversers.is_empty() {
+        if self.dom_live_node_iterators.is_empty() && self.dom_active_traversers.is_empty() {
             return Ok(());
         }
         if self.dom_host_call(|host| host.parent(child))? == Some(parent) {
@@ -373,23 +373,39 @@ impl<'gc> Interp<'gc> {
     /// Runs the `NodeIterator` pre-remove steps for a node the VM is about to
     /// detach, while it is still linked.
     ///
-    /// The spec runs this from the remove algorithm (WHATWG DOM §4.2.3) for
-    /// every `NodeIterator` whose root shares the node's document. The VM only
-    /// knows about iterators that are mid-traversal — those are the ones parked
-    /// in a filter callback — so those are the iterators this hook retires.
-    /// Bulk host-internal mutations (`innerHTML`, `textContent`) never re-enter
-    /// the VM and therefore cannot run it at all.
+    /// Spec: WHATWG DOM §4.2.3 (`remove`) runs this for every live
+    /// `NodeIterator` in the realm (held weakly in `dom_live_node_iterators`)
+    /// plus any pinned active traversers.
     pub(crate) fn dom_pre_remove_node(&mut self, node: u64) -> Result<(), Fail<'gc>> {
-        if self.dom_active_traversers.is_empty() {
+        if self.dom_live_node_iterators.is_empty() && self.dom_active_traversers.is_empty() {
             return Ok(());
         }
         self.dom_node_iterator_pre_remove(node)
     }
 
+    fn dom_node_iterator_adjust_one(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        node: u64,
+    ) -> Result<(), Fail<'gc>> {
+        let root = self.dom_node_iterator_root_handle(cell)?;
+        let (reference, before) = self.dom_node_iterator_reference_pointer(cell)?;
+        let (reference, before) =
+            self.dom_node_iterator_adjust_pointer(root, reference, before, node)?;
+        self.dom_node_iterator_set_reference(cell, reference, before)?;
+        if let Some((candidate, candidate_before)) = self.dom_node_iterator_candidate(cell)? {
+            let (candidate, candidate_before) =
+                self.dom_node_iterator_adjust_pointer(root, candidate, candidate_before, node)?;
+            self.dom_node_iterator_set_candidate(cell, Some((candidate, candidate_before)))?;
+        }
+        Ok(())
+    }
+
     /// The `NodeIterator` pre-remove steps (WHATWG DOM §6.1).
     ///
     /// The VM calls this immediately before `node` leaves its parent, while it
-    /// is still linked, for every `NodeIterator` whose traversal is in flight.
+    /// is still linked, for every live `NodeIterator` in the realm (and any
+    /// pinned active traverser not yet seen).
     ///
     /// Spec: "Set nodeIterator's reference to the result of adjusting a node
     /// pointer given nodeIterator's reference, nodeIterator, and toBeRemovedNode.
@@ -398,17 +414,25 @@ impl<'gc> Interp<'gc> {
     /// pointer given nodeIterator's candidate reference, nodeIterator, and
     /// toBeRemovedNode."
     pub(crate) fn dom_node_iterator_pre_remove(&mut self, node: u64) -> Result<(), Fail<'gc>> {
+        let mut live_cells = Vec::new();
+        let mut seen = Vec::new();
+        let weak_list = std::mem::take(&mut self.dom_live_node_iterators);
+        let mut kept = Vec::with_capacity(weak_list.len());
+        for weak in weak_list {
+            if let Ok(Some(cell)) = self.scope.upgrade_weak::<JsCell>(&weak) {
+                seen.push(cell.compressed());
+                live_cells.push(cell);
+                kept.push(weak);
+            }
+        }
+        self.dom_live_node_iterators = kept;
+        for cell in live_cells {
+            self.dom_node_iterator_adjust_one(cell, node)?;
+        }
         for index in 0..self.dom_active_traversers.len() {
             let cell = self.dom_active_traversers[index];
-            let root = self.dom_node_iterator_root_handle(cell)?;
-            let (reference, before) = self.dom_node_iterator_reference_pointer(cell)?;
-            let (reference, before) =
-                self.dom_node_iterator_adjust_pointer(root, reference, before, node)?;
-            self.dom_node_iterator_set_reference(cell, reference, before)?;
-            if let Some((candidate, candidate_before)) = self.dom_node_iterator_candidate(cell)? {
-                let (candidate, candidate_before) =
-                    self.dom_node_iterator_adjust_pointer(root, candidate, candidate_before, node)?;
-                self.dom_node_iterator_set_candidate(cell, Some((candidate, candidate_before)))?;
+            if !seen.contains(&cell.compressed()) {
+                self.dom_node_iterator_adjust_one(cell, node)?;
             }
         }
         Ok(())
@@ -576,6 +600,24 @@ impl<'gc> Interp<'gc> {
             cell.primitive_id = FLAG_POINTER_BEFORE_REFERENCE;
             cell
         })?;
+        let weak = self.scope.weak(cell).map_err(fail_gc)?;
+        if self.dom_live_node_iterators.len() >= 64 {
+            let weak_list = std::mem::take(&mut self.dom_live_node_iterators);
+            let mut kept = Vec::with_capacity(weak_list.len());
+            for entry in weak_list {
+                if self
+                    .scope
+                    .upgrade_weak::<JsCell>(&entry)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    kept.push(entry);
+                }
+            }
+            self.dom_live_node_iterators = kept;
+        }
+        self.dom_live_node_iterators.push(weak);
         Ok(Val::from_cell(cell))
     }
 

@@ -13,7 +13,7 @@ use crate::client::{
     ClientError, RedirectMode, content_codings, decode_body_codings, negotiation_defaults,
 };
 use crate::cookies::{CookieRequest, CookieStore, parse_set_cookie};
-use crate::h2::{H2Error, request_headers};
+use crate::h2::{ExtensiblePriority, H2Error, request_headers};
 use crate::headers::{HeaderName, Headers};
 use crate::hpack::HpackField;
 use crate::http1::{
@@ -238,6 +238,16 @@ pub(crate) fn build_h2_request_fields(
         fields.push(HpackField::new(
             name.as_bytes().to_vec(),
             value.as_bytes().to_vec(),
+        ));
+    }
+    if desc.priority != super::RequestPriority::default()
+        && !desc.headers.contains("priority")
+        && let Some(prio) =
+            ExtensiblePriority::new(desc.priority.urgency, desc.priority.incremental)
+    {
+        fields.push(HpackField::new(
+            b"priority".to_vec(),
+            prio.serialize().into_bytes(),
         ));
     }
     if let Some(cookie) = cookie_header {

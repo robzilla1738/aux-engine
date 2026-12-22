@@ -12,6 +12,7 @@ pub mod emit;
 pub mod json;
 pub mod sha256;
 pub mod webidl;
+pub mod webref_css;
 
 pub use emit::{
     EMBEDDED_AAM_SPEC, EMBEDDED_CSS_SPEC, EMBEDDED_HTML_SPEC, EMBEDDED_WEBIDL_SPEC, GeneratedFile,
@@ -28,3 +29,4 @@ pub use webidl::{
     IdlInterfaceMixin, IdlTypedef, WebIdlError, domjit_descriptor, exposed_targets,
     has_ce_reactions, has_legacy_unforgeable, has_same_object, parse_webidl,
 };
+pub use webref_css::emit_webref_property_registry;

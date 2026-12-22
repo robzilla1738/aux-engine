@@ -190,6 +190,110 @@ class RankingTest(unittest.TestCase):
         document = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(document["schema"], failure_ranking.SCHEMA)
 
+    def _wpt_full_suite_doc(self, **overrides: object) -> dict[str, object]:
+        doc: dict[str, object] = {
+            "schema": "aux-engine/conformance/wpt-full-suite/1",
+            "run": {
+                "denominator": {
+                    "whole_corpus_items": 21,
+                    "excluded_items": 2,
+                    "included_items": 19,
+                },
+                "by_directory": {
+                    "css": {
+                        "excluded": False,
+                        "total": 10,
+                        "statuses": {
+                            "pass": 2,
+                            "fail": 3,
+                            "timeout": 1,
+                            "crash": 1,
+                            "unmeasured": 3,
+                        },
+                        "unmeasured_reasons": {"missing-dependency:window-js-runner": 3},
+                    },
+                    "dom": {
+                        "excluded": False,
+                        "total": 5,
+                        "statuses": {"pass": 5},
+                        "unmeasured_reasons": {},
+                    },
+                    "fetch": {
+                        "excluded": False,
+                        "total": 4,
+                        "statuses": {"unmeasured": 4},
+                        "unmeasured_reasons": {"missing-dependency:https-server": 4},
+                    },
+                    "tools": {
+                        "excluded": True,
+                        "total": 2,
+                        "statuses": {"excluded": 2},
+                        "unmeasured_reasons": {},
+                    },
+                },
+            },
+        }
+        doc.update(overrides)
+        return doc
+
+    def test_wpt_full_suite_ranks_directories_and_never_hides_unmeasured(self) -> None:
+        report_path = self.repo / "evidence" / "wpt-full-suite-2026-12-22.json"
+        write_json(report_path, self._wpt_full_suite_doc())
+        write_json(
+            self.repo / "evidence" / "wpt-full-suite-2026-12-22.receipt.json",
+            {"schema": "aux-engine/receipt/2"},
+        )
+        ranking = failure_ranking.build_ranking(self.repo)
+        rows = {row["id"]: row for row in ranking["rows"]}
+        self.assertEqual(rows["wpt-full-suite:css"]["tests_total"], 10)
+        self.assertEqual(rows["wpt-full-suite:css"]["tests_passed"], 2)
+        self.assertEqual(rows["wpt-full-suite:css"]["tests_blocked"], 8)
+        self.assertEqual(rows["wpt-full-suite:css"]["tests_failing"], 5)
+        self.assertEqual(rows["wpt-full-suite:css"]["tests_unsupported"], 3)
+        self.assertEqual(rows["wpt-full-suite:fetch"]["tests_blocked"], 4)
+        self.assertEqual(rows["wpt-full-suite:fetch"]["tests_unsupported"], 4)
+        self.assertNotIn("wpt-full-suite:dom", rows)
+        self.assertNotIn("wpt-full-suite:tools", rows)
+        self.assertLess(
+            rows["wpt-full-suite:css"]["rank_by_tests"],
+            rows["wpt-full-suite:fetch"]["rank_by_tests"],
+        )
+        input_paths = {item["path"] for item in ranking["inputs"]}
+        self.assertIn("evidence/wpt-full-suite-2026-12-22.json", input_paths)
+        self.assertNotIn("evidence/wpt-full-suite-2026-12-22.receipt.json", input_paths)
+
+    def test_wpt_full_suite_negative_controls_reject_inconsistent_counts(self) -> None:
+        report_path = self.repo / "evidence" / "wpt-full-suite-bad.json"
+
+        bad_sum = self._wpt_full_suite_doc()
+        bad_sum["run"]["by_directory"]["css"]["total"] = 99  # type: ignore[index]
+        write_json(report_path, bad_sum)
+        with self.assertRaises(failure_ranking.RankingError):
+            failure_ranking.build_ranking(self.repo, wpt_report=report_path)
+
+        bad_schema = self._wpt_full_suite_doc(schema="aux-engine/wrong/1")
+        write_json(report_path, bad_schema)
+        with self.assertRaises(failure_ranking.RankingError):
+            failure_ranking.build_ranking(self.repo, wpt_report=report_path)
+
+        bad_neg = self._wpt_full_suite_doc()
+        bad_neg["run"]["by_directory"]["fetch"]["statuses"]["unmeasured"] = -1  # type: ignore[index]
+        write_json(report_path, bad_neg)
+        with self.assertRaises(failure_ranking.RankingError):
+            failure_ranking.build_ranking(self.repo, wpt_report=report_path)
+
+        bad_denom = self._wpt_full_suite_doc()
+        bad_denom["run"]["denominator"]["included_items"] = 18  # type: ignore[index]
+        write_json(report_path, bad_denom)
+        with self.assertRaises(failure_ranking.RankingError):
+            failure_ranking.build_ranking(self.repo, wpt_report=report_path)
+
+        missing = self.repo / "evidence" / "does-not-exist.json"
+        status = failure_ranking.main(
+            ["--repo-root", str(self.repo), "--wpt-report", str(missing), "--out", str(self.repo / "out.json")]
+        )
+        self.assertEqual(status, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

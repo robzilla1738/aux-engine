@@ -22,6 +22,7 @@ use ae_ipc_schema::{
     decode_renderer_message, encode_kernel_message, encode_renderer_message,
 };
 
+pub mod handles;
 pub mod shm;
 
 /// Environment variable naming the inherited IPC socket descriptor in child processes.

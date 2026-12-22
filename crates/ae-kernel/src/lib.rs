@@ -28,6 +28,7 @@ use ae_url::UrlError;
 mod assign;
 pub mod decoder;
 mod frame;
+pub mod gpu_service;
 mod history;
 mod inbound;
 mod partition;
@@ -50,6 +51,11 @@ pub use decoder::{
     inspect_font_bytes,
 };
 pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
+pub use gpu_service::{
+    DEFAULT_GPU_TIMEOUT, GPU_MAGIC, GPU_VERSION, GpuBackingKind, GpuProducedFrame, GpuRequest,
+    GpuResponse, GpuService, GpuServiceError, GpuServiceStats, GpuSwapchainInfo,
+    MAX_SWAPCHAIN_BUFFERS, MIN_SWAPCHAIN_BUFFERS,
+};
 pub use history::{
     BfcachePolicy, DocumentSnapshot, HistoryError, HistoryEvent, HistoryOutcome,
     NavigateDisposition, NavigationEntry, NavigationType, SessionHistory,

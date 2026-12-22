@@ -13,8 +13,14 @@ use std::fmt;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod metal;
+pub mod surface;
 #[cfg(target_os = "linux")]
 mod vulkan;
+
+pub use surface::{
+    ExportedSurfaceHandle, FencePoint, MAX_SWAPCHAIN_BUFFERS, MIN_SWAPCHAIN_BUFFERS,
+    SharedSurfaceDesc, SharedSurfaceKind, SwapchainConfig,
+};
 
 /// Native GPU backend implementation requested by the embedder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -389,6 +395,35 @@ pub struct Texture {
     size: Extent3d,
     format: PixelFormat,
     usage: TextureUsage,
+}
+
+#[derive(Debug)]
+enum SharedSurfaceInner {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::surface::MetalSharedSurface),
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    Unsupported,
+}
+
+/// Exportable cross-process GPU texture (`IOSurface` on macOS, `dmabuf` on Linux,
+/// D3D12 shared handle on Windows) (`HOST-09a`).
+#[derive(Debug)]
+pub struct SharedSurface {
+    inner: SharedSurfaceInner,
+}
+
+#[derive(Debug)]
+enum TimelineFenceInner {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::surface::MetalSharedEvent),
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    Unsupported,
+}
+
+/// Hardware GPU timeline fence (`MTLSharedEvent` on macOS) (`HOST-09a`).
+#[derive(Debug)]
+pub struct TimelineFence {
+    inner: TimelineFenceInner,
 }
 
 impl Device {
@@ -836,6 +871,230 @@ impl Device {
             TextureInner::Metal(inner) => inner.read(texture.size, texture.format),
             #[cfg(target_os = "linux")]
             TextureInner::Vulkan(inner) => inner.read(texture.size, texture.format),
+        }
+    }
+
+    /// Creates an exportable shared GPU texture (`IOSurface` on macOS arm64).
+    ///
+    /// # Errors
+    /// Returns [`GpuError::BackendUnavailable`] when the current backend lacks
+    /// exportable shared-surface support, or validation/driver creation errors.
+    pub fn create_shared_surface(
+        &self,
+        desc: SharedSurfaceDesc,
+    ) -> Result<SharedSurface, GpuError> {
+        let _ = desc.validate()?;
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            DeviceInner::Metal(device) => metal::surface::MetalSharedSurface::create(device, desc)
+                .map(|inner| SharedSurface {
+                    inner: SharedSurfaceInner::Metal(inner),
+                }),
+            #[cfg(target_os = "linux")]
+            DeviceInner::Vulkan(_) => Err(GpuError::BackendUnavailable(
+                "Vulkan dmabuf external-memory export requires a hardware ICD with VK_KHR_external_memory_fd",
+            )),
+        }
+    }
+
+    /// Imports an exported shared GPU texture handle with zero CPU pixel copy.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::BackendUnavailable`] for unsupported backends/handles,
+    /// or [`GpuError::Validation`] / [`GpuError::ResourceCreation`] when lookup fails.
+    pub fn import_shared_surface(
+        &self,
+        handle: ExportedSurfaceHandle,
+        desc: SharedSurfaceDesc,
+    ) -> Result<SharedSurface, GpuError> {
+        let _ = desc.validate()?;
+        match (&self.inner, handle) {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (DeviceInner::Metal(device), ExportedSurfaceHandle::IoSurfaceId(id)) => {
+                metal::surface::MetalSharedSurface::lookup(device, id, desc).map(|inner| {
+                    SharedSurface {
+                        inner: SharedSurfaceInner::Metal(inner),
+                    }
+                })
+            }
+            (_, ExportedSurfaceHandle::D3d12Shared { .. }) => Err(GpuError::BackendUnavailable(
+                "D3D12 shared textures require Windows",
+            )),
+            (_, ExportedSurfaceHandle::DmaBufFd(_)) => Err(GpuError::BackendUnavailable(
+                "Vulkan dmabuf import requires Linux with VK_EXT_external_memory_dma_buf",
+            )),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            (_, ExportedSurfaceHandle::IoSurfaceId(_)) => Err(GpuError::BackendUnavailable(
+                "IOSurface requires macOS arm64",
+            )),
+        }
+    }
+
+    /// Creates a GPU timeline fence (`MTLSharedEvent` on macOS arm64).
+    ///
+    /// # Errors
+    /// Returns [`GpuError::BackendUnavailable`] or driver creation errors.
+    pub fn create_timeline_fence(&self) -> Result<TimelineFence, GpuError> {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            DeviceInner::Metal(device) => {
+                metal::surface::MetalSharedEvent::new(device).map(|inner| TimelineFence {
+                    inner: TimelineFenceInner::Metal(inner),
+                })
+            }
+            #[cfg(target_os = "linux")]
+            DeviceInner::Vulkan(_) => Err(GpuError::BackendUnavailable(
+                "Vulkan timeline semaphores require a hardware ICD with VK_KHR_timeline_semaphore",
+            )),
+        }
+    }
+
+    /// Clears `surface` on the GPU and signals `fence` to `signal_value` with
+    /// zero CPU pixel copy.
+    ///
+    /// # Errors
+    /// Returns backend errors when command encoding or submission fails.
+    pub fn clear_shared_surface_and_signal(
+        &self,
+        surface: &SharedSurface,
+        clear_rgba: [f64; 4],
+        fence: &TimelineFence,
+        wait_value: Option<u64>,
+        signal_value: u64,
+        wait_completed: bool,
+    ) -> Result<(), GpuError> {
+        match (&self.inner, &surface.inner, &fence.inner) {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (
+                DeviceInner::Metal(device),
+                SharedSurfaceInner::Metal(surf),
+                TimelineFenceInner::Metal(ev),
+            ) => device.clear_shared_surface_and_signal(
+                surf,
+                clear_rgba,
+                ev,
+                wait_value,
+                signal_value,
+                wait_completed,
+            ),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            _ => {
+                let _ = (clear_rgba, wait_value, signal_value, wait_completed);
+                Err(GpuError::BackendUnavailable(
+                    "GPU shared-surface clear requires macOS arm64 Metal",
+                ))
+            }
+        }
+    }
+
+    /// Reads back pixels from `surface` for diagnostics and conformance tests.
+    ///
+    /// # Errors
+    /// Returns backend readback errors.
+    pub fn read_shared_surface(&self, surface: &SharedSurface) -> Result<Vec<u8>, GpuError> {
+        match &surface.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            SharedSurfaceInner::Metal(surf) => surf.read_pixels(),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            SharedSurfaceInner::Unsupported => Err(GpuError::BackendUnavailable(
+                "shared-surface readback requires macOS arm64 Metal",
+            )),
+        }
+    }
+}
+
+impl SharedSurface {
+    /// Exportable cross-process handle referencing this GPU surface.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::BackendUnavailable`] if this surface has no native handle.
+    pub fn export_handle(&self) -> Result<ExportedSurfaceHandle, GpuError> {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            SharedSurfaceInner::Metal(surf) => Ok(ExportedSurfaceHandle::IoSurfaceId(surf.id())),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            SharedSurfaceInner::Unsupported => Err(GpuError::BackendUnavailable(
+                "shared surface handle unavailable",
+            )),
+        }
+    }
+
+    /// Pixel width.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            SharedSurfaceInner::Metal(surf) => surf.width(),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            SharedSurfaceInner::Unsupported => 0,
+        }
+    }
+
+    /// Pixel height.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            SharedSurfaceInner::Metal(surf) => surf.height(),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            SharedSurfaceInner::Unsupported => 0,
+        }
+    }
+
+    /// Hardware row stride in bytes.
+    #[must_use]
+    pub const fn bytes_per_row(&self) -> usize {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            SharedSurfaceInner::Metal(surf) => surf.bytes_per_row(),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            SharedSurfaceInner::Unsupported => 0,
+        }
+    }
+
+    /// Pixel format.
+    #[must_use]
+    pub const fn format(&self) -> PixelFormat {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            SharedSurfaceInner::Metal(surf) => surf.format(),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            SharedSurfaceInner::Unsupported => PixelFormat::Bgra8Unorm,
+        }
+    }
+}
+
+impl TimelineFence {
+    /// Reads the latest GPU-signaled timeline value.
+    ///
+    /// # Errors
+    /// Returns backend errors when querying the fence fails.
+    pub fn signaled_value(&self) -> Result<u64, GpuError> {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            TimelineFenceInner::Metal(ev) => ev.signaled_value(),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            TimelineFenceInner::Unsupported => Err(GpuError::BackendUnavailable(
+                "timeline fence unavailable on this host",
+            )),
+        }
+    }
+
+    /// Advances the signaled value from the CPU side.
+    ///
+    /// # Errors
+    /// Returns backend errors when updating the fence fails.
+    pub fn set_signaled_value(&self, value: u64) -> Result<(), GpuError> {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            TimelineFenceInner::Metal(ev) => ev.set_signaled_value(value),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            TimelineFenceInner::Unsupported => {
+                let _ = value;
+                Err(GpuError::BackendUnavailable(
+                    "timeline fence unavailable on this host",
+                ))
+            }
         }
     }
 }

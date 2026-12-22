@@ -93,7 +93,7 @@ fn labels(host: &Host) -> Vec<&'static str> {
 
 #[test]
 fn contract_version_is_pinned() {
-    assert_eq!(host::CONTRACT_VERSION, 2);
+    assert_eq!(host::CONTRACT_VERSION, 3);
     assert_eq!(ae_embed::ABI_VERSION, 3);
     assert_eq!(host::contract_version(), host::CONTRACT_VERSION);
 }
@@ -1348,5 +1348,96 @@ fn frame_request_describes_the_next_frame() -> Result<(), HostError> {
         f.host.submit_requested_frame(f.view, &next, &bytes),
         Err(HostError::Frame(FrameReject::StaleSurface { .. }))
     ));
+    Ok(())
+}
+
+#[test]
+fn contract3_swapchain_fences_zero_copy_and_10k_exact_once_releases() -> Result<(), HostError> {
+    use ae_embed::host::{FenceToken, FrameBacking, SurfaceBacking, SwapchainSpec};
+
+    let backing = |id: u32, slot: u8, acq: Option<u64>, sig: u64| FrameBacking {
+        handle: SurfaceBacking::IoSurface { id },
+        slot,
+        acquire_fence: acq.map(|value| FenceToken { id: 1, value }),
+        signal_fence: Some(FenceToken { id: 1, value: sig }),
+    };
+    let make_frame = |doc, surface, seq, b| {
+        FrameDesc::new(doc, surface, seq, &[])
+            .extent(PIXEL_W, PIXEL_H, STRIDE)
+            .damage(&FULL_DAMAGE)
+            .backing(b)
+    };
+
+    assert!(SwapchainSpec::new(2).is_err());
+    assert!(SwapchainSpec::new(5).is_err());
+    let spec3 = SwapchainSpec::new(3).map_err(HostError::Surface)?;
+    assert_eq!(
+        SwapchainSpec::new(4)
+            .map_err(HostError::Surface)?
+            .buffer_count,
+        4
+    );
+
+    let config = HostConfig::new(4, 32, 32, false);
+    let mut host = Host::with_clock(config, Box::new(StepClock::new(1)))?;
+    let partition = host.partition(PartitionSpec::ephemeral("gpu-contract3"))?;
+    let view = host.create_view(partition, None)?;
+    let desc = descriptor(true)
+        .with_backing(SurfaceBacking::IoSurface { id: 77 })
+        .with_swapchain(spec3);
+    let surface = host.bind_surface(view, desc)?;
+    host.navigate(view, request("https://site.example/gpu"), Some(HTML_ONE))?;
+    let mut resolve = |_src: &str| None;
+    host.run_scripts(view, &mut resolve)?;
+    let doc = host.committed_document(view)?.ok_or(HostError::Shutdown)?;
+
+    assert!(matches!(
+        host.submit_frame(view, &make_frame(doc, surface, 1, backing(77, 3, None, 1))),
+        Err(HostError::Frame(FrameReject::InvalidSlot {
+            slot: 3,
+            count: 3
+        }))
+    ));
+    let SubmitOutcome::Accepted(lease0) =
+        host.submit_frame(view, &make_frame(doc, surface, 1, backing(77, 0, None, 10)))?
+    else {
+        return Err(HostError::Engine("expected accepted frame".to_owned()));
+    };
+    assert!(matches!(
+        host.submit_frame(view, &make_frame(doc, surface, 2, backing(77, 0, None, 11))),
+        Err(HostError::Frame(FrameReject::SlotBusy { slot: 0 }))
+    ));
+    assert!(matches!(
+        host.submit_frame(view, &make_frame(doc, surface, 2, backing(77, 1, None, 10))),
+        Err(HostError::Frame(FrameReject::InvalidFence {
+            previous: 10,
+            supplied: 10
+        }))
+    ));
+    host.present_frame(view, lease0.frame())?;
+    host.retire_presented(view)?;
+    host.release_frame(view, lease0)?;
+
+    for seq in 2_u64..=10_000 {
+        let slot = u8::try_from((seq - 1) % 3).unwrap_or(0);
+        let fd = make_frame(
+            doc,
+            surface,
+            seq,
+            backing(77 + u32::from(slot), slot, Some(seq + 9), seq + 10),
+        );
+        let SubmitOutcome::Accepted(lease) = host.submit_frame(view, &fd)? else {
+            return Err(HostError::Engine("expected accepted frame".to_owned()));
+        };
+        let id = lease.frame();
+        host.present_frame(view, id)?;
+        host.retire_presented(view)?;
+        host.release_frame(view, lease)?;
+    }
+
+    assert_eq!(host.frame_released_count(view)?, 10_000);
+    assert_eq!(host.zero_copy_frame_count(view)?, 10_000);
+    assert_eq!(host.frames_in_flight(view)?, 0);
+    assert_eq!(host.frame_bytes_in_flight(view)?, 0);
     Ok(())
 }

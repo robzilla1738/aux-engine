@@ -191,6 +191,30 @@ pub enum FrameReject {
         /// Current surface state label.
         state: &'static str,
     },
+    /// Swapchain buffer slot index lies outside the configured `3..=4` ring.
+    InvalidSlot {
+        /// Supplied slot index.
+        slot: u8,
+        /// Configured swapchain buffer count.
+        count: u8,
+    },
+    /// Swapchain buffer slot is already acquired and has not been released yet.
+    SlotBusy {
+        /// Busy slot index.
+        slot: u8,
+    },
+    /// Timeline fence value did not advance monotonically.
+    InvalidFence {
+        /// Previous highest signaled value.
+        previous: u64,
+        /// Supplied value.
+        supplied: u64,
+    },
+    /// A [`FrameLease`](super::FrameLease) was passed to `release_frame` more than once.
+    DoubleRelease {
+        /// Frame whose lease was released twice.
+        id: FrameId,
+    },
 }
 
 impl std::fmt::Display for FrameReject {
@@ -237,6 +261,19 @@ impl std::fmt::Display for FrameReject {
             Self::InFlightLimit { limit } => write!(formatter, "in-flight bound {limit} reached"),
             Self::SurfaceInactive { state } => write!(formatter, "surface {state}"),
             Self::RendererLost { pid } => write!(formatter, "renderer {pid} exited"),
+            Self::InvalidSlot { slot, count } => {
+                write!(formatter, "swapchain slot {slot} outside 0..{count}")
+            }
+            Self::SlotBusy { slot } => write!(formatter, "swapchain slot {slot} still in use"),
+            Self::InvalidFence { previous, supplied } => {
+                write!(
+                    formatter,
+                    "timeline fence {supplied} did not advance past {previous}"
+                )
+            }
+            Self::DoubleRelease { id } => {
+                write!(formatter, "frame {} lease released twice", id.raw())
+            }
         }
     }
 }
@@ -288,6 +325,11 @@ pub enum SurfaceReject {
     },
     /// The view was destroyed.
     Revoked,
+    /// Swapchain buffer count must be 3 or 4 per view (contract 3).
+    InvalidSwapchainCount {
+        /// Supplied buffer count.
+        supplied: u8,
+    },
 }
 
 impl std::fmt::Display for SurfaceReject {
@@ -303,6 +345,9 @@ impl std::fmt::Display for SurfaceReject {
             Self::NotBound => formatter.write_str("surface not bound"),
             Self::Inactive { state } => write!(formatter, "surface {state}"),
             Self::Revoked => formatter.write_str("view revoked"),
+            Self::InvalidSwapchainCount { supplied } => {
+                write!(formatter, "swapchain buffer count {supplied} not in 3..=4")
+            }
         }
     }
 }

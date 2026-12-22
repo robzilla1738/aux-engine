@@ -36,7 +36,7 @@ public struct AuxEngineError: Error, CustomStringConvertible {
 /// ABI version returned by `aux_engine_abi_version`.
 public let ABI_VERSION: UInt32 = 3
 /// Host contract version returned by `aux_engine_contract_version`.
-public let CONTRACT_VERSION: UInt16 = 2
+public let CONTRACT_VERSION: UInt16 = 3
 
 @_silgen_name("aux_engine_abi_version")
 private func cAuxEngineABIVersion() -> UInt32
@@ -69,7 +69,7 @@ public struct AuxEngine {
         return cAuxEngineABIVersion()
     }
 
-    /// The host contract version. Must equal `CONTRACT_VERSION` (2).
+    /// The host contract version. Must equal `CONTRACT_VERSION` (3).
     public func contractVersion() -> UInt16 {
         return cAuxEngineContractVersion()
     }

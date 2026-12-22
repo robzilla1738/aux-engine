@@ -999,9 +999,15 @@ mod tests {
                     assert!(!code.contains("file-write"));
                 }
                 SandboxProfile::Gpu => {
-                    assert_eq!(allows.len(), 2, "{allows:?}");
+                    assert_eq!(allows.len(), 5, "{allows:?}");
                     assert!(code.contains("(allow iokit-open"));
-                    assert!(!code.contains("file-read"));
+                    assert!(code.contains("(allow iokit-get-properties)"));
+                    assert!(code.contains("(allow file-read-metadata)"));
+                    assert!(
+                        code.contains("(subpath \"/System/Library/Frameworks/Metal.framework\")")
+                    );
+                    assert!(code.contains("(subpath \"/System/Library/Extensions\")"));
+                    assert!(!code.contains("file-write"));
                     assert!(!code.contains("network"));
                 }
             }
@@ -1019,7 +1025,7 @@ mod tests {
         assert_eq!(counts[1], (SandboxProfile::Decoder, 1));
         assert_eq!(counts[2], (SandboxProfile::Network, 3));
         assert_eq!(counts[3], (SandboxProfile::Storage, 1));
-        assert_eq!(counts[4], (SandboxProfile::Gpu, 2));
+        assert_eq!(counts[4], (SandboxProfile::Gpu, 5));
         assert_eq!(counts[5], (SandboxProfile::ExtensionHost, 1));
     }
 

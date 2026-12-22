@@ -11,6 +11,7 @@
 #![allow(unsafe_code)]
 
 mod ffi;
+pub(crate) mod surface;
 
 use std::ffi::{CStr, c_void};
 use std::ptr;

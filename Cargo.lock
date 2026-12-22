@@ -249,6 +249,7 @@ version = "0.1.0"
 dependencies = [
  "ae-base",
  "ae-codec",
+ "ae-gpu",
  "ae-ipc",
  "ae-ipc-schema",
  "ae-net",

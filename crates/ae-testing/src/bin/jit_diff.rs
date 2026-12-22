@@ -933,6 +933,7 @@ mod tests {
         Test262TierCell {
             outcome: outcome.map_err(str::to_owned),
             expectation_passed: false,
+            completion_passed: false,
             baseline,
             osr: None,
             variants: Vec::new(),

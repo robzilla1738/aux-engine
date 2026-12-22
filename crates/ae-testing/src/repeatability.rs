@@ -566,6 +566,7 @@ mod tests {
         Test262TierCell {
             outcome,
             expectation_passed,
+            completion_passed: expectation_passed,
             baseline,
             osr: None,
             variants: Vec::new(),

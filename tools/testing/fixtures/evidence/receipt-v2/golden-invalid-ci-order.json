@@ -1,0 +1,68 @@
+{
+  "aa": {
+    "ciHigh": 0.98,
+    "ciLow": 1.02
+  },
+  "argv": [
+    "target/release/test262_runner",
+    "--tests",
+    ".corpora/test262/test",
+    "--out",
+    "golden-raw.json"
+  ],
+  "binarySha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "buildProfile": "release",
+  "corpus": {
+    "digest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "name": "test262",
+    "patchDigest": "3333333333333333333333333333333333333333333333333333333333333333",
+    "revision": "cccccccccccccccccccccccccccccccccccccccc"
+  },
+  "counts": {
+    "crash": 0,
+    "error": 0,
+    "executed": 10,
+    "fail": 0,
+    "manual": 0,
+    "pass": 10,
+    "skip": 0,
+    "timeout": 0,
+    "total": 10,
+    "unrun": 0
+  },
+  "design": null,
+  "dirty": false,
+  "endedAt": "2026-12-22T15:00:12Z",
+  "engineSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "estimate": null,
+  "gate": "test262/full/tier0-interpreter",
+  "host": {
+    "cpu": "Apple M1 Pro",
+    "governor": null,
+    "gpu": "Apple M1 Pro",
+    "kernel": "27.3.0",
+    "os": "macos",
+    "ramBytes": 34359738368,
+    "virtualized": false
+  },
+  "processModel": "in-process",
+  "rawSamples": {
+    "path": "golden-raw.json",
+    "sha256": "f4bcf7803c68f038040828d0bd1856378570aa034550174e0706c424955c7c2f"
+  },
+  "reference": null,
+  "runId": "2026-12-22T15:00:00Z-aaaaaaaa",
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "rustflags": null,
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": null,
+    "inventoryCount": 10,
+    "kind": "full"
+  },
+  "startedAt": "2026-12-22T15:00:00Z",
+  "timeoutMs": 30000,
+  "tolerance": null,
+  "toolSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "treeHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}

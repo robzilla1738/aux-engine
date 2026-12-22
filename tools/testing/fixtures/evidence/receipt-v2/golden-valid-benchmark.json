@@ -1,0 +1,89 @@
+{
+  "aa": {
+    "ciHigh": 1.01,
+    "ciLow": 0.99
+  },
+  "argv": [
+    "target/release/test262_runner",
+    "--tests",
+    ".corpora/test262/test",
+    "--out",
+    "golden-raw.json"
+  ],
+  "binarySha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "buildProfile": "release",
+  "corpus": {
+    "digest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "name": "test262",
+    "patchDigest": "3333333333333333333333333333333333333333333333333333333333333333",
+    "revision": "cccccccccccccccccccccccccccccccccccccccc"
+  },
+  "counts": {
+    "crash": 0,
+    "error": 1,
+    "executed": 8,
+    "fail": 1,
+    "manual": 0,
+    "pass": 6,
+    "skip": 1,
+    "timeout": 0,
+    "total": 10,
+    "unrun": 1
+  },
+  "design": {
+    "launches": 10,
+    "order": "abba",
+    "runs": 30,
+    "seed": "0x415558"
+  },
+  "dirty": false,
+  "endedAt": "2026-12-22T15:00:12Z",
+  "engineSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "estimate": {
+    "ciHigh": 0.97,
+    "ciLow": 0.93,
+    "method": "bootstrap-95",
+    "metric": "lcp_ratio",
+    "value": 0.95
+  },
+  "gate": "perf/replay-300",
+  "host": {
+    "cpu": "Apple M1 Pro",
+    "governor": null,
+    "gpu": "Apple M1 Pro",
+    "kernel": "27.3.0",
+    "os": "macos",
+    "ramBytes": 34359738368,
+    "virtualized": false
+  },
+  "processModel": "multi-process-sandboxed",
+  "rawSamples": {
+    "path": "golden-raw.json",
+    "sha256": "f4bcf7803c68f038040828d0bd1856378570aa034550174e0706c424955c7c2f"
+  },
+  "reference": {
+    "flags": [
+      "--headless=new"
+    ],
+    "name": "chrome-for-testing",
+    "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "version": "160.0.8195.7"
+  },
+  "runId": "2026-12-22T15:00:00Z-aaaaaaaa",
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "rustflags": null,
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": "limit=10",
+    "inventoryCount": 300,
+    "kind": "subset"
+  },
+  "startedAt": "2026-12-22T15:00:00Z",
+  "timeoutMs": 30000,
+  "tolerance": {
+    "channelThreshold": 0,
+    "pixelBudget": 0
+  },
+  "toolSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "treeHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}

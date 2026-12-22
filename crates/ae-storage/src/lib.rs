@@ -42,6 +42,7 @@ mod idb_cursor;
 mod idb_range;
 mod idb_tx;
 mod opfs;
+mod service;
 mod web_storage;
 
 pub use cache::{CacheKey, CacheMatch, CacheRequest, CacheResponse};
@@ -56,6 +57,7 @@ pub use idb_range::IdbKeyRange;
 pub use idb_tx::{IdbMode, IdbTransaction};
 pub use opfs::{OpfsEntry, OpfsStat, SyncHandle};
 pub use quota::{StorageEstimate, StorageManager};
+pub use service::{DEFAULT_BUCKET_NAME, DEFAULT_STORAGE_QUOTA, StorageBucketKey, StorageService};
 pub use web_storage::{WebStorageArea, WebStorageItem, WebStorageKind, WebStorageSet};
 
 /// How a [`StorageTx`] may use its overlay.
@@ -367,6 +369,14 @@ impl DurablePartition {
         self.store.bytes()
     }
 
+    /// Read-only view of the committed revision.
+    #[must_use]
+    pub fn snapshot(&self) -> StorageSnapshot {
+        StorageSnapshot {
+            inner: self.store.snapshot(),
+        }
+    }
+
     /// Overlay of the committed revision.
     #[must_use]
     pub fn begin(&self, mode: TxMode) -> StorageTx {
@@ -395,6 +405,30 @@ impl DurablePartition {
     /// Returns [`StorageError::Io`].
     pub fn sync(&mut self) -> Result<(), StorageError> {
         self.store.sync().map_err(StorageError::from)
+    }
+
+    /// Removes every committed record in this durable partition in one atomic
+    /// commit. Returns the encoded bytes removed.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Corrupt`], [`StorageError::TooLarge`], or [`StorageError::Io`].
+    pub fn evict(&mut self) -> Result<u64, StorageError> {
+        let removed = self.used();
+        let keys: Vec<Vec<u8>> = self
+            .store
+            .snapshot()
+            .scan(&ae_storage_kv::KeyRange::all())
+            .map(|(k, _)| k)
+            .collect();
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.store.transaction();
+        for key in keys {
+            let _ = tx.remove(&key)?;
+        }
+        self.store.commit(tx)?;
+        Ok(removed)
     }
 }
 

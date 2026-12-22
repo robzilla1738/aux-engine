@@ -16,6 +16,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 pub use ae_agent::{
     AgentSessionRunner, AtomicSnapshot, NodeBounds, NodeProvenance, NodeRef, ReadOptions,
@@ -172,14 +173,59 @@ impl Engine {
     }
 
     /// Mints a [`StoragePartition`] from `spec`.
+    ///
+    /// Callers configuring an on-disk `profile_dir` should use
+    /// [`Self::open_partition`] so storage open errors are returned cleanly.
     pub fn partition(&mut self, spec: PartitionSpec) -> StoragePartition {
         let id = self.next_partition;
         self.next_partition = self.next_partition.saturating_add(1);
+        let quota = spec
+            .quota_bytes
+            .unwrap_or(ae_runtime::DEFAULT_STORAGE_QUOTA);
         StoragePartition {
             spec,
             id,
             appearance: RefCell::new(AppearanceConfig::default()),
+            storage: ae_runtime::WebStorageRuntime::in_memory(
+                ae_base::StoragePartitionId::new(id),
+                quota,
+                ae_runtime::WEB_STORAGE_BOTTLE_QUOTA,
+            ),
         }
+    }
+
+    /// Mints a [`StoragePartition`] from `spec`, opening `spec.profile_dir`
+    /// when `spec.persistent` is `true` and a directory is configured.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Response`] when the persistent profile directory
+    /// cannot be opened.
+    pub fn open_partition(&mut self, spec: PartitionSpec) -> Result<StoragePartition, EmbedError> {
+        let id = self.next_partition;
+        self.next_partition = self.next_partition.saturating_add(1);
+        let quota = spec
+            .quota_bytes
+            .unwrap_or(ae_runtime::DEFAULT_STORAGE_QUOTA);
+        let storage = match (spec.persistent, spec.profile_dir.as_deref()) {
+            (true, Some(dir)) => ae_runtime::WebStorageRuntime::open(
+                ae_base::StoragePartitionId::new(id),
+                dir,
+                quota,
+                ae_runtime::WEB_STORAGE_BOTTLE_QUOTA,
+            )
+            .map_err(|err| EmbedError::Response(format!("open storage partition: {err}")))?,
+            _ => ae_runtime::WebStorageRuntime::in_memory(
+                ae_base::StoragePartitionId::new(id),
+                quota,
+                ae_runtime::WEB_STORAGE_BOTTLE_QUOTA,
+            ),
+        };
+        Ok(StoragePartition {
+            spec,
+            id,
+            appearance: RefCell::new(AppearanceConfig::default()),
+            storage,
+        })
     }
 }
 
@@ -216,6 +262,10 @@ pub struct PartitionSpec {
     pub name: String,
     /// Whether the partition persists to disk.
     pub persistent: bool,
+    /// Optional profile directory used by [`Engine::open_partition`].
+    pub profile_dir: Option<PathBuf>,
+    /// Optional shared storage quota in bytes across all buckets.
+    pub quota_bytes: Option<u64>,
 }
 
 impl PartitionSpec {
@@ -225,6 +275,8 @@ impl PartitionSpec {
         Self {
             name: name.to_owned(),
             persistent: false,
+            profile_dir: None,
+            quota_bytes: None,
         }
     }
 
@@ -234,7 +286,27 @@ impl PartitionSpec {
         Self {
             name: name.to_owned(),
             persistent: true,
+            profile_dir: None,
+            quota_bytes: None,
         }
+    }
+
+    /// Creates a persistent partition spec rooted at `profile_dir`.
+    #[must_use]
+    pub fn persistent_at(name: &str, profile_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.to_owned(),
+            persistent: true,
+            profile_dir: Some(profile_dir.into()),
+            quota_bytes: None,
+        }
+    }
+
+    /// Overrides the shared storage quota (in bytes) for this partition.
+    #[must_use]
+    pub const fn with_quota(mut self, quota_bytes: u64) -> Self {
+        self.quota_bytes = Some(quota_bytes);
+        self
     }
 }
 
@@ -246,6 +318,7 @@ pub struct StoragePartition {
     spec: PartitionSpec,
     id: u64,
     appearance: RefCell<AppearanceConfig>,
+    storage: ae_runtime::WebStorageRuntime,
 }
 
 impl StoragePartition {
@@ -259,6 +332,22 @@ impl StoragePartition {
     #[must_use]
     pub const fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Returns the shared Web Storage runtime backing views in this partition.
+    #[must_use]
+    pub const fn storage_runtime(&self) -> &ae_runtime::WebStorageRuntime {
+        &self.storage
+    }
+
+    /// Flushes open durable storage buckets in this partition to disk.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Response`] when flushing fails.
+    pub fn sync_storage(&self) -> Result<(), EmbedError> {
+        self.storage
+            .sync()
+            .map_err(|err| EmbedError::Response(format!("sync storage partition: {err}")))
     }
 
     /// Sets the theme accent, auto-dark, and translucency for views minted
@@ -282,8 +371,10 @@ impl StoragePartition {
         surface: HostSurface,
         delegate: Box<dyn ViewDelegate>,
     ) -> Result<WebView, EmbedError> {
+        let mut embed = Embed::empty()?;
+        embed.set_storage_runtime(self.storage.clone());
         Ok(WebView {
-            embed: Embed::empty()?,
+            embed,
             surface,
             delegate,
             url: String::new(),
@@ -672,6 +763,20 @@ impl WebView {
     /// not a successful evaluation.
     pub fn evaluate(&mut self, expression: &str) -> Result<String, EmbedError> {
         self.embed.eval_js(expression)
+    }
+
+    /// Drains queued cross-tab `storage` events for this view.
+    #[must_use]
+    pub fn take_storage_events(&self) -> Vec<ae_runtime::WebStorageEvent> {
+        self.embed.take_storage_events()
+    }
+
+    /// Dispatches queued cross-tab `storage` events to `window` listeners.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] if the realm rejects event dispatch.
+    pub fn pump_storage_events(&mut self) -> Result<usize, EmbedError> {
+        self.embed.pump_storage_events()
     }
 
     /// Answers one CDP JSON-RPC message from this view's session.
@@ -1116,6 +1221,96 @@ mod tests {
             .evaluate("window.log.join('|')")
             .map_err(|e| e.to_string())?;
         assert_eq!(log, "inline:https://app.example/page|defer|mod:ok");
+        Ok(())
+    }
+
+    #[test]
+    fn local_storage_survives_navigation_tab_close_restart_and_broadcasts() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "ae-embed-sto-02-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let surface = HostSurface::Headless {
+            width: 64,
+            height: 48,
+        };
+        let doc = "<!doctype html><html><body>ok</body></html>";
+
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition = engine
+            .open_partition(PartitionSpec::persistent_at("profile", &dir))
+            .map_err(|e| e.to_string())?;
+
+        // Tab 1 writes localStorage and sessionStorage, navigates same-origin,
+        // and both survive navigation.
+        let mut tab1 = partition
+            .create_view(surface.clone(), Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        tab1.navigate_html("https://app.example/one", doc)
+            .map_err(|e| e.to_string())?;
+        tab1.evaluate("localStorage.setItem('theme','dark'); sessionStorage.setItem('tab','1');")
+            .map_err(|e| e.to_string())?;
+        tab1.navigate_html("https://app.example/two", doc)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            tab1.evaluate("localStorage.getItem('theme') + ':' + sessionStorage.getItem('tab')")
+                .map_err(|e| e.to_string())?,
+            "dark:1"
+        );
+
+        // Tab 2 on the same origin observes tab 1's write and receives a
+        // cross-tab `storage` event via both the queue and JS event dispatch.
+        let mut tab2 = partition
+            .create_view(surface.clone(), Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        tab2.navigate_html("https://app.example/side", doc)
+            .map_err(|e| e.to_string())?;
+        tab2.evaluate(
+            "window.seen = []; window.addEventListener('storage', function(e) { \
+             window.seen.push(e.key + ':' + e.oldValue + '->' + e.newValue + ':' + (e.storageArea === window.localStorage)); \
+             }); localStorage.getItem('theme');",
+        )
+        .map_err(|e| e.to_string())?;
+        tab1.evaluate("localStorage.setItem('theme','light');")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(tab2.pump_storage_events().map_err(|e| e.to_string())?, 1);
+        assert_eq!(
+            tab2.evaluate("window.seen.join(',')")
+                .map_err(|e| e.to_string())?,
+            "theme:dark->light:true"
+        );
+        assert_eq!(tab1.take_storage_events().len(), 0);
+
+        // Closing tab 1 keeps localStorage visible to tab 2 (sessionStorage stays isolated).
+        drop(tab1);
+        assert_eq!(
+            tab2.evaluate("localStorage.getItem('theme') + ':' + sessionStorage.getItem('tab')")
+                .map_err(|e| e.to_string())?,
+            "light:null"
+        );
+        partition.sync_storage().map_err(|e| e.to_string())?;
+        drop(tab2);
+        drop(partition);
+        let _ = engine;
+
+        // Restarting the engine and reopening the profile preserves localStorage.
+        let mut engine2 = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition2 = engine2
+            .open_partition(PartitionSpec::persistent_at("profile", &dir))
+            .map_err(|e| e.to_string())?;
+        let mut tab3 = partition2
+            .create_view(surface, Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        tab3.navigate_html("https://app.example/restarted", doc)
+            .map_err(|e| e.to_string())?;
+        let got = tab3
+            .evaluate("localStorage.getItem('theme')")
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, "light");
         Ok(())
     }
 }

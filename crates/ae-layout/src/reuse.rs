@@ -518,7 +518,7 @@ mod tests {
     fn style(display: &str) -> Arc<ComputedStyle> {
         let mut properties = ae_style::PropertyMap::default();
         properties.insert(
-            "display".to_owned(),
+            "display",
             ae_style::computed::PropertyValue::Keyword(display.to_owned()),
         );
         Arc::new(ComputedStyle {

@@ -34,7 +34,7 @@ fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
     let mut properties = ae_style::PropertyMap::default();
     for (name, value) in pairs {
         properties.insert(
-            (*name).to_owned(),
+            name,
             compute_value(name, &parse_component_values_str(value)),
         );
     }
@@ -1673,7 +1673,7 @@ fn unspaced_gradient_stops_after_var_substitution_and_isolation_stacking_context
     let root_style = styles(&[("padding", "0px")]);
     let mut grad_box = styles(&[("display", "block"), ("width", "40px"), ("height", "20px")]);
     grad_box.properties.insert(
-        "background-image".to_owned(),
+        "background-image",
         ae_style::computed::PropertyValue::Tokens(vec![ae_css::ComponentValue::Function {
             name: "linear-gradient".to_owned(),
             value: vec![

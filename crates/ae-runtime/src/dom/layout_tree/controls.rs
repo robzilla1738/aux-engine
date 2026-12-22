@@ -169,7 +169,7 @@ fn apply_control_size(style: &mut ComputedStyle, parts: &ControlParts) {
         for (axis, value) in [("width", width), ("height", height)] {
             if is_auto_size(style.properties.get(axis)) {
                 style.properties.insert(
-                    axis.to_owned(),
+                    axis,
                     PropertyValue::LengthPercentage(LengthPercentage::Length(
                         value,
                         LengthUnit::Px,
@@ -178,14 +178,14 @@ fn apply_control_size(style: &mut ComputedStyle, parts: &ControlParts) {
             }
         }
         style.properties.insert(
-            "box-sizing".to_owned(),
+            "box-sizing",
             PropertyValue::Keyword("border-box".to_owned()),
         );
         return;
     }
     if parts.columns != AUTO_COLUMNS && is_auto_size(style.properties.get("width")) {
         style.properties.insert(
-            "width".to_owned(),
+            "width",
             PropertyValue::LengthPercentage(LengthPercentage::Length(
                 f64::from(parts.columns),
                 LengthUnit::Ch,
@@ -194,7 +194,7 @@ fn apply_control_size(style: &mut ComputedStyle, parts: &ControlParts) {
     }
     if is_auto_size(style.properties.get("height")) {
         style.properties.insert(
-            "min-height".to_owned(),
+            "min-height",
             PropertyValue::LengthPercentage(LengthPercentage::Length(
                 f64::from(parts.lines),
                 LengthUnit::Lh,

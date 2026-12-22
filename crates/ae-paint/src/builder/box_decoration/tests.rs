@@ -344,13 +344,11 @@ fn replaced_image_border_radius_and_object_fit_clip_to_content_box() -> Result<(
     let mut box_style = ComputedStyle::default();
     box_style
         .properties
-        .insert("display".to_owned(), value("display", "block"));
+        .insert("display", value("display", "block"));
+    box_style.properties.insert("width", value("width", "80px"));
     box_style
         .properties
-        .insert("width".to_owned(), value("width", "80px"));
-    box_style
-        .properties
-        .insert("height".to_owned(), value("height", "80px"));
+        .insert("height", value("height", "80px"));
     let el = ae_layout::ElementNode {
         node: Some(slot),
         first_line: None,
@@ -372,24 +370,24 @@ fn replaced_image_border_radius_and_object_fit_clip_to_content_box() -> Result<(
     //    clipped to a circle of radius 40 on (0, 0, 80, 80).
     let mut cover_style = ComputedStyle::default();
     cover_style.properties.insert(
-        "border-top-left-radius".to_owned(),
+        "border-top-left-radius",
         value("border-top-left-radius", "50%"),
     );
     cover_style.properties.insert(
-        "border-top-right-radius".to_owned(),
+        "border-top-right-radius",
         value("border-top-right-radius", "50%"),
     );
     cover_style.properties.insert(
-        "border-bottom-right-radius".to_owned(),
+        "border-bottom-right-radius",
         value("border-bottom-right-radius", "50%"),
     );
     cover_style.properties.insert(
-        "border-bottom-left-radius".to_owned(),
+        "border-bottom-left-radius",
         value("border-bottom-left-radius", "50%"),
     );
     cover_style
         .properties
-        .insert("object-fit".to_owned(), value("object-fit", "cover"));
+        .insert("object-fit", value("object-fit", "cover"));
     let mut text = super::super::text::TextDiagnostics::default();
     let mut paint = BoxPaint {
         images: Some(&store),
@@ -429,11 +427,10 @@ fn replaced_image_border_radius_and_object_fit_clip_to_content_box() -> Result<(
     let mut contain_style = ComputedStyle::default();
     contain_style
         .properties
-        .insert("object-fit".to_owned(), value("object-fit", "contain"));
-    contain_style.properties.insert(
-        "object-position".to_owned(),
-        value("object-position", "left top"),
-    );
+        .insert("object-fit", value("object-fit", "contain"));
+    contain_style
+        .properties
+        .insert("object-position", value("object-position", "left top"));
     let mut items = Vec::new();
     let (clips, _, _) = emit_box(
         fragment,
@@ -712,14 +709,12 @@ fn single_percentage_and_zero_background_size_and_position_resolve() -> Result<(
     let ctx = ValueContext::default();
 
     let mut pct_size = ComputedStyle::default();
-    pct_size.properties.insert(
-        "background-size".to_owned(),
-        value("background-size", "100%"),
-    );
-    pct_size.properties.insert(
-        "background-position".to_owned(),
-        value("background-position", "50%"),
-    );
+    pct_size
+        .properties
+        .insert("background-size", value("background-size", "100%"));
+    pct_size
+        .properties
+        .insert("background-position", value("background-position", "50%"));
     let natural = BackgroundIntrinsic {
         width: Some(176.0),
         height: Some(880.0),
@@ -738,11 +733,10 @@ fn single_percentage_and_zero_background_size_and_position_resolve() -> Result<(
     let mut zero_style = ComputedStyle::default();
     zero_style
         .properties
-        .insert("background-size".to_owned(), value("background-size", "0"));
-    zero_style.properties.insert(
-        "background-position".to_owned(),
-        value("background-position", "0"),
-    );
+        .insert("background-size", value("background-size", "0"));
+    zero_style
+        .properties
+        .insert("background-position", value("background-position", "0"));
     assert_eq!(
         background_layer_size(
             &zero_style,
@@ -786,7 +780,7 @@ fn auto_background_size_falls_back_to_the_area_without_intrinsic_axes() {
         let mut style = ComputedStyle::default();
         style
             .properties
-            .insert("background-size".to_owned(), value("background-size", text));
+            .insert("background-size", value("background-size", text));
         style
     };
 
@@ -825,10 +819,10 @@ fn inline_box_emits_padded_rounded_background_and_border() -> Result<(), String>
     let mut root_style = ComputedStyle::default();
     root_style
         .properties
-        .insert("display".to_owned(), value("display", "block"));
+        .insert("display", value("display", "block"));
     root_style
         .properties
-        .insert("width".to_owned(), value("width", "200px"));
+        .insert("width", value("width", "200px"));
 
     let mut code_style = ComputedStyle::default();
     for (prop, raw) in [
@@ -840,9 +834,7 @@ fn inline_box_emits_padded_rounded_background_and_border() -> Result<(), String>
         ("padding-left", "4px"),
         ("padding-right", "4px"),
     ] {
-        code_style
-            .properties
-            .insert(prop.to_owned(), value(prop, raw));
+        code_style.properties.insert(prop, value(prop, raw));
     }
     let span_style = ComputedStyle::default();
 
@@ -926,21 +918,21 @@ fn inline_box_slices_horizontal_edges_across_line_breaks() -> Result<(), String>
     let mut root_style = ComputedStyle::default();
     root_style
         .properties
-        .insert("display".to_owned(), value("display", "block"));
+        .insert("display", value("display", "block"));
     root_style
         .properties
-        .insert("width".to_owned(), value("width", "200px"));
+        .insert("width", value("width", "200px"));
     root_style
         .properties
-        .insert("direction".to_owned(), value("direction", "rtl"));
+        .insert("direction", value("direction", "rtl"));
 
     let mut span_style = ComputedStyle::default();
     span_style
         .properties
-        .insert("border".to_owned(), value("border", "5px solid blue"));
+        .insert("border", value("border", "5px solid blue"));
     span_style
         .properties
-        .insert("direction".to_owned(), value("direction", "rtl"));
+        .insert("direction", value("direction", "rtl"));
 
     let br_style = ComputedStyle::default();
 

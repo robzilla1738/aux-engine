@@ -498,7 +498,7 @@ mod tests {
         let mut properties = ae_style::PropertyMap::default();
         for (name, value) in pairs {
             properties.insert(
-                (*name).to_owned(),
+                name,
                 compute_value(name, &parse_component_values_str(value)),
             );
         }

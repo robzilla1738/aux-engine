@@ -81,6 +81,18 @@ const EXTRA_ENTRIES: &[ExtraProperty] = &[
         legacy_alias_of: None,
     },
     ExtraProperty {
+        name: "display-visibility",
+        initial: "normal",
+        inherited: false,
+        is_shorthand: false,
+        is_descriptor: false,
+        animation: "Discrete",
+        invalidation: "Layout",
+        syntax: "normal | none",
+        spec: "css-display-4",
+        legacy_alias_of: None,
+    },
+    ExtraProperty {
         name: "font-display",
         initial: "auto",
         inherited: false,

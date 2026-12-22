@@ -562,7 +562,7 @@ impl StyleBuilder {
                     Some(_) => false,
                 };
                 if auto {
-                    computed.properties.insert(property.to_owned(), size);
+                    computed.properties.insert(property, size);
                 }
             }
         }
@@ -702,16 +702,14 @@ impl StyleBuilder {
                         if owned.pre_blockified_display.is_none() {
                             owned.pre_blockified_display = Some(original_display);
                         }
-                        owned.properties.insert(
-                            "display".to_owned(),
-                            PropertyValue::Keyword(new_display.to_owned()),
-                        );
+                        owned
+                            .properties
+                            .insert("display", PropertyValue::Keyword(new_display.to_owned()));
                     }
                     if clear_float {
-                        owned.properties.insert(
-                            "float".to_owned(),
-                            PropertyValue::Keyword("none".to_owned()),
-                        );
+                        owned
+                            .properties
+                            .insert("float", PropertyValue::Keyword("none".to_owned()));
                     }
                     owned
                 });
@@ -758,7 +756,7 @@ impl StyleBuilder {
                         if name == "list-style-type" {
                             updated.marker_binding.clone_from(&innermost.marker_binding);
                         }
-                        updated.properties.insert(name.clone(), value.clone());
+                        updated.properties.insert(name, value.clone());
                     }
                 }
             }
@@ -1114,13 +1112,9 @@ impl RenderTree {
         }
         let mut owned = (*style).clone();
         let val = PropertyValue::LengthPercentage(LengthPercentage::Length(px, LengthUnit::Px));
-        owned
-            .properties
-            .insert("border-spacing".to_owned(), val.clone());
-        owned
-            .properties
-            .insert("border-spacing-x".to_owned(), val.clone());
-        owned.properties.insert("border-spacing-y".to_owned(), val);
+        owned.properties.insert("border-spacing", val.clone());
+        owned.properties.insert("border-spacing-x", val.clone());
+        owned.properties.insert("border-spacing-y", val);
         Arc::new(owned)
     }
 
@@ -1180,7 +1174,7 @@ impl RenderTree {
                 _ => false,
             };
             if is_ua_default {
-                owned.properties.insert(prop.to_owned(), val.clone());
+                owned.properties.insert(prop, val.clone());
                 changed = true;
             }
         }
@@ -1208,14 +1202,11 @@ impl RenderTree {
 /// that pseudo-element, inheriting only inherited properties and custom properties
 /// from `originating` while non-inherited properties fall back to initial values.
 fn inherited_only_from_originating(originating: &ComputedStyle) -> ComputedStyle {
-    let mut properties = ae_style::PropertyMap::default();
-    let mut cssom_color_tokens = HashMap::new();
-    for (name, value) in &originating.properties {
-        if ae_style::computed::is_inherited_property(name) {
-            properties.insert(name.clone(), value.clone());
-            if let Some(tokens) = originating.cssom_color_tokens.get(name) {
-                cssom_color_tokens.insert(name.clone(), tokens.clone());
-            }
+    let properties = originating.properties.inherited_only();
+    let mut cssom_color_tokens = ae_style::CssomColorTokens::default();
+    for (id, tokens) in originating.cssom_color_tokens.iter_ids() {
+        if ae_style::computed::is_inherited_id(id) && properties.contains_id(id) {
+            cssom_color_tokens.insert_id(id, tokens.clone());
         }
     }
     ComputedStyle {
@@ -1312,16 +1303,14 @@ fn blockify_cssom_pseudo_style(
         if owned.pre_blockified_display.is_none() {
             owned.pre_blockified_display = Some(own_display.to_owned());
         }
-        owned.properties.insert(
-            "display".to_owned(),
-            PropertyValue::Keyword(new_display.to_owned()),
-        );
+        owned
+            .properties
+            .insert("display", PropertyValue::Keyword(new_display.to_owned()));
     }
     if out_of_flow && floated {
-        owned.properties.insert(
-            "float".to_owned(),
-            PropertyValue::Keyword("none".to_owned()),
-        );
+        owned
+            .properties
+            .insert("float", PropertyValue::Keyword("none".to_owned()));
     }
     Arc::new(owned)
 }

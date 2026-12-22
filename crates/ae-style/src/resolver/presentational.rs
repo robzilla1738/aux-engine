@@ -104,7 +104,7 @@ pub(super) fn apply_svg_viewbox_default_width(style: &mut Arc<ComputedStyle>) {
     };
     if is_auto("width") && is_auto("height") {
         Arc::make_mut(style).properties.insert(
-            "width".to_owned(),
+            "width",
             PropertyValue::LengthPercentage(LengthPercentage::Percentage(100.0)),
         );
     }

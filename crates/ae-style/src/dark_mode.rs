@@ -122,10 +122,9 @@ mod tests {
     #[test]
     fn auto_dark_remaps_only_when_forced() {
         let mut style = ComputedStyle::default();
-        style.properties.insert(
-            "color".to_owned(),
-            PropertyValue::Color(Rgba::from_u8(0, 0, 0, 255)),
-        );
+        style
+            .properties
+            .insert("color", PropertyValue::Color(Rgba::from_u8(0, 0, 0, 255)));
         assert_eq!(apply_auto_dark(&mut style, DarkModePolicy::Disabled), 0);
         assert_eq!(apply_auto_dark(&mut style, DarkModePolicy::Forced), 1);
         let [r, ..] = match style.properties.get("color") {

@@ -220,7 +220,7 @@ pub(crate) fn apply_display_transitions(document: &Document, map: &mut StyleMap)
             let mut patched = (**slot).clone();
             patched
                 .properties
-                .insert("display".to_owned(), PropertyValue::Keyword(display));
+                .insert("display", PropertyValue::Keyword(display));
             *slot = Arc::new(patched);
             map.transitions_active = true;
         }
@@ -457,7 +457,7 @@ pub(crate) fn apply_opacity_transitions(document: &Document, map: &mut StyleMap)
             let mut patched = (**slot).clone();
             patched
                 .properties
-                .insert("opacity".to_owned(), PropertyValue::Number(value));
+                .insert("opacity", PropertyValue::Number(value));
             *slot = Arc::new(patched);
             map.transitions_active = true;
         }
@@ -594,7 +594,7 @@ impl ComparableStyles {
                         .properties
                         .iter()
                         .filter(|(name, _)| !is_non_transitionable_longhand(name))
-                        .map(|(name, value)| (name.clone(), value.serialize()))
+                        .map(|(name, value)| (name.to_owned(), value.serialize()))
                         .collect(),
                 ),
             });

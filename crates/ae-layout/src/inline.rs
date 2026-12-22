@@ -847,7 +847,7 @@ fn merged_first_line_style(style: &ComputedStyle, first_line: &ComputedStyle) ->
     let mut merged = first_line.clone();
     for (name, value) in &style.properties {
         if style.specified.contains(name) || !is_inherited_property(name) {
-            merged.properties.insert(name.clone(), value.clone());
+            merged.properties.insert(name, value.clone());
         }
     }
     merged

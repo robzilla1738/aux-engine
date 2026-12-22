@@ -1113,10 +1113,9 @@ mod tests {
     fn keyword_style(entries: &[(&str, &str)]) -> Arc<ComputedStyle> {
         let mut style = ComputedStyle::default();
         for (name, value) in entries {
-            style.properties.insert(
-                (*name).to_owned(),
-                PropertyValue::Keyword((*value).to_owned()),
-            );
+            style
+                .properties
+                .insert(*name, PropertyValue::Keyword((*value).to_owned()));
         }
         Arc::new(style)
     }

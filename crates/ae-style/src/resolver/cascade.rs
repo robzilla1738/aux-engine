@@ -44,6 +44,7 @@ use crate::computed::compute_value;
 use crate::computed::cyclic_custom_properties;
 use crate::computed::initial_value;
 use crate::computed::is_inherited_property;
+use crate::computed::property_id;
 use crate::computed::substitute_var;
 use crate::computed::tokens_contain_tree_counting;
 use crate::container::ResolvedContainers;
@@ -703,10 +704,7 @@ impl StyleResolver {
                 }
                 _ => None,
             },
-            properties: PropertyMap::with_capacity_and_hasher(
-                cascaded.len() + parent_style.map_or(0, |parent| parent.properties.len().min(32)),
-                ae_base::fast_hash::FastHashState::default(),
-            ),
+            properties: PropertyMap::default(),
             custom_properties: custom,
             had_invalid_var: false,
             ..ComputedStyle::default()
@@ -717,9 +715,13 @@ impl StyleResolver {
                 continue;
             }
             let name = winner.input.declaration.name.to_ascii_lowercase();
+            let Some(prop_id) = property_id(&name) else {
+                continue;
+            };
             if let Some(effective) = Self::resolve_property_with_rollback(
                 &mut style,
                 &name,
+                prop_id,
                 inputs,
                 &winner.input,
                 parent_style,
@@ -732,32 +734,39 @@ impl StyleResolver {
         }
 
         // Spec: CSS Color Level 4 §4.4 — `color: currentcolor` behaves as `color: inherit`.
-        if matches!(
-            style.properties.get("color"),
-            Some(crate::computed::PropertyValue::Keyword(k)) if k == "currentcolor"
-        ) {
-            style.properties.remove("color");
-            Self::inherit_or_initial(&mut style, "color", parent_style, true);
-            if style.specified.contains("color") {
+        let color_id = property_id("color");
+        if let Some(cid) = color_id
+            && matches!(
+                style.properties.get_id(cid),
+                Some(crate::computed::PropertyValue::Keyword(k)) if k == "currentcolor"
+            )
+        {
+            style.properties.remove_id(cid);
+            Self::inherit_or_initial(&mut style, "color", cid, parent_style, true);
+            if style.specified.contains_id(cid) {
                 style.color_from_inherit = true;
             }
         }
 
         // Pass 3: inheritance for inherited properties never declared.
         if let Some(parent) = parent_style {
-            for (name, value) in &parent.properties {
-                if is_inherited_property(name) && !style.properties.contains_key(name) {
-                    if name == "list-style-type" {
-                        style.marker_binding.clone_from(&parent.marker_binding);
+            if let Some(list_id) = property_id("list-style-type")
+                && !style.properties.contains_id(list_id)
+                && parent.properties.contains_id(list_id)
+            {
+                style.marker_binding.clone_from(&parent.marker_binding);
+            }
+            if !parent.cssom_color_tokens.is_empty() {
+                for (id, tokens) in parent.cssom_color_tokens.iter_ids() {
+                    if crate::computed::is_inherited_id(id)
+                        && !style.properties.contains_id(id)
+                        && parent.properties.contains_id(id)
+                    {
+                        style.cssom_color_tokens.insert_id(id, tokens.clone());
                     }
-                    if let Some(tokens) = parent.cssom_color_tokens.get(name) {
-                        style
-                            .cssom_color_tokens
-                            .insert(name.clone(), tokens.clone());
-                    }
-                    style.properties.insert(name.clone(), value.clone());
                 }
             }
+            style.properties.inherit_from(&parent.properties);
         }
         self.markers
             .animate(&mut style, &cascaded, inner, outer, self.animation_time_ms);
@@ -778,11 +787,13 @@ impl StyleResolver {
             parent_style.is_some_and(|parent| parent.dark_color_scheme)
         };
         style.dark_color_scheme = dark;
-        if let Some(crate::computed::PropertyValue::Tokens(values)) = style.get("list-style-image")
+        if let Some(list_image_id) = property_id("list-style-image")
+            && let Some(crate::computed::PropertyValue::Tokens(values)) =
+                style.get_id(list_image_id)
             && let Some(image) = ae_css::property::list_style_image(values, dark)
         {
-            style.properties.insert(
-                "list-style-image".to_owned(),
+            style.properties.insert_id(
+                list_image_id,
                 crate::computed::PropertyValue::Tokens(vec![image]),
             );
         }
@@ -791,15 +802,15 @@ impl StyleResolver {
             ("border-image-source", false),
             ("content", false),
         ] {
-            if let Some(crate::computed::PropertyValue::Tokens(values)) = style.get(prop)
+            if let Some(prop_id) = property_id(prop)
+                && let Some(crate::computed::PropertyValue::Tokens(values)) = style.get_id(prop_id)
                 && ae_css::property::contains_light_dark_function(values)
                 && let Some(resolved) =
                     ae_css::property::resolve_image_light_dark_list(values, dark, allow_comma_list)
             {
-                style.properties.insert(
-                    prop.to_owned(),
-                    crate::computed::PropertyValue::Tokens(resolved),
-                );
+                style
+                    .properties
+                    .insert_id(prop_id, crate::computed::PropertyValue::Tokens(resolved));
             }
         }
         // Pass 4: `currentcolor` and `light-dark()` resolution. CSS Color 4 §4.4 + Color 5 §3–§5:
@@ -811,53 +822,58 @@ impl StyleResolver {
         // `inherit` and property inheritance re-resolve it against the inheriting
         // element's own color (WPT `*-currentcolor-*` reftests).
         let inherited = parent_style
-            .and_then(|parent| parent.properties.get("color"))
+            .and_then(|parent| color_id.and_then(|cid| parent.properties.get_id(cid)))
             .and_then(|value| match value {
                 crate::computed::PropertyValue::Color(color) => Some(*color),
                 _ => None,
             })
             .unwrap_or_else(|| ae_css::color::Rgba::from_u8(0, 0, 0, 255));
-        if let Some(value) = style.properties.get_mut("color")
-            && let crate::computed::PropertyValue::DynamicColor(dynamic) = value
-        {
-            let resolved = dynamic.resolve(inherited, dark);
-            *value = crate::computed::PropertyValue::Color(resolved);
-        }
-        if let Some(tokens) = style.cssom_color_tokens.get("color") {
-            if let [ComponentValue::PreservedToken(Token::Ident(ident))] =
-                ae_css::parser::trim_whitespace_slice(tokens)
-                && let Some(sys) =
-                    ae_css::color::lookup_system_color_for_scheme(&ident.to_ascii_lowercase(), dark)
+        if let Some(cid) = color_id {
+            if let Some(value) = style.properties.get_mut_id(cid)
+                && let crate::computed::PropertyValue::DynamicColor(dynamic) = value
             {
-                style.properties.insert(
-                    "color".to_owned(),
-                    crate::computed::PropertyValue::Color(sys),
-                );
-                style.cssom_color_tokens.remove("color");
-            } else if ae_css::color::parse_color_from_values(tokens)
-                .is_ok_and(|c| c.uses_currentcolor() || c.uses_light_dark())
-            {
-                let parent_color_tokens =
-                    parent_style.and_then(|p| p.cssom_color_tokens.get("color").map(Vec::as_slice));
-                if let Some(frozen) = ae_css::color::serialize_cssom_color(
-                    tokens,
-                    inherited,
-                    parent_color_tokens,
-                    dark,
-                ) {
-                    style.cssom_color_tokens.insert(
-                        "color".to_owned(),
-                        ae_css::parser::parse_component_values_str(&frozen),
-                    );
+                let resolved = dynamic.resolve(inherited, dark);
+                *value = crate::computed::PropertyValue::Color(resolved);
+            }
+            if let Some(tokens) = style.cssom_color_tokens.get_id(cid) {
+                if let [ComponentValue::PreservedToken(Token::Ident(ident))] =
+                    ae_css::parser::trim_whitespace_slice(tokens)
+                    && let Some(sys) = ae_css::color::lookup_system_color_for_scheme(
+                        &ident.to_ascii_lowercase(),
+                        dark,
+                    )
+                {
+                    style
+                        .properties
+                        .insert_id(cid, crate::computed::PropertyValue::Color(sys));
+                    style.cssom_color_tokens.remove_id(cid);
+                } else if ae_css::color::parse_color_from_values(tokens)
+                    .is_ok_and(|c| c.uses_currentcolor() || c.uses_light_dark())
+                {
+                    let parent_color_tokens = parent_style
+                        .and_then(|p| p.cssom_color_tokens.get_id(cid).map(Vec::as_slice));
+                    if let Some(frozen) = ae_css::color::serialize_cssom_color(
+                        tokens,
+                        inherited,
+                        parent_color_tokens,
+                        dark,
+                    ) {
+                        style
+                            .cssom_color_tokens
+                            .insert_id(cid, ae_css::parser::parse_component_values_str(&frozen));
+                    }
                 }
             }
         }
         let own_current = style.current_color();
+        let box_shadow_id = property_id("box-shadow");
+        let text_shadow_id = property_id("text-shadow");
         let mut resolved_sys_props = Vec::new();
         let mut frozen_light_dark_props = Vec::new();
-        for (name, value) in &mut style.properties {
-            if name == "color" {
-                continue;
+        let color_tokens = &style.cssom_color_tokens;
+        style.properties.for_each_mut_id(|id, value| {
+            if color_id == Some(id) {
+                return;
             }
             if matches!(value, crate::computed::PropertyValue::Keyword(keyword) if keyword == "currentcolor")
             {
@@ -868,26 +884,24 @@ impl StyleResolver {
                 && !dynamic.uses_currentcolor()
             {
                 if dynamic.uses_light_dark()
-                    && let Some(tokens) = style.cssom_color_tokens.get(name)
+                    && let Some(tokens) = color_tokens.get_id(id)
                     && let Some(frozen) =
                         ae_css::color::serialize_cssom_color(tokens, own_current, None, dark)
                 {
-                    frozen_light_dark_props.push((
-                        name.clone(),
-                        ae_css::parser::parse_component_values_str(&frozen),
-                    ));
+                    frozen_light_dark_props
+                        .push((id, ae_css::parser::parse_component_values_str(&frozen)));
                 }
                 *value = crate::computed::PropertyValue::Color(dynamic.resolve(own_current, dark));
-            } else if !style.cssom_color_tokens.is_empty()
-                && let Some(tokens) = style.cssom_color_tokens.get(name)
+            } else if !color_tokens.is_empty()
+                && let Some(tokens) = color_tokens.get_id(id)
                 && let [ComponentValue::PreservedToken(Token::Ident(ident))] =
                     ae_css::parser::trim_whitespace_slice(tokens)
                 && let Some(sys) =
                     ae_css::color::lookup_system_color_for_scheme(&ident.to_ascii_lowercase(), dark)
             {
                 *value = crate::computed::PropertyValue::Color(sys);
-                resolved_sys_props.push(name.clone());
-            } else if matches!(name.as_str(), "box-shadow" | "text-shadow")
+                resolved_sys_props.push(id);
+            } else if (box_shadow_id == Some(id) || text_shadow_id == Some(id))
                 && let crate::computed::PropertyValue::Tokens(tokens) = value
                 && tokens.iter().any(|cv| {
                     matches!(cv, ComponentValue::PreservedToken(Token::Ident(ident))
@@ -915,12 +929,12 @@ impl StyleResolver {
                 }
                 *tokens = rewritten;
             }
+        });
+        for prop_id in resolved_sys_props {
+            style.cssom_color_tokens.remove_id(prop_id);
         }
-        for prop in resolved_sys_props {
-            style.cssom_color_tokens.remove(&prop);
-        }
-        for (prop, tokens) in frozen_light_dark_props {
-            style.cssom_color_tokens.insert(prop, tokens);
+        for (prop_id, tokens) in frozen_light_dark_props {
+            style.cssom_color_tokens.insert_id(prop_id, tokens);
         }
         style.registered_colors =
             crate::computed::RegisteredColors::compute(&style, registry, dark);
@@ -930,6 +944,7 @@ impl StyleResolver {
             style.viewport_height = Some(self.media.height);
         }
         self.absolutize_font_size(&mut style, parent_style);
+        style.intern();
         Arc::new(style)
     }
 
@@ -972,9 +987,11 @@ impl StyleResolver {
             Some(PropertyValue::Keyword(keyword)) if keyword == "larger" => Some(parent_px * 1.2),
             _ => None,
         };
-        if let Some(px) = resolved {
-            style.properties.insert(
-                "font-size".to_owned(),
+        if let Some(px) = resolved
+            && let Some(font_size_id) = property_id("font-size")
+        {
+            style.properties.insert_id(
+                font_size_id,
                 PropertyValue::LengthPercentage(LengthPercentage::Length(
                     px.max(0.0),
                     LengthUnit::Px,
@@ -1033,6 +1050,7 @@ impl StyleResolver {
     fn resolve_property_with_rollback(
         style: &mut ComputedStyle,
         name: &str,
+        prop_id: crate::generated_properties::PropertyId,
         all_inputs: &[CascadeInput],
         winner: &CascadeInput,
         parent_style: Option<&Arc<ComputedStyle>>,
@@ -1047,11 +1065,11 @@ impl StyleResolver {
         // Fast path for precomputed static stylesheet declarations: already
         // grammar-validated and free of var()/env()/tree-counting/CSS-wide keywords.
         if let Some(static_val) = &winner.precomputed {
-            style.properties.insert(name.to_owned(), static_val.clone());
+            style.properties.insert_id(prop_id, static_val.clone());
             if crate::computed::is_color_property(name) {
                 style
                     .cssom_color_tokens
-                    .insert(name.to_owned(), winner.declaration.value.clone());
+                    .insert_id(prop_id, winner.declaration.value.clone());
             }
             if name == "list-style-type" {
                 scopes
@@ -1064,7 +1082,7 @@ impl StyleResolver {
                     .at_depth(scopes.1, scopes.2, winner.context_depth)
                     .bind_font_family(style);
             }
-            Self::note_specified(style, name, false);
+            Self::note_specified(style, name, prop_id, false);
             return is_box_logical_pair_property(name).then(|| winner.clone());
         }
 
@@ -1080,8 +1098,8 @@ impl StyleResolver {
                 substituted
             } else {
                 *had_invalid_var = true;
-                Self::inherit_or_initial(style, name, parent_style, false);
-                Self::note_specified(style, name, name == "color");
+                Self::inherit_or_initial(style, name, prop_id, parent_style, false);
+                Self::note_specified(style, name, prop_id, name == "color");
                 return Some(current);
             };
             if tokens_contain_tree_counting(&resolved_tokens) {
@@ -1092,15 +1110,15 @@ impl StyleResolver {
             if let Some(keyword) = trim_keyword(&resolved_tokens) {
                 match keyword.as_str() {
                     "inherit" => {
-                        Self::inherit_or_initial(style, name, parent_style, true);
-                        Self::note_specified(style, name, name == "color");
+                        Self::inherit_or_initial(style, name, prop_id, parent_style, true);
+                        Self::note_specified(style, name, prop_id, name == "color");
                         return Some(current);
                     }
                     "initial" => {
                         if let Some(value) = initial_value(name) {
-                            style.properties.insert(name.to_owned(), value);
+                            style.properties.insert_id(prop_id, value);
                         }
-                        Self::note_specified(style, name, false);
+                        Self::note_specified(style, name, prop_id, false);
                         return Some(current);
                     }
                     "revert" => {
@@ -1120,7 +1138,7 @@ impl StyleResolver {
                             current = next.input;
                             continue;
                         }
-                        Self::inherit_or_initial(style, name, parent_style, false);
+                        Self::inherit_or_initial(style, name, prop_id, parent_style, false);
                         return None;
                     }
                     "revert-layer" => {
@@ -1140,7 +1158,7 @@ impl StyleResolver {
                             current = next.input;
                             continue;
                         }
-                        Self::inherit_or_initial(style, name, parent_style, false);
+                        Self::inherit_or_initial(style, name, prop_id, parent_style, false);
                         return None;
                     }
                     "revert-rule" => {
@@ -1160,15 +1178,16 @@ impl StyleResolver {
                             current = next.input;
                             continue;
                         }
-                        Self::inherit_or_initial(style, name, parent_style, false);
+                        Self::inherit_or_initial(style, name, prop_id, parent_style, false);
                         return None;
                     }
                     // `unset` (Cascade 5 §7.3.2). `trim_keyword` only yields CSS-wide keywords.
                     _ => {
-                        Self::inherit_or_initial(style, name, parent_style, false);
+                        Self::inherit_or_initial(style, name, prop_id, parent_style, false);
                         Self::note_specified(
                             style,
                             name,
+                            prop_id,
                             name == "color" && is_inherited_property(name),
                         );
                         return Some(current);
@@ -1182,16 +1201,19 @@ impl StyleResolver {
             // of longhands whose own grammar would accept it.
             if current.css_wide_only || !validate_declaration_value(name, &resolved_tokens) {
                 *had_invalid_var = true;
-                Self::inherit_or_initial(style, name, parent_style, false);
-                Self::note_specified(style, name, name == "color" && is_inherited_property(name));
+                Self::inherit_or_initial(style, name, prop_id, parent_style, false);
+                Self::note_specified(
+                    style,
+                    name,
+                    prop_id,
+                    name == "color" && is_inherited_property(name),
+                );
                 return Some(current);
             }
             let value = compute_value(name, &resolved_tokens);
-            style.properties.insert(name.to_owned(), value);
+            style.properties.insert_id(prop_id, value);
             if crate::computed::is_color_property(name) {
-                style
-                    .cssom_color_tokens
-                    .insert(name.to_owned(), resolved_tokens);
+                style.cssom_color_tokens.insert_id(prop_id, resolved_tokens);
             }
             if name == "list-style-type" {
                 scopes
@@ -1204,14 +1226,19 @@ impl StyleResolver {
                     .at_depth(scopes.1, scopes.2, current.context_depth)
                     .bind_font_family(style);
             }
-            Self::note_specified(style, name, false);
+            Self::note_specified(style, name, prop_id, false);
             return is_box_logical_pair_property(name).then_some(current);
         }
     }
 
     /// Records a winning declaration. `revert` that falls off the cascade does not call this.
-    fn note_specified(style: &mut ComputedStyle, name: &str, color_inherits: bool) {
-        style.specified.insert(name.to_owned());
+    fn note_specified(
+        style: &mut ComputedStyle,
+        name: &str,
+        prop_id: crate::generated_properties::PropertyId,
+        color_inherits: bool,
+    ) {
+        style.specified.insert_id(prop_id);
         if name == "color" && color_inherits {
             style.color_from_inherit = true;
         }
@@ -1222,30 +1249,29 @@ impl StyleResolver {
     fn inherit_or_initial(
         style: &mut ComputedStyle,
         name: &str,
+        prop_id: crate::generated_properties::PropertyId,
         parent_style: Option<&Arc<ComputedStyle>>,
         force_inherit: bool,
     ) {
-        let inherited = is_inherited_property(name) || force_inherit;
+        let inherited = crate::computed::is_inherited_id(prop_id) || force_inherit;
         if inherited
             && let Some(parent) = parent_style
-            && let Some(value) = parent.properties.get(name)
+            && let Some(value) = parent.properties.get_id(prop_id)
         {
             if name == "list-style-type" {
                 style.marker_binding.clone_from(&parent.marker_binding);
             }
-            if let Some(tokens) = parent.cssom_color_tokens.get(name) {
-                style
-                    .cssom_color_tokens
-                    .insert(name.to_owned(), tokens.clone());
+            if let Some(tokens) = parent.cssom_color_tokens.get_id(prop_id) {
+                style.cssom_color_tokens.insert_id(prop_id, tokens.clone());
             } else {
-                style.cssom_color_tokens.remove(name);
+                style.cssom_color_tokens.remove_id(prop_id);
             }
-            style.properties.insert(name.to_owned(), value.clone());
+            style.properties.insert_id(prop_id, value.clone());
             return;
         }
-        style.cssom_color_tokens.remove(name);
+        style.cssom_color_tokens.remove_id(prop_id);
         if let Some(value) = initial_value(name) {
-            style.properties.insert(name.to_owned(), value);
+            style.properties.insert_id(prop_id, value);
         }
     }
 }
@@ -1570,10 +1596,16 @@ pub(crate) fn project_logical_box_properties(
             (None, Some(_)) => (physical, logical),
             (None, None) => continue,
         };
-        if let Some(value) = style.get(winner).cloned() {
-            style.properties.insert(alias.to_owned(), value);
+        let Some(alias_id) = property_id(alias) else {
+            continue;
+        };
+        if let Some(value) = property_id(winner)
+            .and_then(|winner_id| style.get_id(winner_id))
+            .cloned()
+        {
+            style.properties.insert_id(alias_id, value);
         } else {
-            style.properties.remove(alias);
+            style.properties.remove_id(alias_id);
         }
     }
 }

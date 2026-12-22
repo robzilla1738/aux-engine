@@ -13,18 +13,846 @@
 )]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use ae_base::fast_hash::FastHashMap;
+use ae_base::fast_hash::{FastHashMap, FastHashState};
 use ae_css::color::{CssColor, Rgba, parse_color_from_values};
 use ae_css::conditional::StyleQuery;
-use ae_css::parser::{ComponentValue, RawDeclaration, trim_whitespace_slice};
+use ae_css::parser::{
+    ComponentValue, RawDeclaration, serialize_component_values, trim_whitespace_slice,
+};
 use ae_css::tokenizer::Token;
 use ae_css::values::{LengthPercentage, resolve_math_number_or_percentage};
 
-/// Longhand values keyed by lowercase property name. Layout reads a style
-/// dozens of times per box, so the table uses the fast hasher.
-pub type PropertyMap = FastHashMap<String, PropertyValue>;
+use crate::generated_properties::{
+    InvalidationClass, PROPERTY_SPECS, PropertyId, lookup_property_spec, property_spec_by_id,
+};
+
+/// Number of `u64` words required to hold one bit per generated [`PropertyId`].
+const PROPERTY_BITSET_WORDS: usize = PROPERTY_SPECS.len().div_ceil(64);
+/// Cap on distinct hash buckets retained by the process-wide weak style-group interner.
+const MAX_INTERNER_BUCKETS: usize = 65_536;
+/// Bitmask with every [`StyleGroupKind`] marked canonical/interned.
+const ALL_GROUPS_MASK: u8 = (1 << StyleGroupKind::COUNT) - 1;
+
+/// Returns the canonical [`PropertyId`] for `name` (ASCII case-insensitive), if registered.
+#[inline]
+#[must_use]
+pub fn property_id(name: &str) -> Option<PropertyId> {
+    if let Some(spec) = lookup_property_spec(name) {
+        return Some(spec.id);
+    }
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = name.to_ascii_lowercase();
+        return lookup_property_spec(&lower).map(|spec| spec.id);
+    }
+    None
+}
+
+/// Returns whether `id` inherits by default according to the generated property table.
+#[inline]
+#[must_use]
+pub fn is_inherited_id(id: PropertyId) -> bool {
+    property_spec_by_id(id).is_some_and(|spec| spec.inherited)
+}
+
+/// Shared property group partition used for `Arc`-interned [`PropertyMap`] storage.
+///
+/// Grouping inherited properties separately from layout, border/background, and effect
+/// properties lets descendants share unchanged parent groups in `O(1)` via `Arc::clone`
+/// and lets siblings with different per-element layout share common paint/font groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum StyleGroupKind {
+    /// Inherited font and line-height metrics.
+    InheritedFont = 0,
+    /// Inherited color and color-scheme properties.
+    InheritedColor = 1,
+    /// Remaining inherited properties (text, list, visibility, direction, cursor).
+    InheritedText = 2,
+    /// Non-inherited layout properties.
+    Layout = 3,
+    /// Non-inherited background, border, and outline properties.
+    BorderBackground = 4,
+    /// Remaining non-inherited paint, compositor, and miscellaneous properties.
+    Effects = 5,
+}
+
+impl StyleGroupKind {
+    /// Total number of style groups.
+    pub const COUNT: usize = 6;
+    /// All style groups in index order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::InheritedFont,
+        Self::InheritedColor,
+        Self::InheritedText,
+        Self::Layout,
+        Self::BorderBackground,
+        Self::Effects,
+    ];
+    /// Inherited style groups in index order.
+    pub const INHERITED: [Self; 3] = [
+        Self::InheritedFont,
+        Self::InheritedColor,
+        Self::InheritedText,
+    ];
+
+    /// Classifies `id` strictly from the generated [`PROPERTY_SPECS`] table.
+    #[inline]
+    #[must_use]
+    pub fn of(id: PropertyId) -> Self {
+        let Some(spec) = property_spec_by_id(id) else {
+            return Self::Effects;
+        };
+        if spec.inherited {
+            match spec.invalidation {
+                InvalidationClass::Font => Self::InheritedFont,
+                _ if is_color_property(spec.name)
+                    || matches!(
+                        spec.name,
+                        "color-scheme" | "color-interpolation" | "color-interpolation-filters"
+                    ) =>
+                {
+                    Self::InheritedColor
+                }
+                _ => Self::InheritedText,
+            }
+        } else {
+            match spec.invalidation {
+                InvalidationClass::Layout => Self::Layout,
+                InvalidationClass::Paint
+                    if spec.name.starts_with("background-")
+                        || spec.name.starts_with("border-")
+                        || spec.name.starts_with("outline-") =>
+                {
+                    Self::BorderBackground
+                }
+                _ => Self::Effects,
+            }
+        }
+    }
+
+    #[inline]
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+/// Immutable (copy-on-write) sorted storage for one [`StyleGroupKind`].
+///
+/// Keyed strictly by dense [`PropertyId`] with zero `String` keys.
+#[derive(Debug, Clone)]
+pub struct StyleGroup {
+    entries: Vec<(PropertyId, PropertyValue)>,
+}
+
+impl PartialEq for StyleGroup {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl StyleGroup {
+    fn new_empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn find_index(&self, id: PropertyId) -> Result<usize, usize> {
+        if self.entries.len() <= 8 {
+            for (idx, (entry_id, _)) in self.entries.iter().enumerate() {
+                match entry_id.cmp(&id) {
+                    std::cmp::Ordering::Equal => return Ok(idx),
+                    std::cmp::Ordering::Greater => return Err(idx),
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+            Err(self.entries.len())
+        } else {
+            self.entries
+                .binary_search_by_key(&id, |(entry_id, _)| *entry_id)
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: PropertyId) -> Option<&PropertyValue> {
+        self.find_index(id).ok().map(|idx| &self.entries[idx].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: PropertyId) -> Option<&mut PropertyValue> {
+        self.find_index(id).ok().map(|idx| &mut self.entries[idx].1)
+    }
+
+    fn insert(&mut self, id: PropertyId, value: PropertyValue) -> Option<PropertyValue> {
+        match self.find_index(id) {
+            Ok(idx) => Some(std::mem::replace(&mut self.entries[idx].1, value)),
+            Err(idx) => {
+                self.entries.insert(idx, (id, value));
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, id: PropertyId) -> Option<PropertyValue> {
+        self.find_index(id)
+            .ok()
+            .map(|idx| self.entries.remove(idx).1)
+    }
+
+    fn merge_missing_from(&mut self, parent: &Self) {
+        if parent.entries.is_empty() {
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.entries.len() + parent.entries.len());
+        let mut ci = 0;
+        let mut pi = 0;
+        while ci < self.entries.len() && pi < parent.entries.len() {
+            let (cid, _) = self.entries[ci];
+            let (pid, _) = parent.entries[pi];
+            match cid.cmp(&pid) {
+                std::cmp::Ordering::Less => {
+                    merged.push(self.entries[ci].clone());
+                    ci += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push(self.entries[ci].clone());
+                    ci += 1;
+                    pi += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push(parent.entries[pi].clone());
+                    pi += 1;
+                }
+            }
+        }
+        merged.extend_from_slice(&self.entries[ci..]);
+        merged.extend_from_slice(&parent.entries[pi..]);
+        self.entries = merged;
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(PropertyId, PropertyValue)>()
+            + self
+                .entries
+                .iter()
+                .map(|(_, value)| match value {
+                    PropertyValue::Keyword(kw) => kw.capacity(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
+}
+
+fn empty_group() -> Arc<StyleGroup> {
+    static EMPTY: OnceLock<Arc<StyleGroup>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(StyleGroup::new_empty())))
+}
+
+#[inline]
+fn canonical_f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+#[inline]
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+fn hash_property_value(hasher: &mut impl Hasher, value: &PropertyValue) {
+    match value {
+        PropertyValue::Keyword(keyword) => {
+            0_u8.hash(hasher);
+            keyword.hash(hasher);
+        }
+        PropertyValue::Color(rgba) => {
+            1_u8.hash(hasher);
+            canonical_f32_bits(rgba.r).hash(hasher);
+            canonical_f32_bits(rgba.g).hash(hasher);
+            canonical_f32_bits(rgba.b).hash(hasher);
+            canonical_f32_bits(rgba.a).hash(hasher);
+        }
+        PropertyValue::DynamicColor(color) => {
+            2_u8.hash(hasher);
+            format!("{color:?}").hash(hasher);
+        }
+        PropertyValue::LengthPercentage(lp) => {
+            3_u8.hash(hasher);
+            match lp {
+                LengthPercentage::Length(number, unit) => {
+                    0_u8.hash(hasher);
+                    canonical_f64_bits(*number).hash(hasher);
+                    std::mem::discriminant(unit).hash(hasher);
+                }
+                LengthPercentage::Percentage(number) => {
+                    1_u8.hash(hasher);
+                    canonical_f64_bits(*number).hash(hasher);
+                }
+                LengthPercentage::Calc(expr) => {
+                    2_u8.hash(hasher);
+                    format!("{expr:?}").hash(hasher);
+                }
+            }
+        }
+        PropertyValue::Number(number) => {
+            4_u8.hash(hasher);
+            canonical_f64_bits(*number).hash(hasher);
+        }
+        PropertyValue::Percentage(percent) => {
+            5_u8.hash(hasher);
+            canonical_f64_bits(*percent).hash(hasher);
+        }
+        PropertyValue::Tokens(tokens) => {
+            6_u8.hash(hasher);
+            tokens.len().hash(hasher);
+            serialize_component_values(tokens).hash(hasher);
+        }
+    }
+}
+
+fn group_hash(group: &StyleGroup) -> u64 {
+    let mut hasher = FastHashState::default().build_hasher();
+    group.entries.len().hash(&mut hasher);
+    for (id, value) in &group.entries {
+        id.0.hash(&mut hasher);
+        hash_property_value(&mut hasher, value);
+    }
+    hasher.finish()
+}
+
+fn interner() -> &'static Mutex<FastHashMap<u64, Vec<Weak<StyleGroup>>>> {
+    static INTERNER: OnceLock<Mutex<FastHashMap<u64, Vec<Weak<StyleGroup>>>>> = OnceLock::new();
+    INTERNER.get_or_init(|| Mutex::new(FastHashMap::default()))
+}
+
+fn intern_group_arc(mut group: Arc<StyleGroup>) -> Arc<StyleGroup> {
+    if group.entries.is_empty() {
+        return empty_group();
+    }
+    let key = group_hash(&group);
+    let mut table = interner()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(bucket) = table.get_mut(&key) {
+        let mut found = None;
+        bucket.retain(|weak| {
+            if let Some(strong) = weak.upgrade() {
+                if found.is_none() && *strong == *group {
+                    found = Some(strong);
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if let Some(existing) = found {
+            return existing;
+        }
+    }
+    if table.len() >= MAX_INTERNER_BUCKETS {
+        table.retain(|_, bucket| {
+            bucket.retain(|weak| weak.strong_count() > 0);
+            !bucket.is_empty()
+        });
+    }
+    if let Some(unique) = Arc::get_mut(&mut group) {
+        unique.entries.shrink_to_fit();
+    }
+    table.entry(key).or_default().push(Arc::downgrade(&group));
+    group
+}
+
+/// Typed, `PropertyId`-keyed longhand storage partitioned into `Arc`-interned
+/// shared [`StyleGroup`]s.
+///
+/// Zero `String` keys are allocated or stored inside this structure. Cloning is
+/// `O(1)` (six atomic refcount bumps). Mutations use copy-on-write via
+/// `Arc::make_mut` and mark only the modified group dirty until [`Self::intern`]
+/// deduplicates it in the process-wide weak interner.
+#[derive(Debug, Clone)]
+pub struct PropertyMap {
+    groups: [Arc<StyleGroup>; StyleGroupKind::COUNT],
+    interned_mask: u8,
+}
+
+impl Default for PropertyMap {
+    fn default() -> Self {
+        let empty = empty_group();
+        Self {
+            groups: [
+                Arc::clone(&empty),
+                Arc::clone(&empty),
+                Arc::clone(&empty),
+                Arc::clone(&empty),
+                Arc::clone(&empty),
+                empty,
+            ],
+            interned_mask: ALL_GROUPS_MASK,
+        }
+    }
+}
+
+impl PartialEq for PropertyMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.groups
+            .iter()
+            .zip(&other.groups)
+            .all(|(lhs, rhs)| Arc::ptr_eq(lhs, rhs) || *lhs == *rhs)
+    }
+}
+
+impl PropertyMap {
+    /// Looks up a computed longhand by canonical [`PropertyId`].
+    #[inline]
+    #[must_use]
+    pub fn get_id(&self, id: PropertyId) -> Option<&PropertyValue> {
+        self.groups[StyleGroupKind::of(id).index()].get(id)
+    }
+
+    /// Looks up a computed longhand by property name (resolving via [`property_id`]).
+    #[inline]
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&PropertyValue> {
+        self.get_id(property_id(name)?)
+    }
+
+    /// Returns a mutable reference to an existing longhand, cloning only its owning group on write.
+    #[inline]
+    pub fn get_mut_id(&mut self, id: PropertyId) -> Option<&mut PropertyValue> {
+        let kind = StyleGroupKind::of(id);
+        let group = &self.groups[kind.index()];
+        let _ = group.find_index(id).ok()?;
+        self.interned_mask &= !kind.bit();
+        Arc::make_mut(&mut self.groups[kind.index()]).get_mut(id)
+    }
+
+    /// Returns a mutable reference to an existing longhand by property name.
+    #[inline]
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut PropertyValue> {
+        self.get_mut_id(property_id(name)?)
+    }
+
+    /// Returns whether `id` is stored in this style.
+    #[inline]
+    #[must_use]
+    pub fn contains_id(&self, id: PropertyId) -> bool {
+        self.get_id(id).is_some()
+    }
+
+    /// Returns whether `name` is stored in this style.
+    #[inline]
+    #[must_use]
+    pub fn contains_key(&self, name: &str) -> bool {
+        property_id(name).is_some_and(|id| self.contains_id(id))
+    }
+
+    /// Inserts or replaces a longhand value keyed by [`PropertyId`].
+    pub fn insert_id(&mut self, id: PropertyId, value: PropertyValue) -> Option<PropertyValue> {
+        let kind = StyleGroupKind::of(id);
+        self.interned_mask &= !kind.bit();
+        Arc::make_mut(&mut self.groups[kind.index()]).insert(id, value)
+    }
+
+    /// Inserts or replaces a longhand value for a registered property name.
+    ///
+    /// Unknown property names are ignored because `PropertyMap` stores only registered
+    /// [`PropertyId`]s.
+    pub fn insert(&mut self, name: impl AsRef<str>, value: PropertyValue) -> Option<PropertyValue> {
+        let id = property_id(name.as_ref())?;
+        self.insert_id(id, value)
+    }
+
+    /// Removes a longhand value keyed by [`PropertyId`].
+    pub fn remove_id(&mut self, id: PropertyId) -> Option<PropertyValue> {
+        let kind = StyleGroupKind::of(id);
+        let _ = self.groups[kind.index()].find_index(id).ok()?;
+        self.interned_mask &= !kind.bit();
+        let group = Arc::make_mut(&mut self.groups[kind.index()]);
+        let removed = group.remove(id);
+        if group.entries.is_empty() {
+            self.groups[kind.index()] = empty_group();
+            self.interned_mask |= kind.bit();
+        }
+        removed
+    }
+
+    /// Removes a longhand value by property name.
+    pub fn remove(&mut self, name: &str) -> Option<PropertyValue> {
+        self.remove_id(property_id(name)?)
+    }
+
+    /// Returns the total number of stored longhand properties across all groups.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.groups.iter().map(|g| g.entries.len()).sum()
+    }
+
+    /// Returns `true` when no longhand properties are stored.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.groups.iter().all(|g| g.entries.is_empty())
+    }
+
+    /// Iterates over all `(PropertyId, &PropertyValue)` entries across groups.
+    pub fn iter_ids(&self) -> impl Iterator<Item = (PropertyId, &PropertyValue)> {
+        self.groups
+            .iter()
+            .flat_map(|group| group.entries.iter().map(|(id, value)| (*id, value)))
+    }
+
+    /// Iterates over all `(&'static str, &PropertyValue)` entries using static spec names.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &PropertyValue)> {
+        self.iter_ids()
+            .filter_map(|(id, value)| property_spec_by_id(id).map(|spec| (spec.name, value)))
+    }
+
+    /// Visits every stored entry mutably without allocating or copying empty groups.
+    pub fn for_each_mut_id(&mut self, mut visit: impl FnMut(PropertyId, &mut PropertyValue)) {
+        for kind in StyleGroupKind::ALL {
+            let idx = kind.index();
+            if self.groups[idx].entries.is_empty() {
+                continue;
+            }
+            self.interned_mask &= !kind.bit();
+            for (id, value) in &mut Arc::make_mut(&mut self.groups[idx]).entries {
+                visit(*id, value);
+            }
+        }
+    }
+
+    /// Inherits missing inherited longhands from `parent`, sharing whole unchanged
+    /// inherited groups in `O(1)` via `Arc::clone`.
+    pub fn inherit_from(&mut self, parent: &Self) {
+        for kind in StyleGroupKind::INHERITED {
+            let idx = kind.index();
+            let bit = kind.bit();
+            if parent.groups[idx].entries.is_empty() {
+                continue;
+            }
+            if self.groups[idx].entries.is_empty() {
+                self.groups[idx] = Arc::clone(&parent.groups[idx]);
+                if (parent.interned_mask & bit) != 0 {
+                    self.interned_mask |= bit;
+                } else {
+                    self.interned_mask &= !bit;
+                }
+            } else {
+                self.interned_mask &= !bit;
+                Arc::make_mut(&mut self.groups[idx]).merge_missing_from(&parent.groups[idx]);
+            }
+        }
+    }
+
+    /// Returns a new map sharing only the inherited groups from `self` in `O(1)`.
+    #[must_use]
+    pub fn inherited_only(&self) -> Self {
+        let mut out = Self::default();
+        for kind in StyleGroupKind::INHERITED {
+            let idx = kind.index();
+            let bit = kind.bit();
+            out.groups[idx] = Arc::clone(&self.groups[idx]);
+            if (self.interned_mask & bit) == 0 {
+                out.interned_mask &= !bit;
+            }
+        }
+        out
+    }
+
+    /// Deduplicates any dirty style groups in the process-wide weak interner.
+    pub fn intern(&mut self) {
+        for kind in StyleGroupKind::ALL {
+            let bit = kind.bit();
+            if (self.interned_mask & bit) != 0 {
+                continue;
+            }
+            let idx = kind.index();
+            let next = intern_group_arc(Arc::clone(&self.groups[idx]));
+            self.groups[idx] = next;
+            self.interned_mask |= bit;
+        }
+    }
+
+    /// Raw `Arc` target addresses of each group (for sharing/deduplication telemetry).
+    #[must_use]
+    pub fn group_ptrs(&self) -> [usize; StyleGroupKind::COUNT] {
+        std::array::from_fn(|idx| Arc::as_ptr(&self.groups[idx]) as usize)
+    }
+
+    #[cfg(test)]
+    fn accumulate_unique_heap_bytes(&self, seen_groups: &mut HashSet<usize>) -> usize {
+        let mut bytes = 0_usize;
+        for group in &self.groups {
+            let ptr = Arc::as_ptr(group) as usize;
+            if seen_groups.insert(ptr) {
+                bytes += std::mem::size_of::<StyleGroup>() + group.heap_bytes();
+            }
+        }
+        bytes
+    }
+}
+
+impl<'a> IntoIterator for &'a PropertyMap {
+    type Item = (&'static str, &'a PropertyValue);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter().collect::<Vec<_>>().into_iter()
+    }
+}
+
+/// Compact set of specified [`PropertyId`]s with zero heap allocation for up to 3 entries
+/// and copy-on-write `Arc` bitset storage beyond that.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PropertyIdSet(PropertyIdSetRepr);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum PropertyIdSetRepr {
+    #[default]
+    Empty,
+    Inline {
+        len: u8,
+        ids: [PropertyId; 3],
+    },
+    Bitset(Arc<[u64; PROPERTY_BITSET_WORDS]>),
+}
+
+impl PropertyIdSet {
+    /// Returns `true` when no properties are recorded.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        matches!(self.0, PropertyIdSetRepr::Empty)
+    }
+
+    /// Returns whether `id` is present in the set.
+    #[inline]
+    #[must_use]
+    pub fn contains_id(&self, id: PropertyId) -> bool {
+        match &self.0 {
+            PropertyIdSetRepr::Empty => false,
+            PropertyIdSetRepr::Inline { len, ids } => ids[..usize::from(*len)].contains(&id),
+            PropertyIdSetRepr::Bitset(words) => {
+                let idx = usize::from(id.0);
+                let word = idx / 64;
+                let bit = idx % 64;
+                word < words.len() && (words[word] & (1_u64 << bit)) != 0
+            }
+        }
+    }
+
+    /// Returns whether the registered property named `name` is present in the set.
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        property_id(name).is_some_and(|id| self.contains_id(id))
+    }
+
+    /// Inserts `id`, returning `true` if it was not already present.
+    pub fn insert_id(&mut self, id: PropertyId) -> bool {
+        let idx = usize::from(id.0);
+        if idx / 64 >= PROPERTY_BITSET_WORDS {
+            return false;
+        }
+        match &mut self.0 {
+            PropertyIdSetRepr::Empty => {
+                self.0 = PropertyIdSetRepr::Inline {
+                    len: 1,
+                    ids: [id, PropertyId(0), PropertyId(0)],
+                };
+                true
+            }
+            PropertyIdSetRepr::Inline { len, ids } => {
+                let cur = usize::from(*len);
+                if ids[..cur].contains(&id) {
+                    return false;
+                }
+                if cur < ids.len() {
+                    ids[cur] = id;
+                    *len += 1;
+                    ids[..=cur].sort_unstable();
+                    return true;
+                }
+                let mut words = [0_u64; PROPERTY_BITSET_WORDS];
+                for existing in ids.iter().copied() {
+                    words[usize::from(existing.0) / 64] |= 1_u64 << (usize::from(existing.0) % 64);
+                }
+                words[idx / 64] |= 1_u64 << (idx % 64);
+                self.0 = PropertyIdSetRepr::Bitset(Arc::new(words));
+                true
+            }
+            PropertyIdSetRepr::Bitset(words) => {
+                let word = idx / 64;
+                let mask = 1_u64 << (idx % 64);
+                if (words[word] & mask) != 0 {
+                    return false;
+                }
+                Arc::make_mut(words)[word] |= mask;
+                true
+            }
+        }
+    }
+
+    /// Inserts a registered property name, returning `true` if newly inserted.
+    pub fn insert(&mut self, name: impl AsRef<str>) -> bool {
+        property_id(name.as_ref()).is_some_and(|id| self.insert_id(id))
+    }
+
+    #[cfg(test)]
+    fn accumulate_unique_heap_bytes(&self, seen_sets: &mut HashSet<usize>) -> usize {
+        match &self.0 {
+            PropertyIdSetRepr::Empty | PropertyIdSetRepr::Inline { .. } => 0,
+            PropertyIdSetRepr::Bitset(words) => {
+                let ptr = Arc::as_ptr(words) as usize;
+                if seen_sets.insert(ptr) {
+                    std::mem::size_of::<[u64; PROPERTY_BITSET_WORDS]>()
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+type ColorTokenEntries = Vec<(PropertyId, Vec<ComponentValue>)>;
+
+/// Compact, `PropertyId`-keyed storage for post-`var()`-substitution color token streams
+/// retained for CSS Color 4/5 CSSOM serialization.
+#[derive(Debug, Clone, Default)]
+pub struct CssomColorTokens {
+    entries: Option<Arc<ColorTokenEntries>>,
+}
+
+impl PartialEq for CssomColorTokens {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.entries, &other.entries) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || *a == *b,
+            _ => false,
+        }
+    }
+}
+
+impl CssomColorTokens {
+    /// Returns `true` when no color token streams are stored.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.as_ref().is_none_or(|vec| vec.is_empty())
+    }
+
+    /// Looks up color tokens by [`PropertyId`].
+    #[inline]
+    #[must_use]
+    pub fn get_id(&self, id: PropertyId) -> Option<&Vec<ComponentValue>> {
+        let vec = self.entries.as_ref()?;
+        vec.binary_search_by_key(&id, |(entry_id, _)| *entry_id)
+            .ok()
+            .map(|idx| &vec[idx].1)
+    }
+
+    /// Looks up color tokens by property name.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&Vec<ComponentValue>> {
+        self.get_id(property_id(name)?)
+    }
+
+    /// Inserts or replaces color tokens keyed by [`PropertyId`].
+    pub fn insert_id(&mut self, id: PropertyId, tokens: Vec<ComponentValue>) {
+        let arc = self.entries.get_or_insert_with(|| Arc::new(Vec::new()));
+        let vec = Arc::make_mut(arc);
+        match vec.binary_search_by_key(&id, |(entry_id, _)| *entry_id) {
+            Ok(idx) => vec[idx].1 = tokens,
+            Err(idx) => vec.insert(idx, (id, tokens)),
+        }
+    }
+
+    /// Inserts or replaces color tokens for a registered property name.
+    pub fn insert(&mut self, name: impl AsRef<str>, tokens: Vec<ComponentValue>) {
+        if let Some(id) = property_id(name.as_ref()) {
+            self.insert_id(id, tokens);
+        }
+    }
+
+    /// Removes color tokens keyed by [`PropertyId`].
+    pub fn remove_id(&mut self, id: PropertyId) {
+        let Some(arc) = self.entries.as_ref() else {
+            return;
+        };
+        if arc
+            .binary_search_by_key(&id, |(entry_id, _)| *entry_id)
+            .is_err()
+        {
+            return;
+        }
+        let Some(arc) = self.entries.as_mut() else {
+            return;
+        };
+        let vec = Arc::make_mut(arc);
+        if let Ok(idx) = vec.binary_search_by_key(&id, |(entry_id, _)| *entry_id) {
+            vec.remove(idx);
+        }
+        if vec.is_empty() {
+            self.entries = None;
+        }
+    }
+
+    /// Removes color tokens by property name.
+    pub fn remove(&mut self, name: &str) {
+        if let Some(id) = property_id(name) {
+            self.remove_id(id);
+        }
+    }
+
+    /// Iterates over stored `(PropertyId, &Vec<ComponentValue>)` entries.
+    pub fn iter_ids(&self) -> impl Iterator<Item = (PropertyId, &Vec<ComponentValue>)> {
+        self.entries
+            .iter()
+            .flat_map(|vec| vec.iter().map(|(id, tokens)| (*id, tokens)))
+    }
+
+    #[cfg(test)]
+    fn accumulate_unique_heap_bytes(&self, seen_tokens: &mut HashSet<usize>) -> usize {
+        let Some(arc) = &self.entries else {
+            return 0;
+        };
+        let ptr = Arc::as_ptr(arc) as usize;
+        if seen_tokens.insert(ptr) {
+            std::mem::size_of::<Vec<(PropertyId, Vec<ComponentValue>)>>()
+                + arc.capacity() * std::mem::size_of::<(PropertyId, Vec<ComponentValue>)>()
+        } else {
+            0
+        }
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<StyleGroup>();
+    assert_send_sync::<PropertyMap>();
+    assert_send_sync::<PropertyIdSet>();
+    assert_send_sync::<CssomColorTokens>();
+    assert_send_sync::<ComputedStyle>();
+};
 
 /// Typed computed value for one property.
 ///
@@ -365,7 +1193,7 @@ pub struct ComputedStyle {
     pub box_pseudo: Option<BoxPseudo>,
     /// Whether this text run was projected through a boxless `display: contents` ancestor.
     pub text_box: TextBoxOrigin,
-    /// Longhand properties keyed by lowercase property name.
+    /// Longhand properties stored in typed, `PropertyId`-keyed, `Arc`-interned groups.
     pub properties: PropertyMap,
     /// Display value before CSS Display 3 §2.7 blockification rewrote the
     /// computed value. Layout needs this counterfactual because an absolutely
@@ -376,7 +1204,7 @@ pub struct ComputedStyle {
     /// Custom properties after substitution (inherited or registered-initial values included).
     pub custom_properties: CustomProperties,
     /// Post-`var()`-substitution color token streams retained for CSS Color 4/5 CSSOM serialization.
-    pub cssom_color_tokens: HashMap<String, Vec<ComponentValue>>,
+    pub cssom_color_tokens: CssomColorTokens,
     /// Effective dark `color-scheme` resolved on this element (CSS Color Adjustment 1 §3.1).
     pub dark_color_scheme: bool,
     /// Typed color comparisons coexist with the substitution token streams.
@@ -388,7 +1216,7 @@ pub struct ComputedStyle {
     ///
     /// Properties copied from the parent because nothing was declared are absent.
     /// Styles built outside the cascade (anonymous boxes, tests) leave this empty.
-    pub specified: HashSet<String>,
+    pub specified: PropertyIdSet,
     /// The winning `color` declaration was `inherit`, `unset`, or `currentcolor`.
     ///
     /// `color: currentcolor` computes as `inherit` (CSS Color 4 §4.4). A concrete
@@ -521,10 +1349,23 @@ impl ComputedStyle {
             .map(|counter| counter.text(ordinal))
     }
 
+    /// Looks up a computed longhand value by [`PropertyId`].
+    #[inline]
+    #[must_use]
+    pub fn get_id(&self, id: PropertyId) -> Option<&PropertyValue> {
+        self.properties.get_id(id)
+    }
+
     /// Looks up a computed longhand value.
+    #[inline]
     #[must_use]
     pub fn get(&self, property: &str) -> Option<&PropertyValue> {
         self.properties.get(property)
+    }
+
+    /// Interns any modified property groups into the process-wide weak interner.
+    pub fn intern(&mut self) {
+        self.properties.intern();
     }
 
     /// Looks up a custom property's substituted token stream.
@@ -1880,7 +2721,7 @@ mod tests {
             ("margin-left", "4px"),
         ] {
             properties.insert(
-                name.to_owned(),
+                name,
                 compute_value(name, &parse_component_values_str(value)),
             );
         }
@@ -2203,5 +3044,174 @@ mod tests {
             compute_value("stop-opacity", &parse_component_values_str("calc(50% / 2)")),
             PropertyValue::Number(0.25)
         );
+    }
+
+    fn measure_styles(list: &[Arc<ComputedStyle>]) -> (usize, usize, usize, usize) {
+        let mut seen_arcs = HashSet::new();
+        let mut seen_groups = HashSet::new();
+        let mut seen_sets = HashSet::new();
+        let mut seen_tokens = HashSet::new();
+        let mut bytes = 0_usize;
+        for arc in list {
+            if !seen_arcs.insert(Arc::as_ptr(arc) as usize) {
+                continue;
+            }
+            bytes += std::mem::size_of::<ComputedStyle>();
+            bytes += arc
+                .properties
+                .accumulate_unique_heap_bytes(&mut seen_groups);
+            bytes += arc.specified.accumulate_unique_heap_bytes(&mut seen_sets);
+            bytes += arc
+                .cssom_color_tokens
+                .accumulate_unique_heap_bytes(&mut seen_tokens);
+        }
+        (
+            seen_arcs.len(),
+            seen_groups.len(),
+            bytes,
+            bytes / list.len(),
+        )
+    }
+
+    #[test]
+    fn computed_style_is_typed_interned_and_smaller_than_baseline() {
+        use crate::element::TestTree;
+        use crate::resolver::StyleResolver;
+        use ae_css::Stylesheet;
+        use ae_css::media::MediaEnvironment;
+        use std::rc::Rc;
+
+        // Baseline captured before R04b (commit aefe0f09f, FastHashMap<String, PropertyValue>):
+        //   ComputedStyle=304 PropertyMap=40
+        //   shared (1002 elems, 14 unique Arc): 65198 total bytes (65 B/elem)
+        //   distinct (1000 elems, 1000 unique Arc): 2230000 total bytes (2230 B/elem)
+        const BASELINE_STYLE_SIZE: usize = 304;
+        const BASELINE_SHARED_BYTES: usize = 65_198;
+        const BASELINE_DISTINCT_BYTES_PER_ELEM: usize = 2_230;
+
+        let sheet = Stylesheet::parse(
+            r"
+            html { font-family: sans-serif; font-size: 16px; line-height: 1.5; color: #111; }
+            body { margin: 0; padding: 16px; background-color: #fff; }
+            .card { display: block; margin-top: 8px; padding: 12px; border-top-width: 1px; border-top-style: solid; border-top-color: #ddd; background-color: #fafafa; }
+            .card-0 { color: #222; }
+            .card-1 { color: #333; }
+            .card-2 { color: #444; }
+            .card-3 { color: #555; }
+            .item { display: inline-block; margin-right: 4px; font-weight: 600; text-align: left; white-space: nowrap; }
+            .badge { opacity: 0.9; visibility: visible; cursor: pointer; }
+            ",
+        );
+        let media = MediaEnvironment {
+            width: 1280.0,
+            height: 720.0,
+            ..MediaEnvironment::default()
+        };
+        let mut resolver = StyleResolver::new(&[sheet], media.clone());
+        let tree = Rc::new(TestTree::new());
+        let html = tree.add("html", None);
+        let body = tree.add("body", Some(html));
+        let mut styles = vec![
+            resolver.resolve(&tree.element(html)),
+            resolver.resolve(&tree.element(body)),
+        ];
+        for i in 0..250 {
+            let card = tree.add("div", Some(body));
+            let ce = tree.element(card);
+            ce.add_class("card");
+            ce.add_class(&format!("card-{}", i % 4));
+            styles.push(resolver.resolve(&ce));
+            for j in 0..3 {
+                let item = tree.add("span", Some(card));
+                let ie = tree.element(item);
+                ie.add_class("item");
+                if j == 2 {
+                    ie.add_class("badge");
+                }
+                styles.push(resolver.resolve(&ie));
+            }
+        }
+        let mut resolver_u = StyleResolver::new(
+            &[Stylesheet::parse(
+                "html { font-family: sans-serif; font-size: 16px; line-height: 1.5; color: #111; }",
+            )],
+            media,
+        );
+        let tree_u = Rc::new(TestTree::new());
+        let root_u = tree_u.add("html", None);
+        let unique_styles: Vec<Arc<ComputedStyle>> = (0..1000)
+            .map(|i| {
+                let el = tree_u.element(tree_u.add("div", Some(root_u)));
+                el.set_attr(
+                    "style",
+                    &format!(
+                        "width: {}px; margin-top: {}px; color: rgb({}, {}, {});",
+                        100 + i,
+                        i % 32,
+                        i % 256,
+                        (i * 3) % 256,
+                        (i * 7) % 256
+                    ),
+                );
+                resolver_u.resolve(&el)
+            })
+            .collect();
+
+        let (u1, g1, b1, _per1) = measure_styles(&styles);
+        let (_u2, g2, _b2, per2) = measure_styles(&unique_styles);
+        assert!(std::mem::size_of::<ComputedStyle>() < BASELINE_STYLE_SIZE);
+        assert!(b1 < BASELINE_SHARED_BYTES);
+        assert!(per2 < BASELINE_DISTINCT_BYTES_PER_ELEM);
+        assert!(g1 < u1 * StyleGroupKind::COUNT);
+        assert!(g2 < unique_styles.len() * 2);
+        let first_ptrs = unique_styles[0].properties.group_ptrs();
+        assert_eq!(
+            first_ptrs[StyleGroupKind::InheritedFont.index()],
+            unique_styles[999].properties.group_ptrs()[StyleGroupKind::InheritedFont.index()]
+        );
+    }
+
+    #[test]
+    fn interner_deduplicates_preserves_cow_and_handles_sets() {
+        let mut a = PropertyMap::default();
+        let mut b = PropertyMap::default();
+        a.insert("color", PropertyValue::Color(Rgba::from_u8(1, 2, 3, 255)));
+        b.insert("color", PropertyValue::Color(Rgba::from_u8(1, 2, 3, 255)));
+        a.intern();
+        b.intern();
+        assert_eq!(a, b);
+        assert_eq!(
+            a.group_ptrs()[StyleGroupKind::InheritedColor.index()],
+            b.group_ptrs()[StyleGroupKind::InheritedColor.index()]
+        );
+        // Copy-on-write mutation never mutates the previously interned sibling map.
+        a.insert("color", PropertyValue::Color(Rgba::from_u8(9, 8, 7, 255)));
+        assert_eq!(
+            b.get("color"),
+            Some(&PropertyValue::Color(Rgba::from_u8(1, 2, 3, 255)))
+        );
+        // Canonical -0.0 == 0.0 hash consistency inside interner.
+        let mut z1 = PropertyMap::default();
+        let mut z2 = PropertyMap::default();
+        z1.insert("opacity", PropertyValue::Number(-0.0));
+        z2.insert("opacity", PropertyValue::Number(0.0));
+        z1.intern();
+        z2.intern();
+        assert_eq!(z1, z2);
+        assert_eq!(
+            z1.group_ptrs()[StyleGroupKind::Effects.index()],
+            z2.group_ptrs()[StyleGroupKind::Effects.index()]
+        );
+        // PropertyIdSet inline -> bitset promotion preserves membership.
+        let mut set = PropertyIdSet::default();
+        for prop in ["display", "position", "width", "color", "opacity"] {
+            assert!(set.insert(prop));
+            assert!(!set.insert(prop));
+        }
+        for prop in ["display", "position", "width", "color", "opacity"] {
+            assert!(set.contains(prop));
+        }
+        assert!(!set.contains("height"));
+        assert!(property_id("display-visibility").is_some());
     }
 }

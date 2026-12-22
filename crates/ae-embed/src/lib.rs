@@ -1516,9 +1516,7 @@ impl InputEventSink for EmbedInputSink<'_> {
         &mut self,
         target: NodeSlot,
         type_name: &str,
-        touches: &[(NodeSlot, NativeTouchPoint)],
-        target_touches: &[(NodeSlot, NativeTouchPoint)],
-        changed_touches: &[(NodeSlot, NativeTouchPoint)],
+        lists: ae_runtime::input::TouchLists<'_>,
         modifiers: InputModifiers,
         cancelable: bool,
     ) -> Result<bool, String> {
@@ -1536,9 +1534,9 @@ impl InputEventSink for EmbedInputSink<'_> {
                 })
                 .collect()
         };
-        let t = map_pts(touches);
-        let tt = map_pts(target_touches);
-        let ct = map_pts(changed_touches);
+        let t = map_pts(lists.touches);
+        let tt = map_pts(lists.target_touches);
+        let ct = map_pts(lists.changed_touches);
         self.embed
             .run_trusted_event(|session| {
                 session.fire_touch_event(
@@ -2962,15 +2960,198 @@ mod tests {
         Ok(())
     }
 
+    /// The `#t` input and `#b` button slots of the trusted-input test page.
+    fn find_test_slots(
+        doc_ref: &std::cell::RefCell<ae_dom::Document>,
+    ) -> Result<(ae_base::NodeSlot, ae_base::NodeSlot), String> {
+        let doc = doc_ref.borrow();
+        let mut found = (None, None);
+        let mut stack = vec![doc.root()];
+        while let Some(s) = stack.pop() {
+            if doc.node_type(s).ok() == Some(1) {
+                match doc.attribute(s, "id").ok().flatten() {
+                    Some("t") => found.0 = Some(s),
+                    Some("b") => found.1 = Some(s),
+                    _ => {}
+                }
+            }
+            let mut c = doc.first_child(s).ok().flatten();
+            while let Some(n) = c {
+                stack.push(n);
+                c = doc.next_sibling(n).ok().flatten();
+            }
+        }
+        Ok((found.0.ok_or("missing #t")?, found.1.ok_or("missing #b")?))
+    }
+
+    /// Drives the pointer down/move/up and wheel legs of the trusted-input
+    /// journey against `input_slot`.
+    fn drive_trusted_pointer_and_wheel(
+        disp: &mut ae_runtime::input::InputDispatcher,
+        sink: &mut dyn ae_runtime::input::InputEventSink,
+        doc_ref: &std::cell::RefCell<ae_dom::Document>,
+        input_slot: ae_base::NodeSlot,
+    ) -> Result<(), String> {
+        use ae_runtime::input::{
+            InputModifiers, NativePointerAction, NativePointerEvent, NativePointerType,
+            NativeWheelDeltaMode, NativeWheelEvent, PointerSample,
+        };
+        let down = NativePointerEvent {
+            pointer_id: 1,
+            pointer_type: NativePointerType::Pen,
+            action: NativePointerAction::Down,
+            button: 0,
+            buttons: 1,
+            click_count: 1,
+            modifiers: InputModifiers::default(),
+            is_primary: true,
+            sample: PointerSample {
+                x: 10.0,
+                y: 10.0,
+                pressure: 0.5,
+                ..PointerSample::default()
+            },
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+        };
+        let _ = disp.dispatch_pointer(sink, doc_ref, Some(input_slot), &down)?;
+        let mv = NativePointerEvent {
+            action: NativePointerAction::Move,
+            coalesced: vec![PointerSample {
+                x: 11.0,
+                y: 10.0,
+                ..PointerSample::default()
+            }],
+            predicted: vec![PointerSample {
+                x: 14.0,
+                y: 12.0,
+                ..PointerSample::default()
+            }],
+            ..down.clone()
+        };
+        let _ = disp.dispatch_pointer(sink, doc_ref, Some(input_slot), &mv)?;
+        let up = NativePointerEvent {
+            action: NativePointerAction::Up,
+            buttons: 0,
+            ..down
+        };
+        let _ = disp.dispatch_pointer(sink, doc_ref, Some(input_slot), &up)?;
+        let _ = disp.dispatch_wheel(
+            sink,
+            input_slot,
+            &NativeWheelEvent {
+                x: 10.0,
+                y: 10.0,
+                dx: 0.0,
+                dy: 12.0,
+                dz: 0.0,
+                delta_mode: NativeWheelDeltaMode::Pixel,
+                modifiers: InputModifiers::default(),
+                timestamp_us: 1,
+            },
+            600.0,
+        )?;
+        Ok(())
+    }
+
+    /// Drives the key, IME composition, and touch legs of the trusted-input
+    /// journey against `input_slot`.
+    fn drive_trusted_keys_ime_and_touch(
+        disp: &mut ae_runtime::input::InputDispatcher,
+        sink: &mut dyn ae_runtime::input::InputEventSink,
+        doc_ref: &std::cell::RefCell<ae_dom::Document>,
+        input_slot: ae_base::NodeSlot,
+    ) -> Result<(), String> {
+        use ae_runtime::input::{
+            InputModifiers, NativeCompositionAction, NativeCompositionEvent, NativeKeyAction,
+            NativeKeyEvent, NativePointerAction, NativeTouchEvent, NativeTouchPoint,
+        };
+        let _ = disp.dispatch_key(
+            sink,
+            doc_ref,
+            input_slot,
+            &NativeKeyEvent {
+                action: NativeKeyAction::Down,
+                key: "x".to_owned(),
+                code: "KeyX".to_owned(),
+                text: "x".to_owned(),
+                modifiers: InputModifiers::default(),
+                repeat: false,
+                is_composing: false,
+                timestamp_us: 2,
+            },
+        )?;
+        let _ = disp.dispatch_key(
+            sink,
+            doc_ref,
+            input_slot,
+            &NativeKeyEvent {
+                action: NativeKeyAction::Up,
+                key: "x".to_owned(),
+                code: "KeyX".to_owned(),
+                text: String::new(),
+                modifiers: InputModifiers::default(),
+                repeat: false,
+                is_composing: false,
+                timestamp_us: 3,
+            },
+        )?;
+        let _ = disp.dispatch_composition(
+            sink,
+            doc_ref,
+            input_slot,
+            &NativeCompositionEvent {
+                action: NativeCompositionAction::Preedit,
+                text: "a".to_owned(),
+                timestamp_us: 4,
+            },
+        )?;
+        let _ = disp.dispatch_composition(
+            sink,
+            doc_ref,
+            input_slot,
+            &NativeCompositionEvent {
+                action: NativeCompositionAction::Commit,
+                text: "A".to_owned(),
+                timestamp_us: 5,
+            },
+        )?;
+        let pt = NativeTouchPoint {
+            id: 1,
+            x: 10.0,
+            y: 10.0,
+            radius_x: 2.0,
+            radius_y: 2.0,
+            rotation_angle: 0.0,
+            force: 0.4,
+        };
+        let _ = disp.dispatch_touch(
+            sink,
+            input_slot,
+            &NativeTouchEvent {
+                action: NativePointerAction::Down,
+                changed: vec![pt],
+                modifiers: InputModifiers::default(),
+                timestamp_us: 6,
+            },
+        )?;
+        let _ = disp.dispatch_touch(
+            sink,
+            input_slot,
+            &NativeTouchEvent {
+                action: NativePointerAction::Up,
+                changed: vec![pt],
+                modifiers: InputModifiers::default(),
+                timestamp_us: 7,
+            },
+        )?;
+        Ok(())
+    }
+
     #[test]
     fn trusted_native_input_events_report_is_trusted_and_script_events_do_not() -> Result<(), String>
     {
-        use ae_runtime::input::{
-            InputDispatcher, InputModifiers, NativeCompositionAction, NativeCompositionEvent,
-            NativeKeyAction, NativeKeyEvent, NativePointerAction, NativePointerEvent,
-            NativePointerType, NativeTouchEvent, NativeTouchPoint, NativeWheelDeltaMode,
-            NativeWheelEvent, PointerSample,
-        };
+        use ae_runtime::input::InputDispatcher;
         let mut embed = Embed::empty().map_err(|e| e.to_string())?;
         embed
             .load_html(
@@ -2998,163 +3179,12 @@ mod tests {
             .run_document_scripts(&mut |_| None)
             .map_err(|e| e.to_string())?;
         let doc_ref = embed.document_ref().ok_or("missing document")?;
-        let (input_slot, btn_slot) = {
-            let doc = doc_ref.borrow();
-            let mut found = (None, None);
-            let mut stack = vec![doc.root()];
-            while let Some(s) = stack.pop() {
-                if doc.node_type(s).ok() == Some(1) {
-                    match doc.attribute(s, "id").ok().flatten() {
-                        Some("t") => found.0 = Some(s),
-                        Some("b") => found.1 = Some(s),
-                        _ => {}
-                    }
-                }
-                let mut c = doc.first_child(s).ok().flatten();
-                while let Some(n) = c {
-                    stack.push(n);
-                    c = doc.next_sibling(n).ok().flatten();
-                }
-            }
-            (found.0.ok_or("missing #t")?, found.1.ok_or("missing #b")?)
-        };
+        let (input_slot, btn_slot) = find_test_slots(&doc_ref)?;
         let mut disp = InputDispatcher::new();
         {
             let mut sink = embed.input_sink();
-            let down = NativePointerEvent {
-                pointer_id: 1,
-                pointer_type: NativePointerType::Pen,
-                action: NativePointerAction::Down,
-                button: 0,
-                buttons: 1,
-                click_count: 1,
-                modifiers: InputModifiers::default(),
-                is_primary: true,
-                sample: PointerSample {
-                    x: 10.0,
-                    y: 10.0,
-                    pressure: 0.5,
-                    ..PointerSample::default()
-                },
-                coalesced: Vec::new(),
-                predicted: Vec::new(),
-            };
-            let _ = disp.dispatch_pointer(&mut sink, &doc_ref, Some(input_slot), &down)?;
-            let mv = NativePointerEvent {
-                action: NativePointerAction::Move,
-                coalesced: vec![PointerSample {
-                    x: 11.0,
-                    y: 10.0,
-                    ..PointerSample::default()
-                }],
-                predicted: vec![PointerSample {
-                    x: 14.0,
-                    y: 12.0,
-                    ..PointerSample::default()
-                }],
-                ..down.clone()
-            };
-            let _ = disp.dispatch_pointer(&mut sink, &doc_ref, Some(input_slot), &mv)?;
-            let up = NativePointerEvent {
-                action: NativePointerAction::Up,
-                buttons: 0,
-                ..down
-            };
-            let _ = disp.dispatch_pointer(&mut sink, &doc_ref, Some(input_slot), &up)?;
-            let _ = disp.dispatch_wheel(
-                &mut sink,
-                input_slot,
-                &NativeWheelEvent {
-                    x: 10.0,
-                    y: 10.0,
-                    dx: 0.0,
-                    dy: 12.0,
-                    dz: 0.0,
-                    delta_mode: NativeWheelDeltaMode::Pixel,
-                    modifiers: InputModifiers::default(),
-                    timestamp_us: 1,
-                },
-                600.0,
-            )?;
-            let _ = disp.dispatch_key(
-                &mut sink,
-                &doc_ref,
-                input_slot,
-                &NativeKeyEvent {
-                    action: NativeKeyAction::Down,
-                    key: "x".to_owned(),
-                    code: "KeyX".to_owned(),
-                    text: "x".to_owned(),
-                    modifiers: InputModifiers::default(),
-                    repeat: false,
-                    is_composing: false,
-                    timestamp_us: 2,
-                },
-            )?;
-            let _ = disp.dispatch_key(
-                &mut sink,
-                &doc_ref,
-                input_slot,
-                &NativeKeyEvent {
-                    action: NativeKeyAction::Up,
-                    key: "x".to_owned(),
-                    code: "KeyX".to_owned(),
-                    text: String::new(),
-                    modifiers: InputModifiers::default(),
-                    repeat: false,
-                    is_composing: false,
-                    timestamp_us: 3,
-                },
-            )?;
-            let _ = disp.dispatch_composition(
-                &mut sink,
-                &doc_ref,
-                input_slot,
-                &NativeCompositionEvent {
-                    action: NativeCompositionAction::Preedit,
-                    text: "a".to_owned(),
-                    timestamp_us: 4,
-                },
-            )?;
-            let _ = disp.dispatch_composition(
-                &mut sink,
-                &doc_ref,
-                input_slot,
-                &NativeCompositionEvent {
-                    action: NativeCompositionAction::Commit,
-                    text: "A".to_owned(),
-                    timestamp_us: 5,
-                },
-            )?;
-            let pt = NativeTouchPoint {
-                id: 1,
-                x: 10.0,
-                y: 10.0,
-                radius_x: 2.0,
-                radius_y: 2.0,
-                rotation_angle: 0.0,
-                force: 0.4,
-            };
-            let _ = disp.dispatch_touch(
-                &mut sink,
-                input_slot,
-                &NativeTouchEvent {
-                    action: NativePointerAction::Down,
-                    changed: vec![pt],
-                    modifiers: InputModifiers::default(),
-                    timestamp_us: 6,
-                },
-            )?;
-            let _ = disp.dispatch_touch(
-                &mut sink,
-                input_slot,
-                &NativeTouchEvent {
-                    action: NativePointerAction::Up,
-                    changed: vec![pt],
-                    modifiers: InputModifiers::default(),
-                    timestamp_us: 7,
-                },
-            )?;
+            drive_trusted_pointer_and_wheel(&mut disp, &mut sink, &doc_ref, input_slot)?;
+            drive_trusted_keys_ime_and_touch(&mut disp, &mut sink, &doc_ref, input_slot)?;
             let _ = disp.set_focus(&mut sink, &doc_ref, Some(btn_slot), false)?;
         }
         assert_eq!(

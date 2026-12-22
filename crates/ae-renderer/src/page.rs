@@ -532,16 +532,11 @@ impl Page {
             return Err(PageError::new("page has no live document"));
         };
         let options = render_options(self.width, self.height, self.scale_milli);
-        let (styles, fragment) =
-            layout_live_document(&document, &options, &mut self.render_cache)
-                .map_err(|err| PageError::new(err.to_string()))?;
-        let Some(hit) = hit_test_fragment(
-            &fragment,
-            &document,
-            &styles,
-            f64::from(x),
-            f64::from(y),
-        ) else {
+        let (styles, fragment) = layout_live_document(&document, &options, &mut self.render_cache)
+            .map_err(|err| PageError::new(err.to_string()))?;
+        let Some(hit) =
+            hit_test_fragment(&fragment, &document, &styles, f64::from(x), f64::from(y))
+        else {
             return Ok(None);
         };
         let link = closest_link_slot(&document, hit);
@@ -585,14 +580,12 @@ impl Page {
             return Err(PageError::new("page has no live document"));
         };
         let options = render_options(self.width, self.height, self.scale_milli);
-        let (_styles, fragment) =
-            layout_live_document(&document, &options, &mut self.render_cache)
-                .map_err(|err| PageError::new(err.to_string()))?;
+        let (_styles, fragment) = layout_live_document(&document, &options, &mut self.render_cache)
+            .map_err(|err| PageError::new(err.to_string()))?;
         let candidates = collect_focusables(&fragment, &document, MAX_FOCUS_STOPS);
         let mut stops = Vec::with_capacity(candidates.len());
         for (idx, candidate) in candidates.into_iter().enumerate() {
-            let local =
-                u32::try_from(idx).map_err(|_| PageError::new("focus stop overflow"))?;
+            let local = u32::try_from(idx).map_err(|_| PageError::new("focus stop overflow"))?;
             stops.push(FocusStop {
                 id: local.saturating_add(1),
                 handle: node_handle(candidate.slot),
@@ -646,13 +639,7 @@ impl Page {
             let (styles, fragment) =
                 layout_live_document(&document, &options, &mut self.render_cache)
                     .map_err(|err| PageError::new(err.to_string()))?;
-            let raw = hit_test_fragment(
-                &fragment,
-                &document,
-                &styles,
-                f64::from(x),
-                f64::from(y),
-            );
+            let raw = hit_test_fragment(&fragment, &document, &styles, f64::from(x), f64::from(y));
             raw.or_else(|| document_fallback_target(&document))
         };
         let mods = InputModifiers::from_bits(modifiers);
@@ -680,7 +667,11 @@ impl Page {
                 .map_err(PageError::new)?
         } else {
             let (action, buttons, pressure) = match pointer {
-                PointerKind::Down => (NativePointerAction::Down, 1_u16 << u16::from(button.min(4)), 0.5),
+                PointerKind::Down => (
+                    NativePointerAction::Down,
+                    1_u16 << u16::from(button.min(4)),
+                    0.5,
+                ),
                 PointerKind::Up => (NativePointerAction::Up, 0, 0.0),
                 PointerKind::Move | PointerKind::Wheel => (NativePointerAction::Move, 0, 0.0),
             };
@@ -708,8 +699,8 @@ impl Page {
                 .map_err(PageError::new)?
         };
         let mut changed = u32::from(self.embed.dom_mutation_epoch() != before_epoch)
-            .saturating_add(u32::from(outcome.focus_changed))
-            .saturating_add(u32::from(outcome.edited));
+            .saturating_add(u32::from(outcome.changes.focus))
+            .saturating_add(u32::from(outcome.changes.edited));
         if let Some((sdx, sdy)) = outcome.scroll_delta {
             #[allow(clippy::cast_possible_truncation)]
             {
@@ -719,7 +710,7 @@ impl Page {
         Ok(PointerReport {
             changed,
             allowed: outcome.allowed,
-            hover_changed: outcome.hover_changed,
+            hover_changed: outcome.changes.hover,
         })
     }
 
@@ -787,7 +778,7 @@ impl Page {
             .dispatch_key(&mut sink, &doc_ref, target, &ev)
             .map_err(PageError::new)?;
         let changed = u32::from(self.embed.dom_mutation_epoch() != before_epoch)
-            .saturating_add(u32::from(outcome.edited));
+            .saturating_add(u32::from(outcome.changes.edited));
         Ok(KeyReport {
             changed,
             allowed: outcome.allowed,
@@ -829,7 +820,7 @@ impl Page {
             .dispatch_composition(&mut sink, &doc_ref, target, &ev)
             .map_err(PageError::new)?;
         Ok(u32::from(self.embed.dom_mutation_epoch() != before_epoch)
-            .saturating_add(u32::from(outcome.edited)))
+            .saturating_add(u32::from(outcome.changes.edited)))
     }
 
     /// Flattens the live document's accessibility tree with frame-local bounds.
@@ -1000,9 +991,7 @@ impl Page {
                     }
                     FocusAction::ElementId(id) => {
                         if let Some(doc_ref) = self.embed.document_ref() {
-                            let target = find_element_by_id(&doc_ref.borrow(), &id)
-                                .ok()
-                                .flatten();
+                            let target = find_element_by_id(&doc_ref.borrow(), &id).ok().flatten();
                             let mut sink = self.embed.input_sink();
                             let _ = self.input.set_focus(&mut sink, &doc_ref, target, false);
                         }

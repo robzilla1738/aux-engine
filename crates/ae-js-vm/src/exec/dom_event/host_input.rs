@@ -294,7 +294,8 @@ impl<'gc> Interp<'gc> {
         composed: bool,
         event: Val<'gc>,
     ) -> Result<bool, Fail<'gc>> {
-        let path = self.dom_event_dispatch_keys_composed(&handle.to_string(), type_name, composed)?;
+        let path =
+            self.dom_event_dispatch_keys_composed(&handle.to_string(), type_name, composed)?;
         let verdict = self.dom_dispatch_path_host_trusted(event, &path)?;
         let allowed = self.as_bool(verdict).unwrap_or(false);
         self.drain_microtasks()?;
@@ -337,7 +338,14 @@ impl<'gc> Interp<'gc> {
             true,
             true,
         )?;
-        self.def_val(cell, &PKey::Str("pointerType".into()), ptype, true, true, true)?;
+        self.def_val(
+            cell,
+            &PKey::Str("pointerType".into()),
+            ptype,
+            true,
+            true,
+            true,
+        )?;
         self.def_val(
             cell,
             &PKey::Str("width".into()),
@@ -416,7 +424,12 @@ impl<'gc> Interp<'gc> {
             }
         }
         if let Some(arr_cell) = arr_root.get(self).cell() {
-            self.set_str(Val::from_cell(arr_cell), "length", Val::number(f64::from(count)), true)?;
+            self.set_str(
+                Val::from_cell(arr_cell),
+                "length",
+                Val::number(f64::from(count)),
+                true,
+            )?;
         }
         Ok(arr_root.get(self))
     }
@@ -650,10 +663,7 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    fn dom_build_touch_list(
-        &mut self,
-        points: &[HostTouchPoint],
-    ) -> Result<Val<'gc>, Fail<'gc>> {
+    fn dom_build_touch_list(&mut self, points: &[HostTouchPoint]) -> Result<Val<'gc>, Fail<'gc>> {
         let arr = self.new_array()?;
         let arr_root = self.root_native(arr);
         let mut count = 0_u32;
@@ -676,12 +686,54 @@ impl<'gc> Interp<'gc> {
                     true,
                 )?;
                 self.def_val(cell, &PKey::Str("target".into()), target, true, true, true)?;
-                self.def_val(cell, &PKey::Str("clientX".into()), Val::number(cx), true, true, true)?;
-                self.def_val(cell, &PKey::Str("clientY".into()), Val::number(cy), true, true, true)?;
-                self.def_val(cell, &PKey::Str("pageX".into()), Val::number(cx), true, true, true)?;
-                self.def_val(cell, &PKey::Str("pageY".into()), Val::number(cy), true, true, true)?;
-                self.def_val(cell, &PKey::Str("screenX".into()), Val::number(cx), true, true, true)?;
-                self.def_val(cell, &PKey::Str("screenY".into()), Val::number(cy), true, true, true)?;
+                self.def_val(
+                    cell,
+                    &PKey::Str("clientX".into()),
+                    Val::number(cx),
+                    true,
+                    true,
+                    true,
+                )?;
+                self.def_val(
+                    cell,
+                    &PKey::Str("clientY".into()),
+                    Val::number(cy),
+                    true,
+                    true,
+                    true,
+                )?;
+                self.def_val(
+                    cell,
+                    &PKey::Str("pageX".into()),
+                    Val::number(cx),
+                    true,
+                    true,
+                    true,
+                )?;
+                self.def_val(
+                    cell,
+                    &PKey::Str("pageY".into()),
+                    Val::number(cy),
+                    true,
+                    true,
+                    true,
+                )?;
+                self.def_val(
+                    cell,
+                    &PKey::Str("screenX".into()),
+                    Val::number(cx),
+                    true,
+                    true,
+                    true,
+                )?;
+                self.def_val(
+                    cell,
+                    &PKey::Str("screenY".into()),
+                    Val::number(cy),
+                    true,
+                    true,
+                    true,
+                )?;
                 self.def_val(
                     cell,
                     &PKey::Str("radiusX".into()),
@@ -728,7 +780,12 @@ impl<'gc> Interp<'gc> {
             }
         }
         if let Some(arr_cell) = arr_root.get(self).cell() {
-            self.set_str(Val::from_cell(arr_cell), "length", Val::number(f64::from(count)), true)?;
+            self.set_str(
+                Val::from_cell(arr_cell),
+                "length",
+                Val::number(f64::from(count)),
+                true,
+            )?;
         }
         Ok(arr_root.get(self))
     }
@@ -755,7 +812,14 @@ impl<'gc> Interp<'gc> {
             let touches = vm.dom_build_touch_list(data.touches)?;
             let target_touches = vm.dom_build_touch_list(data.target_touches)?;
             let changed_touches = vm.dom_build_touch_list(data.changed_touches)?;
-            vm.def_val(cell, &PKey::Str("touches".into()), touches, true, true, true)?;
+            vm.def_val(
+                cell,
+                &PKey::Str("touches".into()),
+                touches,
+                true,
+                true,
+                true,
+            )?;
             vm.def_val(
                 cell,
                 &PKey::Str("targetTouches".into()),

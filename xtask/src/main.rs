@@ -207,6 +207,7 @@ const VERIFY_STEP_IDS: &[&str] = &[
     "smoke/oracle-js",
     "fuzz-compile",
     "cargo-deny",
+    "input-eval-gate",
     "ledger",
     "oxlint",
     "binding-parity",
@@ -383,6 +384,12 @@ fn run_verify_step(
             Ok(StepOutcome::Pass("fuzz bins compile".to_owned()))
         }
         "cargo-deny" => run_cargo_deny(root),
+        "input-eval-gate" => {
+            run_input_eval_gate(root)?;
+            Ok(StepOutcome::Pass(
+                "input path evaluates no script text".to_owned(),
+            ))
+        }
         "ledger" => {
             run_ledger(root)?;
             Ok(StepOutcome::Pass("0 violations".to_owned()))
@@ -556,6 +563,97 @@ fn run_wasm_smoke(root: &Path, target: &Path) -> Result<String, String> {
     )?;
     let text = fs::read_to_string(&out).map_err(|err| format!("read {rel_out}: {err}"))?;
     verify_wast_report(&text)
+}
+
+/// Source files that make up the trusted native input path (INPUT-01). Input
+/// events must reach the DOM as native dispatches, never as evaluated script
+/// text, so these files may not call a script evaluation entry point or build
+/// JavaScript source.
+const INPUT_PATH_SOURCES: [&str; 2] = [
+    "crates/ae-runtime/src/input",
+    "crates/ae-js-vm/src/exec/dom_event/host_input.rs",
+];
+
+/// Tokens that mark script evaluation or script-source construction. `eval(`
+/// is matched on an identifier boundary so names such as `retrieval(` do not
+/// trip the gate.
+const INPUT_EVAL_TOKENS: [&str; 5] = [
+    "eval(",
+    "eval_module(",
+    "eval_script(",
+    "new Function",
+    "javascript:",
+];
+
+/// INPUT-01 grep gate: no file on the trusted native input path evaluates
+/// script text.
+fn run_input_eval_gate(root: &Path) -> Result<(), String> {
+    let mut findings = Vec::new();
+    for entry in INPUT_PATH_SOURCES {
+        let path = root.join(entry);
+        let mut files = Vec::new();
+        collect_rust_sources(&path, &mut files)?;
+        for file in files {
+            let source = fs::read_to_string(&file)
+                .map_err(|err| format!("input-eval-gate: read {}: {err}", file.display()))?;
+            scan_input_eval_tokens(root, &file, &source, &mut findings);
+        }
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "input-eval-gate: the input path must not evaluate script text:\n{}",
+        findings.join("\n")
+    ))
+}
+
+/// Collects `.rs` files under `path` (or `path` itself when it is a file).
+fn collect_rust_sources(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    let metadata = fs::metadata(path)
+        .map_err(|err| format!("input-eval-gate: stat {}: {err}", path.display()))?;
+    if metadata.is_file() {
+        files.push(path.to_path_buf());
+        return Ok(());
+    }
+    let entries = fs::read_dir(path)
+        .map_err(|err| format!("input-eval-gate: read {}: {err}", path.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("input-eval-gate: read {}: {err}", path.display()))?;
+        let child = entry.path();
+        if child.is_dir() {
+            collect_rust_sources(&child, files)?;
+        } else if child.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            files.push(child);
+        }
+    }
+    Ok(())
+}
+
+/// Records every line of `source` that carries an evaluation token.
+fn scan_input_eval_tokens(root: &Path, file: &Path, source: &str, findings: &mut Vec<String>) {
+    let label = file
+        .strip_prefix(root)
+        .unwrap_or(file)
+        .display()
+        .to_string();
+    for (number, line) in source.lines().enumerate() {
+        for token in INPUT_EVAL_TOKENS {
+            let Some(at) = line.find(token) else {
+                continue;
+            };
+            // `eval(` only counts on an identifier boundary.
+            if token == "eval(" {
+                let preceding = line[..at].chars().next_back();
+                if preceding.is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+                    continue;
+                }
+            }
+            findings.push(format!("  {label}:{}: {}", number + 1, line.trim()));
+            break;
+        }
+    }
 }
 
 fn run_parse_audits(root: &Path, target: &Path) -> Result<(), String> {

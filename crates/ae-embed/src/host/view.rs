@@ -1097,7 +1097,7 @@ impl ViewState {
                     pointer_type: ae_runtime::input::NativePointerType::Mouse,
                     action: ae_runtime::input::NativePointerAction::Down,
                     button: i32::from(button.dom_button()),
-                    buttons: 1_u16 << u16::from(button.dom_button().min(4)),
+                    buttons: 1_u16 << button.dom_button().min(4),
                     click_count: 1,
                     modifiers: ae_runtime::input::InputModifiers::default(),
                     is_primary: true,
@@ -1140,9 +1140,7 @@ impl ViewState {
                         predicted: Vec::new(),
                     };
                     let mut sink = self.embed.input_sink();
-                    let _ = self
-                        .input
-                        .dispatch_pointer(&mut sink, &doc_ref, None, &ev);
+                    let _ = self.input.dispatch_pointer(&mut sink, &doc_ref, None, &ev);
                 }
             }
             InputEvent::PointerUp { x, y, button } => {

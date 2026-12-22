@@ -24,9 +24,7 @@ fn pointer_events_none(styles: &StyleMap, slot: NodeSlot) -> bool {
     styles
         .style(slot)
         .and_then(|s| s.get("pointer-events"))
-        .is_some_and(
-            |v| matches!(v, PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none")),
-        )
+        .is_some_and(|v| matches!(v, PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none")))
 }
 
 fn visibility_hidden(styles: &StyleMap, slot: NodeSlot) -> bool {
@@ -149,8 +147,7 @@ fn hit_test_point(
 fn is_leaf_interactive_fallback(document: &Document, slot: NodeSlot) -> bool {
     document
         .element_local_name(slot)
-        .ok()
-        .is_some_and(|tag| matches!(tag, "a" | "button" | "input" | "select" | "textarea"))
+        .is_ok_and(|tag| matches!(tag, "a" | "button" | "input" | "select" | "textarea"))
 }
 
 fn hit_test_box_fallback(
@@ -221,7 +218,12 @@ fn has_rendered_box(root: &Fragment, target: NodeSlot) -> bool {
 }
 
 fn is_hidden_or_disabled(document: &Document, slot: NodeSlot) -> bool {
-    if document.attribute(slot, "disabled").ok().flatten().is_some() {
+    if document
+        .attribute(slot, "disabled")
+        .ok()
+        .flatten()
+        .is_some()
+    {
         return true;
     }
     let mut cur = Some(slot);
@@ -239,7 +241,11 @@ fn is_hidden_or_disabled(document: &Document, slot: NodeSlot) -> bool {
 /// skipping `disabled`, `hidden` subtrees, negative `tabindex`, and zero-size
 /// boxes.
 #[must_use]
-pub fn collect_focusables(root: &Fragment, document: &Document, limit: usize) -> Vec<FocusCandidate> {
+pub fn collect_focusables(
+    root: &Fragment,
+    document: &Document,
+    limit: usize,
+) -> Vec<FocusCandidate> {
     let mut positive = Vec::new();
     let mut zero = Vec::new();
     let mut stack = vec![document.root()];
@@ -252,22 +258,15 @@ pub fn collect_focusables(root: &Fragment, document: &Document, limit: usize) ->
                 .ok()
                 .flatten()
                 .and_then(|raw| raw.trim().parse::<i32>().ok());
-            let naturally_focusable = matches!(
-                tag,
-                "button" | "input" | "select" | "textarea"
-            ) || (tag == "a"
-                && document.attribute(slot, "href").ok().flatten().is_some());
+            let naturally_focusable = matches!(tag, "button" | "input" | "select" | "textarea")
+                || (tag == "a" && document.attribute(slot, "href").ok().flatten().is_some());
             if (naturally_focusable || ti_attr.is_some())
                 && !is_hidden_or_disabled(document, slot)
                 && has_rendered_box(root, slot)
             {
                 let tab_index = ti_attr.unwrap_or(0);
                 if tab_index >= 0 {
-                    let id = document
-                        .attribute(slot, "id")
-                        .ok()
-                        .flatten()
-                        .unwrap_or("");
+                    let id = document.attribute(slot, "id").ok().flatten().unwrap_or("");
                     let entry = FocusCandidate {
                         slot,
                         label: format!("{tag}#{id}"),

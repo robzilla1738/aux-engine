@@ -370,12 +370,23 @@ pub trait InputEventSink {
         &mut self,
         target: NodeSlot,
         type_name: &str,
-        touches: &[(NodeSlot, NativeTouchPoint)],
-        target_touches: &[(NodeSlot, NativeTouchPoint)],
-        changed_touches: &[(NodeSlot, NativeTouchPoint)],
+        lists: TouchLists<'_>,
         modifiers: InputModifiers,
         cancelable: bool,
     ) -> Result<bool, String>;
+}
+
+/// The three WHATWG Touch Events lists of one trusted `TouchEvent`
+/// (`touches`, `targetTouches`, `changedTouches`), each entry pairing a touch
+/// point with the element it is dispatched against.
+#[derive(Debug, Clone, Copy)]
+pub struct TouchLists<'a> {
+    /// All active touch points.
+    pub touches: &'a [(NodeSlot, NativeTouchPoint)],
+    /// Active points whose target is the event target.
+    pub target_touches: &'a [(NodeSlot, NativeTouchPoint)],
+    /// The points this event changed.
+    pub changed_touches: &'a [(NodeSlot, NativeTouchPoint)],
 }
 
 /// Converts [`ae_js_vm::HostInputModifiers`] to [`InputModifiers`].

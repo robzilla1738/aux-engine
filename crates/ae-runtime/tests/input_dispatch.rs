@@ -13,8 +13,8 @@ use ae_runtime::input::{
     InputDispatcher, InputEventSink, InputModifiers, NativeCompositionAction,
     NativeCompositionEvent, NativeKeyAction, NativeKeyEvent, NativePointerAction,
     NativePointerEvent, NativePointerType, NativeTouchEvent, NativeTouchPoint,
-    NativeWheelDeltaMode, NativeWheelEvent, PointerCaptureTable, PointerSample,
-    closest_link_slot, collect_focusables, hit_test_fragment,
+    NativeWheelDeltaMode, NativeWheelEvent, PointerCaptureTable, PointerSample, closest_link_slot,
+    collect_focusables, hit_test_fragment,
 };
 
 #[derive(Debug, Default)]
@@ -137,21 +137,25 @@ impl InputEventSink for RecordingSink {
         &mut self,
         target: NodeSlot,
         type_name: &str,
-        touches: &[(NodeSlot, NativeTouchPoint)],
-        _target_touches: &[(NodeSlot, NativeTouchPoint)],
-        changed_touches: &[(NodeSlot, NativeTouchPoint)],
+        lists: ae_runtime::input::TouchLists<'_>,
         _modifiers: InputModifiers,
         cancelable: bool,
     ) -> Result<bool, String> {
         self.events
             .push((type_name.to_owned(), target, true, cancelable));
-        self.last_touches = touches.len();
-        self.last_changed = changed_touches.len();
+        self.last_touches = lists.touches.len();
+        self.last_changed = lists.changed_touches.len();
         Ok(self.allow_or_cancel(type_name))
     }
 }
 
-fn pointer_ev(action: NativePointerAction, x: f64, y: f64, button: i32, click_count: u8) -> NativePointerEvent {
+fn pointer_ev(
+    action: NativePointerAction,
+    x: f64,
+    y: f64,
+    button: i32,
+    click_count: u8,
+) -> NativePointerEvent {
     NativePointerEvent {
         pointer_id: 7,
         pointer_type: NativePointerType::Pen,
@@ -239,7 +243,7 @@ fn pointer_dispatch_orders_capture_hover_mouse_click_and_samples() -> Result<(),
     let down = pointer_ev(NativePointerAction::Down, 10.0, 20.0, 0, 1);
     let out = disp.dispatch_pointer(&mut sink, &doc, Some(link), &down)?;
     assert!(out.allowed);
-    assert!(out.hover_changed);
+    assert!(out.changes.hover);
     assert_eq!(sink.last_coalesced, 1);
     assert_eq!(sink.last_predicted, 1);
     let names: Vec<&str> = sink.events.iter().map(|e| e.0.as_str()).collect();
@@ -263,13 +267,16 @@ fn pointer_dispatch_orders_capture_hover_mouse_click_and_samples() -> Result<(),
     assert_eq!(out_up.capture_transitions, 1);
     assert_eq!(disp.capture.active_target(7), None);
     let up_names: Vec<&str> = sink.events.iter().map(|e| e.0.as_str()).collect();
-    assert_eq!(up_names, vec!["pointerup", "mouseup", "click", "lostpointercapture"]);
+    assert_eq!(
+        up_names,
+        vec!["pointerup", "mouseup", "click", "lostpointercapture"]
+    );
     Ok(())
 }
 
 #[test]
-fn wheel_touch_key_and_ime_dispatch_without_eval() -> Result<(), String> {
-    let (doc, link, input, _btn) = sample_doc()?;
+fn wheel_and_touch_dispatch_without_eval() -> Result<(), String> {
+    let (_doc, link, _input, _btn) = sample_doc()?;
     let mut disp = InputDispatcher::new();
     let mut sink = RecordingSink::default();
 
@@ -323,6 +330,14 @@ fn wheel_touch_key_and_ime_dispatch_without_eval() -> Result<(), String> {
     )?;
     assert_eq!(sink.last_touches, 0);
     assert_eq!(sink.last_changed, 1);
+    Ok(())
+}
+
+#[test]
+fn key_and_ime_dispatch_edit_controls_without_eval() -> Result<(), String> {
+    let (doc, _link, input, _btn) = sample_doc()?;
+    let mut disp = InputDispatcher::new();
+    let mut sink = RecordingSink::default();
 
     // Key inserts text natively and fires keydown -> beforeinput -> input.
     sink.events.clear();
@@ -337,7 +352,7 @@ fn wheel_touch_key_and_ime_dispatch_without_eval() -> Result<(), String> {
         timestamp_us: 4,
     };
     let k_out = disp.dispatch_key(&mut sink, &doc, input, &k)?;
-    assert!(k_out.edited);
+    assert!(k_out.changes.edited);
     assert_eq!(
         doc.borrow_mut()
             .control_value(input)
@@ -359,7 +374,7 @@ fn wheel_touch_key_and_ime_dispatch_without_eval() -> Result<(), String> {
         timestamp_us: 5,
     };
     let bs_out = disp.dispatch_key(&mut sink, &doc, input, &bs)?;
-    assert!(bs_out.edited);
+    assert!(bs_out.changes.edited);
     assert_eq!(
         doc.borrow_mut()
             .control_value(input)
@@ -390,7 +405,7 @@ fn wheel_touch_key_and_ime_dispatch_without_eval() -> Result<(), String> {
             timestamp_us: 7,
         },
     )?;
-    assert!(c_out.edited);
+    assert!(c_out.changes.edited);
     assert!(!disp.is_composing());
     assert_eq!(
         doc.borrow_mut()
@@ -402,7 +417,8 @@ fn wheel_touch_key_and_ime_dispatch_without_eval() -> Result<(), String> {
 }
 
 #[test]
-fn pure_rust_hit_test_and_focusables_honor_scroll_pointer_events_and_tabindex() -> Result<(), String> {
+fn pure_rust_hit_test_and_focusables_honor_scroll_pointer_events_and_tabindex() -> Result<(), String>
+{
     let (doc_ref, link, input, btn) = sample_doc()?;
     {
         let mut doc = doc_ref.borrow_mut();

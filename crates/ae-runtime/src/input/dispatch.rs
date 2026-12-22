@@ -16,8 +16,8 @@ use ae_dom::Document;
 use super::capture::PointerCaptureTable;
 use super::{
     InputEventSink, NativeCompositionAction, NativeCompositionEvent, NativeKeyAction,
-    NativeKeyEvent, NativePointerAction, NativePointerEvent, NativeWheelDeltaMode,
-    NativeWheelEvent, NativeTouchEvent, NativeTouchPoint,
+    NativeKeyEvent, NativePointerAction, NativePointerEvent, NativeTouchEvent, NativeTouchPoint,
+    NativeWheelDeltaMode, NativeWheelEvent,
 };
 
 const LINE_HEIGHT_PX: f64 = 16.0;
@@ -39,21 +39,28 @@ pub fn wheel_pixel_delta(event: &NativeWheelEvent, viewport_height: f64) -> (f64
     (event.dx * scale, event.dy * scale)
 }
 
+/// Which per-view states one trusted input dispatch changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StateChanges {
+    /// The hovered element changed.
+    pub hover: bool,
+    /// The focused element changed.
+    pub focus: bool,
+    /// Editable text or a control value was modified.
+    pub edited: bool,
+}
+
 /// Summary of one dispatched trusted native input event.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DispatchOutcome {
     /// Whether the event's primary action was NOT canceled via `preventDefault()`.
     pub allowed: bool,
-    /// Whether hovered element changed.
-    pub hover_changed: bool,
-    /// Whether focused element changed.
-    pub focus_changed: bool,
+    /// Which per-view states the dispatch changed.
+    pub changes: StateChanges,
     /// Scroll delta `(dx, dy)` in CSS pixels when a `wheel` event was not prevented.
     pub scroll_delta: Option<(f64, f64)>,
     /// Element activated by a trusted click or Enter/Space key press, if allowed.
     pub activation_target: Option<NodeSlot>,
-    /// Whether editable text or control value was modified.
-    pub edited: bool,
     /// Number of capture transitions (`lostpointercapture` + `gotpointercapture`).
     pub capture_transitions: usize,
 }
@@ -223,7 +230,7 @@ impl InputDispatcher {
                 event.action,
                 NativePointerAction::Move | NativePointerAction::Leave
             ) {
-                outcome.hover_changed = self.update_hover(sink, doc, None, event)?;
+                outcome.changes.hover = self.update_hover(sink, doc, None, event)?;
             }
             if matches!(
                 event.action,
@@ -237,7 +244,7 @@ impl InputDispatcher {
         let (x, y) = (event.sample.x, event.sample.y);
         match event.action {
             NativePointerAction::Down => {
-                outcome.hover_changed = self.update_hover(sink, doc, Some(target), event)?;
+                outcome.changes.hover = self.update_hover(sink, doc, Some(target), event)?;
                 let ptr_ok = sink.pointer_event(target, "pointerdown", event, None, true, true)?;
                 let mouse_ok = if event.is_primary && ptr_ok {
                     sink.mouse_event(
@@ -259,11 +266,11 @@ impl InputDispatcher {
                 outcome.allowed = ptr_ok && mouse_ok;
                 if outcome.allowed {
                     self.down_target = Some(target);
-                    outcome.focus_changed = self.set_focus(sink, doc, Some(target), false)?;
+                    outcome.changes.focus = self.set_focus(sink, doc, Some(target), false)?;
                 }
             }
             NativePointerAction::Move => {
-                outcome.hover_changed = self.update_hover(sink, doc, Some(target), event)?;
+                outcome.changes.hover = self.update_hover(sink, doc, Some(target), event)?;
                 let ptr_ok = sink.pointer_event(target, "pointermove", event, None, true, true)?;
                 let mouse_ok = if event.is_primary {
                     sink.mouse_event(
@@ -285,71 +292,7 @@ impl InputDispatcher {
                 outcome.allowed = ptr_ok && mouse_ok;
             }
             NativePointerAction::Up => {
-                let ptr_ok = sink.pointer_event(target, "pointerup", event, None, true, true)?;
-                let mouse_ok = if event.is_primary {
-                    sink.mouse_event(
-                        target,
-                        "mouseup",
-                        x,
-                        y,
-                        event.button,
-                        event.buttons,
-                        0,
-                        event.modifiers,
-                        None,
-                        true,
-                        true,
-                    )?
-                } else {
-                    ptr_ok
-                };
-                let mut click_ok = true;
-                if event.is_primary && event.click_count >= 1 {
-                    let click_type = if event.button == 0 {
-                        "click"
-                    } else {
-                        "auxclick"
-                    };
-                    let click_target = self.down_target.unwrap_or(target);
-                    click_ok = sink.mouse_event(
-                        click_target,
-                        click_type,
-                        x,
-                        y,
-                        event.button,
-                        0,
-                        u32::from(event.click_count),
-                        event.modifiers,
-                        None,
-                        true,
-                        true,
-                    )?;
-                    if event.click_count == 2 && event.button == 0 {
-                        let _ = sink.mouse_event(
-                            click_target,
-                            "dblclick",
-                            x,
-                            y,
-                            event.button,
-                            0,
-                            2,
-                            event.modifiers,
-                            None,
-                            true,
-                            true,
-                        )?;
-                    }
-                    if click_ok && event.button == 0 {
-                        outcome.activation_target = Some(click_target);
-                    }
-                }
-                self.down_target = None;
-                if let Some(lost) = self.capture.release_implicit(event.pointer_id) {
-                    let _ =
-                        sink.pointer_event(lost, "lostpointercapture", event, None, true, false)?;
-                    outcome.capture_transitions += 1;
-                }
-                outcome.allowed = ptr_ok && mouse_ok && click_ok;
+                self.pointer_up(sink, target, event, &mut outcome)?;
             }
             NativePointerAction::Cancel => {
                 let _ = sink.pointer_event(target, "pointercancel", event, None, true, false)?;
@@ -362,13 +305,91 @@ impl InputDispatcher {
                 outcome.allowed = false;
             }
             NativePointerAction::Enter => {
-                outcome.hover_changed = self.update_hover(sink, doc, Some(target), event)?;
+                outcome.changes.hover = self.update_hover(sink, doc, Some(target), event)?;
             }
             NativePointerAction::Leave => {
-                outcome.hover_changed = self.update_hover(sink, doc, None, event)?;
+                outcome.changes.hover = self.update_hover(sink, doc, None, event)?;
             }
         }
         Ok(outcome)
+    }
+
+    /// The `pointerup` tail of [`Self::dispatch_pointer`]: `pointerup`,
+    /// `mouseup`, `click`/`auxclick`/`dblclick` on the down target, implicit
+    /// capture release, and the activation target.
+    fn pointer_up(
+        &mut self,
+        sink: &mut dyn InputEventSink,
+        target: NodeSlot,
+        event: &NativePointerEvent,
+        outcome: &mut DispatchOutcome,
+    ) -> Result<(), String> {
+        let (x, y) = (event.sample.x, event.sample.y);
+        let ptr_ok = sink.pointer_event(target, "pointerup", event, None, true, true)?;
+        let mouse_ok = if event.is_primary {
+            sink.mouse_event(
+                target,
+                "mouseup",
+                x,
+                y,
+                event.button,
+                event.buttons,
+                0,
+                event.modifiers,
+                None,
+                true,
+                true,
+            )?
+        } else {
+            ptr_ok
+        };
+        let mut click_ok = true;
+        if event.is_primary && event.click_count >= 1 {
+            let click_type = if event.button == 0 {
+                "click"
+            } else {
+                "auxclick"
+            };
+            let click_target = self.down_target.unwrap_or(target);
+            click_ok = sink.mouse_event(
+                click_target,
+                click_type,
+                x,
+                y,
+                event.button,
+                0,
+                u32::from(event.click_count),
+                event.modifiers,
+                None,
+                true,
+                true,
+            )?;
+            if event.click_count == 2 && event.button == 0 {
+                let _ = sink.mouse_event(
+                    click_target,
+                    "dblclick",
+                    x,
+                    y,
+                    event.button,
+                    0,
+                    2,
+                    event.modifiers,
+                    None,
+                    true,
+                    true,
+                )?;
+            }
+            if click_ok && event.button == 0 {
+                outcome.activation_target = Some(click_target);
+            }
+        }
+        self.down_target = None;
+        if let Some(lost) = self.capture.release_implicit(event.pointer_id) {
+            let _ = sink.pointer_event(lost, "lostpointercapture", event, None, true, false)?;
+            outcome.capture_transitions += 1;
+        }
+        outcome.allowed = ptr_ok && mouse_ok && click_ok;
+        Ok(())
     }
 
     /// Dispatches a trusted `wheel` event and reports scroll delta when allowed.
@@ -453,9 +474,11 @@ impl InputDispatcher {
         let allowed = sink.touch_event(
             hit_target,
             type_name,
-            &touches,
-            &target_touches,
-            &changed,
+            super::TouchLists {
+                touches: &touches,
+                target_touches: &target_touches,
+                changed_touches: &changed,
+            },
             event.modifiers,
             cancelable,
         )?;
@@ -497,8 +520,12 @@ impl InputDispatcher {
                 event.is_composing,
                 true,
             )?;
-            if before_ok && doc.try_borrow_mut().is_ok_and(|mut d| insert_user_text(&mut d, target, &event.text)) {
-                outcome.edited = true;
+            if before_ok
+                && doc
+                    .try_borrow_mut()
+                    .is_ok_and(|mut d| insert_user_text(&mut d, target, &event.text))
+            {
+                outcome.changes.edited = true;
                 let _ = sink.input_event(
                     target,
                     "input",
@@ -517,8 +544,12 @@ impl InputDispatcher {
                 event.is_composing,
                 true,
             )?;
-            if before_ok && doc.try_borrow_mut().is_ok_and(|mut d| delete_user_char_back(&mut d, target)) {
-                outcome.edited = true;
+            if before_ok
+                && doc
+                    .try_borrow_mut()
+                    .is_ok_and(|mut d| delete_user_char_back(&mut d, target))
+            {
+                outcome.changes.edited = true;
                 let _ = sink.input_event(
                     target,
                     "input",
@@ -602,7 +633,7 @@ impl InputDispatcher {
                             .try_borrow_mut()
                             .is_ok_and(|mut d| insert_user_text(&mut d, target, &committed))
                     {
-                        outcome.edited = true;
+                        outcome.changes.edited = true;
                         let _ = sink.input_event(
                             target,
                             "input",

@@ -183,6 +183,7 @@ pub(super) struct ViewState {
     pub(super) composition: CompositionSession,
     pub(super) focus: Option<HitTarget>,
     pub(super) capture: bool,
+    pub(super) input: ae_runtime::input::InputDispatcher,
     pub(super) shortcuts: BTreeMap<String, ShortcutAction>,
     pub(super) pending: BTreeSet<CommandId>,
     pub(super) active_navigation: Option<ActiveNavigation>,
@@ -234,6 +235,7 @@ impl ViewState {
             composition: CompositionSession::default(),
             focus: None,
             capture: false,
+            input: ae_runtime::input::InputDispatcher::new(),
             shortcuts: default_shortcuts(),
             pending: BTreeSet::new(),
             active_navigation: None,
@@ -1086,24 +1088,61 @@ impl ViewState {
                     diag.bump(OutcomeClass::Error);
                     return Err(HostError::Input(InputReject::SurfaceHidden));
                 }
-                let allowed = self
+                let doc_ref = self
                     .embed
-                    .fire_mouse_event(
-                        target.to_slot(),
-                        ae_js_vm::HostMouseEvent::Down,
-                        f64::from(x),
-                        f64::from(y),
-                        button.dom_button(),
-                    )
-                    .map_err(|error| HostError::Engine(error.to_string()))?;
-                report.prevented = !allowed;
-                if allowed {
+                    .document_ref()
+                    .ok_or_else(|| HostError::Engine("view has no live document".to_owned()))?;
+                let ev = ae_runtime::input::NativePointerEvent {
+                    pointer_id: 1,
+                    pointer_type: ae_runtime::input::NativePointerType::Mouse,
+                    action: ae_runtime::input::NativePointerAction::Down,
+                    button: i32::from(button.dom_button()),
+                    buttons: 1_u16 << u16::from(button.dom_button().min(4)),
+                    click_count: 1,
+                    modifiers: ae_runtime::input::InputModifiers::default(),
+                    is_primary: true,
+                    sample: ae_runtime::input::PointerSample {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                        pressure: 0.5,
+                        ..ae_runtime::input::PointerSample::default()
+                    },
+                    coalesced: Vec::new(),
+                    predicted: Vec::new(),
+                };
+                let mut sink = self.embed.input_sink();
+                let outcome = self
+                    .input
+                    .dispatch_pointer(&mut sink, &doc_ref, Some(target.to_slot()), &ev)
+                    .map_err(HostError::Engine)?;
+                report.prevented = !outcome.allowed;
+                if outcome.allowed {
                     self.focus_target(target)?;
                 }
             }
             InputEvent::PointerMove { x, y } => {
-                if !self.capture {
-                    let _ = (x, y);
+                if let Some(doc_ref) = self.embed.document_ref() {
+                    let ev = ae_runtime::input::NativePointerEvent {
+                        pointer_id: 1,
+                        pointer_type: ae_runtime::input::NativePointerType::Mouse,
+                        action: ae_runtime::input::NativePointerAction::Move,
+                        button: -1,
+                        buttons: u16::from(self.capture),
+                        click_count: 0,
+                        modifiers: ae_runtime::input::InputModifiers::default(),
+                        is_primary: true,
+                        sample: ae_runtime::input::PointerSample {
+                            x: f64::from(x),
+                            y: f64::from(y),
+                            ..ae_runtime::input::PointerSample::default()
+                        },
+                        coalesced: Vec::new(),
+                        predicted: Vec::new(),
+                    };
+                    let mut sink = self.embed.input_sink();
+                    let _ = self
+                        .input
+                        .dispatch_pointer(&mut sink, &doc_ref, None, &ev);
                 }
             }
             InputEvent::PointerUp { x, y, button } => {
@@ -1112,33 +1151,57 @@ impl ViewState {
                     diag.bump(OutcomeClass::Error);
                     return Err(HostError::Input(InputReject::NoTarget));
                 };
-                let allowed = self
+                let doc_ref = self
                     .embed
-                    .fire_mouse_event(
-                        target.to_slot(),
-                        ae_js_vm::HostMouseEvent::Up,
-                        f64::from(x),
-                        f64::from(y),
-                        button.dom_button(),
-                    )
-                    .map_err(|error| HostError::Engine(error.to_string()))?;
-                if allowed && button == super::input::PointerButton::Primary {
-                    let clicked = self
-                        .embed
-                        .fire_mouse_event(
-                            target.to_slot(),
-                            ae_js_vm::HostMouseEvent::Click,
-                            f64::from(x),
-                            f64::from(y),
-                            button.dom_button(),
-                        )
-                        .map_err(|error| HostError::Engine(error.to_string()))?;
-                    report.prevented = !clicked;
-                } else {
-                    report.prevented = !allowed;
-                }
+                    .document_ref()
+                    .ok_or_else(|| HostError::Engine("view has no live document".to_owned()))?;
+                let ev = ae_runtime::input::NativePointerEvent {
+                    pointer_id: 1,
+                    pointer_type: ae_runtime::input::NativePointerType::Mouse,
+                    action: ae_runtime::input::NativePointerAction::Up,
+                    button: i32::from(button.dom_button()),
+                    buttons: 0,
+                    click_count: u8::from(button == super::input::PointerButton::Primary),
+                    modifiers: ae_runtime::input::InputModifiers::default(),
+                    is_primary: true,
+                    sample: ae_runtime::input::PointerSample {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                        ..ae_runtime::input::PointerSample::default()
+                    },
+                    coalesced: Vec::new(),
+                    predicted: Vec::new(),
+                };
+                let mut sink = self.embed.input_sink();
+                let outcome = self
+                    .input
+                    .dispatch_pointer(&mut sink, &doc_ref, Some(target.to_slot()), &ev)
+                    .map_err(HostError::Engine)?;
+                report.prevented = !outcome.allowed;
             }
             InputEvent::PointerCancel => {
+                if let Some(doc_ref) = self.embed.document_ref() {
+                    let ev = ae_runtime::input::NativePointerEvent {
+                        pointer_id: 1,
+                        pointer_type: ae_runtime::input::NativePointerType::Mouse,
+                        action: ae_runtime::input::NativePointerAction::Cancel,
+                        button: -1,
+                        buttons: 0,
+                        click_count: 0,
+                        modifiers: ae_runtime::input::InputModifiers::default(),
+                        is_primary: true,
+                        sample: ae_runtime::input::PointerSample::default(),
+                        coalesced: Vec::new(),
+                        predicted: Vec::new(),
+                    };
+                    let mut sink = self.embed.input_sink();
+                    let _ = self.input.dispatch_pointer(
+                        &mut sink,
+                        &doc_ref,
+                        self.focus.map(HitTarget::to_slot),
+                        &ev,
+                    );
+                }
                 self.capture = false;
                 let ts = clock.now_us();
                 self.emit(

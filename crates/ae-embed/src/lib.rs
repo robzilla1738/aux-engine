@@ -34,10 +34,17 @@ pub use ae_devtools::{
     PendingLocationNavigation, TickReport,
 };
 use ae_dom::{Document, DomError};
-use ae_js_vm::{DomHost, DomHostError, HostMouseEvent};
+use ae_js_vm::{
+    DomHost, DomHostError, HostCompositionData, HostFocusData, HostInputEventData, HostKeyData,
+    HostMouseData, HostMouseEvent, HostPointerData, HostTouchData, HostTouchPoint, HostWheelData,
+};
 pub use ae_runtime::ScriptTier;
 pub use ae_runtime::dom::DocumentView;
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
+use ae_runtime::input::{
+    InputEventSink, InputModifiers, NativeKeyEvent, NativePointerEvent, NativeTouchPoint,
+    NativeWheelEvent, to_vm_modifiers, to_vm_pointer_sample,
+};
 
 #[cfg(test)]
 use json::Json;
@@ -292,6 +299,14 @@ impl Embed {
     #[must_use]
     pub fn document(&self) -> Option<Ref<'_, Document>> {
         self.document.as_ref().map(|document| document.borrow())
+    }
+
+    /// Cloned shared handle to the live document so trusted input dispatch can
+    /// borrow the document briefly between VM listener calls without holding a
+    /// simultaneous borrow across `Embed`.
+    #[must_use]
+    pub fn document_ref(&self) -> Option<DocumentRef> {
+        self.document.clone()
     }
 
     /// Monotonic DOM/CSSOM/scroll/canvas mutation epoch reported by the active
@@ -1026,14 +1041,20 @@ impl Embed {
         client_y: f64,
         button: u16,
     ) -> Result<bool, EmbedError> {
+        self.run_trusted_event(|session| {
+            session.fire_mouse_event(node_handle(slot), kind, client_x, client_y, button)
+        })
+    }
+
+    fn run_trusted_event(
+        &mut self,
+        fire: impl FnOnce(&mut Session) -> Result<bool, SessionError>,
+    ) -> Result<bool, EmbedError> {
         let event_start = std::time::Instant::now();
         self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
         self.session
             .set_eval_deadline(Some(event_start + EMBED_CLICK_EVAL_BUDGET));
-        let dispatch_result = self
-            .session
-            .fire_mouse_event(node_handle(slot), kind, client_x, client_y, button)
-            .map_err(EmbedError::Session);
+        let dispatch_result = fire(&mut self.session).map_err(EmbedError::Session);
         self.session.set_eval_deadline(None);
         self.session.set_instruction_fuel(u64::MAX);
         let allowed = match dispatch_result {
@@ -1047,6 +1068,13 @@ impl Embed {
             let _ = self.drain_dynamic_links();
         }
         Ok(allowed)
+    }
+
+    /// Returns a trusted [`InputEventSink`] backed directly by `ae-js-vm`
+    /// host-event dispatch (zero JS `eval`), guarded by `EMBED_SCRIPT_FUEL`
+    /// and `EMBED_CLICK_EVAL_BUDGET`.
+    pub fn input_sink(&mut self) -> EmbedInputSink<'_> {
+        EmbedInputSink { embed: self }
     }
 
     /// Traverses the realm's same-document `window.history` session stack by
@@ -1284,6 +1312,249 @@ fn runtime_node(document: &Document, handle: u64) -> Result<RuntimeNode, DomHost
         attributes,
         children,
     })
+}
+
+/// Trusted [`InputEventSink`] delegating directly to `ae-js-vm` host-event
+/// dispatch without evaluating JavaScript.
+#[derive(Debug)]
+pub struct EmbedInputSink<'a> {
+    embed: &'a mut Embed,
+}
+
+impl InputEventSink for EmbedInputSink<'_> {
+    fn pointer_event(
+        &mut self,
+        target: NodeSlot,
+        type_name: &str,
+        event: &NativePointerEvent,
+        related_target: Option<NodeSlot>,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> Result<bool, String> {
+        let coalesced: Vec<_> = event
+            .coalesced
+            .iter()
+            .copied()
+            .map(to_vm_pointer_sample)
+            .collect();
+        let predicted: Vec<_> = event
+            .predicted
+            .iter()
+            .copied()
+            .map(to_vm_pointer_sample)
+            .collect();
+        self.embed
+            .run_trusted_event(|session| {
+                session.fire_pointer_event(
+                    node_handle(target),
+                    HostPointerData {
+                        type_name,
+                        pointer_id: event.pointer_id,
+                        pointer_type: event.pointer_type.as_str(),
+                        sample: to_vm_pointer_sample(event.sample),
+                        width: 1.0,
+                        height: 1.0,
+                        button: event.button,
+                        buttons: event.buttons,
+                        detail: u32::from(event.click_count),
+                        modifiers: to_vm_modifiers(event.modifiers),
+                        is_primary: event.is_primary,
+                        bubbles,
+                        cancelable,
+                        related_target: related_target.map(node_handle),
+                        coalesced: &coalesced,
+                        predicted: &predicted,
+                    },
+                )
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    fn mouse_event(
+        &mut self,
+        target: NodeSlot,
+        type_name: &str,
+        x: f64,
+        y: f64,
+        button: i32,
+        buttons: u16,
+        detail: u32,
+        modifiers: InputModifiers,
+        related_target: Option<NodeSlot>,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> Result<bool, String> {
+        self.embed
+            .run_trusted_event(|session| {
+                session.fire_mouse_event_with(
+                    node_handle(target),
+                    HostMouseData {
+                        type_name,
+                        client_x: x,
+                        client_y: y,
+                        button,
+                        buttons,
+                        detail,
+                        modifiers: to_vm_modifiers(modifiers),
+                        bubbles,
+                        cancelable,
+                        related_target: related_target.map(node_handle),
+                    },
+                )
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    fn wheel_event(&mut self, target: NodeSlot, event: &NativeWheelEvent) -> Result<bool, String> {
+        self.embed
+            .run_trusted_event(|session| {
+                session.fire_wheel_event(
+                    node_handle(target),
+                    HostWheelData {
+                        client_x: event.x,
+                        client_y: event.y,
+                        delta_x: event.dx,
+                        delta_y: event.dy,
+                        delta_z: event.dz,
+                        delta_mode: event.delta_mode as u32,
+                        modifiers: to_vm_modifiers(event.modifiers),
+                    },
+                )
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    fn key_event(
+        &mut self,
+        target: NodeSlot,
+        type_name: &str,
+        event: &NativeKeyEvent,
+    ) -> Result<bool, String> {
+        self.embed
+            .run_trusted_event(|session| {
+                session.fire_key_event(
+                    node_handle(target),
+                    HostKeyData {
+                        type_name,
+                        key: &event.key,
+                        code: &event.code,
+                        repeat: event.repeat,
+                        is_composing: event.is_composing,
+                        modifiers: to_vm_modifiers(event.modifiers),
+                    },
+                )
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    fn composition_event(
+        &mut self,
+        target: NodeSlot,
+        type_name: &str,
+        data: &str,
+    ) -> Result<bool, String> {
+        self.embed
+            .run_trusted_event(|session| {
+                session.fire_composition_event(
+                    node_handle(target),
+                    HostCompositionData { type_name, data },
+                )
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    fn input_event(
+        &mut self,
+        target: NodeSlot,
+        type_name: &str,
+        data: Option<&str>,
+        input_type: &str,
+        is_composing: bool,
+        cancelable: bool,
+    ) -> Result<bool, String> {
+        self.embed
+            .run_trusted_event(|session| {
+                session.fire_input_event(
+                    node_handle(target),
+                    HostInputEventData {
+                        type_name,
+                        data,
+                        input_type,
+                        is_composing,
+                        cancelable,
+                    },
+                )
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    fn focus_event(
+        &mut self,
+        target: NodeSlot,
+        type_name: &str,
+        bubbles: bool,
+        related_target: Option<NodeSlot>,
+    ) -> Result<(), String> {
+        self.embed
+            .run_trusted_event(|session| {
+                session
+                    .fire_focus_event(
+                        node_handle(target),
+                        HostFocusData {
+                            type_name,
+                            bubbles,
+                            related_target: related_target.map(node_handle),
+                        },
+                    )
+                    .map(|()| true)
+            })
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn touch_event(
+        &mut self,
+        target: NodeSlot,
+        type_name: &str,
+        touches: &[(NodeSlot, NativeTouchPoint)],
+        target_touches: &[(NodeSlot, NativeTouchPoint)],
+        changed_touches: &[(NodeSlot, NativeTouchPoint)],
+        modifiers: InputModifiers,
+        cancelable: bool,
+    ) -> Result<bool, String> {
+        let map_pts = |pts: &[(NodeSlot, NativeTouchPoint)]| -> Vec<HostTouchPoint> {
+            pts.iter()
+                .map(|&(slot, pt)| HostTouchPoint {
+                    identifier: pt.id,
+                    target: node_handle(slot),
+                    client_x: pt.x,
+                    client_y: pt.y,
+                    radius_x: pt.radius_x,
+                    radius_y: pt.radius_y,
+                    rotation_angle: pt.rotation_angle,
+                    force: pt.force,
+                })
+                .collect()
+        };
+        let t = map_pts(touches);
+        let tt = map_pts(target_touches);
+        let ct = map_pts(changed_touches);
+        self.embed
+            .run_trusted_event(|session| {
+                session.fire_touch_event(
+                    node_handle(target),
+                    HostTouchData {
+                        type_name,
+                        touches: &t,
+                        target_touches: &tt,
+                        changed_touches: &ct,
+                        modifiers: to_vm_modifiers(modifiers),
+                        cancelable,
+                    },
+                )
+            })
+            .map_err(|err| err.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -2688,6 +2959,248 @@ mod tests {
         for (tier, value) in &values {
             assert_eq!(value, "179700", "{tier}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_native_input_events_report_is_trusted_and_script_events_do_not() -> Result<(), String>
+    {
+        use ae_runtime::input::{
+            InputDispatcher, InputModifiers, NativeCompositionAction, NativeCompositionEvent,
+            NativeKeyAction, NativeKeyEvent, NativePointerAction, NativePointerEvent,
+            NativePointerType, NativeTouchEvent, NativeTouchPoint, NativeWheelDeltaMode,
+            NativeWheelEvent, PointerSample,
+        };
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .load_html(
+                "<!doctype html><body><input id='t' type='text'><button id='b'>Go</button>\
+                 <script>\
+                   window.__log = [];\
+                   var t = document.getElementById('t');\
+                   ['pointerdown','pointermove','pointerup','mousedown','mouseup','click',\
+                    'wheel','keydown','beforeinput','input','keyup','compositionstart',\
+                    'compositionupdate','compositionend','touchstart','touchend','focus','blur']\
+                   .forEach(function(n){\
+                     t.addEventListener(n, function(e){\
+                       window.__log.push(n + ':' + e.isTrusted);\
+                       if (n === 'pointermove') {\
+                         window.__coal = e.getCoalescedEvents().length;\
+                         window.__pred = e.getPredictedEvents().length;\
+                       }\
+                     });\
+                   });\
+                   window.__scriptTrusted = new MouseEvent('click').isTrusted;\
+                 </script></body>",
+            )
+            .map_err(|e| e.to_string())?;
+        embed
+            .run_document_scripts(&mut |_| None)
+            .map_err(|e| e.to_string())?;
+        let doc_ref = embed.document_ref().ok_or("missing document")?;
+        let (input_slot, btn_slot) = {
+            let doc = doc_ref.borrow();
+            let mut found = (None, None);
+            let mut stack = vec![doc.root()];
+            while let Some(s) = stack.pop() {
+                if doc.node_type(s).ok() == Some(1) {
+                    match doc.attribute(s, "id").ok().flatten() {
+                        Some("t") => found.0 = Some(s),
+                        Some("b") => found.1 = Some(s),
+                        _ => {}
+                    }
+                }
+                let mut c = doc.first_child(s).ok().flatten();
+                while let Some(n) = c {
+                    stack.push(n);
+                    c = doc.next_sibling(n).ok().flatten();
+                }
+            }
+            (found.0.ok_or("missing #t")?, found.1.ok_or("missing #b")?)
+        };
+        let mut disp = InputDispatcher::new();
+        {
+            let mut sink = embed.input_sink();
+            let down = NativePointerEvent {
+                pointer_id: 1,
+                pointer_type: NativePointerType::Pen,
+                action: NativePointerAction::Down,
+                button: 0,
+                buttons: 1,
+                click_count: 1,
+                modifiers: InputModifiers::default(),
+                is_primary: true,
+                sample: PointerSample {
+                    x: 10.0,
+                    y: 10.0,
+                    pressure: 0.5,
+                    ..PointerSample::default()
+                },
+                coalesced: Vec::new(),
+                predicted: Vec::new(),
+            };
+            let _ = disp.dispatch_pointer(&mut sink, &doc_ref, Some(input_slot), &down)?;
+            let mv = NativePointerEvent {
+                action: NativePointerAction::Move,
+                coalesced: vec![PointerSample {
+                    x: 11.0,
+                    y: 10.0,
+                    ..PointerSample::default()
+                }],
+                predicted: vec![PointerSample {
+                    x: 14.0,
+                    y: 12.0,
+                    ..PointerSample::default()
+                }],
+                ..down.clone()
+            };
+            let _ = disp.dispatch_pointer(&mut sink, &doc_ref, Some(input_slot), &mv)?;
+            let up = NativePointerEvent {
+                action: NativePointerAction::Up,
+                buttons: 0,
+                ..down
+            };
+            let _ = disp.dispatch_pointer(&mut sink, &doc_ref, Some(input_slot), &up)?;
+            let _ = disp.dispatch_wheel(
+                &mut sink,
+                input_slot,
+                &NativeWheelEvent {
+                    x: 10.0,
+                    y: 10.0,
+                    dx: 0.0,
+                    dy: 12.0,
+                    dz: 0.0,
+                    delta_mode: NativeWheelDeltaMode::Pixel,
+                    modifiers: InputModifiers::default(),
+                    timestamp_us: 1,
+                },
+                600.0,
+            )?;
+            let _ = disp.dispatch_key(
+                &mut sink,
+                &doc_ref,
+                input_slot,
+                &NativeKeyEvent {
+                    action: NativeKeyAction::Down,
+                    key: "x".to_owned(),
+                    code: "KeyX".to_owned(),
+                    text: "x".to_owned(),
+                    modifiers: InputModifiers::default(),
+                    repeat: false,
+                    is_composing: false,
+                    timestamp_us: 2,
+                },
+            )?;
+            let _ = disp.dispatch_key(
+                &mut sink,
+                &doc_ref,
+                input_slot,
+                &NativeKeyEvent {
+                    action: NativeKeyAction::Up,
+                    key: "x".to_owned(),
+                    code: "KeyX".to_owned(),
+                    text: String::new(),
+                    modifiers: InputModifiers::default(),
+                    repeat: false,
+                    is_composing: false,
+                    timestamp_us: 3,
+                },
+            )?;
+            let _ = disp.dispatch_composition(
+                &mut sink,
+                &doc_ref,
+                input_slot,
+                &NativeCompositionEvent {
+                    action: NativeCompositionAction::Preedit,
+                    text: "a".to_owned(),
+                    timestamp_us: 4,
+                },
+            )?;
+            let _ = disp.dispatch_composition(
+                &mut sink,
+                &doc_ref,
+                input_slot,
+                &NativeCompositionEvent {
+                    action: NativeCompositionAction::Commit,
+                    text: "A".to_owned(),
+                    timestamp_us: 5,
+                },
+            )?;
+            let pt = NativeTouchPoint {
+                id: 1,
+                x: 10.0,
+                y: 10.0,
+                radius_x: 2.0,
+                radius_y: 2.0,
+                rotation_angle: 0.0,
+                force: 0.4,
+            };
+            let _ = disp.dispatch_touch(
+                &mut sink,
+                input_slot,
+                &NativeTouchEvent {
+                    action: NativePointerAction::Down,
+                    changed: vec![pt],
+                    modifiers: InputModifiers::default(),
+                    timestamp_us: 6,
+                },
+            )?;
+            let _ = disp.dispatch_touch(
+                &mut sink,
+                input_slot,
+                &NativeTouchEvent {
+                    action: NativePointerAction::Up,
+                    changed: vec![pt],
+                    modifiers: InputModifiers::default(),
+                    timestamp_us: 7,
+                },
+            )?;
+            let _ = disp.set_focus(&mut sink, &doc_ref, Some(btn_slot), false)?;
+        }
+        assert_eq!(
+            embed
+                .eval_js("String(window.__scriptTrusted)")
+                .map_err(|e| e.to_string())?,
+            "false"
+        );
+        assert_eq!(
+            embed
+                .eval_js("window.__coal + ',' + window.__pred")
+                .map_err(|e| e.to_string())?,
+            "1,1"
+        );
+        let log = embed
+            .eval_js("window.__log.join('|')")
+            .map_err(|e| e.to_string())?;
+        for expected in [
+            "pointerdown:true",
+            "mousedown:true",
+            "focus:true",
+            "pointermove:true",
+            "pointerup:true",
+            "mouseup:true",
+            "click:true",
+            "wheel:true",
+            "keydown:true",
+            "beforeinput:true",
+            "input:true",
+            "keyup:true",
+            "compositionstart:true",
+            "compositionupdate:true",
+            "compositionend:true",
+            "touchstart:true",
+            "touchend:true",
+            "blur:true",
+        ] {
+            assert!(log.contains(expected), "missing {expected} in {log}");
+        }
+        assert!(!log.contains(":false"), "untrusted native event in {log}");
+        assert_eq!(
+            embed
+                .eval_js("document.getElementById('t').value")
+                .map_err(|e| e.to_string())?,
+            "xA"
+        );
         Ok(())
     }
 }

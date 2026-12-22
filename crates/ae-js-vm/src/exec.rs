@@ -2974,7 +2974,12 @@ pub(crate) mod xslt;
 pub(crate) use animation_frame::install as install_animation_frames;
 pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};
 pub(crate) use dom::DomConstructor;
-pub use dom_event::HostMouseEvent;
+pub use dom_event::{
+    HostCompositionData, HostFocusData, HostInputEventData, HostInputModifiers, HostKeyData,
+    HostMouseData, HostMouseEvent, HostPointerData, HostPointerSample, HostTouchData,
+    HostTouchPoint, HostWheelData,
+};
+pub(crate) use dom_event::{N_POINTER_GET_COALESCED, N_POINTER_GET_PREDICTED};
 pub(crate) use exec_run::{fail_gc, write_slot};
 pub use fetch_api::{
     FetchEvent, FetchHost, FetchId, HostFetchHead, HostFetchRequest, HostFetchResponse,

@@ -61,6 +61,7 @@ use ae_storage::StorageError;
 /// [`dom::DocumentRef`] for devtools and embedder inspection.
 pub mod dom;
 mod event_loop;
+pub mod input;
 mod scripts;
 mod storage;
 

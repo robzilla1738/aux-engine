@@ -196,6 +196,9 @@ pub struct Realm {
     /// Document import map (WHATWG HTML §8.1.6.5).
     import_map: crate::import_map::ImportMap,
     instruction_fuel: u64,
+    /// Shared host-settable interrupt flag checked at loop back-edges, call
+    /// entry, and native iteration loops.
+    interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Optional cooperative wall-clock deadline checked between independent
     /// macrotasks and animation-frame callbacks (`None` in deterministic runs).
     task_deadline: Option<std::time::Instant>,
@@ -240,10 +243,31 @@ impl fmt::Debug for Realm {
 
 impl Realm {
     /// Sets the per-eval bytecode instruction budget. `u64::MAX` (the default)
-    /// is effectively unlimited. Conformance and embedding harnesses use a
-    /// finite budget to bound runaway programs cooperatively.
+    /// disables fuel counting for live execution, which uses
+    /// [`Self::interrupt_handle`] instead. Test and conformance harnesses set a
+    /// finite budget to bound runaway programs deterministically.
     pub fn set_instruction_fuel(&mut self, fuel: u64) {
         self.instruction_fuel = fuel;
+    }
+
+    /// Returns a thread-safe handle a host watchdog or browser process can set
+    /// to `true` to interrupt running script execution at the next loop
+    /// back-edge, call entry, or native iteration loop.
+    #[must_use]
+    pub fn interrupt_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.interrupt)
+    }
+
+    /// Requests interruption of the current or next script execution.
+    pub fn request_interrupt(&self) {
+        self.interrupt
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Clears a pending interrupt request so subsequent evaluations can run.
+    pub fn clear_interrupt(&self) {
+        self.interrupt
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Sets an optional cooperative wall-clock deadline checked between
@@ -484,6 +508,7 @@ impl Realm {
             page_modules: PageModuleState::default(),
             import_map: crate::import_map::ImportMap::default(),
             instruction_fuel: u64::MAX,
+            interrupt: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             task_deadline: None,
             eval_deadline: None,
             last_observer_layout_rev: None,
@@ -1236,6 +1261,7 @@ impl Realm {
             None
         };
         let instruction_fuel = self.instruction_fuel;
+        let interrupt = std::sync::Arc::clone(&self.interrupt);
         let task_deadline = self.task_deadline;
         let eval_deadline = self.eval_deadline;
         let last_observer_layout_rev = self.last_observer_layout_rev;
@@ -1275,6 +1301,7 @@ impl Realm {
             vm.import_map = import_map;
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
+            vm.interrupt = interrupt;
             vm.task_deadline = task_deadline;
             vm.eval_deadline = eval_deadline;
             vm.last_observer_layout_rev = last_observer_layout_rev;
@@ -2576,6 +2603,11 @@ pub(crate) struct Interp<'gc> {
     /// budget so a pathological or non-terminating program unwinds with a
     /// host error instead of consuming a worker forever.
     pub(crate) fuel: u64,
+    /// Shared host-settable interrupt flag checked at loop back-edges, call
+    /// entry, and native iteration loops.
+    pub(crate) interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Counter throttling `eval_deadline` clock reads to once per 4,096 checks.
+    pub(crate) deadline_tick: u16,
     /// Monotonic GC collection generation (`minor_collections + major_collections + 1`)
     /// used to invalidate object-pointer caches (such as `Map`/`Set` object-key
     /// hash buckets) lazily after any moving collection.

@@ -646,6 +646,8 @@ impl<'gc> Interp<'gc> {
             module_parent: None,
             module_import_waiters: Vec::new(),
             fuel: u64::MAX,
+            interrupt: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deadline_tick: 0,
             gc_epoch: 1,
             task_deadline: None,
             eval_deadline: None,
@@ -918,7 +920,11 @@ impl<'gc> Interp<'gc> {
             None
         };
         self.script_telemetry.depth = self.script_telemetry.depth.saturating_add(1);
-        let result = match self.check_stack() {
+        let result = match self
+            .check_interrupt()
+            .and_then(|()| self.check_deadline())
+            .and_then(|()| self.check_stack())
+        {
             // The frames above `depth` are already in place, so the failure is
             // theirs to handle or unwind, as if their next opcode had thrown.
             Err(Fail::Throw(value)) => {
@@ -955,19 +961,38 @@ impl<'gc> Interp<'gc> {
         result
     }
 
-    /// Native array and proxy walks share the interpreter's instruction budget.
-    pub(crate) fn charge_step(&mut self) -> Result<(), Fail<'gc>> {
-        self.fuel = self
-            .fuel
-            .checked_sub(1)
-            .ok_or_else(|| host("instruction fuel exhausted"))?;
-        if self.fuel.trailing_zeros() >= 12 {
-            return self.check_deadline();
+    /// Checks the host interrupt flag (and periodic wall-clock deadline when
+    /// configured) at loop back-edges, call entry, and native iteration loops.
+    #[inline]
+    pub(crate) fn check_interrupt(&mut self) -> Result<(), Fail<'gc>> {
+        if self.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(host("script interrupted"));
+        }
+        if self.eval_deadline.is_some() {
+            let tick = self.deadline_tick;
+            self.deadline_tick = tick.wrapping_add(1);
+            if tick.trailing_zeros() >= 12 {
+                return self.check_deadline();
+            }
         }
         Ok(())
     }
 
-    /// Reads the clock, so [`Self::charge_step`] asks only once in 4,096 steps.
+    /// Native array and proxy walks check interrupts and, when a test or
+    /// conformance harness sets finite fuel, decrement the instruction budget.
+    pub(crate) fn charge_step(&mut self) -> Result<(), Fail<'gc>> {
+        self.check_interrupt()?;
+        if self.fuel == u64::MAX {
+            return Ok(());
+        }
+        self.fuel = self
+            .fuel
+            .checked_sub(1)
+            .ok_or_else(|| host("instruction fuel exhausted"))?;
+        Ok(())
+    }
+
+    /// Reads the clock, so [`Self::check_interrupt`] asks only once in 4,096 checks.
     #[cold]
     #[inline(never)]
     fn check_deadline(&self) -> Result<(), Fail<'gc>> {
@@ -994,7 +1019,9 @@ impl<'gc> Interp<'gc> {
                 self.frames.pop();
                 return Ok(());
             }
-            self.charge_step()?;
+            if self.fuel != u64::MAX {
+                self.charge_step()?;
+            }
             // A compiled region raises its exceptions from inside the entry
             // gate, so they take the same path a thrown opcode does: the
             // driver records the value and unwinds, which is what lets an
@@ -1642,8 +1669,12 @@ impl<'gc> Interp<'gc> {
                 callee,
                 this_reg,
                 mode,
-            } => self.op_call(dst, callee, this_reg, mode),
+            } => {
+                self.check_interrupt()?;
+                self.op_call(dst, callee, this_reg, mode)
+            }
             Op::CallName { dst, name } => {
+                self.check_interrupt()?;
                 self.with_const_str(name, |vm, name| vm.call_name(dst, name))
             }
             Op::Return { src } => {
@@ -1931,7 +1962,10 @@ impl<'gc> Interp<'gc> {
                     }
                 }
             }
-            Op::SuperCall { dst } => self.super_call(dst),
+            Op::SuperCall { dst } => {
+                self.check_interrupt()?;
+                self.super_call(dst)
+            }
             Op::GetSuper { dst, key } => {
                 let raw = self.read_reg(key)?;
                 let value = self.get_super_val(raw)?;

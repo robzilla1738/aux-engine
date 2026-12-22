@@ -21,8 +21,8 @@ mod trace;
 use ae_js_vm::TimerOutcome;
 
 use crate::{EventLoop, RuntimeError, Turn};
-use policy::EventLoopPolicy;
-use trace::EventLoopTrace;
+pub use policy::EventLoopPolicy;
+pub use trace::{EventLoopTrace, FrameTrace};
 
 /// One ordered turn of [`EventLoop::pump`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +90,32 @@ impl EventLoop {
             .map_err(RuntimeError::Realm)
     }
 
-    /// Runs the loop on its virtual clocks until a step has nothing to do.
+    /// Sets whether this loop's page is hidden (throttling wakeups to `<= 1/sec`).
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.policy.hidden = hidden;
+    }
+
+    /// Whether this loop's page is currently hidden.
+    #[must_use]
+    pub const fn is_hidden(&self) -> bool {
+        self.policy.hidden
+    }
+
+    /// Mutable access to this loop's scheduling policy.
+    pub fn policy_mut(&mut self) -> &mut EventLoopPolicy {
+        &mut self.policy
+    }
+
+    /// Trace captured by the most recent [`EventLoop::pump`] or
+    /// [`EventLoop::pump_with_policy`] call.
+    #[must_use]
+    pub const fn last_trace(&self) -> &EventLoopTrace {
+        &self.last_trace
+    }
+
+    /// Runs the loop on its virtual clocks until a step has nothing to do,
+    /// using the configured [`EventLoopPolicy`] and saving the resulting
+    /// [`EventLoopTrace`] in [`EventLoop::last_trace`].
     ///
     /// Spec: WHATWG HTML §8.4. One step is one iteration of the loop:
     ///
@@ -115,8 +140,11 @@ impl EventLoop {
     /// # Errors
     /// Returns [`RuntimeError`] when the interpreter or the document host fails.
     pub fn pump(&mut self, max_steps: usize) -> Result<PumpReport, RuntimeError> {
-        let mut policy = EventLoopPolicy::default();
-        let (report, _trace) = self.pump_with_policy(max_steps, &mut policy)?;
+        let mut policy = self.policy;
+        let result = self.pump_with_policy(max_steps, &mut policy);
+        self.policy = policy;
+        let (report, trace) = result?;
+        self.last_trace = trace;
         Ok(report)
     }
 
@@ -129,7 +157,7 @@ impl EventLoop {
     ///
     /// # Errors
     /// Returns [`RuntimeError`] when the interpreter or the document host fails.
-    pub(crate) fn pump_with_policy(
+    pub fn pump_with_policy(
         &mut self,
         max_steps: usize,
         policy: &mut EventLoopPolicy,
@@ -140,13 +168,14 @@ impl EventLoop {
         for _ in 0..max_steps {
             let mut worked = false;
             if !policy.hidden {
-                let will_style = self.window.style_pass_needed();
+                let before_styles = self.window.style_builds();
                 #[allow(clippy::cast_possible_truncation)]
                 let frame_ts = self.window.animation_clock_ms as i64;
                 trace.begin_frame(frame_ts);
                 let (frames, more_work) = self.window.update_rendering()?;
                 trace.record_raf_callbacks(frames);
-                if will_style {
+                let after_styles = self.window.style_builds();
+                for _ in before_styles..after_styles {
                     trace.record_style_pass();
                 }
                 worked |= frames > 0 || more_work;
@@ -179,6 +208,7 @@ impl EventLoop {
             }
         }
         report.exhausted = !idle;
+        self.last_trace = trace.clone();
         Ok((report, trace))
     }
 }
@@ -581,10 +611,12 @@ mod tests {
                if (ticks >= 4) { clearInterval(handle); }
              }, 100);",
         )?;
-        let mut policy = super::EventLoopPolicy::hidden();
-        let (report, trace) = event_loop.pump_with_policy(16, &mut policy)?;
+        event_loop.set_hidden(true);
+        assert!(event_loop.is_hidden());
+        let report = event_loop.pump(16)?;
         assert!(!report.exhausted, "{report:?}");
         assert_eq!(event_loop.window().eval("ticks")?.value, "4");
+        let trace = event_loop.last_trace();
         assert!(trace.frames.is_empty(), "hidden page must skip rendering");
         assert_eq!(trace.hidden_wake_timestamps_ms, vec![100, 1100, 2100, 3100]);
         assert_eq!(trace.max_hidden_wakeups_per_second(), 1);
@@ -595,6 +627,8 @@ mod tests {
     #[test]
     fn visible_pump_trace_caps_style_layout_paint_at_once_per_frame() -> TestResult {
         let mut event_loop = loop_with_dom()?;
+        // Settle initial styles so frame 0 starts clean before rAF mutates the DOM.
+        let _ = event_loop.pump(4)?;
         event_loop.window().eval(
             "var frames = 0;
              function tick() {
@@ -607,10 +641,13 @@ mod tests {
              }
              requestAnimationFrame(tick);",
         )?;
-        let mut policy = super::EventLoopPolicy::default();
-        let (report, trace) = event_loop.pump_with_policy(16, &mut policy)?;
+        let report = event_loop.pump(16)?;
         assert!(!report.exhausted, "{report:?}");
         assert_eq!(event_loop.window().eval("frames")?.value, "3");
+        let trace = event_loop.last_trace();
+        // Clean frame where rAF mutated the DOM must record exactly 1 style pass (not 0).
+        assert_eq!(trace.frames[0].style_passes, 1, "{trace:?}");
+        assert_eq!(trace.frames[1].style_passes, 1, "{trace:?}");
         assert!(trace.max_style_per_frame() <= 1);
         assert!(trace.max_layout_per_frame() <= 1);
         assert!(trace.max_paint_per_frame() <= 1);

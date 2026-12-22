@@ -83,11 +83,14 @@ fn run() -> Result<(), String> {
             continue;
         };
         let line = format!(
-            "  {}: passed {}/{} failed {} emitted {} osr {} deoptimized {} unavailable {} harness_errors {}\n",
+            "  {}: correct {}/{} wrong {} not_compiled {} not_run {} native_entered {} emitted {} osr {} deoptimized {} unavailable {} harness_errors {}\n",
             tier.report_label(),
-            summary.passed,
+            summary.accounting.correct,
             summary.total,
-            summary.failed,
+            summary.accounting.wrong,
+            summary.accounting.not_compiled,
+            summary.accounting.not_run,
+            summary.accounting.native_entered,
             summary.emitted,
             summary.osr,
             summary.deoptimized,
@@ -249,15 +252,17 @@ fn emit_receipt(
     let mut passed = 0_u64;
     let mut failed = 0_u64;
     let mut errors = 0_u64;
+    let mut skipped = 0_u64;
+    let mut unrun = 0_u64;
     for summary in matrix.tier_summaries.values() {
-        let p = summary.passed;
-        let e = summary.harness_errors;
-        let t = summary.total;
-        passed = passed.saturating_add(p);
-        errors = errors.saturating_add(e);
-        failed = failed.saturating_add(t.saturating_sub(p).saturating_sub(e));
+        let acc = summary.accounting;
+        passed = passed.saturating_add(acc.correct);
+        failed = failed.saturating_add(acc.wrong);
+        errors = errors.saturating_add(summary.harness_errors);
+        skipped = skipped.saturating_add(acc.not_compiled);
+        unrun = unrun.saturating_add(acc.not_run.saturating_sub(summary.harness_errors));
     }
-    let counts = ReceiptCounts::from_buckets(passed, failed, errors, 0, 0, 0, 0, 0)
+    let counts = ReceiptCounts::from_buckets(passed, failed, errors, 0, 0, skipped, unrun, 0)
         .map_err(|err| err.to_string())?;
     let is_subset = options.limit.is_some()
         || options.skip > 0

@@ -357,6 +357,33 @@ pub struct Test262CaseMatrix {
     pub completions_parity: bool,
 }
 
+/// Orthogonal outcome partition for honest tier accounting (`JS-04`).
+///
+/// `correct + wrong + not_compiled + not_run == total`. Native execution is
+/// tracked independently via `native_entered = native_correct + native_wrong +
+/// native_error` so entering native code is never conflated with returning a
+/// correct result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Test262TierAccounting {
+    /// Ran, satisfied tier execution rules, and matched Test262 metadata.
+    pub correct: u64,
+    /// Ran and produced a completion violating Test262 metadata, regardless of
+    /// whether native code ran.
+    pub wrong: u64,
+    /// Ran and matched Test262 metadata without entering native code (fallback).
+    pub not_compiled: u64,
+    /// Did not produce a JavaScript completion (unavailable, refused, or error).
+    pub not_run: u64,
+    /// Cells where compiled native code actually executed.
+    pub native_entered: u64,
+    /// Native-executed cells whose completion matched Test262 metadata.
+    pub native_correct: u64,
+    /// Native-executed cells whose completion violated Test262 metadata.
+    pub native_wrong: u64,
+    /// Native-executed cells that ended with a harness/infrastructure error.
+    pub native_error: u64,
+}
+
 /// Aggregate per-tier pass summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Test262TierSummary {
@@ -393,6 +420,8 @@ pub struct Test262TierSummary {
     pub emitted_passed: u64,
     /// Loop-OSR cells that satisfied metadata.
     pub osr_passed: u64,
+    /// Orthogonal correctness vs. native-execution accounting.
+    pub accounting: Test262TierAccounting,
 }
 
 impl Test262TierSummary {
@@ -1013,6 +1042,30 @@ fn harness_error_case_matrix(
     }
 }
 
+fn baseline_executed_compiled(
+    tier: Test262Tier,
+    baseline: Test262BaselineState,
+    osr: Option<&Test262OsrObservation>,
+) -> bool {
+    match tier {
+        Test262Tier::Tier0Interpreter => false,
+        Test262Tier::Tier1BaselineJit | Test262Tier::Tier3PeakOptimizingCompiler => {
+            match baseline {
+                Test262BaselineState::Emitted => true,
+                Test262BaselineState::Osr => {
+                    osr.is_some_and(Test262OsrObservation::executed_compiled)
+                }
+                Test262BaselineState::Unreported
+                | Test262BaselineState::Deoptimized
+                | Test262BaselineState::Unavailable => false,
+            }
+        }
+        // Tier 2 is the guarded-region engine: it counts only when a compiled
+        // region completed natively.
+        Test262Tier::Tier2FastOptimizingJit => baseline == Test262BaselineState::Emitted,
+    }
+}
+
 fn execute_case_matrix(
     case: &Test262Case,
     executor: &dyn Test262Executor,
@@ -1022,40 +1075,13 @@ fn execute_case_matrix(
     let mut completions = Vec::new();
     for tier in tiers {
         let run = executor.execute_detailed(*tier, case);
-        // Tier 1 is evidence only when compiled code actually ran: a
-        // whole-entry or returning leaf (`Emitted`) or a compiled loop body (`Osr`). A
-        // deoptimized/unavailable state is never a pass even when the adapter
-        // produced a completion some other way, and a reported `Osr` state
-        // without the observation that a body executed does not count. Tiers
-        // without a published/unpublished distinction pass only from an
+        // Compiled tiers are evidence only when compiled code actually ran: a
+        // whole-entry or returning leaf (`Emitted`) or a compiled loop body
+        // (`Osr`) with `executed_compiled()`. Tier 0 passes only from an
         // `Unreported` row, so an explicit state is always decisive.
         let baseline_counts = match tier {
-            Test262Tier::Tier1BaselineJit => match run.baseline {
-                Test262BaselineState::Emitted => true,
-                Test262BaselineState::Osr => run
-                    .osr
-                    .as_ref()
-                    .is_some_and(Test262OsrObservation::executed_compiled),
-                Test262BaselineState::Unreported
-                | Test262BaselineState::Deoptimized
-                | Test262BaselineState::Unavailable => false,
-            },
-            // Tier 2 is the guarded-region engine: like Tier 1 it is evidence
-            // only when compiled code actually ran. Tier 3 is the peak engine:
-            // a guarded region (`Emitted`) or a compiled loop body (`Osr`)
-            // counts, sharing the Tier 1/2 evidence rule over the peak backend.
-            Test262Tier::Tier2FastOptimizingJit => run.baseline == Test262BaselineState::Emitted,
-            Test262Tier::Tier3PeakOptimizingCompiler => match run.baseline {
-                Test262BaselineState::Emitted => true,
-                Test262BaselineState::Osr => run
-                    .osr
-                    .as_ref()
-                    .is_some_and(Test262OsrObservation::executed_compiled),
-                Test262BaselineState::Unreported
-                | Test262BaselineState::Deoptimized
-                | Test262BaselineState::Unavailable => false,
-            },
             Test262Tier::Tier0Interpreter => run.baseline == Test262BaselineState::Unreported,
+            _ => baseline_executed_compiled(*tier, run.baseline, run.osr.as_ref()),
         };
         let completion_passed = run
             .outcome
@@ -1107,6 +1133,22 @@ fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
                 summary.passed += 1;
             }
             let state = tier_cell_state(cell);
+            let native_entered =
+                baseline_executed_compiled(*tier, cell.baseline, cell.osr.as_ref());
+            if native_entered {
+                summary.accounting.native_entered += 1;
+                match &cell.outcome {
+                    Err(_) => summary.accounting.native_error += 1,
+                    Ok(_) if cell.completion_passed => summary.accounting.native_correct += 1,
+                    Ok(_) => summary.accounting.native_wrong += 1,
+                }
+            }
+            match &cell.outcome {
+                Err(_) => summary.accounting.not_run += 1,
+                Ok(_) if !cell.completion_passed => summary.accounting.wrong += 1,
+                Ok(_) if cell.expectation_passed => summary.accounting.correct += 1,
+                Ok(_) => summary.accounting.not_compiled += 1,
+            }
             match state {
                 "interpreted" => summary.interpreted += 1,
                 "deoptimized" => summary.deoptimized += 1,
@@ -1408,6 +1450,31 @@ fn tier_summary_json(tier: Test262Tier, summary: Test262TierSummary) -> JsonValu
         json_u64(summary.unavailable_failed),
     );
     row.insert("compiled_coverage".to_owned(), JsonValue::Object(coverage));
+    let mut accounting = BTreeMap::new();
+    accounting.insert("correct".to_owned(), json_u64(summary.accounting.correct));
+    accounting.insert("wrong".to_owned(), json_u64(summary.accounting.wrong));
+    accounting.insert(
+        "not_compiled".to_owned(),
+        json_u64(summary.accounting.not_compiled),
+    );
+    accounting.insert("not_run".to_owned(), json_u64(summary.accounting.not_run));
+    accounting.insert(
+        "native_entered".to_owned(),
+        json_u64(summary.accounting.native_entered),
+    );
+    accounting.insert(
+        "native_correct".to_owned(),
+        json_u64(summary.accounting.native_correct),
+    );
+    accounting.insert(
+        "native_wrong".to_owned(),
+        json_u64(summary.accounting.native_wrong),
+    );
+    accounting.insert(
+        "native_error".to_owned(),
+        json_u64(summary.accounting.native_error),
+    );
+    row.insert("accounting".to_owned(), JsonValue::Object(accounting));
     if tier != Test262Tier::Tier0Interpreter {
         row.insert(
             "emitted_passed".to_owned(),
@@ -2847,6 +2914,96 @@ throw new TypeError("x");
                 outcome: self.execute(tier, case),
             }
         }
+    }
+
+    struct WrongNativeExecutor;
+
+    impl Test262Executor for WrongNativeExecutor {
+        fn execute(
+            &self,
+            _tier: Test262Tier,
+            _case: &Test262Case,
+        ) -> Result<JsCompletion, Test262ExecutionError> {
+            Ok(JsCompletion::Throw {
+                error_type: "Test262Error".to_owned(),
+                message: Some("wrong native result".to_owned()),
+            })
+        }
+
+        fn execute_detailed(&self, tier: Test262Tier, case: &Test262Case) -> Test262TierRun {
+            let (baseline, outcome) = match tier {
+                Test262Tier::Tier0Interpreter => {
+                    (Test262BaselineState::Unreported, Ok(JsCompletion::Normal))
+                }
+                Test262Tier::Tier1BaselineJit => {
+                    (Test262BaselineState::Emitted, self.execute(tier, case))
+                }
+                Test262Tier::Tier2FastOptimizingJit => {
+                    (Test262BaselineState::Deoptimized, self.execute(tier, case))
+                }
+                Test262Tier::Tier3PeakOptimizingCompiler => (
+                    Test262BaselineState::Unavailable,
+                    Err(Test262ExecutionError {
+                        message: "tier3 unavailable".to_owned(),
+                    }),
+                ),
+            };
+            Test262TierRun {
+                baseline,
+                osr: None,
+                variants: Vec::new(),
+                outcome,
+            }
+        }
+    }
+
+    #[test]
+    fn tier_accounting_splits_native_entry_from_correctness() -> Result<(), Test262Error> {
+        let pos_src = "/*---\ndescription: positive\n---*/\n1 + 1;\n";
+        let case = Test262Case {
+            test_id: "pos.js".to_owned(),
+            path: PathBuf::from("pos.js"),
+            source: pos_src.to_owned(),
+            metadata: parse_test262_frontmatter(pos_src)?,
+        };
+        let matrix = run_test262_parity_matrix(std::slice::from_ref(&case), &WrongNativeExecutor);
+        // Tier 0: correct, never native.
+        let t0 = matrix.tier_summaries[&Test262Tier::Tier0Interpreter].accounting;
+        assert_eq!(t0.correct, 1);
+        assert_eq!(t0.wrong, 0);
+        assert_eq!(t0.not_compiled, 0);
+        assert_eq!(t0.not_run, 0);
+        assert_eq!(t0.native_entered, 0);
+        // Tier 1: entered native code AND returned the wrong result -> strictly wrong.
+        let t1 = matrix.tier_summaries[&Test262Tier::Tier1BaselineJit].accounting;
+        assert_eq!(t1.correct, 0);
+        assert_eq!(t1.wrong, 1);
+        assert_eq!(t1.not_compiled, 0);
+        assert_eq!(t1.not_run, 0);
+        assert_eq!(t1.native_entered, 1);
+        assert_eq!(t1.native_correct, 0);
+        assert_eq!(t1.native_wrong, 1);
+        assert_eq!(t1.native_error, 0);
+        // Tier 2: deoptimized baseline returning a wrong result -> strictly wrong.
+        let t2 = matrix.tier_summaries[&Test262Tier::Tier2FastOptimizingJit].accounting;
+        assert_eq!(t2.correct, 0);
+        assert_eq!(t2.wrong, 1);
+        assert_eq!(t2.not_compiled, 0);
+        assert_eq!(t2.not_run, 0);
+        assert_eq!(t2.native_entered, 0);
+        // Tier 3: unavailable error without completion -> strictly not_run.
+        let t3 = matrix.tier_summaries[&Test262Tier::Tier3PeakOptimizingCompiler].accounting;
+        assert_eq!(t3.correct, 0);
+        assert_eq!(t3.wrong, 0);
+        assert_eq!(t3.not_compiled, 0);
+        assert_eq!(t3.not_run, 1);
+        assert_eq!(t3.native_entered, 0);
+
+        let json = test262_parity_matrix_json(&matrix);
+        assert!(json.contains("\"accounting\""), "{json}");
+        assert!(json.contains("\"native_wrong\": 1"), "{json}");
+        assert!(json.contains("\"not_run\": 1"), "{json}");
+        Ok(())
     }
 
     #[test]

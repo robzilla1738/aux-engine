@@ -133,7 +133,12 @@ impl TargetArch {
         }
     }
 
-    /// Whether strict W^X native execution is supported on the running OS + CPU.
+    /// Whether strict W^X native execution of compiler-emitted [`CompiledCode`]
+    /// leaves is supported on the running OS + CPU.
+    ///
+    /// Note: Windows `x86_64` is excluded for `CompiledCode` until the compiler
+    /// lowers to the Win64 ABI (the current `x86_64` backend emits System V AMD64).
+    /// [`PublishedCode`] still supports Windows `x86_64` for caller-supplied Win64 code.
     #[must_use]
     pub const fn host_can_publish_wx() -> bool {
         cfg!(any(
@@ -142,10 +147,7 @@ impl TargetArch {
                 target_os = "linux",
                 any(target_arch = "aarch64", target_arch = "x86_64")
             ),
-            all(
-                target_os = "windows",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            )
+            all(target_os = "windows", target_arch = "aarch64")
         ))
     }
 }

@@ -483,8 +483,11 @@ fn encode_windows_unwind(
     };
     if target == TargetArch::Arm64 {
         // Minimal ARM64 `.xdata` header (v0, X=0, E=0, EpilogCount=1, CodeWords=1).
+        if !code_size.is_multiple_of(4) || code_size / 4 > 0x3_FFFF {
+            return Err(CodegenError::Encode);
+        }
         let mut xdata = Vec::new();
-        let func_len_words = (code_size / 4) & 0x3_FFFF;
+        let func_len_words = code_size / 4;
         let header = func_len_words | (1 << 22) | (1 << 27);
         xdata.extend_from_slice(&header.to_le_bytes());
         // Epilog scope: start offset 0, condition 0xE, index 0.
@@ -653,17 +656,43 @@ impl PublishedCode {
 
     /// Calls entry offset `0` with up to 8 `u64` / pointer arguments.
     ///
+    /// # Safety
+    /// The caller must guarantee that the code at offset `0` is a valid
+    /// function entry point obeying the host platform's C ABI (`AAPCS64` on
+    /// `aarch64`, System V AMD64 on Linux `x86_64`, Win64 on Windows `x86_64`),
+    /// preserves all callee-saved registers and stack balance, performs only
+    /// valid memory accesses and calls, and that every pointer encoded inside
+    /// `args` remains valid for the duration of the call.
+    ///
     /// # Errors
     /// Returns [`CodegenError::TooManyArguments`] when `args.len() > 8`.
-    pub fn call(&self, args: &[u64]) -> Result<u64, CodegenError> {
-        self.call_at(0, args)
+    // SAFETY: Caller-enforced contract documented in `# Safety` above; this
+    // method delegates directly to `call_at_inner` with offset `0`.
+    #[allow(unsafe_code)]
+    pub unsafe fn call(&self, args: &[u64]) -> Result<u64, CodegenError> {
+        self.call_at_inner(0, args)
     }
 
     /// Calls byte `offset` inside the published code buffer.
     ///
+    /// # Safety
+    /// The caller must guarantee that `offset` is a valid function entry point
+    /// (not mid-instruction or past a prologue) obeying the host platform's C
+    /// ABI (`AAPCS64` on `aarch64`, System V AMD64 on Linux `x86_64`, Win64 on
+    /// Windows `x86_64`), preserves all callee-saved registers and stack
+    /// balance, performs only valid memory accesses and calls, and that every
+    /// pointer encoded inside `args` remains valid for the duration of the call.
+    ///
     /// # Errors
     /// Rejects out-of-range offsets, unaligned ARM64 offsets, or `args.len() > 8`.
-    pub fn call_at(&self, offset: usize, args: &[u64]) -> Result<u64, CodegenError> {
+    // SAFETY: Caller-enforced contract documented in `# Safety` above; bounds
+    // and alignment are validated in `call_at_inner` before invoking the page.
+    #[allow(unsafe_code)]
+    pub unsafe fn call_at(&self, offset: usize, args: &[u64]) -> Result<u64, CodegenError> {
+        self.call_at_inner(offset, args)
+    }
+
+    fn call_at_inner(&self, offset: usize, args: &[u64]) -> Result<u64, CodegenError> {
         if args.len() > 8 {
             return Err(CodegenError::TooManyArguments {
                 count: u8::try_from(args.len()).unwrap_or(u8::MAX),
@@ -784,7 +813,10 @@ impl PublishedLeaves {
             offsets.push(bytes.len());
             bytes.extend_from_slice(leaf.bytes());
         }
-        if Some(target) != TargetArch::HOST {
+        if Some(target) != TargetArch::HOST
+            || (cfg!(all(target_os = "windows", target_arch = "x86_64"))
+                && target == TargetArch::X86_64)
+        {
             return Err(CodegenError::JitUnavailable);
         }
         #[cfg(any(
@@ -1008,8 +1040,9 @@ fn copy_bytes(bytes: &[u8], dest: *mut u8) {
 fn transmute_leaf(entry: *mut u8) -> Leaf {
     // SAFETY: `entry` points to validated host-ISA machine code inside an
     // immutable executable mapping whose instruction cache has been flushed.
-    // The caller preserves callee-saved registers and stack invariants and
-    // places the `u64` result in `x0` / `rax`, matching `Leaf`.
+    // `PublishedLeaves`/`execute` only accept compiler-emitted `CompiledCode`
+    // matching the host C ABI; `PublishedCode::call`/`call_at` are `unsafe fn`
+    // requiring callers to uphold the exact ABI, stack, and memory contract.
     #[allow(unsafe_code)]
     unsafe {
         std::mem::transmute::<*mut u8, Leaf>(entry)
@@ -1340,13 +1373,19 @@ mod platform {
             // Win32 `GetCurrentProcess()` pseudo-handle `(HANDLE)-1`, and
             // `[dest, dest + page.len)` lies within the `VirtualAlloc` region.
             #[allow(unsafe_code)]
-            let _ = unsafe {
+            let flushed = unsafe {
                 FlushInstructionCache(
                     std::ptr::without_provenance_mut(usize::MAX),
                     dest.cast::<c_void>(),
                     page.len,
                 )
             };
+            if flushed == 0 {
+                return Err(CodegenError::Jit {
+                    op: "FlushInstructionCache",
+                    errno: last_error(),
+                });
+            }
             let mut old_protect = 0_u32;
             // SAFETY: `dest` is the base pointer returned by `VirtualAlloc` and
             // `old_protect` is a valid aligned stack `u32`. Transitions RW -> RX.
@@ -1524,10 +1563,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
-    ))]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     #[test]
     fn cpu_executes_emitted_add_x86_64() -> Result<(), crate::error::CodegenError> {
         use crate::x86_64::{RAX, RDI, RSI, XInst, encode};

@@ -87,7 +87,12 @@ fn assert_arm64_matches_native(
         native_args[1] = u64::try_from(cb as usize).unwrap_or(0);
     }
     let published = PublishedCode::publish(code)?;
-    let native_ret = published.call(&native_args)?;
+    // SAFETY: Tests construct valid AAPCS64 machine code with balanced stack
+    // and preserved callee-saved registers (`x19..=x29`, `d8..=d15`, never
+    // touching `x18`), `native_mem` stays live and exclusively owned during
+    // the call, and `host_callback` matches `extern "C" fn(u64, u64) -> u64`.
+    #[allow(unsafe_code)]
+    let native_ret = unsafe { published.call(&native_args)? };
     assert_eq!(native_ret, emu_out.ret, "ARM64 return mismatch");
     assert_eq!(native_mem, emu_mem, "ARM64 memory buffer mismatch");
     Ok(())
@@ -1809,6 +1814,19 @@ fn unwind_tables_encode_valid_eh_frame_compact_and_windows_pdata() -> Result<(),
         40,
     )?;
     assert_eq!(x64_simple.compact_unwind.encoding, 0x0100_0001);
+    // ARM64 Windows `.xdata` rejects misaligned sizes and functions > 1 MiB.
+    assert!(matches!(
+        UnwindData::build(TargetArch::Arm64, &UnwindInfo::leaf(6), 6),
+        Err(CodegenError::Encode)
+    ));
+    assert!(matches!(
+        UnwindData::build(
+            TargetArch::Arm64,
+            &UnwindInfo::leaf((0x3_FFFF + 1) * 4),
+            (0x3_FFFF + 1) * 4
+        ),
+        Err(CodegenError::Encode)
+    ));
     Ok(())
 }
 

@@ -474,7 +474,7 @@ fn resolve_inset_edges(style: &ComputedStyle) -> Result<Edges<Specified>, Layout
 fn resolve_font_query(
     style: &ComputedStyle,
     inherited: &Inherited,
-    font_size: f32,
+    font_size: f64,
 ) -> Result<FontQuery, LayoutError> {
     use crate::error::or_fallback_with;
 

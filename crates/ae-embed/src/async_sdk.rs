@@ -1,0 +1,1291 @@
+//! Thread-safe asynchronous embedding SDK implementing Aux Engine SPEC §21.
+//!
+//! Unlike the single-threaded `!Send` [`crate::host::Host`] and [`crate::Embed`]
+//! surfaces, every handle in this module (`AsyncEngine`, `AsyncStoragePartition`,
+//! `AsyncWebView`, `FrameSink`, `AudioTap`, `ExtensionManager`) is `Send + Sync`
+//! and backed by a pluggable [`BrowserDriver`] (implemented by `ae-browser` over
+//! `ae-kernel::BrowserKernel`, `ae-net::NetworkService`, and OS-sandboxed
+//! `ae-renderer` children).
+//!
+//! CPU frames today and GPU shared-texture frames in `HOST-09b` arrive through
+//! the exact same [`FrameSink`] trait via [`FramePayload`].
+//!
+//! Spec: Aux Engine SPEC §4.4 and §21 (`ae-embed`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use crate::EmbedError;
+use crate::sdk::{AppearanceConfig, HostSurface, PartitionSpec, ReadOptions};
+
+/// Opaque identifier for a navigation issued on an [`AsyncWebView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NavigationId(pub u64);
+
+/// Opaque identifier for an installed extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExtensionId(pub u64);
+
+/// Wall-clock timestamp in milliseconds since the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Timestamp {
+    /// Milliseconds since `1970-01-01T00:00:00Z`.
+    pub unix_ms: u64,
+}
+
+impl Timestamp {
+    /// Creates a timestamp representing the Unix epoch.
+    #[must_use]
+    pub const fn epoch() -> Self {
+        Self { unix_ms: 0 }
+    }
+
+    /// Creates a timestamp from epoch milliseconds.
+    #[must_use]
+    pub const fn from_unix_ms(unix_ms: u64) -> Self {
+        Self { unix_ms }
+    }
+}
+
+/// Bitmask selecting which browsing data categories [`AsyncStoragePartition::clear_data`] removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct DataKinds(u32);
+
+impl DataKinds {
+    /// Cookies (including partitioned cookies).
+    pub const COOKIES: Self = Self(1 << 0);
+    /// `localStorage` and `sessionStorage`.
+    pub const STORAGE: Self = Self(1 << 1);
+    /// HTTP and subresource cache entries.
+    pub const CACHE: Self = Self(1 << 2);
+    /// `IndexedDB` databases.
+    pub const INDEXED_DB: Self = Self(1 << 3);
+    /// All supported browsing data categories.
+    pub const ALL: Self = Self(0b1111);
+
+    /// Combines two category sets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Reports whether all flags in `other` are present.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Raw bit representation.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+/// Request parameters for [`AsyncWebView::navigate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavigationRequest {
+    /// Target URL (`https://`, `http://`, `about:`, `data:`, or `file://`).
+    pub url: String,
+    /// HTTP method (`GET`, `POST`, etc.).
+    pub method: String,
+    /// Additional request headers.
+    pub headers: Vec<(String, String)>,
+    /// Optional request body bytes.
+    pub body: Option<Vec<u8>>,
+    /// Optional HTTP `Referer`.
+    pub referrer: Option<String>,
+    /// Replace the current history entry instead of pushing a new one.
+    pub replace: bool,
+    /// Optional caller-supplied HTML body (skips network fetch when present).
+    pub html_override: Option<String>,
+}
+
+impl NavigationRequest {
+    /// Builds a simple `GET` navigation to `url`.
+    #[must_use]
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+            referrer: None,
+            replace: false,
+            html_override: None,
+        }
+    }
+
+    /// Builds a navigation installing caller-supplied `html` for `url`.
+    #[must_use]
+    pub fn html(url: impl Into<String>, html: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+            referrer: None,
+            replace: false,
+            html_override: Some(html.into()),
+        }
+    }
+}
+
+/// Execution realm selector for [`AsyncWebView::evaluate`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ScriptWorld {
+    /// The page's primary JavaScript realm.
+    Main,
+    /// An isolated extension/automation world identified by name.
+    Isolated(String),
+}
+
+/// Typed value returned from [`AsyncWebView::evaluate`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsValue {
+    /// JavaScript `undefined` or `null`.
+    Null,
+    /// JavaScript boolean.
+    Bool(bool),
+    /// JavaScript IEEE 754 number.
+    Number(f64),
+    /// Stringified JavaScript value.
+    String(String),
+}
+
+impl JsValue {
+    /// Parses a stringified renderer eval result into a [`JsValue`].
+    #[must_use]
+    pub fn from_renderer_string(raw: String) -> Self {
+        match raw.as_str() {
+            "null" | "undefined" => Self::Null,
+            "true" => Self::Bool(true),
+            "false" => Self::Bool(false),
+            _ => raw
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && !raw.is_empty() && raw.trim() == raw)
+                .map_or(Self::String(raw), Self::Number),
+        }
+    }
+
+    /// Renders this value as text for callers expecting a string representation.
+    #[must_use]
+    pub fn as_display_string(&self) -> String {
+        match self {
+            Self::Null => "null".to_owned(),
+            Self::Bool(b) => b.to_string(),
+            Self::Number(n) => n.to_string(),
+            Self::String(s) => s.clone(),
+        }
+    }
+}
+
+/// Format magic header for [`PageSnapshotBlob`].
+const SNAPSHOT_MAGIC: &[u8; 4] = b"AEBS";
+/// Format version for [`PageSnapshotBlob`].
+pub const SNAPSHOT_FORMAT_VERSION: u16 = 1;
+/// Hard upper bound on decoded snapshot size (32 MiB).
+pub const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Serialized cold snapshot produced by [`AsyncWebView::serialize_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSnapshotBlob {
+    /// Snapshot wire format version.
+    pub format_version: u16,
+    /// Serialized document URL.
+    pub url: String,
+    /// Raw encoded payload bytes (`AEBS` magic + version + length-prefixed URL & HTML).
+    pub bytes: Vec<u8>,
+}
+
+impl PageSnapshotBlob {
+    /// Encodes `(url, html)` into a bounded, versioned [`PageSnapshotBlob`].
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Response`] if the payload exceeds [`MAX_SNAPSHOT_BYTES`].
+    pub fn encode(url: &str, html: &str) -> Result<Self, EmbedError> {
+        let url_bytes = url.as_bytes();
+        let html_bytes = html.as_bytes();
+        let total = 4_usize
+            .saturating_add(2)
+            .saturating_add(4)
+            .saturating_add(url_bytes.len())
+            .saturating_add(4)
+            .saturating_add(html_bytes.len());
+        if total > MAX_SNAPSHOT_BYTES {
+            return Err(EmbedError::Response("page snapshot exceeds 32 MiB".into()));
+        }
+        let url_len = u32::try_from(url_bytes.len())
+            .map_err(|_| EmbedError::Response("snapshot URL too long".into()))?;
+        let html_len = u32::try_from(html_bytes.len())
+            .map_err(|_| EmbedError::Response("snapshot HTML too long".into()))?;
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&url_len.to_le_bytes());
+        bytes.extend_from_slice(url_bytes);
+        bytes.extend_from_slice(&html_len.to_le_bytes());
+        bytes.extend_from_slice(html_bytes);
+        Ok(Self {
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            url: url.to_owned(),
+            bytes,
+        })
+    }
+
+    /// Validates and decodes `(url, html)` from this blob.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Response`] on malformed headers, versions, or bounds.
+    pub fn decode(&self) -> Result<(String, String), EmbedError> {
+        if self.bytes.len() < 14 || self.bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(EmbedError::Response("invalid snapshot blob length".into()));
+        }
+        if &self.bytes[..4] != SNAPSHOT_MAGIC {
+            return Err(EmbedError::Response("invalid snapshot blob magic".into()));
+        }
+        let ver = u16::from_le_bytes([self.bytes[4], self.bytes[5]]);
+        if ver != SNAPSHOT_FORMAT_VERSION {
+            return Err(EmbedError::Response(format!(
+                "unsupported snapshot blob version {ver}"
+            )));
+        }
+        let url_len = usize::try_from(u32::from_le_bytes([
+            self.bytes[6],
+            self.bytes[7],
+            self.bytes[8],
+            self.bytes[9],
+        ]))
+        .map_err(|_| EmbedError::Response("snapshot URL length overflow".into()))?;
+        let url_end = 10_usize
+            .checked_add(url_len)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or_else(|| EmbedError::Response("snapshot URL truncated".into()))?;
+        let url = std::str::from_utf8(&self.bytes[10..url_end])
+            .map_err(|_| EmbedError::Response("snapshot URL is not UTF-8".into()))?
+            .to_owned();
+        let html_len_end = url_end
+            .checked_add(4)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or_else(|| EmbedError::Response("snapshot HTML length truncated".into()))?;
+        let html_len = usize::try_from(u32::from_le_bytes([
+            self.bytes[url_end],
+            self.bytes[url_end + 1],
+            self.bytes[url_end + 2],
+            self.bytes[url_end + 3],
+        ]))
+        .map_err(|_| EmbedError::Response("snapshot HTML length overflow".into()))?;
+        let html_end = html_len_end
+            .checked_add(html_len)
+            .filter(|&end| end == self.bytes.len())
+            .ok_or_else(|| EmbedError::Response("snapshot HTML length mismatch".into()))?;
+        let html = std::str::from_utf8(&self.bytes[html_len_end..html_end])
+            .map_err(|_| EmbedError::Response("snapshot HTML is not UTF-8".into()))?
+            .to_owned();
+        Ok((url, html))
+    }
+}
+
+/// Options controlling [`AsyncWebView::semantic_tree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeOptions {
+    /// Maximum number of nodes returned.
+    pub max_nodes: usize,
+    /// Return only landmarks, headings, and interactive controls.
+    pub outline_only: bool,
+    /// Optional previous revision for delta filtering.
+    pub since_revision: Option<u64>,
+}
+
+impl Default for TreeOptions {
+    fn default() -> Self {
+        Self {
+            max_nodes: 4096,
+            outline_only: false,
+            since_revision: None,
+        }
+    }
+}
+
+/// One accessibility/semantic node returned across the isolated child IPC boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticTreeNode {
+    /// Accessibility role name.
+    pub role: String,
+    /// Accessible name.
+    pub name: String,
+    /// Optional value (input text, heading level, etc.).
+    pub value: String,
+    /// Bounds X in CSS pixels.
+    pub x: f32,
+    /// Bounds Y in CSS pixels.
+    pub y: f32,
+    /// Bounds width in CSS pixels.
+    pub width: f32,
+    /// Bounds height in CSS pixels.
+    pub height: f32,
+    /// Whether the node accepts keyboard focus.
+    pub focusable: bool,
+}
+
+/// Revision-stamped semantic tree produced by [`AsyncWebView::semantic_tree`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticTree {
+    /// Monotonic revision of this snapshot.
+    pub revision: u64,
+    /// Nodes in document order.
+    pub nodes: Vec<SemanticTreeNode>,
+}
+
+/// Structured page extraction returned by [`AsyncWebView::read_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedPage {
+    /// Page URL.
+    pub url: String,
+    /// Extracted title (from the accessibility tree when available).
+    pub title: String,
+    /// Visible rendered text extracted from the isolated child.
+    pub text: String,
+}
+
+/// Engine-native agent action dispatched by [`AsyncWebView::perform`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentAction {
+    /// Click at `(x, y)` in CSS pixels.
+    Click {
+        /// Horizontal coordinate.
+        x: f32,
+        /// Vertical coordinate.
+        y: f32,
+    },
+    /// Send printable key text to the focused control.
+    TypeText {
+        /// UTF-8 printable text.
+        text: String,
+    },
+    /// Scroll the root viewport by `(dx, dy)` CSS pixels.
+    Scroll {
+        /// Horizontal delta.
+        dx: i32,
+        /// Vertical delta.
+        dy: i32,
+    },
+    /// Wait until pending child work completes.
+    WaitIdle,
+}
+
+/// Result returned by [`AsyncWebView::perform`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionResult {
+    /// Whether the action completed successfully.
+    pub ok: bool,
+    /// Current view URL after the action.
+    pub url: String,
+    /// Whether the action reported a DOM mutation.
+    pub dom_changed: bool,
+    /// Concise summary of the action.
+    pub summary: String,
+}
+
+/// Options for [`AsyncWebView::atomic_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotOptions {
+    /// Include the latest frame payload alongside the semantic tree.
+    pub include_pixels: bool,
+    /// Request Set-of-Mark annotations when supported.
+    pub draw_set_of_mark: bool,
+}
+
+impl Default for SnapshotOptions {
+    fn default() -> Self {
+        Self {
+            include_pixels: true,
+            draw_set_of_mark: false,
+        }
+    }
+}
+
+/// Payload carried by [`DeliveredFrame`].
+///
+/// CPU frames arrive today via [`FramePayload::CpuRgba8`]; GPU shared-texture
+/// frames from `HOST-09b` arrive through this exact same enum and [`FrameSink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FramePayload {
+    /// Straight RGBA8 pixel buffer copied once from the isolated child frame.
+    CpuRgba8 {
+        /// Shared immutable pixel bytes (`stride * height`).
+        bytes: Arc<[u8]>,
+        /// Row stride in bytes.
+        stride: usize,
+    },
+    /// Exportable GPU texture handle + timeline fence (`HOST-09b`).
+    GpuHandle {
+        /// Platform handle identifier (`IOSurfaceID`, `dmabuf` token, or D3D handle).
+        handle_id: u64,
+        /// Timeline fence value the consumer waits on before sampling.
+        fence_value: u64,
+    },
+}
+
+/// A frame delivered asynchronously to an embedder's [`FrameSink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredFrame {
+    /// Owning view identifier.
+    pub view_id: u64,
+    /// Monotonic frame sequence number.
+    pub sequence: u64,
+    /// Frame width in device pixels.
+    pub width: u32,
+    /// Frame height in device pixels.
+    pub height: u32,
+    /// Document URL associated with this frame.
+    pub document_url: String,
+    /// CPU pixel buffer or GPU shared-texture handle.
+    pub payload: FramePayload,
+}
+
+/// Embedder frame receiver for both CPU frames and future `HOST-09b` GPU handles.
+pub trait FrameSink: Send + Sync + fmt::Debug {
+    /// Delivers the next frame for a view. Must be non-blocking.
+    fn on_frame(&self, frame: DeliveredFrame);
+}
+
+/// Atomic visual + semantic snapshot paired at one frame sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameAtomicSnapshot {
+    /// Frame sequence or semantic revision.
+    pub revision: u64,
+    /// Current URL.
+    pub url: String,
+    /// Semantic tree sampled from the same child document.
+    pub tree: SemanticTree,
+    /// Visual frame sampled alongside `tree` when requested.
+    pub frame: Option<DeliveredFrame>,
+}
+
+/// Read-only PCM audio tap receiver (`SPEC.md §21`).
+pub trait AudioTap: Send + Sync + fmt::Debug {
+    /// Receives interleaved `f32` PCM samples.
+    fn on_pcm_f32(&self, sample_rate_hz: u32, channels: u16, samples: &[f32]);
+}
+
+/// Thread-safe registry backing [`AsyncWebView::attach_audio_tap`].
+#[derive(Debug, Default, Clone)]
+pub struct AudioTapRegistry {
+    next_id: Arc<AtomicU64>,
+    taps: Arc<Mutex<BTreeMap<u64, Arc<dyn AudioTap>>>>,
+}
+
+impl AudioTapRegistry {
+    /// Registers `sink` and returns an RAII [`TapGuard`] that removes it on drop.
+    pub fn register(&self, sink: Arc<dyn AudioTap>) -> TapGuard {
+        let id = self
+            .next_id
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if let Ok(mut guard) = self.taps.lock() {
+            guard.insert(id, sink);
+        }
+        TapGuard {
+            id,
+            taps: Arc::clone(&self.taps),
+        }
+    }
+
+    /// Number of currently active audio taps.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.taps.lock().map_or(0, |guard| guard.len())
+    }
+
+    /// Broadcasts one PCM buffer to all attached taps.
+    pub fn broadcast(&self, sample_rate_hz: u32, channels: u16, samples: &[f32]) {
+        let snapshot: Vec<Arc<dyn AudioTap>> = self
+            .taps
+            .lock()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default();
+        for tap in snapshot {
+            tap.on_pcm_f32(sample_rate_hz, channels, samples);
+        }
+    }
+}
+
+/// RAII handle that detaches an [`AudioTap`] when dropped.
+#[derive(Debug)]
+pub struct TapGuard {
+    id: u64,
+    taps: Arc<Mutex<BTreeMap<u64, Arc<dyn AudioTap>>>>,
+}
+
+impl Drop for TapGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.taps.lock() {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+/// `DevTools` endpoint descriptor exposed by [`AsyncWebView::devtools_endpoint`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DevToolsEndpoint {
+    /// Whether a CDP/BiDi endpoint is currently listening.
+    pub enabled: bool,
+    /// Chrome `DevTools` Protocol WebSocket or HTTP base URL.
+    pub cdp_url: Option<String>,
+    /// `WebDriver` `BiDi` WebSocket URL.
+    pub bidi_url: Option<String>,
+}
+
+/// Manifest metadata for an extension registered with [`ExtensionManager`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionManifest {
+    /// Human-readable extension name.
+    pub name: String,
+    /// Semver or version string.
+    pub version: String,
+    /// Declared capability/permission tokens.
+    pub permissions: Vec<String>,
+}
+
+/// Snapshot of one installed extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionInfo {
+    /// Unique extension id.
+    pub id: ExtensionId,
+    /// Extension manifest.
+    pub manifest: ExtensionManifest,
+    /// Whether the extension is currently enabled.
+    pub enabled: bool,
+}
+
+/// Thread-safe extension registry owned by [`AsyncEngine`] (`SPEC.md §21`).
+#[derive(Debug, Default, Clone)]
+pub struct ExtensionManager {
+    next_id: Arc<AtomicU64>,
+    entries: Arc<Mutex<BTreeMap<ExtensionId, ExtensionInfo>>>,
+}
+
+impl ExtensionManager {
+    /// Installs an extension described by `manifest` (enabled by default).
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Response`] if `manifest.name` is empty or the lock is poisoned.
+    pub fn install(&self, manifest: ExtensionManifest) -> Result<ExtensionId, EmbedError> {
+        if manifest.name.trim().is_empty() {
+            return Err(EmbedError::Response(
+                "extension name must be non-empty".into(),
+            ));
+        }
+        let id = ExtensionId(
+            self.next_id
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1),
+        );
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| EmbedError::Response("extension registry poisoned".into()))?;
+        guard.insert(
+            id,
+            ExtensionInfo {
+                id,
+                manifest,
+                enabled: true,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Lists all installed extensions in deterministic id order.
+    #[must_use]
+    pub fn list(&self) -> Vec<ExtensionInfo> {
+        self.entries
+            .lock()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Enables or disables `id`.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Response`] if `id` is unknown or the lock is poisoned.
+    pub fn set_enabled(&self, id: ExtensionId, enabled: bool) -> Result<(), EmbedError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| EmbedError::Response("extension registry poisoned".into()))?;
+        let Some(entry) = guard.get_mut(&id) else {
+            return Err(EmbedError::Response(format!("unknown extension {}", id.0)));
+        };
+        entry.enabled = enabled;
+        Ok(())
+    }
+
+    /// Uninstalls `id`, returning `true` when it existed.
+    #[must_use]
+    pub fn remove(&self, id: ExtensionId) -> bool {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&id))
+            .is_some()
+    }
+}
+
+/// Process-pool telemetry exposed by [`AsyncEngine::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EngineStats {
+    /// Total live tabs managed by the engine.
+    pub tabs: usize,
+    /// Distinct live renderer processes.
+    pub live_renderers: usize,
+    /// Idle pre-warmed spare renderers.
+    pub idle_spares: usize,
+    /// Tabs satisfied from a pre-warmed spare.
+    pub spare_hits: u64,
+    /// Tabs that required a synchronous fallback spawn.
+    pub sync_spawns: u64,
+    /// Tabs that reused an existing `(partition, site)` renderer.
+    pub site_reuses: u64,
+}
+
+/// Thread-safe delegate callbacks mirroring SPEC §21 [`crate::sdk::ViewDelegate`].
+pub trait AsyncViewDelegate: Send + Sync + fmt::Debug {
+    /// Decides whether `url` may load.
+    fn on_navigation(&self, url: &str) -> crate::sdk::NavigationDecision {
+        let _ = url;
+        crate::sdk::NavigationDecision::Allow
+    }
+
+    /// Optional URL reputation check before any network request leaves the process.
+    fn on_url_reputation(
+        &self,
+        req: &crate::sdk::ReputationCheck,
+    ) -> crate::sdk::ReputationDecision {
+        let _ = req;
+        crate::sdk::ReputationDecision::Allow
+    }
+
+    /// Permission prompt callback.
+    fn on_permission(&self, req: &crate::sdk::PermissionRequest) -> crate::sdk::PermissionDecision {
+        let _ = req;
+        crate::sdk::PermissionDecision::Denied
+    }
+
+    /// HTTP authentication challenge callback.
+    fn on_auth_challenge(&self, req: &crate::sdk::AuthChallenge) -> crate::sdk::AuthDecision {
+        let _ = req;
+        crate::sdk::AuthDecision::Cancel
+    }
+
+    /// Download decision callback.
+    fn on_download(&self, req: &crate::sdk::DownloadRequest) -> crate::sdk::DownloadDecision {
+        let _ = req;
+        crate::sdk::DownloadDecision::Accept
+    }
+
+    /// Observes a context-menu request.
+    fn on_context_menu(&self, req: &crate::sdk::ContextMenuRequest) {
+        let _ = req;
+    }
+
+    /// Observes a find-in-page result.
+    fn on_find_result(&self, res: &crate::sdk::FindResult) {
+        let _ = res;
+    }
+
+    /// Reports a renderer crash for this view.
+    fn on_crash(&self, info: &crate::sdk::CrashInfo) {
+        let _ = info;
+    }
+}
+
+/// Default permissive [`AsyncViewDelegate`] allowing navigations and denying prompts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultAsyncDelegate;
+
+impl AsyncViewDelegate for DefaultAsyncDelegate {}
+
+struct SlotInner<T> {
+    value: Option<Result<T, EmbedError>>,
+    waker: Option<Waker>,
+}
+
+/// Resolver side of a [`PendingResult`].
+pub struct ResultSender<T> {
+    shared: Arc<(Mutex<SlotInner<T>>, Condvar)>,
+}
+
+impl<T> fmt::Debug for ResultSender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ResultSender(..)")
+    }
+}
+
+impl<T> ResultSender<T> {
+    /// Completes the associated [`PendingResult`] and wakes any polling task or waiter.
+    pub fn send(self, value: Result<T, EmbedError>) {
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.value = Some(value);
+            let waker = guard.waker.take();
+            self.shared.1.notify_all();
+            drop(guard);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+}
+
+/// Runtime-agnostic async future resolved by a [`BrowserDriver`] worker thread.
+pub struct PendingResult<T> {
+    shared: Arc<(Mutex<SlotInner<T>>, Condvar)>,
+}
+
+impl<T> fmt::Debug for PendingResult<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PendingResult(..)")
+    }
+}
+
+impl<T> PendingResult<T> {
+    /// Creates a `(PendingResult, ResultSender)` pair.
+    #[must_use]
+    pub fn pair() -> (Self, ResultSender<T>) {
+        let shared = Arc::new((
+            Mutex::new(SlotInner {
+                value: None,
+                waker: None,
+            }),
+            Condvar::new(),
+        ));
+        (
+            Self {
+                shared: Arc::clone(&shared),
+            },
+            ResultSender { shared },
+        )
+    }
+
+    /// Creates an already-completed [`PendingResult`].
+    #[must_use]
+    pub fn ready(value: Result<T, EmbedError>) -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(SlotInner {
+                    value: Some(value),
+                    waker: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    /// Blocks the calling thread until the result resolves.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Response`] if the mutex is poisoned or the result failed.
+    pub fn wait(self) -> Result<T, EmbedError> {
+        let mut guard = self
+            .shared
+            .0
+            .lock()
+            .map_err(|_| EmbedError::Response("async result lock poisoned".into()))?;
+        while guard.value.is_none() {
+            guard = self
+                .shared
+                .1
+                .wait(guard)
+                .map_err(|_| EmbedError::Response("async result condvar poisoned".into()))?;
+        }
+        guard
+            .value
+            .take()
+            .unwrap_or_else(|| Err(EmbedError::Response("async result missing".into())))
+    }
+}
+
+impl<T> Future for PendingResult<T> {
+    type Output = Result<T, EmbedError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Ok(mut guard) = self.shared.0.lock() else {
+            return Poll::Ready(Err(EmbedError::Response(
+                "async result lock poisoned".into(),
+            )));
+        };
+        if let Some(value) = guard.value.take() {
+            return Poll::Ready(value);
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// Pluggable multi-process backend driving [`AsyncEngine`], [`AsyncStoragePartition`],
+/// and [`AsyncWebView`] (implemented by `ae-browser::BrowserRuntime`).
+pub trait BrowserDriver: Send + Sync + fmt::Debug {
+    /// Creates a new storage partition returning its engine-unique id.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the partition cannot be initialized.
+    fn create_partition(&self, spec: &PartitionSpec) -> Result<u64, EmbedError>;
+
+    /// Updates theme/appearance settings for `partition_id`.
+    fn set_appearance(&self, partition_id: u64, config: AppearanceConfig);
+
+    /// Clears selected browsing data in `partition_id` since `since`.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] on backend failure.
+    fn clear_data(
+        &self,
+        partition_id: u64,
+        what: DataKinds,
+        since: Timestamp,
+    ) -> Result<(), EmbedError>;
+
+    /// Creates a view inside `partition_id`, returning its unique view id.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when view allocation fails.
+    fn create_view(
+        &self,
+        partition_id: u64,
+        surface: HostSurface,
+        delegate: Arc<dyn AsyncViewDelegate>,
+        sink: Arc<dyn FrameSink>,
+    ) -> Result<u64, EmbedError>;
+
+    /// Schedules a navigation and resolves `tx` with the assigned [`NavigationId`].
+    fn navigate(&self, view_id: u64, req: NavigationRequest, tx: ResultSender<NavigationId>);
+
+    /// Schedules JS evaluation in `world` and resolves `tx`.
+    fn evaluate(&self, view_id: u64, world: ScriptWorld, source: String, tx: ResultSender<JsValue>);
+
+    /// Forks `view_id` into a new ephemeral partition and resolves `tx` with `(partition_id, new_view_id)`.
+    fn fork_ephemeral(
+        &self,
+        view_id: u64,
+        delegate: Arc<dyn AsyncViewDelegate>,
+        sink: Arc<dyn FrameSink>,
+        tx: ResultSender<(u64, u64)>,
+    );
+
+    /// Captures a cold [`PageSnapshotBlob`] from `view_id`.
+    fn serialize_state(&self, view_id: u64, tx: ResultSender<PageSnapshotBlob>);
+
+    /// Restores a cold [`PageSnapshotBlob`] into `view_id`.
+    fn restore_state(&self, view_id: u64, blob: PageSnapshotBlob, tx: ResultSender<()>);
+
+    /// Captures the isolated child's accessibility/semantic tree.
+    fn semantic_tree(&self, view_id: u64, opts: TreeOptions, tx: ResultSender<SemanticTree>);
+
+    /// Extracts visible text and metadata from the isolated child.
+    fn read_page(&self, view_id: u64, opts: ReadOptions, tx: ResultSender<ExtractedPage>);
+
+    /// Dispatches an engine-native [`AgentAction`] to the isolated child.
+    fn perform(&self, view_id: u64, action: AgentAction, tx: ResultSender<ActionResult>);
+
+    /// Captures an atomic semantic + visual snapshot from the isolated child.
+    fn atomic_snapshot(
+        &self,
+        view_id: u64,
+        opts: SnapshotOptions,
+        tx: ResultSender<FrameAtomicSnapshot>,
+    );
+
+    /// Resizes the view's logical viewport and backing scale.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the view is closed.
+    fn resize(&self, view_id: u64, width: u32, height: u32, scale: f64) -> Result<(), EmbedError>;
+
+    /// Returns the live OS PID of the view's root sandboxed renderer, if running.
+    fn renderer_os_pid(&self, view_id: u64) -> Option<u32>;
+
+    /// Returns the current `DevTools` endpoint descriptor for this engine.
+    fn devtools_endpoint(&self, view_id: u64) -> DevToolsEndpoint;
+
+    /// Returns current process-pool telemetry.
+    fn stats(&self) -> EngineStats;
+
+    /// Closes `view_id`, releasing its frame without disturbing sibling tabs on shared renderers.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when closing fails.
+    fn close_view(&self, view_id: u64) -> Result<(), EmbedError>;
+
+    /// Shuts down all live renderers and background workers owned by the driver.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when shutdown fails.
+    fn shutdown(&self) -> Result<(), EmbedError>;
+}
+
+/// Thread-safe multi-process browser engine handle (`SPEC.md §21`).
+#[derive(Debug, Clone)]
+pub struct AsyncEngine {
+    driver: Arc<dyn BrowserDriver>,
+    extensions: ExtensionManager,
+}
+
+impl AsyncEngine {
+    /// Wraps a [`BrowserDriver`] (such as `ae-browser::BrowserRuntime`).
+    #[must_use]
+    pub fn new(driver: Arc<dyn BrowserDriver>) -> Self {
+        Self {
+            driver,
+            extensions: ExtensionManager::default(),
+        }
+    }
+
+    /// Creates a new storage partition described by `spec`.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] if the backend rejects `spec`.
+    pub fn partition(&self, spec: PartitionSpec) -> Result<AsyncStoragePartition, EmbedError> {
+        let id = self.driver.create_partition(&spec)?;
+        Ok(AsyncStoragePartition {
+            driver: Arc::clone(&self.driver),
+            id,
+            spec,
+            appearance: Arc::new(Mutex::new(AppearanceConfig::default())),
+            audio_taps: AudioTapRegistry::default(),
+        })
+    }
+
+    /// Returns the engine's thread-safe [`ExtensionManager`].
+    #[must_use]
+    pub const fn extensions(&self) -> &ExtensionManager {
+        &self.extensions
+    }
+
+    /// Returns current renderer-pool statistics.
+    #[must_use]
+    pub fn stats(&self) -> EngineStats {
+        self.driver.stats()
+    }
+
+    /// Shuts down the backend kernel, network service, and spare pool.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] if shutdown fails.
+    pub fn shutdown(&self) -> Result<(), EmbedError> {
+        self.driver.shutdown()
+    }
+}
+
+/// Thread-safe storage partition minted by [`AsyncEngine::partition`].
+#[derive(Debug, Clone)]
+pub struct AsyncStoragePartition {
+    driver: Arc<dyn BrowserDriver>,
+    id: u64,
+    spec: PartitionSpec,
+    appearance: Arc<Mutex<AppearanceConfig>>,
+    audio_taps: AudioTapRegistry,
+}
+
+impl AsyncStoragePartition {
+    /// Unique partition identifier.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Partition spec passed at creation time.
+    #[must_use]
+    pub const fn spec(&self) -> &PartitionSpec {
+        &self.spec
+    }
+
+    /// Creates an [`AsyncWebView`] delivering CPU or GPU frames to `sink`.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] if the backend cannot allocate the view.
+    pub fn create_view(
+        &self,
+        surface: HostSurface,
+        delegate: Arc<dyn AsyncViewDelegate>,
+        sink: Arc<dyn FrameSink>,
+    ) -> Result<AsyncWebView, EmbedError> {
+        let view_id = self.driver.create_view(
+            self.id,
+            surface.clone(),
+            Arc::clone(&delegate),
+            Arc::clone(&sink),
+        )?;
+        Ok(AsyncWebView {
+            driver: Arc::clone(&self.driver),
+            partition_id: self.id,
+            view_id,
+            surface,
+            delegate,
+            sink,
+            audio_taps: self.audio_taps.clone(),
+        })
+    }
+
+    /// Sets theme/accent/translucency settings for views in this partition.
+    pub fn set_appearance(&self, cfg: AppearanceConfig) {
+        if let Ok(mut guard) = self.appearance.lock() {
+            *guard = cfg.clone();
+        }
+        self.driver.set_appearance(self.id, cfg);
+    }
+
+    /// Returns the partition's current appearance settings.
+    #[must_use]
+    pub fn appearance(&self) -> AppearanceConfig {
+        self.appearance
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Clears selected browsing data since `since`.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] if clearing fails.
+    pub fn clear_data(&self, what: DataKinds, since: Timestamp) -> Result<(), EmbedError> {
+        self.driver.clear_data(self.id, what, since)
+    }
+}
+
+/// Thread-safe handle to one tab or frame tree backed by isolated renderer children.
+#[derive(Debug, Clone)]
+pub struct AsyncWebView {
+    driver: Arc<dyn BrowserDriver>,
+    partition_id: u64,
+    view_id: u64,
+    surface: HostSurface,
+    delegate: Arc<dyn AsyncViewDelegate>,
+    sink: Arc<dyn FrameSink>,
+    audio_taps: AudioTapRegistry,
+}
+
+impl AsyncWebView {
+    /// Engine-unique view identifier.
+    #[must_use]
+    pub const fn view_id(&self) -> u64 {
+        self.view_id
+    }
+
+    /// Owning partition identifier.
+    #[must_use]
+    pub const fn partition_id(&self) -> u64 {
+        self.partition_id
+    }
+
+    /// Surface bound to this view.
+    #[must_use]
+    pub const fn surface(&self) -> &HostSurface {
+        &self.surface
+    }
+
+    /// Schedules navigation `req` asynchronously on the backend worker.
+    #[must_use]
+    pub fn navigate(&self, req: NavigationRequest) -> PendingResult<NavigationId> {
+        let (rx, tx) = PendingResult::pair();
+        self.driver.navigate(self.view_id, req, tx);
+        rx
+    }
+
+    /// Evaluates `source` inside `world` in the isolated child renderer.
+    #[must_use]
+    pub fn evaluate(&self, world: ScriptWorld, source: &str) -> PendingResult<JsValue> {
+        let (rx, tx) = PendingResult::pair();
+        self.driver
+            .evaluate(self.view_id, world, source.to_owned(), tx);
+        rx
+    }
+
+    /// Forks this view into an ephemeral copy-on-write partition (`SPEC.md §21`).
+    #[must_use]
+    pub fn fork_ephemeral(&self) -> PendingResult<Self> {
+        let (raw_rx, raw_tx) = PendingResult::pair();
+        let driver = Arc::clone(&self.driver);
+        let surface = self.surface.clone();
+        let delegate = Arc::clone(&self.delegate);
+        let sink = Arc::clone(&self.sink);
+        let audio_taps = self.audio_taps.clone();
+        let (out_rx, out_tx) = PendingResult::pair();
+        self.driver.fork_ephemeral(
+            self.view_id,
+            Arc::clone(&delegate),
+            Arc::clone(&sink),
+            raw_tx,
+        );
+        let _ = std::thread::Builder::new()
+            .name("ae-embed-fork-wrap".to_owned())
+            .spawn(move || {
+                let mapped = raw_rx.wait().map(|(partition_id, view_id)| Self {
+                    driver,
+                    partition_id,
+                    view_id,
+                    surface,
+                    delegate,
+                    sink,
+                    audio_taps,
+                });
+                out_tx.send(mapped);
+            });
+        out_rx
+    }
+
+    /// Serializes the live view state into a cold [`PageSnapshotBlob`].
+    #[must_use]
+    pub fn serialize_state(&self) -> PendingResult<PageSnapshotBlob> {
+        let (rx, tx) = PendingResult::pair();
+        self.driver.serialize_state(self.view_id, tx);
+        rx
+    }
+
+    /// Restores a previously serialized [`PageSnapshotBlob`].
+    #[must_use]
+    pub fn restore_state(&self, blob: PageSnapshotBlob) -> PendingResult<()> {
+        let (rx, tx) = PendingResult::pair();
+        self.driver.restore_state(self.view_id, blob, tx);
+        rx
+    }
+
+    /// Fetches the semantic/accessibility tree from the isolated child renderer.
+    #[must_use]
+    pub fn semantic_tree(&self, opts: TreeOptions) -> PendingResult<SemanticTree> {
+        let (rx, tx) = PendingResult::pair();
+        self.driver.semantic_tree(self.view_id, opts, tx);
+        rx
+    }
+
+    /// Extracts clean structured text from the isolated child renderer.
+    #[must_use]
+    pub fn read_page(&self, opts: ReadOptions) -> PendingResult<ExtractedPage> {
+        let (rx, tx) = PendingResult::pair();
+        self.driver.read_page(self.view_id, opts, tx);
+        rx
+    }
+
+    /// Executes an engine-native [`AgentAction`] in the isolated child renderer.
+    #[must_use]
+    pub fn perform(&self, action: AgentAction) -> PendingResult<ActionResult> {
+        let (rx, tx) = PendingResult::pair();
+        self.driver.perform(self.view_id, action, tx);
+        rx
+    }
+
+    /// Captures a frame-synchronized visual + semantic snapshot.
+    #[must_use]
+    pub fn atomic_snapshot(&self, opts: SnapshotOptions) -> PendingResult<FrameAtomicSnapshot> {
+        let (rx, tx) = PendingResult::pair();
+        self.driver.atomic_snapshot(self.view_id, opts, tx);
+        rx
+    }
+
+    /// Attaches a read-only PCM audio tap detached automatically when [`TapGuard`] drops.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] if the registry cannot accept the tap.
+    pub fn attach_audio_tap(&self, sink: Arc<dyn AudioTap>) -> Result<TapGuard, EmbedError> {
+        Ok(self.audio_taps.register(sink))
+    }
+
+    /// Number of currently attached audio taps on this view's partition.
+    #[must_use]
+    pub fn active_audio_taps(&self) -> usize {
+        self.audio_taps.active_count()
+    }
+
+    /// Returns the `DevTools` CDP/`BiDi` endpoint for this view.
+    #[must_use]
+    pub fn devtools_endpoint(&self) -> DevToolsEndpoint {
+        self.driver.devtools_endpoint(self.view_id)
+    }
+
+    /// Resizes this view's logical viewport and device pixel scale.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] if the view is closed.
+    pub fn resize(&self, width: u32, height: u32, scale: f64) -> Result<(), EmbedError> {
+        self.driver.resize(self.view_id, width, height, scale)
+    }
+
+    /// Returns the OS PID of the isolated sandboxed renderer currently backing this view.
+    #[must_use]
+    pub fn renderer_os_pid(&self) -> Option<u32> {
+        self.driver.renderer_os_pid(self.view_id)
+    }
+
+    /// Closes this view without shutting down sibling views sharing a renderer.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] if close fails.
+    pub fn close(&self) -> Result<(), EmbedError> {
+        self.driver.close_view(self.view_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn async_sdk_handles_are_send_and_sync() {
+        assert_send_sync::<AsyncEngine>();
+        assert_send_sync::<AsyncStoragePartition>();
+        assert_send_sync::<AsyncWebView>();
+        assert_send_sync::<ExtensionManager>();
+        assert_send_sync::<AudioTapRegistry>();
+        assert_send_sync::<DeliveredFrame>();
+        assert_send_sync::<PageSnapshotBlob>();
+    }
+
+    #[test]
+    fn snapshot_blob_round_trips_and_rejects_corruption() -> Result<(), EmbedError> {
+        let blob = PageSnapshotBlob::encode("https://example.com/", "<h1>ok</h1>")?;
+        assert_eq!(
+            blob.decode()?,
+            ("https://example.com/".to_owned(), "<h1>ok</h1>".to_owned())
+        );
+        let mut corrupt = blob;
+        corrupt.bytes[0] = b'X';
+        assert!(corrupt.decode().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn extension_manager_and_audio_tap_guard_lifecycle() -> Result<(), EmbedError> {
+        #[derive(Debug)]
+        struct NoopTap;
+        impl AudioTap for NoopTap {
+            fn on_pcm_f32(&self, _rate: u32, _ch: u16, _samples: &[f32]) {}
+        }
+
+        let mgr = ExtensionManager::default();
+        let id = mgr.install(ExtensionManifest {
+            name: "Reader".to_owned(),
+            version: "1.0.0".to_owned(),
+            permissions: vec!["activeTab".to_owned()],
+        })?;
+        assert_eq!(mgr.list().len(), 1);
+        mgr.set_enabled(id, false)?;
+        assert!(!mgr.list()[0].enabled);
+        assert!(mgr.remove(id));
+        assert_eq!(mgr.list().len(), 0);
+
+        let taps = AudioTapRegistry::default();
+        let guard = taps.register(Arc::new(NoopTap));
+        assert_eq!(taps.active_count(), 1);
+        drop(guard);
+        assert_eq!(taps.active_count(), 0);
+        Ok(())
+    }
+}

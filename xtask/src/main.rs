@@ -2,6 +2,7 @@
 
 //! Workspace verification runner (`cargo xtask verify` / `cargo xtask ledger`).
 
+mod boundary;
 mod json;
 mod ledger;
 
@@ -39,9 +40,10 @@ fn run() -> Result<(), String> {
     match command {
         "verify" => run_verify(&root),
         "ledger" => run_ledger(&root),
+        "boundary" => run_boundary(&root),
         "perf" => run_perf(&root),
         other => Err(format!(
-            "unknown xtask command '{other}' (expected 'verify', 'ledger', or 'perf')"
+            "unknown xtask command '{other}' (expected 'verify', 'ledger', 'boundary', or 'perf')"
         )),
     }
 }
@@ -129,6 +131,21 @@ fn run_perf(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn run_boundary(root: &Path) -> Result<(), String> {
+    let violations = boundary::audit_app_boundaries(root)?;
+    if !violations.is_empty() {
+        for violation in &violations {
+            eprintln!("  VIOLATION: {violation}");
+        }
+        return Err(format!(
+            "{} app boundary violation(s) found",
+            violations.len()
+        ));
+    }
+    println!("App boundary audit passed: 0 violations.");
+    Ok(())
+}
+
 fn run_ledger(root: &Path) -> Result<(), String> {
     let report = ledger::audit_workspace(root)?;
     println!("Aux Engine Unsafe Ledger & Anti-Slop Audit");
@@ -208,6 +225,7 @@ const VERIFY_STEP_IDS: &[&str] = &[
     "fuzz-compile",
     "cargo-deny",
     "ledger",
+    "app-boundary",
     "oxlint",
     "binding-parity",
     "receipt-check",
@@ -385,6 +403,10 @@ fn run_verify_step(
         "cargo-deny" => run_cargo_deny(root),
         "ledger" => {
             run_ledger(root)?;
+            Ok(StepOutcome::Pass("0 violations".to_owned()))
+        }
+        "app-boundary" => {
+            run_boundary(root)?;
             Ok(StepOutcome::Pass("0 violations".to_owned()))
         }
         "oxlint" => run_oxlint(root),

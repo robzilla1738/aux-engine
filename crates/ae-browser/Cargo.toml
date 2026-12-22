@@ -1,0 +1,22 @@
+[package]
+name = "ae-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ae-base = { workspace = true }
+ae-embed = { workspace = true }
+ae-ipc-schema = { workspace = true }
+ae-kernel = { workspace = true }
+ae-net = { workspace = true }
+ae-url = { workspace = true }
+rustls = { workspace = true }
+
+[dev-dependencies]
+rustls-pki-types = { workspace = true }
+
+[lints]
+workspace = true

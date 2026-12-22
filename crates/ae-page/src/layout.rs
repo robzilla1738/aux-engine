@@ -380,10 +380,9 @@ fn apply_widget_presentation(
                 && let Some(base) = styles.style(slot)
             {
                 let mut style = (**base).clone();
-                style.properties.insert(
-                    "background-color".to_owned(),
-                    PropertyValue::Color(presentation),
-                );
+                style
+                    .properties
+                    .insert("background-color", PropertyValue::Color(presentation));
                 styles.set_style(slot, std::sync::Arc::new(style));
             }
         }

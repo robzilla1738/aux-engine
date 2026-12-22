@@ -636,11 +636,11 @@ fn anonymous_box(parent: &ComputedStyle, display: &str) -> ComputedStyle {
     let mut properties = ae_style::PropertyMap::default();
     for (name, value) in &parent.properties {
         if is_inherited_property(name) {
-            properties.insert(name.clone(), value.clone());
+            properties.insert(name, value.clone());
         }
     }
     let keyword = |map: &mut ae_style::PropertyMap, name: &str, value: &str| {
-        map.insert(name.to_owned(), PropertyValue::Keyword(value.to_owned()));
+        map.insert(name, PropertyValue::Keyword(value.to_owned()));
     };
     keyword(&mut properties, "display", display);
     keyword(&mut properties, "float", "none");
@@ -2104,7 +2104,7 @@ mod features {
         let mut style = ComputedStyle::default();
         for input in ["SideBar", "Theme SideBar"] {
             style.properties.insert(
-                "container-name".into(),
+                "container-name",
                 compute_value("container-name", &parse_component_values_str(input)),
             );
             assert_eq!(
@@ -2120,10 +2120,10 @@ mod features {
         let mut style = ComputedStyle::default();
         style
             .properties
-            .insert("font-kerning".into(), PropertyValue::Keyword("none".into()));
+            .insert("font-kerning", PropertyValue::Keyword("none".into()));
         assert_eq!(font_features(&style)?[b"kern"], 0);
         style.properties.insert(
-            "font-feature-settings".into(),
+            "font-feature-settings",
             compute_value(
                 "font-feature-settings",
                 &parse_component_values_str("'kern' on, 'ss02' 2"),
@@ -2137,13 +2137,12 @@ mod features {
     #[test]
     fn caps_variants_feed_feature_resolution_in_order() -> Result<(), LayoutError> {
         let mut style = ComputedStyle::default();
-        style.properties.insert(
-            "font-variant".into(),
-            PropertyValue::Keyword("small-caps".into()),
-        );
+        style
+            .properties
+            .insert("font-variant", PropertyValue::Keyword("small-caps".into()));
         assert_eq!(font_features(&style)?[b"smcp"], 1);
         style.properties.insert(
-            "font-feature-settings".into(),
+            "font-feature-settings",
             compute_value(
                 "font-feature-settings",
                 &parse_component_values_str("'smcp' off"),
@@ -2151,13 +2150,12 @@ mod features {
         );
         assert_eq!(font_features(&style)?[b"smcp"], 0);
         style.properties.insert(
-            "font-variant-caps".into(),
+            "font-variant-caps",
             PropertyValue::Keyword("all-small-caps".into()),
         );
-        style.properties.insert(
-            "font-variant".into(),
-            PropertyValue::Keyword("normal".into()),
-        );
+        style
+            .properties
+            .insert("font-variant", PropertyValue::Keyword("normal".into()));
         style.properties.remove("font-feature-settings");
         let features = font_features(&style)?;
         assert_eq!(features[b"c2sc"], 1);

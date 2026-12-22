@@ -103,7 +103,12 @@ fn emit_interface(schema: &Schema, iface: &ResolvedInterface) -> String {
                     "",
                     &format!("Bound constant `{}`.", c.name),
                 );
-                let _ = writeln!(out, "pub const {}: usize = {};\n", c.name, c.value);
+                let _ = writeln!(
+                    out,
+                    "pub const {}: usize = {};\n",
+                    c.name,
+                    format_usize_literal(c.value)
+                );
             }
             crate::ast::Item::Id(id) => {
                 emit_id(&mut out, id);
@@ -127,6 +132,21 @@ fn emit_interface(schema: &Schema, iface: &ResolvedInterface) -> String {
         emit_tests(schema, iface, &mut out);
     }
 
+    out
+}
+
+fn format_usize_literal(value: u64) -> String {
+    let digits = value.to_string();
+    if digits.len() <= 5 {
+        return digits;
+    }
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('_');
+        }
+        out.push(ch);
+    }
     out
 }
 
@@ -484,6 +504,20 @@ fn emit_group_codecs(
     } else {
         format!("&{}", group.name)
     };
+    emit_group_encode(schema, iface, out, group, snake, is_owned, &msg_param);
+    emit_group_decode(iface, out, group, snake);
+    emit_group_dispatch(out, group, snake);
+}
+
+fn emit_group_encode(
+    schema: &Schema,
+    iface: &ResolvedInterface,
+    out: &mut String,
+    group: &MessageGroup,
+    snake: &str,
+    is_owned: bool,
+    msg_param: &str,
+) {
     let _ = writeln!(
         out,
         "/// Encodes a [`{}`] message into caller-provided buffers.",
@@ -504,11 +538,19 @@ fn emit_group_codecs(
             m.name,
             fnames.join(", ")
         );
-        let _ = writeln!(
-            out,
-            "            w.write_header(INTERFACE_ID, INTERFACE_VERSION, {});",
-            m.tag
-        );
+        if iface.file.legacy_header {
+            let _ = writeln!(
+                out,
+                "            w.write_legacy_header(INTERFACE_VERSION, {});",
+                m.tag
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "            w.write_header(INTERFACE_ID, INTERFACE_VERSION, {});",
+                m.tag
+            );
+        }
         for f in &m.fields {
             emit_encode_expr(
                 schema,
@@ -524,7 +566,11 @@ fn emit_group_codecs(
         }
         out.push_str("        }\n");
     }
-    out.push_str("    }\n    Ok(())\n}\n\n");
+    if iface.file.legacy_header {
+        out.push_str("    }\n    if out.len() > crate::MAX_MESSAGE_BYTES { return Err(WireError::FrameTooLarge); }\n    Ok(())\n}\n\n");
+    } else {
+        out.push_str("    }\n    Ok(())\n}\n\n");
+    }
 
     let _ = writeln!(
         out,
@@ -542,7 +588,14 @@ fn emit_group_codecs(
         "    encode_{snake}_into(msg, &mut bytes, &mut handles)?;"
     );
     out.push_str("    Ok(EncodedMessage { bytes, handles })\n}\n\n");
+}
 
+fn emit_group_decode(
+    iface: &ResolvedInterface,
+    out: &mut String,
+    group: &MessageGroup,
+    snake: &str,
+) {
     let _ = writeln!(
         out,
         "/// Decodes a canonical [`{}`] message from wire bytes and transferred handles.",
@@ -554,7 +607,25 @@ fn emit_group_codecs(
         group.name
     );
     out.push_str("    let mut r = WireReader::new(bytes, handles);\n");
-    out.push_str("    let tag = r.read_header(INTERFACE_ID, INTERFACE_VERSION)?;\n");
+    if iface.file.legacy_header {
+        let hs_tags: Vec<String> = group
+            .messages
+            .iter()
+            .filter(|m| m.handshake)
+            .map(|m| m.tag.to_string())
+            .collect();
+        let _ = writeln!(
+            out,
+            "    if bytes.len() > crate::MAX_MESSAGE_BYTES {{ return Err(WireError::FrameTooLarge); }}"
+        );
+        let _ = writeln!(
+            out,
+            "    let tag = r.read_legacy_header(INTERFACE_VERSION, &[{}])?;",
+            hs_tags.join(", ")
+        );
+    } else {
+        out.push_str("    let tag = r.read_header(INTERFACE_ID, INTERFACE_VERSION)?;\n");
+    }
     out.push_str("    let msg = match tag {\n");
     for m in &group.messages {
         let _ = writeln!(out, "        {} => {}::{} {{", m.tag, group.name, m.name);
@@ -566,18 +637,17 @@ fn emit_group_codecs(
     }
     out.push_str("        other => return Err(WireError::UnknownTag(other)),\n    };\n");
     out.push_str("    r.finish()?;\n    Ok(msg)\n}\n\n");
-    emit_group_dispatch(out, group, snake);
 }
 
 fn emit_group_dispatch(out: &mut String, group: &MessageGroup, snake: &str) {
     let _ = writeln!(
         out,
-        "/// Decodes and dispatches one [`{}`] message to `endpoint`.",
+        "/// Decodes and dispatches one [`{}`] message to `receiver`.",
         group.name
     );
     let _ = writeln!(
         out,
-        "pub fn dispatch_{snake}<H: {}Handler>(endpoint: &mut H, bytes: &[u8], handles: &[RawHandle]) -> Result<(), H::Error> {{",
+        "pub fn dispatch_{snake}<H: {}Handler>(receiver: &mut H, bytes: &[u8], handles: &[RawHandle]) -> Result<(), H::Error> {{",
         group.name
     );
     let _ = writeln!(out, "    let msg = decode_{snake}(bytes, handles)?;");
@@ -586,7 +656,7 @@ fn emit_group_dispatch(out: &mut String, group: &MessageGroup, snake: &str) {
         let fnames: Vec<&str> = m.fields.iter().map(|f| f.name.as_str()).collect();
         let _ = writeln!(
             out,
-            "        {}::{} {{ {} }} => endpoint.on_{}({}),",
+            "        {}::{} {{ {} }} => receiver.on_{}({}),",
             group.name,
             m.name,
             fnames.join(", "),
@@ -615,6 +685,14 @@ fn emit_group_trace(
     let _ = writeln!(out, "    let msg = decode_{snake}(bytes, handles)?;");
     out.push_str("    let body = match &msg {\n");
     for m in &group.messages {
+        if m.fields.is_empty() {
+            let _ = writeln!(
+                out,
+                "        {}::{} {{}} => \"{} {{}}\".to_owned(),",
+                group.name, m.name, m.name
+            );
+            continue;
+        }
         let fnames: Vec<&str> = m.fields.iter().map(|f| f.name.as_str()).collect();
         let mut fmt_parts = Vec::new();
         let mut args = Vec::new();
@@ -645,9 +723,9 @@ fn emit_group_trace(
 fn rust_type(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Prim(p) => prim_rust(*p).to_owned(),
-        TypeExpr::String(_) => "String".to_owned(),
-        TypeExpr::Bytes(_) => "Vec<u8>".to_owned(),
-        TypeExpr::Vec(inner, _) => format!("Vec<{}>", rust_type(inner)),
+        TypeExpr::String(..) => "String".to_owned(),
+        TypeExpr::Bytes(..) => "Vec<u8>".to_owned(),
+        TypeExpr::Vec(inner, ..) => format!("Vec<{}>", rust_type(inner)),
         TypeExpr::Option(inner) => format!("Option<{}>", rust_type(inner)),
         TypeExpr::Owned(name) | TypeExpr::Named(name) => name.clone(),
     }
@@ -695,24 +773,36 @@ fn emit_encode_expr(
             };
             emit_prim_encode(out, indent, *p, &scalar);
         }
-        TypeExpr::String(b) => {
+        TypeExpr::String(b, w_len) => {
             let sref = if val_is_ref {
                 val.to_owned()
             } else {
                 format!("&{val}")
             };
-            let _ = writeln!(out, "{indent}w.write_str({sref}, {})?;", bound_expr(b));
+            let func = match w_len {
+                crate::ast::LenWidth::U16 => "write_str16",
+                crate::ast::LenWidth::U32 => "write_str",
+            };
+            let _ = writeln!(out, "{indent}w.{func}({sref}, {})?;", bound_expr(b));
         }
-        TypeExpr::Bytes(b) => {
+        TypeExpr::Bytes(b, w_len) => {
             let bref = if val_is_ref {
                 val.to_owned()
             } else {
                 format!("&{val}")
             };
-            let _ = writeln!(out, "{indent}w.write_bytes({bref}, {})?;", bound_expr(b));
+            let func = match w_len {
+                crate::ast::LenWidth::U16 => "write_bytes16",
+                crate::ast::LenWidth::U32 => "write_bytes",
+            };
+            let _ = writeln!(out, "{indent}w.{func}({bref}, {})?;", bound_expr(b));
         }
-        TypeExpr::Vec(inner, b) => {
-            let _ = writeln!(out, "{indent}w.write_len({val}.len(), {})?;", bound_expr(b));
+        TypeExpr::Vec(inner, b, w_len) => {
+            let func = match w_len {
+                crate::ast::LenWidth::U16 => "write_len16",
+                crate::ast::LenWidth::U32 => "write_len",
+            };
+            let _ = writeln!(out, "{indent}w.{func}({val}.len(), {})?;", bound_expr(b));
             let inner_owned = val_is_owned && schema.type_has_owned_handle(iface, inner);
             let iter_expr = if inner_owned || val_is_ref {
                 val.to_owned()
@@ -804,12 +894,28 @@ fn decode_expr(ty: &TypeExpr, r: &str) -> String {
             Primitive::F32 => "r.read_f32()?".to_owned(),
             Primitive::F64 => "r.read_f64()?".to_owned(),
         },
-        TypeExpr::String(b) => format!("r.read_str({})?.to_owned()", bound_expr(b)),
-        TypeExpr::Bytes(b) => format!("r.read_bytes({})?.to_vec()", bound_expr(b)),
-        TypeExpr::Vec(inner, b) => {
+        TypeExpr::String(b, w_len) => {
+            let func = match w_len {
+                crate::ast::LenWidth::U16 => "read_str16",
+                crate::ast::LenWidth::U32 => "read_str",
+            };
+            format!("r.{func}({})?.to_owned()", bound_expr(b))
+        }
+        TypeExpr::Bytes(b, w_len) => {
+            let func = match w_len {
+                crate::ast::LenWidth::U16 => "read_bytes16",
+                crate::ast::LenWidth::U32 => "read_bytes",
+            };
+            format!("r.{func}({})?.to_vec()", bound_expr(b))
+        }
+        TypeExpr::Vec(inner, b, w_len) => {
+            let func = match w_len {
+                crate::ast::LenWidth::U16 => "read_vec16_len",
+                crate::ast::LenWidth::U32 => "read_vec_len",
+            };
             let inner_dec = decode_expr(inner, r);
             format!(
-                "{{ let count = r.read_vec_len({})?; let mut items = Vec::with_capacity(count); for _ in 0..count {{ items.push({inner_dec}); }} items }}",
+                "{{ let count = r.{func}({})?; let mut items = Vec::with_capacity(count); for _ in 0..count {{ items.push({inner_dec}); }} items }}",
                 bound_expr(b)
             )
         }
@@ -826,9 +932,9 @@ fn decode_expr(ty: &TypeExpr, r: &str) -> String {
 fn trace_expr(val: &str, ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Prim(_) => format!("format!(\"{{}}\", {val})"),
-        TypeExpr::String(_) => format!("trace_str({val})"),
-        TypeExpr::Bytes(_) => format!("trace_bytes({val})"),
-        TypeExpr::Vec(inner, _) => {
+        TypeExpr::String(..) => format!("trace_str({val})"),
+        TypeExpr::Bytes(..) => format!("trace_bytes({val})"),
+        TypeExpr::Vec(inner, ..) => {
             let inner_tr = trace_expr("item", inner);
             format!(
                 "format!(\"[{{}}]\", {val}.iter().map(|item| {inner_tr}).collect::<Vec<_>>().join(\", \"))"
@@ -864,12 +970,63 @@ fn emit_tests(schema: &Schema, iface: &ResolvedInterface, out: &mut String) {
             emit_sample_message(schema, iface, out, group, m);
         }
         out.push_str("        ])\n    }\n\n");
-        emit_group_test_fn(out, &snake, iface.owned_groups.contains(&group.name));
+        emit_group_test_fn(
+            out,
+            &snake,
+            iface.owned_groups.contains(&group.name),
+            iface.file.legacy_header,
+            group.messages.iter().any(|m| m.handshake),
+        );
     }
     out.push_str("}\n");
 }
 
-fn emit_group_test_fn(out: &mut String, snake: &str, is_owned: bool) {
+fn emit_header_rejection_checks(
+    out: &mut String,
+    snake: &str,
+    legacy_header: bool,
+    has_handshake: bool,
+) {
+    if legacy_header {
+        if !has_handshake {
+            out.push_str("            let mut bad_ver = encoded.bytes.clone();\n");
+            out.push_str("            bad_ver[0] ^= 0xFF;\n");
+            let _ = writeln!(
+                out,
+                "            assert!(matches!(decode_{snake}(&bad_ver, &encoded.handles), Err(WireError::UnsupportedVersion(_))));"
+            );
+        }
+        out.push_str("            let mut bad_tag = encoded.bytes.clone();\n");
+        out.push_str("            bad_tag[2] = 0xFE;\n");
+    } else {
+        out.push_str("            let mut bad_id = encoded.bytes.clone();\n");
+        out.push_str("            bad_id[0] ^= 0xFF;\n");
+        let _ = writeln!(
+            out,
+            "            assert_eq!(decode_{snake}(&bad_id, &encoded.handles).err(), Some(WireError::InvalidDomainValue));"
+        );
+        out.push_str("            let mut bad_ver = encoded.bytes.clone();\n");
+        out.push_str("            bad_ver[2] ^= 0xFF;\n");
+        let _ = writeln!(
+            out,
+            "            assert!(matches!(decode_{snake}(&bad_ver, &encoded.handles), Err(WireError::UnsupportedVersion(_))));"
+        );
+        out.push_str("            let mut bad_tag = encoded.bytes.clone();\n");
+        out.push_str("            bad_tag[4] = 0xFE;\n");
+    }
+    let _ = writeln!(
+        out,
+        "            assert_eq!(decode_{snake}(&bad_tag, &encoded.handles).err(), Some(WireError::UnknownTag(0xFE)));"
+    );
+}
+
+fn emit_group_test_fn(
+    out: &mut String,
+    snake: &str,
+    is_owned: bool,
+    legacy_header: bool,
+    has_handshake: bool,
+) {
     let borrow = if is_owned { "" } else { "&" };
     let _ = writeln!(
         out,
@@ -907,24 +1064,7 @@ fn emit_group_test_fn(out: &mut String, snake: &str, is_owned: bool) {
         "                assert!(decode_{snake}(&encoded.bytes[..len], &encoded.handles).is_err());"
     );
     out.push_str("            }\n");
-    out.push_str("            let mut bad_id = encoded.bytes.clone();\n");
-    out.push_str("            bad_id[0] ^= 0xFF;\n");
-    let _ = writeln!(
-        out,
-        "            assert_eq!(decode_{snake}(&bad_id, &encoded.handles).err(), Some(WireError::InvalidDomainValue));"
-    );
-    out.push_str("            let mut bad_ver = encoded.bytes.clone();\n");
-    out.push_str("            bad_ver[2] ^= 0xFF;\n");
-    let _ = writeln!(
-        out,
-        "            assert!(matches!(decode_{snake}(&bad_ver, &encoded.handles), Err(WireError::UnsupportedVersion(_))));"
-    );
-    out.push_str("            let mut bad_tag = encoded.bytes.clone();\n");
-    out.push_str("            bad_tag[4] = 0xFE;\n");
-    let _ = writeln!(
-        out,
-        "            assert_eq!(decode_{snake}(&bad_tag, &encoded.handles).err(), Some(WireError::UnknownTag(0xFE)));"
-    );
+    emit_header_rejection_checks(out, snake, legacy_header, has_handshake);
     out.push_str("            for bit in 0..(encoded.bytes.len() * 8) {\n");
     out.push_str("                let mut flipped = encoded.bytes.clone();\n");
     out.push_str("                flipped[bit / 8] ^= 1u8 << (bit % 8);\n");
@@ -936,7 +1076,15 @@ fn emit_group_test_fn(out: &mut String, snake: &str, is_owned: bool) {
         out,
         "                    let r = encode_{snake}({borrow}m)?;"
     );
-    out.push_str("                    assert_eq!(r.bytes, flipped);\n");
+    if legacy_header && has_handshake {
+        out.push_str("                    if bit >= 16 {\n");
+        out.push_str("                        assert_eq!(r.bytes, flipped);\n");
+        out.push_str("                    } else {\n");
+        out.push_str("                        assert_eq!(r.bytes[2..], flipped[2..]);\n");
+        out.push_str("                    }\n");
+    } else {
+        out.push_str("                    assert_eq!(r.bytes, flipped);\n");
+    }
     out.push_str("                    assert_eq!(r.handles, encoded.handles);\n");
     out.push_str("                }\n            }\n");
     out.push_str("            if encoded.handles.is_empty() {\n");
@@ -992,9 +1140,9 @@ fn sample_value_expr(schema: &Schema, iface: &ResolvedInterface, ty: &TypeExpr) 
             Primitive::F32 => "1.5_f32".to_owned(),
             Primitive::F64 => "2.5_f64".to_owned(),
         },
-        TypeExpr::String(_) => "\"sample\".to_owned()".to_owned(),
-        TypeExpr::Bytes(_) => "vec![1_u8, 2_u8]".to_owned(),
-        TypeExpr::Vec(inner, _) => format!("vec![{}]", sample_value_expr(schema, iface, inner)),
+        TypeExpr::String(..) => "\"sample\".to_owned()".to_owned(),
+        TypeExpr::Bytes(..) => "vec![1_u8, 2_u8]".to_owned(),
+        TypeExpr::Vec(inner, ..) => format!("vec![{}]", sample_value_expr(schema, iface, inner)),
         TypeExpr::Option(inner) => format!("Some({})", sample_value_expr(schema, iface, inner)),
         TypeExpr::Owned(name) => {
             format!("{name}::new(alloc_handle()).ok_or(WireError::InvalidDomainValue)?")
@@ -1077,6 +1225,12 @@ impl WireWriter<'_> {
         self.bytes.push(tag);
     }
 
+    /// Writes the legacy 3-byte `[version: u16 LE][tag: u8]` frame header.
+    pub fn write_legacy_header(&mut self, version: u16, tag: u8) {
+        self.bytes.extend_from_slice(&version.to_le_bytes());
+        self.bytes.push(tag);
+    }
+
     /// Writes a canonical boolean (`0` or `1`).
     pub fn write_bool(&mut self, value: bool) {
         self.bytes.push(u8::from(value));
@@ -1150,6 +1304,20 @@ impl WireWriter<'_> {
         Ok(())
     }
 
+    /// Writes a bounded UTF-8 string with a `u16` LE byte-length prefix (legacy v1).
+    ///
+    /// # Errors
+    /// Returns [`WireError::StringTooLong`] if `value.len() > max_bytes` or `u16::MAX`.
+    pub fn write_str16(&mut self, value: &str, max_bytes: usize) -> Result<(), WireError> {
+        if value.len() > max_bytes {
+            return Err(WireError::StringTooLong);
+        }
+        let len = u16::try_from(value.len()).map_err(|_| WireError::StringTooLong)?;
+        self.write_u16(len);
+        self.bytes.extend_from_slice(value.as_bytes());
+        Ok(())
+    }
+
     /// Writes a bounded byte slice with a `u32` LE byte-length prefix.
     ///
     /// # Errors
@@ -1164,7 +1332,21 @@ impl WireWriter<'_> {
         Ok(())
     }
 
-    /// Writes a bounded vector element count.
+    /// Writes a bounded byte slice with a `u16` LE byte-length prefix.
+    ///
+    /// # Errors
+    /// Returns [`WireError::BlobTooLong`] if `value.len() > max_bytes` or `u16::MAX`.
+    pub fn write_bytes16(&mut self, value: &[u8], max_bytes: usize) -> Result<(), WireError> {
+        if value.len() > max_bytes {
+            return Err(WireError::BlobTooLong);
+        }
+        let len = u16::try_from(value.len()).map_err(|_| WireError::BlobTooLong)?;
+        self.write_u16(len);
+        self.bytes.extend_from_slice(value);
+        Ok(())
+    }
+
+    /// Writes a bounded vector element count (`u32` LE).
     ///
     /// # Errors
     /// Returns [`WireError::InvalidDomainValue`] if `len > max_len`.
@@ -1174,6 +1356,19 @@ impl WireWriter<'_> {
         }
         let raw = u32::try_from(len).map_err(|_| WireError::InvalidDomainValue)?;
         self.write_u32(raw);
+        Ok(())
+    }
+
+    /// Writes a bounded vector element count (`u16` LE, legacy v5).
+    ///
+    /// # Errors
+    /// Returns [`WireError::BlobTooLong`] if `len > max_len` or `u16::MAX`.
+    pub fn write_len16(&mut self, len: usize, max_len: usize) -> Result<(), WireError> {
+        let raw = u16::try_from(len).map_err(|_| WireError::BlobTooLong)?;
+        if usize::from(raw) > max_len {
+            return Err(WireError::BlobTooLong);
+        }
+        self.write_u16(raw);
         Ok(())
     }
 
@@ -1228,6 +1423,19 @@ impl<'a> WireReader<'a> {
             return Err(WireError::UnsupportedVersion(got_version));
         }
         self.read_u8()
+    }
+
+    /// Reads and validates the legacy 3-byte header, exempting `handshake_tags` from version match.
+    ///
+    /// # Errors
+    /// Returns [`WireError::UnexpectedEof`] or [`WireError::UnsupportedVersion`].
+    pub fn read_legacy_header(&mut self, version: u16, handshake_tags: &[u8]) -> Result<u8, WireError> {
+        let got_version = self.read_u16()?;
+        let tag = self.read_u8()?;
+        if got_version != version && !handshake_tags.contains(&tag) {
+            return Err(WireError::UnsupportedVersion(got_version));
+        }
+        Ok(tag)
     }
 
     /// Remaining unread bytes.
@@ -1332,7 +1540,7 @@ impl<'a> WireReader<'a> {
         Ok(value)
     }
 
-    /// Reads a bounded UTF-8 string.
+    /// Reads a bounded UTF-8 string (`u32` LE length).
     ///
     /// # Errors
     /// Returns [`WireError::StringTooLong`], [`WireError::UnexpectedEof`], or [`WireError::InvalidUtf8`].
@@ -1345,7 +1553,20 @@ impl<'a> WireReader<'a> {
         std::str::from_utf8(raw).map_err(|_| WireError::InvalidUtf8)
     }
 
-    /// Reads a bounded byte slice.
+    /// Reads a bounded UTF-8 string (`u16` LE length, legacy v1).
+    ///
+    /// # Errors
+    /// Returns [`WireError::StringTooLong`], [`WireError::UnexpectedEof`], or [`WireError::InvalidUtf8`].
+    pub fn read_str16(&mut self, max_bytes: usize) -> Result<&'a str, WireError> {
+        let len = usize::from(self.read_u16()?);
+        if len > max_bytes {
+            return Err(WireError::StringTooLong);
+        }
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw).map_err(|_| WireError::InvalidUtf8)
+    }
+
+    /// Reads a bounded byte slice (`u32` LE length).
     ///
     /// # Errors
     /// Returns [`WireError::BlobTooLong`] or [`WireError::UnexpectedEof`].
@@ -1357,7 +1578,19 @@ impl<'a> WireReader<'a> {
         self.take(len)
     }
 
-    /// Reads a bounded vector element count, checking remaining bytes before allocation.
+    /// Reads a bounded byte slice (`u16` LE length).
+    ///
+    /// # Errors
+    /// Returns [`WireError::BlobTooLong`] or [`WireError::UnexpectedEof`].
+    pub fn read_bytes16(&mut self, max_bytes: usize) -> Result<&'a [u8], WireError> {
+        let len = usize::from(self.read_u16()?);
+        if len > max_bytes {
+            return Err(WireError::BlobTooLong);
+        }
+        self.take(len)
+    }
+
+    /// Reads a bounded vector element count (`u32` LE), checking remaining bytes before allocation.
     ///
     /// # Errors
     /// Returns [`WireError::InvalidDomainValue`] or [`WireError::UnexpectedEof`].
@@ -1365,6 +1598,21 @@ impl<'a> WireReader<'a> {
         let len = self.read_u32()? as usize;
         if len > max_len {
             return Err(WireError::InvalidDomainValue);
+        }
+        if len > self.remaining() {
+            return Err(WireError::UnexpectedEof);
+        }
+        Ok(len)
+    }
+
+    /// Reads a bounded vector element count (`u16` LE, legacy v5), checking remaining bytes.
+    ///
+    /// # Errors
+    /// Returns [`WireError::BlobTooLong`] or [`WireError::UnexpectedEof`].
+    pub fn read_vec16_len(&mut self, max_len: usize) -> Result<usize, WireError> {
+        let len = usize::from(self.read_u16()?);
+        if len > max_len {
+            return Err(WireError::BlobTooLong);
         }
         if len > self.remaining() {
             return Err(WireError::UnexpectedEof);

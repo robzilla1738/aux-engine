@@ -190,7 +190,7 @@ pub fn compute_starting_style(
             .unwrap_or_else(|| Rgba::from_u8(0, 0, 0, 255));
         style
             .properties
-            .insert("color".to_owned(), PropertyValue::Color(color));
+            .insert("color", PropertyValue::Color(color));
     } else if let Some(PropertyValue::DynamicColor(dynamic)) = style.get("color").cloned() {
         // A dynamic `color` property itself resolves against the inherited
         // color (CSS Color 4 §4.4 treats `currentcolor` there as `inherit`).
@@ -201,7 +201,7 @@ pub fn compute_starting_style(
             })
             .unwrap_or_else(|| Rgba::from_u8(0, 0, 0, 255));
         style.properties.insert(
-            "color".to_owned(),
+            "color",
             PropertyValue::Color(dynamic.resolve(inherited, false)),
         );
     }
@@ -209,13 +209,14 @@ pub fn compute_starting_style(
     // itself freezes here; other dynamics stay live for the paint-time
     // resolution against each element's own color. A bare `currentcolor`
     // keyword becomes an explicit dynamic for uniform handling downstream.
-    for (name, value) in &mut style.properties {
-        if name != "color"
+    let color_id = crate::computed::property_id("color");
+    style.properties.for_each_mut_id(|id, value| {
+        if color_id != Some(id)
             && matches!(value, PropertyValue::Keyword(keyword) if keyword == "currentcolor")
         {
             *value = PropertyValue::DynamicColor(ae_css::color::CssColor::CurrentColor);
         }
-    }
+    });
 
     style.had_invalid_var = after_change.had_invalid_var || had_invalid_var;
 
@@ -766,9 +767,7 @@ mod tests {
             if name.starts_with("--") {
                 style.custom_properties.insert((*name).to_owned(), tokens);
             } else {
-                style
-                    .properties
-                    .insert((*name).to_owned(), compute_value(name, &tokens));
+                style.properties.insert(*name, compute_value(name, &tokens));
             }
         }
         style

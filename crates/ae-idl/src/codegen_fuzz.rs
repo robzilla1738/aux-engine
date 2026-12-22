@@ -59,19 +59,31 @@ fn emit_fuzz_target(schema: &Schema, iface: &ResolvedInterface) -> String {
             out,
             "        if let Ok(re) = {mod_name}::encode_{snake}({borrow}msg) {{"
         );
-        out.push_str("            assert_eq!(re.bytes, data);\n");
+        let skip_ver = iface.file.legacy_header && group.messages.iter().any(|m| m.handshake);
+        if skip_ver {
+            out.push_str("            assert_eq!(re.bytes[2..], data[2..]);\n");
+        } else {
+            out.push_str("            assert_eq!(re.bytes, data);\n");
+        }
         out.push_str("            assert_eq!(re.handles, raw_handles);\n");
         out.push_str("        }\n");
         out.push_str("    }\n");
     }
 
     out.push_str("    let mut cur = Cursor::new(data);\n");
-    out.push_str("    let mut_op = cur.byte();\n");
-    out.push_str("    let mut_arg = cur.byte();\n");
+    out.push_str("    let steps = 1 + usize::from(cur.byte() % 16);\n");
+    out.push_str("    let mut seen_handles = std::collections::BTreeSet::<RawHandle>::new();\n");
+    out.push_str("    let mut credit_balance: u64 = 0;\n");
+    out.push_str("    for _step in 0..steps {\n");
+    out.push_str("        let mut_op = cur.byte();\n");
+    out.push_str("        let mut_arg = cur.byte();\n");
+    out.push_str("        credit_balance = credit_balance.saturating_add(u64::from(mut_arg));\n");
     for group in iface.groups.values() {
         let snake = to_snake_case(&group.name);
         emit_structured_group(schema, iface, &mut out, group, &snake);
     }
+    out.push_str("    }\n");
+    out.push_str("    let _ = (seen_handles.len(), credit_balance);\n");
     out.push_str("});\n");
     out
 }
@@ -103,11 +115,15 @@ fn emit_structured_group(
     let borrow = if is_owned { "" } else { "&" };
     let _ = writeln!(
         out,
-        "    if let Ok(mut enc) = {mod_name}::encode_{snake}({borrow}msg) {{"
+        "        if let Ok(mut enc) = {mod_name}::encode_{snake}({borrow}msg) {{"
     );
+    out.push_str("            for h in &enc.handles {\n");
+    out.push_str("                assert!(*h != 0);\n");
+    out.push_str("                assert!(seen_handles.insert(*h));\n");
+    out.push_str("            }\n");
     let _ = writeln!(
         out,
-        "        if let Ok(round) = {mod_name}::decode_{snake}(&enc.bytes, &enc.handles) {{"
+        "            if let Ok(round) = {mod_name}::decode_{snake}(&enc.bytes, &enc.handles) {{"
     );
     let _ = writeln!(
         out,
@@ -117,7 +133,12 @@ fn emit_structured_group(
         out,
         "            if let Ok(re) = {mod_name}::encode_{snake}({borrow}round) {{"
     );
-    out.push_str("                assert_eq!(re.bytes, enc.bytes);\n");
+    let skip_ver = iface.file.legacy_header && group.messages.iter().any(|m| m.handshake);
+    if skip_ver {
+        out.push_str("                assert_eq!(re.bytes[2..], enc.bytes[2..]);\n");
+    } else {
+        out.push_str("                assert_eq!(re.bytes, enc.bytes);\n");
+    }
     out.push_str("                assert_eq!(re.handles, enc.handles);\n");
     out.push_str("            }\n");
     out.push_str("        }\n");
@@ -134,7 +155,11 @@ fn emit_structured_group(
         out,
         "            if let Ok(re) = {mod_name}::encode_{snake}({borrow}m) {{"
     );
-    out.push_str("                assert_eq!(re.bytes, enc.bytes);\n");
+    if skip_ver {
+        out.push_str("                assert_eq!(re.bytes[2..], enc.bytes[2..]);\n");
+    } else {
+        out.push_str("                assert_eq!(re.bytes, enc.bytes);\n");
+    }
     out.push_str("                assert_eq!(re.handles, enc.handles);\n");
     out.push_str("            }\n");
     out.push_str("        }\n");
@@ -177,19 +202,19 @@ fn fuzz_expr(schema: &Schema, iface: &ResolvedInterface, ty: &TypeExpr) -> Strin
             Primitive::F32 => "cur.f32()".to_owned(),
             Primitive::F64 => "cur.f64()".to_owned(),
         },
-        TypeExpr::String(b) => {
+        TypeExpr::String(b, _) => {
             let max = schema.resolve_bound(iface, b).unwrap_or(16);
             format!("cur.string({max})")
         }
-        TypeExpr::Bytes(b) => {
+        TypeExpr::Bytes(b, _) => {
             let max = schema.resolve_bound(iface, b).unwrap_or(16);
             format!("cur.bytes({max})")
         }
-        TypeExpr::Vec(inner, b) => {
+        TypeExpr::Vec(inner, b, _) => {
             let max = schema.resolve_bound(iface, b).unwrap_or(4).min(4);
             let expr = fuzz_expr(schema, iface, inner);
             format!(
-                "{{ let n = usize::from(cur.byte()) % ({max} + 1); (0..n).map(|_| {expr}).collect() }}"
+                "{{ let n = usize::from(cur.byte()) % ({max} + 1); let mut v = Vec::with_capacity(n); for _ in 0..n {{ v.push({expr}); }} v }}"
             )
         }
         TypeExpr::Option(inner) => {

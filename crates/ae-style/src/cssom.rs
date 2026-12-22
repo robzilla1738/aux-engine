@@ -1110,7 +1110,7 @@ mod tests {
         let mut style = ComputedStyle::default();
         let eval = |raw: &str, style: &mut ComputedStyle| {
             style.properties.insert(
-                "transform".to_owned(),
+                "transform",
                 PropertyValue::Tokens(parse_component_values_str(raw)),
             );
             style.cssom_property_value("transform", 16.0, (1280.0, 800.0))

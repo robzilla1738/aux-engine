@@ -885,7 +885,7 @@ mod tests {
         let mut properties = ae_style::PropertyMap::default();
         for (name, value) in pairs {
             properties.insert(
-                (*name).to_owned(),
+                name,
                 compute_value(name, &parse_component_values_str(value)),
             );
         }
@@ -1718,7 +1718,7 @@ mod tests {
         // glyph fill color (e.g. `transparent` for gradient `background-clip: text`).
         let mut style = ComputedStyle::default();
         style.properties.insert(
-            "color".to_owned(),
+            "color",
             PropertyValue::Color(Rgba::from_u8(20, 40, 60, 255)),
         );
         let fallback = super::text_color(&style).map_err(|_| "expected color".to_owned())?;
@@ -1728,7 +1728,7 @@ mod tests {
         );
 
         style.properties.insert(
-            "-webkit-text-fill-color".to_owned(),
+            "-webkit-text-fill-color",
             PropertyValue::Color(Rgba::from_u8(0, 0, 0, 0)),
         );
         let transparent = super::text_fill_color(&style, fallback)
@@ -1736,7 +1736,7 @@ mod tests {
         assert!((transparent.a - 0.0).abs() < f32::EPSILON);
 
         style.properties.insert(
-            "-webkit-text-fill-color".to_owned(),
+            "-webkit-text-fill-color",
             PropertyValue::Keyword("currentcolor".to_owned()),
         );
         assert_eq!(

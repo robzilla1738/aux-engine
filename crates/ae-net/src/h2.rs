@@ -29,8 +29,18 @@ pub const FRAME_GOAWAY: u8 = 0x7;
 pub const FRAME_WINDOW_UPDATE: u8 = 0x8;
 pub const FRAME_CONTINUATION: u8 = 0x9;
 pub const FRAME_PRIORITY_UPDATE: u8 = 0x10;
+/// RFC 9113 §7 error codes.
+pub const ERROR_NO_ERROR: u32 = 0x0;
+pub const ERROR_PROTOCOL_ERROR: u32 = 0x1;
+pub const ERROR_INTERNAL_ERROR: u32 = 0x2;
+pub const ERROR_FLOW_CONTROL_ERROR: u32 = 0x3;
+pub const ERROR_SETTINGS_TIMEOUT: u32 = 0x4;
+pub const ERROR_STREAM_CLOSED: u32 = 0x5;
+pub const ERROR_FRAME_SIZE_ERROR: u32 = 0x6;
+pub const ERROR_REFUSED_STREAM: u32 = 0x7;
 /// RFC 9113 §7 `CANCEL` error code used with `RST_STREAM`.
 pub const ERROR_CANCEL: u32 = 0x8;
+pub const ERROR_ENHANCE_YOUR_CALM: u32 = 0xB;
 pub const DEFAULT_INITIAL_WINDOW_SIZE: i32 = 65_535;
 pub const MAX_FRAME_SIZE_DEFAULT: u32 = 16_384;
 /// Initial stream receive window used by tuned clients (6 MiB, matching RFC 9113 high-BDP guidance).
@@ -74,6 +84,8 @@ pub enum H2Error {
     InvalidStreamParity,
     /// Server push is not enabled on this connection (RFC 9113 §6.6/§8.4).
     PushPromiseForbidden,
+    /// Attempted to open a new stream after receiving `GOAWAY` (RFC 9113 §6.8).
+    GoAwayReceived,
 }
 
 impl fmt::Display for H2Error {
@@ -421,7 +433,10 @@ pub struct H2Connection {
     partial: Option<PartialHeaders>,
     output: VecDeque<u8>,
     next_stream_id: u32,
+    highest_remote_stream_id: u32,
     peer_settings_received: bool,
+    peer_max_concurrent_streams: Option<u32>,
+    goaway_last_stream_id: Option<u32>,
     preface_consumed: usize,
     pending_table_update: Vec<u8>,
     connection_local_window: i32,
@@ -476,7 +491,10 @@ impl H2Connection {
             partial: None,
             output,
             next_stream_id: if role == H2Role::Client { 1 } else { 2 },
+            highest_remote_stream_id: 0,
             peer_settings_received: false,
+            peer_max_concurrent_streams: None,
+            goaway_last_stream_id: None,
             preface_consumed: 0,
             pending_table_update: Vec::new(),
             connection_local_window: initial_conn_window,
@@ -542,6 +560,68 @@ impl H2Connection {
             payload.extend_from_slice(&value.to_be_bytes());
         }
         self.queue_frame(FRAME_SETTINGS, 0, 0, payload);
+    }
+
+    /// Sends a connection-level `PING` frame (RFC 9113 §6.7).
+    pub fn send_ping(&mut self, opaque: [u8; 8]) {
+        self.queue_frame(FRAME_PING, 0, 0, opaque.to_vec());
+    }
+
+    /// Sends a connection-level `GOAWAY` frame (RFC 9113 §6.8).
+    pub fn send_goaway(&mut self, last_stream_id: u32, error_code: u32, debug: &[u8]) {
+        let mut payload = Vec::with_capacity(8 + debug.len());
+        payload.extend_from_slice(&(last_stream_id & 0x7FFF_FFFF).to_be_bytes());
+        payload.extend_from_slice(&error_code.to_be_bytes());
+        payload.extend_from_slice(debug);
+        self.queue_frame(FRAME_GOAWAY, 0, 0, payload);
+    }
+
+    /// Peer's advertised `SETTINGS_MAX_CONCURRENT_STREAMS` (`0x3`), if received.
+    #[must_use]
+    pub const fn peer_max_concurrent_streams(&self) -> Option<u32> {
+        self.peer_max_concurrent_streams
+    }
+
+    /// Lowest `last_stream_id` received in a peer `GOAWAY` frame, if any.
+    #[must_use]
+    pub const fn goaway_last_stream_id(&self) -> Option<u32> {
+        self.goaway_last_stream_id
+    }
+
+    /// Whether the peer's initial `SETTINGS` frame has been received.
+    #[must_use]
+    pub const fn has_received_peer_settings(&self) -> bool {
+        self.peer_settings_received
+    }
+
+    /// Count of streams currently consuming concurrency budget (`Open` or half-closed).
+    #[must_use]
+    pub fn active_stream_count(&self) -> usize {
+        self.streams
+            .values()
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    StreamState::Open
+                        | StreamState::HalfClosedLocal
+                        | StreamState::HalfClosedRemote
+                )
+            })
+            .count()
+    }
+
+    /// Whether a new locally-initiated stream can be opened without violating
+    /// `GOAWAY`, `local_cap`, `SETTINGS_MAX_CONCURRENT_STREAMS`, or stream-id space.
+    #[must_use]
+    pub fn can_open_stream(&self, local_cap: usize) -> bool {
+        if self.goaway_last_stream_id.is_some() || self.next_stream_id > 0x7FFF_FFFD {
+            return false;
+        }
+        let peer_cap = self
+            .peer_max_concurrent_streams
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(usize::MAX);
+        self.active_stream_count() < local_cap.min(peer_cap)
     }
 
     /// Header blocks this endpoint sends: clients send requests, servers responses.
@@ -617,7 +697,13 @@ impl H2Connection {
         fields: Vec<HpackField>,
         end_stream: bool,
     ) -> Result<u32, H2Error> {
+        if self.goaway_last_stream_id.is_some() {
+            return Err(H2Error::GoAwayReceived);
+        }
         let id = self.next_stream_id;
+        if id & 0x8000_0000 != 0 {
+            return Err(H2Error::InvalidStreamId);
+        }
         self.next_stream_id = self
             .next_stream_id
             .checked_add(2)
@@ -833,8 +919,13 @@ impl H2Connection {
                 Ok(())
             }
             FRAME_GOAWAY => {
+                let last_stream_id = read_u32(&frame.payload, 0)? & 0x7FFF_FFFF;
+                self.goaway_last_stream_id = Some(
+                    self.goaway_last_stream_id
+                        .map_or(last_stream_id, |prev| prev.min(last_stream_id)),
+                );
                 events.push(H2Event::GoAway {
-                    last_stream_id: read_u32(&frame.payload, 0)? & 0x7FFF_FFFF,
+                    last_stream_id,
                     error_code: read_u32(&frame.payload, 4)?,
                     debug: frame.payload.get(8..).unwrap_or_default().to_vec(),
                 });
@@ -905,6 +996,10 @@ impl H2Connection {
                     if value > 1 || (self.role == H2Role::Client && value == 1) {
                         return Err(H2Error::InvalidSettings);
                     }
+                }
+                // SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 §6.5.2)
+                0x3 => {
+                    self.peer_max_concurrent_streams = Some(value);
                 }
                 // SETTINGS_INITIAL_WINDOW_SIZE: > 2^31-1 is FLOW_CONTROL_ERROR;
                 // adjust existing streams by the difference (RFC 9113 §6.9.2).
@@ -1082,10 +1177,20 @@ impl H2Connection {
             if !peer_initiated_parity_ok {
                 return Err(H2Error::InvalidStreamParity);
             }
+            // RFC 9113 §5.1.1: newly initiated stream identifiers must be
+            // strictly greater than any previously opened peer stream.
+            if stream_id <= self.highest_remote_stream_id {
+                return Err(H2Error::InvalidStreamId);
+            }
+            self.highest_remote_stream_id = stream_id;
         }
         let is_informational = !trailers
             && self.receive_header_kind() == HeaderKind::Response
             && field_value(&fields, b":status").is_some_and(|s| s.first() == Some(&b'1'));
+        // RFC 9113 §8.1: informational 1xx responses MUST NOT carry END_STREAM.
+        if is_informational && end_stream {
+            return Err(H2Error::InvalidHeaderBlock);
+        }
         let local_initial = self.local_initial_window;
         let remote_initial = self.peer_initial_window;
         let stream = self
@@ -1130,7 +1235,6 @@ impl H2Connection {
         if accounted_len > self.connection_local_window {
             return Err(H2Error::FlowControlViolation);
         }
-        self.connection_local_window -= accounted_len;
         let stream = self
             .streams
             .get_mut(&frame.stream_id)
@@ -1146,6 +1250,7 @@ impl H2Connection {
         if accounted_len > stream.local_window {
             return Err(H2Error::FlowControlViolation);
         }
+        self.connection_local_window -= accounted_len;
         stream.local_window -= accounted_len;
         let end_stream = frame.flags & 1 != 0;
         if end_stream {
@@ -2476,6 +2581,103 @@ mod tests {
             grown_stream_window > initial_stream_window,
             "expected stream receive window to grow above {initial_stream_window}, got {grown_stream_window}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn max_concurrent_streams_and_goaway_gate_new_streams() -> Result<(), H2Error> {
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let mut payload = Vec::new();
+        payload.extend(0x3u16.to_be_bytes());
+        payload.extend(2u32.to_be_bytes());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, payload)?;
+        drop(client.receive(&settings.serialize())?);
+        assert_eq!(client.peer_max_concurrent_streams(), Some(2));
+        assert!(client.can_open_stream(128));
+
+        let s1 = client.start_stream(
+            request_headers("GET", "https", "example.com", "/1", None),
+            true,
+        )?;
+        let s2 = client.start_stream(
+            request_headers("GET", "https", "example.com", "/2", None),
+            true,
+        )?;
+        assert_eq!(client.active_stream_count(), 2);
+        assert!(!client.can_open_stream(128));
+
+        // Closing one stream frees a slot.
+        client.reset_stream(s1, ERROR_CANCEL)?;
+        assert_eq!(client.active_stream_count(), 1);
+        assert!(client.can_open_stream(128));
+
+        // GOAWAY monotonically lowers `last_stream_id` and blocks new streams.
+        let mut goaway_hi = Vec::new();
+        goaway_hi.extend(s2.to_be_bytes());
+        goaway_hi.extend(ERROR_NO_ERROR.to_be_bytes());
+        drop(client.receive(&H2Frame::new(FRAME_GOAWAY, 0, 0, goaway_hi)?.serialize())?);
+        assert_eq!(client.goaway_last_stream_id(), Some(s2));
+        let mut goaway_lo = Vec::new();
+        goaway_lo.extend(s1.to_be_bytes());
+        goaway_lo.extend(ERROR_ENHANCE_YOUR_CALM.to_be_bytes());
+        drop(client.receive(&H2Frame::new(FRAME_GOAWAY, 0, 0, goaway_lo)?.serialize())?);
+        assert_eq!(client.goaway_last_stream_id(), Some(s1));
+        assert!(!client.can_open_stream(128));
+        assert_eq!(
+            client.start_stream(
+                request_headers("GET", "https", "example.com", "/3", None),
+                true
+            ),
+            Err(H2Error::GoAwayReceived)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_monotonic_peer_stream_id_and_informational_end_stream_rejected() -> Result<(), H2Error> {
+        let mut server = server_after_preface()?;
+        let req = request_headers("GET", "https", "example.com", "/", None);
+        drop(server.receive(&headers_frame(5, &req).serialize())?);
+        assert_eq!(
+            server.receive(&headers_frame(3, &req).serialize()),
+            Err(H2Error::InvalidStreamId)
+        );
+
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let sid = client.start_stream(req, true)?;
+        drop(client.take_output());
+        let settings = H2Frame::new(FRAME_SETTINGS, 0, 0, Vec::new())?;
+        drop(client.receive(&settings.serialize())?);
+        let info = vec![HpackField::new(b":status".to_vec(), b"103".to_vec())];
+        let mut frame = headers_frame(sid, &info);
+        frame.flags |= 0x1; // END_STREAM forbidden on 1xx (RFC 9113 §8.1)
+        assert_eq!(
+            client.receive(&frame.serialize()),
+            Err(H2Error::InvalidHeaderBlock)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ping_and_goaway_helpers_round_trip() -> Result<(), H2Error> {
+        let mut client = H2Connection::new(H2Role::Client);
+        let mut server = server_after_preface()?;
+        client.send_ping(*b"auxping!");
+        client.send_goaway(0, ERROR_NO_ERROR, b"bye");
+        let wire = client.take_output();
+        let events = server.receive(&wire[CLIENT_PREFACE.len()..])?;
+        assert!(events.contains(&H2Event::Ping(*b"auxping!", false)));
+        assert!(events.contains(&H2Event::GoAway {
+            last_stream_id: 0,
+            error_code: ERROR_NO_ERROR,
+            debug: b"bye".to_vec(),
+        }));
+        // Server automatically queues PING ACK.
+        let ack_wire = server.take_output();
+        let ack_events = client.receive(&ack_wire)?;
+        assert!(ack_events.contains(&H2Event::Ping(*b"auxping!", true)));
         Ok(())
     }
 }

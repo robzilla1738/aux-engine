@@ -1307,7 +1307,7 @@ fn recolor_first_line(
     let mut owned = (**style).clone();
     owned
         .properties
-        .insert("color".to_owned(), PropertyValue::Color(color));
+        .insert("color", PropertyValue::Color(color));
     ctx.styles.insert(slot, Arc::new(owned));
 }
 

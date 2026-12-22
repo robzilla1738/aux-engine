@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! CLI entry point for `ae-idl` (`--input <idl> --emit <rust> | --check <rust> [--fuzz-out <dir>]`).
+//! CLI entry point for `ae-idl` (`--input <idl> --emit <rust> | --check <rust> [--fuzz-out <dir>] [--vest-out <dir>]`).
 
 use std::env;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ae_idl::{check_files, codegen_fuzz, codegen_rust, compile_dir, write_files};
+use ae_idl::{check_files, codegen_fuzz, codegen_rust, codegen_vest, compile_dir, write_files};
 
 enum Mode {
     Emit(PathBuf),
@@ -18,6 +18,7 @@ struct Args {
     input: PathBuf,
     mode: Mode,
     fuzz_out: Option<PathBuf>,
+    vest_out: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -41,6 +42,10 @@ fn run() -> Result<String, String> {
         .fuzz_out
         .as_ref()
         .map(|_| codegen_fuzz::generate_fuzz_targets(&schema));
+    let vest_files = args
+        .vest_out
+        .as_ref()
+        .map(|_| codegen_vest::generate_vest_specs(&schema));
 
     match args.mode {
         Mode::Emit(out_dir) => {
@@ -52,10 +57,18 @@ fn run() -> Result<String, String> {
                 }
                 _ => 0,
             };
+            let vest_count = match (&args.vest_out, &vest_files) {
+                (Some(dir), Some(files)) => {
+                    write_files(dir, files).map_err(|e| e.to_string())?;
+                    files.len()
+                }
+                _ => 0,
+            };
             Ok(format!(
-                "emitted {} Rust file(s) and {} fuzz target(s)",
+                "emitted {} Rust file(s), {} fuzz target(s), and {} Vest spec(s)",
                 rust_files.len(),
-                fuzz_count
+                fuzz_count,
+                vest_count
             ))
         }
         Mode::Check(out_dir) => {
@@ -67,10 +80,18 @@ fn run() -> Result<String, String> {
                 }
                 _ => 0,
             };
+            let vest_count = match (&args.vest_out, &vest_files) {
+                (Some(dir), Some(files)) => {
+                    check_files(dir, files).map_err(|e| e.to_string())?;
+                    files.len()
+                }
+                _ => 0,
+            };
             Ok(format!(
-                "checked {} Rust file(s) and {} fuzz target(s): up to date",
+                "checked {} Rust file(s), {} fuzz target(s), and {} Vest spec(s): up to date",
                 rust_files.len(),
-                fuzz_count
+                fuzz_count,
+                vest_count
             ))
         }
     }
@@ -80,6 +101,7 @@ fn parse_args(iter: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut input: Option<PathBuf> = None;
     let mut mode: Option<Mode> = None;
     let mut fuzz_out: Option<PathBuf> = None;
+    let mut vest_out: Option<PathBuf> = None;
     let mut args = iter;
 
     while let Some(arg) = args.next() {
@@ -108,9 +130,15 @@ fn parse_args(iter: impl Iterator<Item = String>) -> Result<Args, String> {
                     .ok_or_else(|| "--fuzz-out requires a directory".to_owned())?;
                 fuzz_out = Some(PathBuf::from(p));
             }
+            "--vest-out" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "--vest-out requires a directory".to_owned())?;
+                vest_out = Some(PathBuf::from(p));
+            }
             other => {
                 return Err(format!(
-                    "unknown argument '{other}' (usage: ae-idl --input <dir> (--emit <dir> | --check <dir>) [--fuzz-out <dir>])"
+                    "unknown argument '{other}' (usage: ae-idl --input <dir> (--emit <dir> | --check <dir>) [--fuzz-out <dir>] [--vest-out <dir>])"
                 ));
             }
         }
@@ -120,5 +148,6 @@ fn parse_args(iter: impl Iterator<Item = String>) -> Result<Args, String> {
         input: input.ok_or_else(|| "missing --input <dir>".to_owned())?,
         mode: mode.ok_or_else(|| "expected --emit <dir> or --check <dir>".to_owned())?,
         fuzz_out,
+        vest_out,
     })
 }

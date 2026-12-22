@@ -1,0 +1,119 @@
+import types;
+
+/// Asynchronous browser-managed permission query, prompt, and revocation IPC interface.
+///
+/// Security invariant: the kernel binds the requesting origin and frame context when
+/// minting the endpoint capability; renderers only name the permission being queried.
+interface Permissions @id(7) @version(1) {
+    /// Non-zero permission request identifier.
+    id PermReqId @nonzero;
+    /// Non-zero permission subscription identifier.
+    id PermSubId @nonzero;
+
+    /// Web-exposed and device permission names.
+    enum PermissionName {
+        /// Geolocation API.
+        Geolocation = 0,
+        /// Notifications API.
+        Notifications = 1,
+        /// Camera capture (`getUserMedia`).
+        Camera = 2,
+        /// Microphone capture (`getUserMedia`).
+        Microphone = 3,
+        /// Asynchronous clipboard read.
+        ClipboardRead = 4,
+        /// Asynchronous clipboard write.
+        ClipboardWrite = 5,
+        /// Web MIDI access.
+        Midi = 6,
+        /// WebUSB device access.
+        Usb = 7,
+        /// WebHID device access.
+        Hid = 8,
+        /// Web Serial port access.
+        Serial = 9,
+        /// Persistent storage (`navigator.storage.persist()`).
+        PersistentStorage = 10,
+        /// Screen/window capture (`getDisplayMedia`).
+        ScreenCapture = 11,
+        /// Idle Detection API.
+        IdleDetection = 12,
+        /// Background Sync.
+        BackgroundSync = 13,
+        /// Generic Sensors.
+        Sensors = 14,
+    }
+
+    /// Permission state matching W3C Permissions API.
+    enum PermissionState {
+        /// Allowed without prompting.
+        Granted = 0,
+        /// Blocked by user or policy.
+        Denied = 1,
+        /// Requires user prompt.
+        Prompt = 2,
+    }
+
+    /// Requests sent from a renderer to the browser permission broker.
+    messages RendererToHost {
+        /// Queries the current permission state without prompting.
+        Query = 1 {
+            /// Request id.
+            req_id: PermReqId,
+            /// Permission name.
+            name: PermissionName,
+            /// Optional user-gesture bit for prompt eligibility.
+            user_activation: bool,
+        }
+        /// Requests a permission grant (may show user prompt).
+        Request = 2 {
+            /// Request id.
+            req_id: PermReqId,
+            /// View requesting the grant.
+            view: ViewId,
+            /// Permission name.
+            name: PermissionName,
+            /// Whether initiated by transient user activation.
+            user_activation: bool,
+        }
+        /// Revokes a previously granted permission.
+        Revoke = 3 {
+            /// Request id.
+            req_id: PermReqId,
+            /// Permission name.
+            name: PermissionName,
+        }
+        /// Subscribes to state changes for `name`.
+        Subscribe = 4 {
+            /// Subscription id.
+            sub_id: PermSubId,
+            /// Permission name.
+            name: PermissionName,
+        }
+        /// Unsubscribes from state changes.
+        Unsubscribe = 5 {
+            /// Subscription id.
+            sub_id: PermSubId,
+        }
+    }
+
+    /// Responses and revocation/update events from the browser permission broker.
+    messages HostToRenderer {
+        /// Answers a `Query`, `Request`, or `Revoke`.
+        Status = 1 {
+            /// Request id.
+            req_id: PermReqId,
+            /// Current state.
+            state: PermissionState,
+        }
+        /// Pushes an asynchronous permission state change to subscribers.
+        Changed = 2 {
+            /// Subscription id.
+            sub_id: PermSubId,
+            /// Permission name.
+            name: PermissionName,
+            /// Updated state.
+            state: PermissionState,
+        }
+    }
+}

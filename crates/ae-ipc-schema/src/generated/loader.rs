@@ -1237,9 +1237,9 @@ pub fn decode_client_to_network(
     Ok(msg)
 }
 
-/// Decodes and dispatches one [`ClientToNetwork`] message to `endpoint`.
+/// Decodes and dispatches one [`ClientToNetwork`] message to `receiver`.
 pub fn dispatch_client_to_network<H: ClientToNetworkHandler>(
-    endpoint: &mut H,
+    receiver: &mut H,
     bytes: &[u8],
     handles: &[RawHandle],
 ) -> Result<(), H::Error> {
@@ -1250,13 +1250,13 @@ pub fn dispatch_client_to_network<H: ClientToNetworkHandler>(
             request,
             request_body,
             initial_credit,
-        } => endpoint.on_start(load_id, request, request_body, initial_credit),
-        ClientToNetwork::Cancel { load_id } => endpoint.on_cancel(load_id),
+        } => receiver.on_start(load_id, request, request_body, initial_credit),
+        ClientToNetwork::Cancel { load_id } => receiver.on_cancel(load_id),
         ClientToNetwork::SetPriority { load_id, priority } => {
-            endpoint.on_set_priority(load_id, priority)
+            receiver.on_set_priority(load_id, priority)
         }
-        ClientToNetwork::Credit { load_id, bytes } => endpoint.on_credit(load_id, bytes),
-        ClientToNetwork::Pause { load_id, paused } => endpoint.on_pause(load_id, paused),
+        ClientToNetwork::Credit { load_id, bytes } => receiver.on_credit(load_id, bytes),
+        ClientToNetwork::Pause { load_id, paused } => receiver.on_pause(load_id, paused),
     }
 }
 
@@ -1505,9 +1505,9 @@ pub fn decode_network_to_client(
     Ok(msg)
 }
 
-/// Decodes and dispatches one [`NetworkToClient`] message to `endpoint`.
+/// Decodes and dispatches one [`NetworkToClient`] message to `receiver`.
 pub fn dispatch_network_to_client<H: NetworkToClientHandler>(
-    endpoint: &mut H,
+    receiver: &mut H,
     bytes: &[u8],
     handles: &[RawHandle],
 ) -> Result<(), H::Error> {
@@ -1518,22 +1518,22 @@ pub fn dispatch_network_to_client<H: NetworkToClientHandler>(
             status,
             location,
             headers,
-        } => endpoint.on_redirect(load_id, status, location, headers),
+        } => receiver.on_redirect(load_id, status, location, headers),
         NetworkToClient::Head {
             load_id,
             head,
             body_pipe,
-        } => endpoint.on_head(load_id, head, body_pipe),
-        NetworkToClient::Data { load_id, bytes } => endpoint.on_data(load_id, bytes),
+        } => receiver.on_head(load_id, head, body_pipe),
+        NetworkToClient::Data { load_id, bytes } => receiver.on_data(load_id, bytes),
         NetworkToClient::End {
             load_id,
             total_bytes,
-        } => endpoint.on_end(load_id, total_bytes),
+        } => receiver.on_end(load_id, total_bytes),
         NetworkToClient::Failed {
             load_id,
             code,
             detail,
-        } => endpoint.on_failed(load_id, code, detail),
+        } => receiver.on_failed(load_id, code, detail),
     }
 }
 

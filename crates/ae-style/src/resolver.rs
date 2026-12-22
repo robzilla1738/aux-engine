@@ -1302,7 +1302,7 @@ impl StyleResolver {
             Some(crate::computed::PropertyValue::Keyword(value)) if value == "none"
         ) {
             Arc::make_mut(&mut style).properties.insert(
-                "display".to_owned(),
+                "display",
                 crate::computed::PropertyValue::Keyword("none".to_owned()),
             );
         }
@@ -1318,7 +1318,7 @@ impl StyleResolver {
             };
             if let Some(flow) = flow {
                 Arc::make_mut(&mut style).properties.insert(
-                    "display".to_owned(),
+                    "display",
                     crate::computed::PropertyValue::Keyword(flow.to_owned()),
                 );
             }
@@ -1337,7 +1337,7 @@ impl StyleResolver {
                 _ => return style,
             };
             Arc::make_mut(&mut style).properties.insert(
-                "display".to_owned(),
+                "display",
                 crate::computed::PropertyValue::Keyword(block.to_owned()),
             );
         }

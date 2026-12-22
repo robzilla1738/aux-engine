@@ -1,0 +1,260 @@
+import types;
+
+/// Partition-, site-, origin-, and bucket-scoped storage service IPC interface.
+///
+/// Security invariant: storage scope (`StoragePartitionId`, top-level site, origin,
+/// bucket) is bound by the kernel when minting the endpoint capability and is never
+/// asserted by the renderer. Values over inline chunk bounds stream over `BlobPipeHandle`.
+interface Storage @id(4) @version(1) {
+    /// Maximum UTF-8 bytes in a store or bucket name.
+    const MAX_NAME_BYTES = 1024;
+    /// Maximum bytes in a single storage key.
+    const MAX_KEY_BYTES = 16384;
+    /// Maximum bytes in an inline value chunk; larger payloads stream over `BlobPipeHandle`.
+    const MAX_INLINE_VALUE_BYTES = 65536;
+    /// Maximum operations in one atomic write-set commit.
+    const MAX_WRITE_OPS = 256;
+    /// Maximum entries returned in one scan batch.
+    const MAX_SCAN_BATCH = 256;
+    /// Maximum UTF-8 bytes in an error detail message.
+    const MAX_ERROR_BYTES = 1024;
+
+    /// Non-zero storage request identifier.
+    id StorageReqId @nonzero;
+    /// Non-zero bucket identifier within an origin.
+    id BucketId @nonzero;
+    /// Non-zero transaction identifier.
+    id TxId @nonzero;
+
+    /// Move-only credit-controlled pipe for large values, OPFS files, and Cache API bodies.
+    handle BlobPipeHandle;
+    /// Move-only scoped storage endpoint minted by the kernel.
+    handle StoreEndpointHandle;
+
+    /// Storage backend namespace.
+    enum StoreKind {
+        /// `localStorage`.
+        LocalStorage = 0,
+        /// `sessionStorage`.
+        SessionStorage = 1,
+        /// IndexedDB database.
+        IndexedDb = 2,
+        /// Cache API store.
+        CacheApi = 3,
+        /// Origin Private File System.
+        Opfs = 4,
+        /// Service worker registration store.
+        ServiceWorker = 5,
+    }
+
+    /// Storage operation error classification.
+    enum StorageErrorCode {
+        /// Requested store, bucket, or key was not found.
+        NotFound = 0,
+        /// Origin or bucket quota exceeded.
+        QuotaExceeded = 1,
+        /// Transaction conflicted or was aborted.
+        TransactionAborted = 2,
+        /// Backing store I/O or checksum failure.
+        IoError = 3,
+        /// Capability scope denied access.
+        PermissionDenied = 4,
+        /// Request payload violated schema bounds.
+        InvalidArgument = 5,
+    }
+
+    /// Durability mode for a committed write set.
+    enum Durability {
+        /// Relaxed default durability matching Chromium.
+        Relaxed = 0,
+        /// Strict `fsync` before acknowledging commit.
+        Strict = 1,
+    }
+
+    /// One key/value entry returned by a scan batch.
+    struct KvEntry {
+        /// Entry key bytes.
+        key: bytes[MAX_KEY_BYTES],
+        /// Inline value bytes (empty when streamed over `BlobPipeHandle`).
+        value: bytes[MAX_INLINE_VALUE_BYTES],
+        /// Total value length in bytes.
+        total_len: u64,
+        /// Whether the full value requires opening a blob pipe.
+        is_blob: bool,
+    }
+
+    /// One mutation inside an atomic write-set commit.
+    enum WriteOp {
+        /// Inserts or replaces `key` with an inline value.
+        PutInline(KvEntry) = 0,
+        /// Deletes `key`.
+        Delete(bytes[MAX_KEY_BYTES]) = 1,
+    }
+
+    /// Storage quota snapshot for the bound origin or bucket.
+    struct QuotaInfo {
+        /// Bytes currently used.
+        usage_bytes: u64,
+        /// Granted quota ceiling in bytes.
+        quota_bytes: u64,
+        /// Whether storage is marked persistent against eviction.
+        persisted: bool,
+    }
+
+    /// Messages sent from a renderer or worker to the storage process.
+    messages ClientToStorage {
+        /// Opens or creates a named storage bucket and binds a scoped endpoint.
+        OpenBucket = 1 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Bucket name.
+            name: string[MAX_NAME_BYTES],
+            /// Desired durability hint.
+            durability: Durability,
+        }
+        /// Reads one key from a store.
+        Get = 2 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Store kind.
+            kind: StoreKind,
+            /// Store or database name.
+            store: string[MAX_NAME_BYTES],
+            /// Lookup key.
+            key: bytes[MAX_KEY_BYTES],
+        }
+        /// Writes one value, streaming large bodies over `blob_pipe`.
+        Put = 3 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Store kind.
+            kind: StoreKind,
+            /// Store or database name.
+            store: string[MAX_NAME_BYTES],
+            /// Key bytes.
+            key: bytes[MAX_KEY_BYTES],
+            /// Inline value (empty when `blob_pipe` is present).
+            value: bytes[MAX_INLINE_VALUE_BYTES],
+            /// Optional move-only pipe for arbitrary-size blobs.
+            blob_pipe: option<owned BlobPipeHandle>,
+            /// Durability mode.
+            durability: Durability,
+        }
+        /// Commits an atomic write set (WAL appends only the write set).
+        CommitWriteSet = 4 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Transaction id.
+            tx_id: TxId,
+            /// Store kind.
+            kind: StoreKind,
+            /// Store or database name.
+            store: string[MAX_NAME_BYTES],
+            /// Ordered write-set operations.
+            ops: vec<WriteOp>[MAX_WRITE_OPS],
+            /// Durability mode.
+            durability: Durability,
+        }
+        /// Deletes one key from a store.
+        Delete = 5 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Store kind.
+            kind: StoreKind,
+            /// Store or database name.
+            store: string[MAX_NAME_BYTES],
+            /// Key bytes.
+            key: bytes[MAX_KEY_BYTES],
+        }
+        /// Streams entries in `[start_key, end_key)` with credit pacing.
+        Scan = 6 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Store kind.
+            kind: StoreKind,
+            /// Store or database name.
+            store: string[MAX_NAME_BYTES],
+            /// Inclusive lower bound (empty = beginning).
+            start_key: bytes[MAX_KEY_BYTES],
+            /// Exclusive upper bound (empty = end).
+            end_key: bytes[MAX_KEY_BYTES],
+            /// Initial credit in entries.
+            credit: u32,
+        }
+        /// Queries current quota and usage.
+        GetQuota = 7 {
+            /// Request id.
+            req_id: StorageReqId,
+        }
+        /// Requests persistent storage protection from eviction.
+        Persist = 8 {
+            /// Request id.
+            req_id: StorageReqId,
+        }
+        /// Grants additional scan or blob flow-control credit.
+        Credit = 9 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Additional credit bytes or entries.
+            amount: u64,
+        }
+    }
+
+    /// Responses and streamed events from the storage process.
+    messages StorageToClient {
+        /// Returns a newly opened bucket id and scoped endpoint capability.
+        BucketOpened = 1 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Assigned bucket id.
+            bucket_id: BucketId,
+            /// Move-only endpoint capability scoped to this bucket.
+            endpoint: owned StoreEndpointHandle,
+        }
+        /// Delivers a `Get` result (inline or via `blob_pipe`).
+        Value = 2 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Whether the key existed.
+            found: bool,
+            /// Inline payload (empty when `blob_pipe` is set).
+            bytes: bytes[MAX_INLINE_VALUE_BYTES],
+            /// Total byte length.
+            total_len: u64,
+            /// Optional move-only pipe for arbitrary-size values.
+            blob_pipe: option<owned BlobPipeHandle>,
+        }
+        /// Acknowledges a mutation or commit.
+        Ack = 3 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Assigned commit sequence number.
+            commit_seq: u64,
+        }
+        /// Delivers one chunk of a streamed `Scan`.
+        ScanBatch = 4 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Batch entries.
+            entries: vec<KvEntry>[MAX_SCAN_BATCH],
+            /// `true` when no more entries remain.
+            done: bool,
+        }
+        /// Reports quota and persistence state.
+        Quota = 5 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Quota details.
+            info: QuotaInfo,
+        }
+        /// Reports a typed storage failure.
+        Failed = 6 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Failure code.
+            code: StorageErrorCode,
+            /// Redaction-safe error detail.
+            detail: string[MAX_ERROR_BYTES],
+        }
+    }
+}

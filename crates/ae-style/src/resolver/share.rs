@@ -249,10 +249,9 @@ pub(super) fn suppress_unusual_contents(style: &mut Arc<ComputedStyle>, element:
         )
         && element.namespace() == "http://www.w3.org/1999/xhtml"
     {
-        Arc::make_mut(style).properties.insert(
-            "display".to_owned(),
-            PropertyValue::Keyword("none".to_owned()),
-        );
+        Arc::make_mut(style)
+            .properties
+            .insert("display", PropertyValue::Keyword("none".to_owned()));
     }
 }
 
@@ -291,7 +290,7 @@ pub(super) fn resolve_content_attr(style: &mut Arc<ComputedStyle>, element: &imp
     if changed {
         Arc::make_mut(style)
             .properties
-            .insert("content".to_owned(), PropertyValue::Tokens(resolved));
+            .insert("content", PropertyValue::Tokens(resolved));
     }
 }
 

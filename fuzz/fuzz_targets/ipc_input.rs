@@ -111,298 +111,320 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let mut cur = Cursor::new(data);
-    let mut_op = cur.byte();
-    let mut_arg = cur.byte();
-    let msg = match usize::from(cur.byte()) % 5 {
-        0 => input::HostToRenderer::Dispatch {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
-            event_id: match ae_ipc_schema::generated::input::EventId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            event: match usize::from(cur.byte()) % 6 {
-                0 => ae_ipc_schema::generated::input::InputEvent::Pointer(
-                    ae_ipc_schema::generated::input::PointerEvent {
-                        pointer_id: cur.u32().cast_signed(),
-                        pointer_type: match usize::from(cur.byte()) % 3 {
-                            0 => ae_ipc_schema::generated::input::PointerType::Mouse,
-                            1 => ae_ipc_schema::generated::input::PointerType::Pen,
-                            _ => ae_ipc_schema::generated::input::PointerType::Touch,
-                        },
-                        action: match usize::from(cur.byte()) % 6 {
-                            0 => ae_ipc_schema::generated::input::PointerAction::Down,
-                            1 => ae_ipc_schema::generated::input::PointerAction::Up,
-                            2 => ae_ipc_schema::generated::input::PointerAction::Move,
-                            3 => ae_ipc_schema::generated::input::PointerAction::Cancel,
-                            4 => ae_ipc_schema::generated::input::PointerAction::Enter,
-                            _ => ae_ipc_schema::generated::input::PointerAction::Leave,
-                        },
-                        button: cur.u32().cast_signed(),
-                        buttons: cur.u16(),
-                        click_count: cur.byte(),
-                        modifiers: cur.byte(),
-                        is_primary: (cur.byte() & 1) != 0,
-                        sample: ae_ipc_schema::generated::input::PointerSample {
-                            x: cur.f32(),
-                            y: cur.f32(),
-                            pressure: cur.f32(),
-                            tilt_x: cur.f32(),
-                            tilt_y: cur.f32(),
-                            twist: cur.f32(),
-                            timestamp_us: cur.u64(),
-                        },
-                        coalesced: {
-                            let n = usize::from(cur.byte()) % (4 + 1);
-                            (0..n)
-                                .map(|_| ae_ipc_schema::generated::input::PointerSample {
-                                    x: cur.f32(),
-                                    y: cur.f32(),
-                                    pressure: cur.f32(),
-                                    tilt_x: cur.f32(),
-                                    tilt_y: cur.f32(),
-                                    twist: cur.f32(),
-                                    timestamp_us: cur.u64(),
-                                })
-                                .collect()
-                        },
-                        predicted: {
-                            let n = usize::from(cur.byte()) % (4 + 1);
-                            (0..n)
-                                .map(|_| ae_ipc_schema::generated::input::PointerSample {
-                                    x: cur.f32(),
-                                    y: cur.f32(),
-                                    pressure: cur.f32(),
-                                    tilt_x: cur.f32(),
-                                    tilt_y: cur.f32(),
-                                    twist: cur.f32(),
-                                    timestamp_us: cur.u64(),
-                                })
-                                .collect()
-                        },
-                    },
-                ),
-                1 => ae_ipc_schema::generated::input::InputEvent::Wheel(
-                    ae_ipc_schema::generated::input::WheelEvent {
-                        x: cur.f32(),
-                        y: cur.f32(),
-                        dx: cur.f32(),
-                        dy: cur.f32(),
-                        dz: cur.f32(),
-                        delta_mode: match usize::from(cur.byte()) % 3 {
-                            0 => ae_ipc_schema::generated::input::WheelDeltaMode::Pixel,
-                            1 => ae_ipc_schema::generated::input::WheelDeltaMode::Line,
-                            _ => ae_ipc_schema::generated::input::WheelDeltaMode::Page,
-                        },
-                        modifiers: cur.byte(),
-                        timestamp_us: cur.u64(),
-                        precise: (cur.byte() & 1) != 0,
-                    },
-                ),
-                2 => ae_ipc_schema::generated::input::InputEvent::Key(
-                    ae_ipc_schema::generated::input::KeyEvent {
-                        action: match usize::from(cur.byte()) % 2 {
-                            0 => ae_ipc_schema::generated::input::KeyAction::Down,
-                            _ => ae_ipc_schema::generated::input::KeyAction::Up,
-                        },
-                        key: cur.string(1024),
-                        code: cur.string(1024),
-                        text: cur.string(1024),
-                        modifiers: cur.byte(),
-                        repeat: (cur.byte() & 1) != 0,
-                        is_composing: (cur.byte() & 1) != 0,
-                        timestamp_us: cur.u64(),
-                    },
-                ),
-                3 => ae_ipc_schema::generated::input::InputEvent::Composition(
-                    ae_ipc_schema::generated::input::CompositionEvent {
-                        action: match usize::from(cur.byte()) % 4 {
-                            0 => ae_ipc_schema::generated::input::CompositionAction::Start,
-                            1 => ae_ipc_schema::generated::input::CompositionAction::Preedit,
-                            2 => ae_ipc_schema::generated::input::CompositionAction::Commit,
-                            _ => ae_ipc_schema::generated::input::CompositionAction::Cancel,
-                        },
-                        text: cur.string(16384),
-                        selection_start: cur.u32(),
-                        selection_end: cur.u32(),
-                        timestamp_us: cur.u64(),
-                    },
-                ),
-                4 => ae_ipc_schema::generated::input::InputEvent::Edit(
-                    match usize::from(cur.byte()) % 19 {
-                        0 => ae_ipc_schema::generated::input::EditCommand::Undo,
-                        1 => ae_ipc_schema::generated::input::EditCommand::Redo,
-                        2 => ae_ipc_schema::generated::input::EditCommand::Cut,
-                        3 => ae_ipc_schema::generated::input::EditCommand::Copy,
-                        4 => ae_ipc_schema::generated::input::EditCommand::Paste,
-                        5 => ae_ipc_schema::generated::input::EditCommand::SelectAll,
-                        6 => ae_ipc_schema::generated::input::EditCommand::DeleteBackward,
-                        7 => ae_ipc_schema::generated::input::EditCommand::DeleteForward,
-                        8 => ae_ipc_schema::generated::input::EditCommand::DeleteWordBackward,
-                        9 => ae_ipc_schema::generated::input::EditCommand::DeleteWordForward,
-                        10 => ae_ipc_schema::generated::input::EditCommand::InsertNewline,
-                        11 => ae_ipc_schema::generated::input::EditCommand::MoveLeft,
-                        12 => ae_ipc_schema::generated::input::EditCommand::MoveRight,
-                        13 => ae_ipc_schema::generated::input::EditCommand::MoveUp,
-                        14 => ae_ipc_schema::generated::input::EditCommand::MoveDown,
-                        15 => ae_ipc_schema::generated::input::EditCommand::MoveLineStart,
-                        16 => ae_ipc_schema::generated::input::EditCommand::MoveLineEnd,
-                        17 => ae_ipc_schema::generated::input::EditCommand::MoveDocStart,
-                        _ => ae_ipc_schema::generated::input::EditCommand::MoveDocEnd,
-                    },
-                ),
-                _ => ae_ipc_schema::generated::input::InputEvent::Touch(
-                    ae_ipc_schema::generated::input::TouchEvent {
-                        action: match usize::from(cur.byte()) % 6 {
-                            0 => ae_ipc_schema::generated::input::PointerAction::Down,
-                            1 => ae_ipc_schema::generated::input::PointerAction::Up,
-                            2 => ae_ipc_schema::generated::input::PointerAction::Move,
-                            3 => ae_ipc_schema::generated::input::PointerAction::Cancel,
-                            4 => ae_ipc_schema::generated::input::PointerAction::Enter,
-                            _ => ae_ipc_schema::generated::input::PointerAction::Leave,
-                        },
-                        changed: {
-                            let n = usize::from(cur.byte()) % (4 + 1);
-                            (0..n)
-                                .map(|_| ae_ipc_schema::generated::input::TouchPoint {
-                                    id: cur.u32().cast_signed(),
-                                    x: cur.f32(),
-                                    y: cur.f32(),
-                                    radius_x: cur.f32(),
-                                    radius_y: cur.f32(),
-                                    rotation_angle: cur.f32(),
-                                    force: cur.f32(),
-                                })
-                                .collect()
-                        },
-                        modifiers: cur.byte(),
-                        timestamp_us: cur.u64(),
-                    },
-                ),
-            },
-        },
-        1 => input::HostToRenderer::SetPointerCapture {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            pointer_id: cur.u32().cast_signed(),
-            target_handle: cur.u64(),
-        },
-        2 => input::HostToRenderer::ReleasePointerCapture {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            pointer_id: cur.u32().cast_signed(),
-        },
-        3 => input::HostToRenderer::SetFocus {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
-            focused: (cur.byte() & 1) != 0,
-        },
-        _ => input::HostToRenderer::Ping { nonce: cur.u64() },
-    };
-    if let Ok(mut enc) = input::encode_host_to_renderer(&msg) {
-        if let Ok(round) = input::decode_host_to_renderer(&enc.bytes, &enc.handles) {
-            let _ = input::trace_host_to_renderer(&enc.bytes, &enc.handles);
-            if let Ok(re) = input::encode_host_to_renderer(&round) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
-            }
-        }
-        mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
-        if let Ok(m) = input::decode_host_to_renderer(&enc.bytes, &enc.handles) {
-            let _ = input::trace_host_to_renderer(&enc.bytes, &enc.handles);
-            if let Ok(re) = input::encode_host_to_renderer(&m) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
-            }
-        }
-    }
-    let msg = match usize::from(cur.byte()) % 4 {
-        0 => input::RendererToHost::Ack {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
-            event_id: match ae_ipc_schema::generated::input::EventId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            handled: (cur.byte() & 1) != 0,
-            default_allowed: (cur.byte() & 1) != 0,
-            painted: (cur.byte() & 1) != 0,
-            hover_changed: (cur.byte() & 1) != 0,
-            timing: ae_ipc_schema::generated::input::EventTiming {
+    let steps = 1 + usize::from(cur.byte() % 16);
+    let mut seen_handles = std::collections::BTreeSet::<RawHandle>::new();
+    let mut credit_balance: u64 = 0;
+    for _step in 0..steps {
+        let mut_op = cur.byte();
+        let mut_arg = cur.byte();
+        credit_balance = credit_balance.saturating_add(u64::from(mut_arg));
+        let msg = match usize::from(cur.byte()) % 5 {
+            0 => input::HostToRenderer::Dispatch {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
                 event_id: match ae_ipc_schema::generated::input::EventId::new(cur.u64().max(1)) {
                     Some(v) => v,
                     None => return,
                 },
-                start_us: cur.u64(),
-                processing_start_us: cur.u64(),
-                processing_end_us: cur.u64(),
-                presentation_us: if (cur.byte() & 1) == 0 {
-                    None
-                } else {
-                    Some(cur.u64())
+                event: match usize::from(cur.byte()) % 6 {
+                    0 => ae_ipc_schema::generated::input::InputEvent::Pointer(
+                        ae_ipc_schema::generated::input::PointerEvent {
+                            pointer_id: cur.u32().cast_signed(),
+                            pointer_type: match usize::from(cur.byte()) % 3 {
+                                0 => ae_ipc_schema::generated::input::PointerType::Mouse,
+                                1 => ae_ipc_schema::generated::input::PointerType::Pen,
+                                _ => ae_ipc_schema::generated::input::PointerType::Touch,
+                            },
+                            action: match usize::from(cur.byte()) % 6 {
+                                0 => ae_ipc_schema::generated::input::PointerAction::Down,
+                                1 => ae_ipc_schema::generated::input::PointerAction::Up,
+                                2 => ae_ipc_schema::generated::input::PointerAction::Move,
+                                3 => ae_ipc_schema::generated::input::PointerAction::Cancel,
+                                4 => ae_ipc_schema::generated::input::PointerAction::Enter,
+                                _ => ae_ipc_schema::generated::input::PointerAction::Leave,
+                            },
+                            button: cur.u32().cast_signed(),
+                            buttons: cur.u16(),
+                            click_count: cur.byte(),
+                            modifiers: cur.byte(),
+                            is_primary: (cur.byte() & 1) != 0,
+                            sample: ae_ipc_schema::generated::input::PointerSample {
+                                x: cur.f32(),
+                                y: cur.f32(),
+                                pressure: cur.f32(),
+                                tilt_x: cur.f32(),
+                                tilt_y: cur.f32(),
+                                twist: cur.f32(),
+                                timestamp_us: cur.u64(),
+                            },
+                            coalesced: {
+                                let n = usize::from(cur.byte()) % (4 + 1);
+                                let mut v = Vec::with_capacity(n);
+                                for _ in 0..n {
+                                    v.push(ae_ipc_schema::generated::input::PointerSample {
+                                        x: cur.f32(),
+                                        y: cur.f32(),
+                                        pressure: cur.f32(),
+                                        tilt_x: cur.f32(),
+                                        tilt_y: cur.f32(),
+                                        twist: cur.f32(),
+                                        timestamp_us: cur.u64(),
+                                    });
+                                }
+                                v
+                            },
+                            predicted: {
+                                let n = usize::from(cur.byte()) % (4 + 1);
+                                let mut v = Vec::with_capacity(n);
+                                for _ in 0..n {
+                                    v.push(ae_ipc_schema::generated::input::PointerSample {
+                                        x: cur.f32(),
+                                        y: cur.f32(),
+                                        pressure: cur.f32(),
+                                        tilt_x: cur.f32(),
+                                        tilt_y: cur.f32(),
+                                        twist: cur.f32(),
+                                        timestamp_us: cur.u64(),
+                                    });
+                                }
+                                v
+                            },
+                        },
+                    ),
+                    1 => ae_ipc_schema::generated::input::InputEvent::Wheel(
+                        ae_ipc_schema::generated::input::WheelEvent {
+                            x: cur.f32(),
+                            y: cur.f32(),
+                            dx: cur.f32(),
+                            dy: cur.f32(),
+                            dz: cur.f32(),
+                            delta_mode: match usize::from(cur.byte()) % 3 {
+                                0 => ae_ipc_schema::generated::input::WheelDeltaMode::Pixel,
+                                1 => ae_ipc_schema::generated::input::WheelDeltaMode::Line,
+                                _ => ae_ipc_schema::generated::input::WheelDeltaMode::Page,
+                            },
+                            modifiers: cur.byte(),
+                            timestamp_us: cur.u64(),
+                            precise: (cur.byte() & 1) != 0,
+                        },
+                    ),
+                    2 => ae_ipc_schema::generated::input::InputEvent::Key(
+                        ae_ipc_schema::generated::input::KeyEvent {
+                            action: match usize::from(cur.byte()) % 2 {
+                                0 => ae_ipc_schema::generated::input::KeyAction::Down,
+                                _ => ae_ipc_schema::generated::input::KeyAction::Up,
+                            },
+                            key: cur.string(1024),
+                            code: cur.string(1024),
+                            text: cur.string(1024),
+                            modifiers: cur.byte(),
+                            repeat: (cur.byte() & 1) != 0,
+                            is_composing: (cur.byte() & 1) != 0,
+                            timestamp_us: cur.u64(),
+                        },
+                    ),
+                    3 => ae_ipc_schema::generated::input::InputEvent::Composition(
+                        ae_ipc_schema::generated::input::CompositionEvent {
+                            action: match usize::from(cur.byte()) % 4 {
+                                0 => ae_ipc_schema::generated::input::CompositionAction::Start,
+                                1 => ae_ipc_schema::generated::input::CompositionAction::Preedit,
+                                2 => ae_ipc_schema::generated::input::CompositionAction::Commit,
+                                _ => ae_ipc_schema::generated::input::CompositionAction::Cancel,
+                            },
+                            text: cur.string(16384),
+                            selection_start: cur.u32(),
+                            selection_end: cur.u32(),
+                            timestamp_us: cur.u64(),
+                        },
+                    ),
+                    4 => ae_ipc_schema::generated::input::InputEvent::Edit(
+                        match usize::from(cur.byte()) % 19 {
+                            0 => ae_ipc_schema::generated::input::EditCommand::Undo,
+                            1 => ae_ipc_schema::generated::input::EditCommand::Redo,
+                            2 => ae_ipc_schema::generated::input::EditCommand::Cut,
+                            3 => ae_ipc_schema::generated::input::EditCommand::Copy,
+                            4 => ae_ipc_schema::generated::input::EditCommand::Paste,
+                            5 => ae_ipc_schema::generated::input::EditCommand::SelectAll,
+                            6 => ae_ipc_schema::generated::input::EditCommand::DeleteBackward,
+                            7 => ae_ipc_schema::generated::input::EditCommand::DeleteForward,
+                            8 => ae_ipc_schema::generated::input::EditCommand::DeleteWordBackward,
+                            9 => ae_ipc_schema::generated::input::EditCommand::DeleteWordForward,
+                            10 => ae_ipc_schema::generated::input::EditCommand::InsertNewline,
+                            11 => ae_ipc_schema::generated::input::EditCommand::MoveLeft,
+                            12 => ae_ipc_schema::generated::input::EditCommand::MoveRight,
+                            13 => ae_ipc_schema::generated::input::EditCommand::MoveUp,
+                            14 => ae_ipc_schema::generated::input::EditCommand::MoveDown,
+                            15 => ae_ipc_schema::generated::input::EditCommand::MoveLineStart,
+                            16 => ae_ipc_schema::generated::input::EditCommand::MoveLineEnd,
+                            17 => ae_ipc_schema::generated::input::EditCommand::MoveDocStart,
+                            _ => ae_ipc_schema::generated::input::EditCommand::MoveDocEnd,
+                        },
+                    ),
+                    _ => ae_ipc_schema::generated::input::InputEvent::Touch(
+                        ae_ipc_schema::generated::input::TouchEvent {
+                            action: match usize::from(cur.byte()) % 6 {
+                                0 => ae_ipc_schema::generated::input::PointerAction::Down,
+                                1 => ae_ipc_schema::generated::input::PointerAction::Up,
+                                2 => ae_ipc_schema::generated::input::PointerAction::Move,
+                                3 => ae_ipc_schema::generated::input::PointerAction::Cancel,
+                                4 => ae_ipc_schema::generated::input::PointerAction::Enter,
+                                _ => ae_ipc_schema::generated::input::PointerAction::Leave,
+                            },
+                            changed: {
+                                let n = usize::from(cur.byte()) % (4 + 1);
+                                let mut v = Vec::with_capacity(n);
+                                for _ in 0..n {
+                                    v.push(ae_ipc_schema::generated::input::TouchPoint {
+                                        id: cur.u32().cast_signed(),
+                                        x: cur.f32(),
+                                        y: cur.f32(),
+                                        radius_x: cur.f32(),
+                                        radius_y: cur.f32(),
+                                        rotation_angle: cur.f32(),
+                                        force: cur.f32(),
+                                    });
+                                }
+                                v
+                            },
+                            modifiers: cur.byte(),
+                            timestamp_us: cur.u64(),
+                        },
+                    ),
                 },
-                interaction_id: cur.u32(),
             },
-        },
-        1 => input::RendererToHost::SetCursor {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
+            1 => input::HostToRenderer::SetPointerCapture {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                pointer_id: cur.u32().cast_signed(),
+                target_handle: cur.u64(),
             },
-            cursor: match usize::from(cur.byte()) % 13 {
-                0 => ae_ipc_schema::generated::input::CursorKind::Default,
-                1 => ae_ipc_schema::generated::input::CursorKind::Pointer,
-                2 => ae_ipc_schema::generated::input::CursorKind::Text,
-                3 => ae_ipc_schema::generated::input::CursorKind::Crosshair,
-                4 => ae_ipc_schema::generated::input::CursorKind::Move,
-                5 => ae_ipc_schema::generated::input::CursorKind::Grab,
-                6 => ae_ipc_schema::generated::input::CursorKind::Grabbing,
-                7 => ae_ipc_schema::generated::input::CursorKind::NotAllowed,
-                8 => ae_ipc_schema::generated::input::CursorKind::Wait,
-                9 => ae_ipc_schema::generated::input::CursorKind::Progress,
-                10 => ae_ipc_schema::generated::input::CursorKind::ColResize,
-                11 => ae_ipc_schema::generated::input::CursorKind::RowResize,
-                _ => ae_ipc_schema::generated::input::CursorKind::Hidden,
+            2 => input::HostToRenderer::ReleasePointerCapture {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                pointer_id: cur.u32().cast_signed(),
             },
-        },
-        2 => input::RendererToHost::CaptureChanged {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
+            3 => input::HostToRenderer::SetFocus {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
+                focused: (cur.byte() & 1) != 0,
             },
-            pointer_id: cur.u32().cast_signed(),
-            captured: (cur.byte() & 1) != 0,
-        },
-        _ => input::RendererToHost::Pong { nonce: cur.u64() },
-    };
-    if let Ok(mut enc) = input::encode_renderer_to_host(&msg) {
-        if let Ok(round) = input::decode_renderer_to_host(&enc.bytes, &enc.handles) {
-            let _ = input::trace_renderer_to_host(&enc.bytes, &enc.handles);
-            if let Ok(re) = input::encode_renderer_to_host(&round) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
+            _ => input::HostToRenderer::Ping { nonce: cur.u64() },
+        };
+        if let Ok(mut enc) = input::encode_host_to_renderer(&msg) {
+            for h in &enc.handles {
+                assert!(*h != 0);
+                assert!(seen_handles.insert(*h));
+            }
+            if let Ok(round) = input::decode_host_to_renderer(&enc.bytes, &enc.handles) {
+                let _ = input::trace_host_to_renderer(&enc.bytes, &enc.handles);
+                if let Ok(re) = input::encode_host_to_renderer(&round) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
+            }
+            mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
+            if let Ok(m) = input::decode_host_to_renderer(&enc.bytes, &enc.handles) {
+                let _ = input::trace_host_to_renderer(&enc.bytes, &enc.handles);
+                if let Ok(re) = input::encode_host_to_renderer(&m) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
             }
         }
-        mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
-        if let Ok(m) = input::decode_renderer_to_host(&enc.bytes, &enc.handles) {
-            let _ = input::trace_renderer_to_host(&enc.bytes, &enc.handles);
-            if let Ok(re) = input::encode_renderer_to_host(&m) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
+        let msg = match usize::from(cur.byte()) % 4 {
+            0 => input::RendererToHost::Ack {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
+                event_id: match ae_ipc_schema::generated::input::EventId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                handled: (cur.byte() & 1) != 0,
+                default_allowed: (cur.byte() & 1) != 0,
+                painted: (cur.byte() & 1) != 0,
+                hover_changed: (cur.byte() & 1) != 0,
+                timing: ae_ipc_schema::generated::input::EventTiming {
+                    event_id: match ae_ipc_schema::generated::input::EventId::new(cur.u64().max(1))
+                    {
+                        Some(v) => v,
+                        None => return,
+                    },
+                    start_us: cur.u64(),
+                    processing_start_us: cur.u64(),
+                    processing_end_us: cur.u64(),
+                    presentation_us: if (cur.byte() & 1) == 0 {
+                        None
+                    } else {
+                        Some(cur.u64())
+                    },
+                    interaction_id: cur.u32(),
+                },
+            },
+            1 => input::RendererToHost::SetCursor {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                cursor: match usize::from(cur.byte()) % 13 {
+                    0 => ae_ipc_schema::generated::input::CursorKind::Default,
+                    1 => ae_ipc_schema::generated::input::CursorKind::Pointer,
+                    2 => ae_ipc_schema::generated::input::CursorKind::Text,
+                    3 => ae_ipc_schema::generated::input::CursorKind::Crosshair,
+                    4 => ae_ipc_schema::generated::input::CursorKind::Move,
+                    5 => ae_ipc_schema::generated::input::CursorKind::Grab,
+                    6 => ae_ipc_schema::generated::input::CursorKind::Grabbing,
+                    7 => ae_ipc_schema::generated::input::CursorKind::NotAllowed,
+                    8 => ae_ipc_schema::generated::input::CursorKind::Wait,
+                    9 => ae_ipc_schema::generated::input::CursorKind::Progress,
+                    10 => ae_ipc_schema::generated::input::CursorKind::ColResize,
+                    11 => ae_ipc_schema::generated::input::CursorKind::RowResize,
+                    _ => ae_ipc_schema::generated::input::CursorKind::Hidden,
+                },
+            },
+            2 => input::RendererToHost::CaptureChanged {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                pointer_id: cur.u32().cast_signed(),
+                captured: (cur.byte() & 1) != 0,
+            },
+            _ => input::RendererToHost::Pong { nonce: cur.u64() },
+        };
+        if let Ok(mut enc) = input::encode_renderer_to_host(&msg) {
+            for h in &enc.handles {
+                assert!(*h != 0);
+                assert!(seen_handles.insert(*h));
+            }
+            if let Ok(round) = input::decode_renderer_to_host(&enc.bytes, &enc.handles) {
+                let _ = input::trace_renderer_to_host(&enc.bytes, &enc.handles);
+                if let Ok(re) = input::encode_renderer_to_host(&round) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
+            }
+            mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
+            if let Ok(m) = input::decode_renderer_to_host(&enc.bytes, &enc.handles) {
+                let _ = input::trace_renderer_to_host(&enc.bytes, &enc.handles);
+                if let Ok(re) = input::encode_renderer_to_host(&m) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
             }
         }
     }
+    let _ = (seen_handles.len(), credit_balance);
 });

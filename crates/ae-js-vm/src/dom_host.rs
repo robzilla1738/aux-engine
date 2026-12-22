@@ -2066,8 +2066,40 @@ pub trait DomHost {
     /// `Range.insertNode(node)`, §5.6.
     fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
 
+    /// The §5.6 "insert node into range" validity steps that must run before
+    /// `node` — a node of a *different* document than the range's — is adopted:
+    /// the start-container checks and ensure-pre-insertion validity against
+    /// the prospective parent and reference child. The binding calls this only
+    /// when the documents differ, then adopts and calls
+    /// [`Self::range_insert_node`]; a failing check leaves both trees
+    /// unchanged. A host without multiple documents never receives the call,
+    /// so the default refuses rather than skipping the validation.
+    fn range_insert_node_pre_check(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        let _ = (range, node);
+        Err(DomHostError::NotSupported(String::from(
+            "cross-document Range.insertNode is not supported by this host",
+        )))
+    }
+
     /// `Range.surroundContents(newParent)`, §5.6.
     fn range_surround_contents(&mut self, range: u64, new_parent: u64) -> Result<(), DomHostError>;
+
+    /// The §5.6 `surroundContents` steps 1–2 (partial-containment and parent
+    /// kind checks) for a `new_parent` of a *different* document than the
+    /// range's, validated before anything is extracted or adopted. The binding
+    /// composes the remaining steps from the host's own primitives; a host
+    /// without multiple documents never receives the call, so the default
+    /// refuses rather than skipping the validation.
+    fn range_surround_contents_pre_check(
+        &mut self,
+        range: u64,
+        new_parent: u64,
+    ) -> Result<(), DomHostError> {
+        let _ = (range, new_parent);
+        Err(DomHostError::NotSupported(String::from(
+            "cross-document Range.surroundContents is not supported by this host",
+        )))
+    }
 
     /// `Range.toString()`, §5.6 (stringifier).
     fn range_to_string(&mut self, range: u64) -> Result<String, DomHostError>;

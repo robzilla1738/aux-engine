@@ -473,7 +473,7 @@ impl Document {
     /// Cloning, importing, and parsing into an HTML document must keep a CDATA
     /// section, which the HTML-document check in
     /// [`Self::create_cdata_section`] would otherwise reject.
-    fn create_cdata_section_raw(&mut self, data: &str) -> Result<NodeSlot, DomError> {
+    pub(crate) fn create_cdata_section_raw(&mut self, data: &str) -> Result<NodeSlot, DomError> {
         self.create_text_with_cdata(data, true)
     }
 

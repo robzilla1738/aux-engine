@@ -1821,6 +1821,9 @@ impl DomHost for RuntimeDomHost {
         let (doc_index, live_id) = self.lookup_range(range)?;
         let (node_doc, slot) = unpack(node);
         if doc_index != node_doc {
+            // The binding adopts the node into the range's document first
+            // (after `range_insert_node_pre_check`), so a foreign handle here
+            // is a caller bug rather than a conformance outcome.
             return Err(dom_host_error(DomError::WrongDocument));
         }
         self.with_at(doc_index, |tree| tree.range_insert_node(live_id, slot))?;
@@ -1828,6 +1831,47 @@ impl DomHost for RuntimeDomHost {
             self.style.mark_dirty();
         }
         Ok(())
+    }
+    fn range_insert_node_pre_check(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (node_doc, node_slot) = unpack(node);
+        if doc_index == node_doc {
+            // Same document: `range_insert_node` runs the full validation
+            // itself, and no adoption precedes it.
+            return Ok(());
+        }
+        let dest_ref = self.document_at(doc_index)?;
+        let src_ref = self.document_at(node_doc)?;
+        let dest = dest_ref
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        let src = src_ref
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("source document is busy".to_owned()))?;
+        let (parent, reference) = dest.range_insert_target(live_id).map_err(dom_host_error)?;
+        dest.ensure_pre_insert_from(parent, reference, &src, node_slot)
+            .map_err(dom_host_error)
+    }
+    fn range_surround_contents_pre_check(
+        &mut self,
+        range: u64,
+        new_parent: u64,
+    ) -> Result<(), DomHostError> {
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (node_doc, node_slot) = unpack(new_parent);
+        if doc_index == node_doc {
+            return Ok(());
+        }
+        let dest_ref = self.document_at(doc_index)?;
+        let src_ref = self.document_at(node_doc)?;
+        let dest = dest_ref
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        let src = src_ref
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("source document is busy".to_owned()))?;
+        dest.range_surround_pre_check_from(live_id, &src, node_slot)
+            .map_err(dom_host_error)
     }
     fn range_surround_contents(&mut self, range: u64, new_parent: u64) -> Result<(), DomHostError> {
         let (doc_index, live_id) = self.lookup_range(range)?;

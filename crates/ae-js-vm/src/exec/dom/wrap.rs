@@ -1228,7 +1228,7 @@ impl<'gc> Interp<'gc> {
 
     /// Adopts `node` into `parent`'s node document when they belong to
     /// different documents (WHATWG DOM §4.2.3 pre-insert step 7 / replace step 10).
-    pub(super) fn dom_adopt_into_parent(
+    pub(crate) fn dom_adopt_into_parent(
         &mut self,
         parent: u64,
         node: u64,

@@ -368,28 +368,30 @@ impl Document {
         self.create_contextual_fragment(Some(start_node), is_html_document, html)
     }
 
-    /// Inserts `node` at the range's start, splitting a start character-data node
-    /// first.
+    /// The prospective target of a §5.6 "insert node into range": the parent
+    /// that receives the insertion and the pre-split reference child.
     ///
-    /// Spec: WHATWG DOM §5.6, insert node. A comment start container is rejected
-    /// before any mutation, a document fragment contributes its children, and a
-    /// collapsed range grows its end over the inserted content.
+    /// Spec: WHATWG DOM §5.6, insert node, steps 1–5: a comment or processing
+    /// instruction start container, or a text start container without a
+    /// parent, is a hierarchy failure before any mutation. Callers inserting a
+    /// node of another document validate against this target first
+    /// ([`Self::ensure_pre_insert_from`]) and adopt afterwards.
     ///
     /// # Errors
-    /// Returns [`DomError::HierarchyRequest`] when the start node cannot accept
-    /// the insertion, [`DomError::NotFound`] for a released handle, or a
-    /// boundary error when the stored points no longer fit the tree.
-    pub fn range_insert_node(&mut self, id: LiveRangeId, node: NodeSlot) -> Result<(), DomError> {
+    /// Returns [`DomError::HierarchyRequest`] for an invalid start container,
+    /// [`DomError::NotFound`] for a released handle, or a boundary error when
+    /// the stored points no longer fit the tree.
+    pub fn range_insert_target(
+        &self,
+        id: LiveRangeId,
+    ) -> Result<(NodeSlot, Option<NodeSlot>), DomError> {
         let range = self.range(id)?;
         let start = validate_point(self, range.start().node, range.start().offset)?;
-        self.must(node)?;
         let start_index = self.must(start.node)?;
-        if start.node == node
-            || matches!(
-                self.columns.kind[start_index],
-                NodeKind::Comment | NodeKind::ProcessingInstruction
-            )
-        {
+        if matches!(
+            self.columns.kind[start_index],
+            NodeKind::Comment | NodeKind::ProcessingInstruction
+        ) {
             return Err(DomError::HierarchyRequest);
         }
         let start_is_text = is_text(self, start.node)?;
@@ -406,6 +408,29 @@ impl Document {
             Some(reference) => self.parent(reference)?.ok_or(DomError::InvalidNode)?,
             None => start.node,
         };
+        Ok((parent, initial_reference))
+    }
+
+    /// Inserts `node` at the range's start, splitting a start character-data node
+    /// first.
+    ///
+    /// Spec: WHATWG DOM §5.6, insert node. A comment start container is rejected
+    /// before any mutation, a document fragment contributes its children, and a
+    /// collapsed range grows its end over the inserted content.
+    ///
+    /// # Errors
+    /// Returns [`DomError::HierarchyRequest`] when the start node cannot accept
+    /// the insertion, [`DomError::NotFound`] for a released handle, or a
+    /// boundary error when the stored points no longer fit the tree.
+    pub fn range_insert_node(&mut self, id: LiveRangeId, node: NodeSlot) -> Result<(), DomError> {
+        let range = self.range(id)?;
+        let start = validate_point(self, range.start().node, range.start().offset)?;
+        self.must(node)?;
+        if start.node == node {
+            return Err(DomError::HierarchyRequest);
+        }
+        let (parent, initial_reference) = self.range_insert_target(id)?;
+        let start_is_text = is_text(self, start.node)?;
         self.ensure_pre_insert(parent, node, initial_reference)?;
         let initial_reference = if start_is_text {
             Some(self.split_text(start.node, start.offset)?)
@@ -465,18 +490,8 @@ impl Document {
         id: LiveRangeId,
         new_parent: NodeSlot,
     ) -> Result<(), DomError> {
+        self.range_surround_pre_check_from(id, self, new_parent)?;
         let range = self.range(id)?;
-        for node in self.partially_contained_nodes(range)? {
-            if !is_text(self, node)? {
-                return Err(DomError::InvalidState);
-            }
-        }
-        if matches!(
-            self.kind(new_parent)?,
-            NodeKind::Document | NodeKind::DocumentType | NodeKind::DocumentFragment
-        ) {
-            return Err(DomError::InvalidNodeType);
-        }
         let fragment = self.extract_range(range, false, Some(RangeTarget::Live(id)))?;
         for child in self.children(new_parent) {
             self.remove_child(new_parent, child)?;
@@ -484,6 +499,42 @@ impl Document {
         self.range_insert_node(id, new_parent)?;
         self.append_child(new_parent, fragment)?;
         self.range_select_node(id, new_parent)
+    }
+
+    /// The `surroundContents` checks that precede any mutation, for a
+    /// `new_parent` that lives in `source` (this document itself for the
+    /// same-document call).
+    ///
+    /// Spec: WHATWG DOM §5.6, `surroundContents`, steps 1–2: a partially
+    /// contained non-`Text` node is [`DomError::InvalidState`], and a
+    /// document, doctype, or fragment parent is [`DomError::InvalidNodeType`].
+    /// Callers surrounding with a node of another document run this before
+    /// extracting or adopting anything, so a failing call mutates neither
+    /// tree.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidState`], [`DomError::InvalidNodeType`],
+    /// [`DomError::NotFound`] for a released handle, or a boundary error when
+    /// the stored points no longer fit the tree.
+    pub fn range_surround_pre_check_from(
+        &self,
+        id: LiveRangeId,
+        source: &Document,
+        new_parent: NodeSlot,
+    ) -> Result<(), DomError> {
+        let range = self.range(id)?;
+        for node in self.partially_contained_nodes(range)? {
+            if !is_text(self, node)? {
+                return Err(DomError::InvalidState);
+            }
+        }
+        if matches!(
+            source.kind(new_parent)?,
+            NodeKind::Document | NodeKind::DocumentType | NodeKind::DocumentFragment
+        ) {
+            return Err(DomError::InvalidNodeType);
+        }
+        Ok(())
     }
 
     /// The selected string, using the existing WHATWG range stringifier.
@@ -736,6 +787,10 @@ impl Document {
                 let target = self.processing_instruction_target(node)?.to_owned();
                 self.create_processing_instruction_raw(&target, data)
             }
+            // A clone of a `CDATASection` is a `CDATASection` (WHATWG DOM §4.9,
+            // cloning steps preserve the interface), even inside an HTML
+            // document that could not create one directly.
+            _ if self.is_cdata(self.must(node)?) => self.create_cdata_section_raw(data),
             _ => self.create_text(data),
         }
     }

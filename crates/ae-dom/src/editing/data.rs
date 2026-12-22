@@ -103,6 +103,12 @@ impl Document {
         }
         let new_node = if is_comment {
             self.create_comment(&data[start..])?
+        } else if self.is_cdata(index) {
+            // Splitting a `CDATASection` yields a `CDATASection`: the split is
+            // "clone node" plus data edits (WHATWG DOM §4.11 as implemented
+            // interoperably; Chrome returns a CDATASection here), and the clone
+            // keeps the interface.
+            self.create_cdata_section_raw(&data[start..])?
         } else {
             self.create_text(&data[start..])?
         };

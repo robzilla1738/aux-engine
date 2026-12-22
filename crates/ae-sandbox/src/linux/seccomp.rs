@@ -239,6 +239,7 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
         4,   // stat
         6,   // lstat
         21,  // access
+        79,  // getcwd (denies host cwd leak cleanly without SIGSYS on canonicalize)
         82,  // rename
         83,  // mkdir
         84,  // rmdir
@@ -383,6 +384,7 @@ const AARCH64_TABLE: SyscallTable = SyscallTable {
         210, // shutdown
     ],
     deny_eacces: &[
+        17,  // getcwd (denies host cwd leak cleanly without SIGSYS on canonicalize)
         34,  // mkdirat
         35,  // unlinkat
         38,  // renameat
@@ -602,6 +604,7 @@ mod tests {
             memfd,
             sendto,
             recvfrom,
+            getcwd,
         ) in [
             (
                 LinuxArch::X86_64,
@@ -617,6 +620,7 @@ mod tests {
                 319_u32,
                 44_u32,
                 45_u32,
+                79_u32,
             ),
             (
                 LinuxArch::Aarch64,
@@ -632,6 +636,7 @@ mod tests {
                 279_u32,
                 206_u32,
                 207_u32,
+                17_u32,
             ),
         ] {
             let prog = build_filter(arch, SeccompFilter::Strict, false);
@@ -644,6 +649,10 @@ mod tests {
             );
             assert_eq!(
                 eval_filter(&prog, a, openat, 0),
+                Ok(SECCOMP_RET_ERRNO | ERRNO_EACCES)
+            );
+            assert_eq!(
+                eval_filter(&prog, a, getcwd, 0),
                 Ok(SECCOMP_RET_ERRNO | ERRNO_EACCES)
             );
             for blocked in [socket, connect, fork, execve, ptrace] {

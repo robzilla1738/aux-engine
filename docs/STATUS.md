@@ -29,7 +29,7 @@ The machine-readable dashboard JSON records `engineTipSha`, each gate's `tipMatc
 | ae-regex heavy microbenchmarks (before/after, checksum-identical) | `pass` | Compiled backtracker, linear Pike VM and indexed class matcher: 19-22x speedups on heavy regex workloads with identical result checksums; unchanged tiny workload remains unchanged. | [evidence/moonshot05/receipts/perf-regex-microbench.json](../evidence/moonshot05/receipts/perf-regex-microbench.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | 300-page deterministic replay corpus (Aux vs Chrome for Testing 160, same VM) | `fail` | Three complete sweeps on Boat VM (300/300 Aux, 300/300 Chrome, 300/300 paint/LCP each). Canonical middle paired-ratio sweep: Aux FP/LCP 32.172 ms vs Chrome 28 ms (1.149x slower, fail); load 14.086 vs 16.05 ms (0.878x, pass); CPU 0.455x; RSS 0.03x. Paired FP ratios across sweeps: 1.708, 1.149, 0.764 (median 1.149); load 1.277, 0.878, 0.484 (median 0.878). | [evidence/moonshot05/receipts/perf-replay-300.json](../evidence/moonshot05/receipts/perf-replay-300.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | Speedometer 3.x vs Chrome (pinned lab) | `unmeasured` | not measured (no receipt) | — | not stamped |
-| Unsafe ledger ratchet | `pass` | 0 unsafe-ledger violations | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `391a616b341d8db2b404f2d13cfe8c2642e799ef` |
+| Unsafe ledger ratchet | `pass` | 0 unsafe-ledger violations | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `dea78bec9ea1b6d817e7c595b90567f483a776b3` |
 
 ## Checkout and verification
 
@@ -53,20 +53,20 @@ pnpm lint
 | Gate | Status | Result | Receipt | Receipt engine SHA |
 | --- | --- | --- | --- | --- |
 | cargo xtask verify (Linux arm64) | `unmeasured` | not measured (no receipt) | — | not stamped |
-| cargo xtask verify (Linux x86-64) | `pass` | 5079 passed, 0 failed, 13 ignored; exit 0 | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `391a616b341d8db2b404f2d13cfe8c2642e799ef` |
+| cargo xtask verify (Linux x86-64) | `pass` | 5079 passed, 0 failed, 13 ignored; exit 0 | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `dea78bec9ea1b6d817e7c595b90567f483a776b3` |
 | cargo xtask verify (macOS arm64) | `pending` | 341 passed, 1 failed, 0 ignored across 14 result groups; exit 1; host-blocked (MTLCompilerService unavailable), not an engine verdict | [evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log](../evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log) | not stamped |
 
 #### CI measurements
 
 | Metric | Value | Direction | Receipt | Receipt engine SHA |
 | --- | ---: | --- | --- | --- |
-| Verify linux-x86_64 ledgered Tier 1/2 crates | 54 crates | informational | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `391a616b341d8db2b404f2d13cfe8c2642e799ef` |
-| Verify linux-x86_64 Oxlint errors | 0 errors | lower-is-better | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `391a616b341d8db2b404f2d13cfe8c2642e799ef` |
-| Verify linux-x86_64 Oxlint warnings | 0 warnings | lower-is-better | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `391a616b341d8db2b404f2d13cfe8c2642e799ef` |
-| Verify linux-x86_64 result groups | 269 groups | informational | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `391a616b341d8db2b404f2d13cfe8c2642e799ef` |
-| Verify linux-x86_64 unsafe blocks budget | 215 blocks | informational | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `391a616b341d8db2b404f2d13cfe8c2642e799ef` |
-| Verify linux-x86_64 unsafe blocks used | 215 blocks | lower-is-better | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `391a616b341d8db2b404f2d13cfe8c2642e799ef` |
-| Verify linux-x86_64 unsafe ledger violations | 0 violations | lower-is-better | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `391a616b341d8db2b404f2d13cfe8c2642e799ef` |
+| Verify linux-x86_64 ledgered Tier 1/2 crates | 54 crates | informational | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `dea78bec9ea1b6d817e7c595b90567f483a776b3` |
+| Verify linux-x86_64 Oxlint errors | 0 errors | lower-is-better | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `dea78bec9ea1b6d817e7c595b90567f483a776b3` |
+| Verify linux-x86_64 Oxlint warnings | 0 warnings | lower-is-better | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `dea78bec9ea1b6d817e7c595b90567f483a776b3` |
+| Verify linux-x86_64 result groups | 269 groups | informational | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `dea78bec9ea1b6d817e7c595b90567f483a776b3` |
+| Verify linux-x86_64 unsafe blocks budget | 215 blocks | informational | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `dea78bec9ea1b6d817e7c595b90567f483a776b3` |
+| Verify linux-x86_64 unsafe blocks used | 215 blocks | lower-is-better | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `dea78bec9ea1b6d817e7c595b90567f483a776b3` |
+| Verify linux-x86_64 unsafe ledger violations | 0 violations | lower-is-better | [evidence/moonshot05/receipts/verify-linux-x86_64.json](../evidence/moonshot05/receipts/verify-linux-x86_64.json) | `dea78bec9ea1b6d817e7c595b90567f483a776b3` |
 | Verify macos-arm64 Oxlint errors | 0 errors | lower-is-better | [evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log](../evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log) | not stamped |
 | Verify macos-arm64 Oxlint warnings | 0 warnings | lower-is-better | [evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log](../evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log) | not stamped |
 | Verify macos-arm64 result groups | 14 groups | informational | [evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log](../evidence/moonshot04/verify-macos-arm64-host-blocked-2026-12-20.log) | not stamped |

@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use super::CompositorError;
 use super::{
     A11yBounds, ClickNavigation, ClipboardCopyOutcome, DEFAULT_VIEWPORT_H, DEFAULT_VIEWPORT_W,
     Document, DocumentView, DomHit, DomOp, DomResult, EmbedError, FRAME_CENTER_RGBA, FocusStop,

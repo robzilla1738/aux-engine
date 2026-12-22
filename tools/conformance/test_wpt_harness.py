@@ -443,5 +443,282 @@ class CrashtestRunnerTest(unittest.TestCase):
         self.assertTrue(crashed["reason"].startswith("crash-signal:"))
 
 
+class ReferenceComparisonTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = Fixture()
+        self.addCleanup(self.fixture.cleanup)
+
+    def _write_wptreport(self, path: Path, results: list[dict]) -> Path:
+        import json
+
+        path.write_text(
+            json.dumps(
+                {
+                    "run_info": {"product": "chrome", "browser_version": "160.0.8195.7"},
+                    "results": results,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_single_subtest_regression_exits_nonzero(self) -> None:
+        import json
+
+        reference = self._write_wptreport(
+            self.fixture.root / "chrome-wptreport.json",
+            [
+                {
+                    "test": "/dom/a.html",
+                    "status": "OK",
+                    "subtests": [
+                        {"name": "subtest one", "status": "PASS", "message": None},
+                        {"name": "subtest two", "status": "PASS", "message": None},
+                    ],
+                }
+            ],
+        )
+        stored = self._write_wptreport(
+            self.fixture.root / "aux-changed-subtest.json",
+            [
+                {
+                    "test": "/dom/a.html",
+                    "status": "OK",
+                    "subtests": [
+                        {"name": "subtest one", "status": "PASS", "message": None},
+                        {"name": "subtest two", "status": "FAIL", "message": "changed"},
+                    ],
+                }
+            ],
+        )
+        out = self.fixture.root / "compare-receipt.json"
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--corpus-root",
+                str(self.fixture.corpus),
+                "--exclusions",
+                str(self.fixture.exclusions),
+                "--classifier",
+                "builtin",
+                "--runner-dir",
+                str(self.fixture.bin),
+                "--work-dir",
+                str(self.fixture.work),
+                "--select-source",
+                "dom/a.html",
+                "--reference",
+                str(reference),
+                "--compare-results",
+                str(stored),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertNotEqual(code, 0)
+        receipt = json.loads(out.read_text(encoding="utf-8"))
+        comparison = receipt["reference_comparison"]
+        self.assertEqual(comparison["regressions"], 1)
+        self.assertEqual(comparison["regression_details"][0]["test"], "/dom/a.html")
+        self.assertEqual(comparison["regression_details"][0]["subtest"], "subtest two")
+
+    def test_matching_subtests_exit_zero(self) -> None:
+        import json
+
+        reference = self._write_wptreport(
+            self.fixture.root / "chrome-wptreport.json",
+            [
+                {
+                    "test": "/dom/a.html",
+                    "status": "OK",
+                    "subtests": [{"name": "x", "status": "PASS", "message": None}],
+                }
+            ],
+        )
+        out = self.fixture.root / "compare-ok.json"
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--corpus-root",
+                str(self.fixture.corpus),
+                "--exclusions",
+                str(self.fixture.exclusions),
+                "--classifier",
+                "builtin",
+                "--runner-dir",
+                str(self.fixture.bin),
+                "--work-dir",
+                str(self.fixture.work),
+                "--select-source",
+                "dom/a.html",
+                "--reference",
+                str(reference),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertEqual(code, 0)
+        receipt = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["reference_comparison"]["regressions"], 0)
+        self.assertEqual(receipt["reference_comparison"]["subtests_matched"], 1)
+
+    def test_live_run_subtest_regression_and_missing_subtest_exit_nonzero(self) -> None:
+        reference = self._write_wptreport(
+            self.fixture.root / "chrome-wptreport.json",
+            [
+                {
+                    "test": "/dom/a.html",
+                    "status": "OK",
+                    "subtests": [
+                        {"name": "x", "status": "PASS", "message": None},
+                        {"name": "y", "status": "PASS", "message": None},
+                    ],
+                }
+            ],
+        )
+        out = self.fixture.root / "compare-missing.json"
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--corpus-root",
+                str(self.fixture.corpus),
+                "--exclusions",
+                str(self.fixture.exclusions),
+                "--classifier",
+                "builtin",
+                "--runner-dir",
+                str(self.fixture.bin),
+                "--work-dir",
+                str(self.fixture.work),
+                "--select-source",
+                "dom/a.html",
+                "--reference",
+                str(reference),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertNotEqual(code, 0)
+
+    def test_test_level_error_with_passing_subtests_exits_nonzero(self) -> None:
+        import json
+
+        reference = self._write_wptreport(
+            self.fixture.root / "chrome-wptreport.json",
+            [
+                {
+                    "test": "/dom/a.html",
+                    "status": "OK",
+                    "subtests": [{"name": "x", "status": "PASS", "message": None}],
+                }
+            ],
+        )
+        stored = self._write_wptreport(
+            self.fixture.root / "aux-timeout.json",
+            [
+                {
+                    "test": "/dom/a.html",
+                    "status": "TIMEOUT",
+                    "subtests": [{"name": "x", "status": "PASS", "message": None}],
+                }
+            ],
+        )
+        out = self.fixture.root / "compare-timeout.json"
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--corpus-root",
+                str(self.fixture.corpus),
+                "--exclusions",
+                str(self.fixture.exclusions),
+                "--classifier",
+                "builtin",
+                "--runner-dir",
+                str(self.fixture.bin),
+                "--work-dir",
+                str(self.fixture.work),
+                "--select-source",
+                "dom/a.html",
+                "--reference",
+                str(reference),
+                "--compare-results",
+                str(stored),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertEqual(code, 1)
+        receipt = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["reference_comparison"]["regressions"], 1)
+        self.assertEqual(receipt["reference_comparison"]["regression_details"][0]["actual"], "TIMEOUT")
+
+    def test_empty_selection_and_duplicate_reference_exit_nonzero(self) -> None:
+        reference = self._write_wptreport(
+            self.fixture.root / "chrome-wptreport.json",
+            [{"test": "/dom/a.html", "status": "PASS", "subtests": []}],
+        )
+        out = self.fixture.root / "compare-empty.json"
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--corpus-root",
+                str(self.fixture.corpus),
+                "--exclusions",
+                str(self.fixture.exclusions),
+                "--classifier",
+                "builtin",
+                "--runner-dir",
+                str(self.fixture.bin),
+                "--work-dir",
+                str(self.fixture.work),
+                "--select-source",
+                "nonexistent/",
+                "--reference",
+                str(reference),
+                "--compare-results",
+                str(reference),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertEqual(code, 2)
+
+        dup = self._write_wptreport(
+            self.fixture.root / "dup-ref.json",
+            [
+                {"test": "/dom/a.html", "status": "PASS", "subtests": []},
+                {"test": "/dom/a.html", "status": "FAIL", "subtests": []},
+            ],
+        )
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--corpus-root",
+                str(self.fixture.corpus),
+                "--exclusions",
+                str(self.fixture.exclusions),
+                "--classifier",
+                "builtin",
+                "--runner-dir",
+                str(self.fixture.bin),
+                "--work-dir",
+                str(self.fixture.work),
+                "--reference",
+                str(dup),
+                "--compare-results",
+                str(reference),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertEqual(code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

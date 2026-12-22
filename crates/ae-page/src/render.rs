@@ -874,7 +874,6 @@ pub fn prepare_live_document_scene(
         || !image_store.paint.by_url.is_empty()
         || !image_store.paint.frames.is_empty()
         || cascade.sheet_count > cascade.inline_styles;
-    let mut svg_unsupported_layout = 0usize;
     let svg = match ae_runtime::dom::svg::layout_viewports(
         document,
         &cascade.styles,
@@ -882,13 +881,9 @@ pub fn prepare_live_document_scene(
         &fonts,
     ) {
         Ok(svg) => svg,
-        Err(LayoutTreeError::Unsupported { .. }) => {
-            svg_unsupported_layout = 1;
-            ae_runtime::dom::svg::SvgContent::default()
-        }
+        Err(LayoutTreeError::Unsupported { .. }) => ae_runtime::dom::svg::SvgContent::default(),
         Err(err) => return Err(RenderError::Layout(err)),
     };
-    let _ = svg_unsupported_layout;
     image_store.paint.svg = svg.fills;
     image_store.paint.frames =
         rasterize_nested_frames(&laid.fragment_tree.root, &cascade.styles, &options, &frames)?;

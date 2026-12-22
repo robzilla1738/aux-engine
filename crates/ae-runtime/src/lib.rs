@@ -1025,10 +1025,30 @@ impl WindowProxy {
     /// Sets the per-eval bytecode instruction budget for this realm.
     ///
     /// [`Realm::set_instruction_fuel`]'s embedder hook. `u64::MAX` (the default)
-    /// is effectively unlimited; conformance harnesses use a finite budget so a
-    /// runaway test becomes a host error instead of a hung process.
+    /// disables fuel counting for live execution, which uses
+    /// [`Self::interrupt_handle`] instead. Test and conformance harnesses use a
+    /// finite budget so a runaway test becomes a host error instead of a hung
+    /// process.
     pub fn set_instruction_fuel(&mut self, fuel: u64) {
         self.realm.set_instruction_fuel(fuel);
+    }
+
+    /// Returns a thread-safe handle a host watchdog or browser process can set
+    /// to interrupt running script execution at the next loop back-edge, call
+    /// entry, or native iteration loop.
+    #[must_use]
+    pub fn interrupt_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.realm.interrupt_handle()
+    }
+
+    /// Requests interruption of the current or next script execution.
+    pub fn request_interrupt(&self) {
+        self.realm.request_interrupt();
+    }
+
+    /// Clears a pending interrupt request so subsequent evaluations can run.
+    pub fn clear_interrupt(&self) {
+        self.realm.clear_interrupt();
     }
 
     /// [`Realm::set_task_deadline`]'s embedder hook. `None` (the default) keeps

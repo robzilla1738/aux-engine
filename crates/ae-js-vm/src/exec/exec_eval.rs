@@ -2634,6 +2634,7 @@ impl<'gc> Interp<'gc> {
         // scavenge the nursery pins every dead string until the eval returns
         // and Trusted Space mark slots exhaust (`requesting 8 bytes`).
         if usize::try_from(pc).unwrap_or(usize::MAX) < from {
+            self.check_interrupt()?;
             self.safepoint_poll()?;
         }
         Ok(())

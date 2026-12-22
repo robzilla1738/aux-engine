@@ -13,7 +13,7 @@ const MAX_A11Y_TEXT_BYTES: u32 = 256;
 const MAX_FIND_MATCHES: u32 = 1024;
 const MAX_FORM_BODY_BYTES: u32 = 65536;
 const MAX_CHUNK_BYTES: u32 = 65536;
-const MAX_U16_ITEMS: u32 = 65535;
+const MAX_RING_DAMAGE: u32 = 8;
 
 legacy_shutdown_reason = {
     tag: u8,
@@ -333,7 +333,7 @@ legacy_renderer_frame = {
         17 => { view: view_id, nav: nav_id, request: u64le, changed: u8 | { 0..=1 }, painted: u8 | { 0..=1 }, allowed: u8 | { 0..=1 }, hover_changed: u8 | { 0..=1 } }, // InputDone
         18 => { view: view_id, name: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>, bytes: u32le }, // RingAttached
         19 => { view: view_id, detail: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }> }, // RingFailed
-        20 => { view: view_id, nav: nav_id, frame: frame_seq, copied: u32le, damage: Vec<raw_rect, len: u16le | { 0..=MAX_U16_ITEMS }> }, // FrameReady
+        20 => { view: view_id, nav: nav_id, frame: frame_seq, copied: u32le, damage: Vec<raw_rect, len: u16le | { 0..=MAX_RING_DAMAGE }> }, // FrameReady
         21 => { view: view_id, nav: nav_id, request: u64le, nodes: Vec<legacy_a11y_node, len: u16le | { 0..=MAX_A11Y_NODES }> }, // AccessibilityDone
         22 => { view: view_id, nav: nav_id, request: u64le, result: legacy_dom_result }, // DomDone
     },

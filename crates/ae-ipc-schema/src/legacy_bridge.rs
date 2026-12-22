@@ -638,10 +638,15 @@ pub(crate) fn decode_kernel_v5(bytes: &[u8]) -> Result<KernelToRenderer, WireErr
         v5::LegacyKernel::Hello {
             min_version,
             max_version,
-        } => KernelToRenderer::Hello {
-            min_version,
-            max_version,
-        },
+        } => {
+            if min_version > max_version {
+                return Err(WireError::EmptyVersionRange);
+            }
+            KernelToRenderer::Hello {
+                min_version,
+                max_version,
+            }
+        }
         v5::LegacyKernel::InitRenderer {
             process_id,
             protocol_version,
@@ -1169,10 +1174,15 @@ pub(crate) fn decode_renderer_v5(bytes: &[u8]) -> Result<RendererToKernel, WireE
         v5::LegacyRenderer::Reject {
             min_version,
             max_version,
-        } => RendererToKernel::Reject {
-            min_version,
-            max_version,
-        },
+        } => {
+            if min_version > max_version {
+                return Err(WireError::EmptyVersionRange);
+            }
+            RendererToKernel::Reject {
+                min_version,
+                max_version,
+            }
+        }
         v5::LegacyRenderer::RendererReady {
             process_id,
             sandbox_enforced,

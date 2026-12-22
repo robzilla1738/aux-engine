@@ -572,3 +572,96 @@ fn gpu_devtools_and_extensions_round_trip() -> Result<(), WireError> {
     assert_eq!(ext_nat.handles, vec![92]);
     Ok(())
 }
+
+#[test]
+fn legacy_v5_rejects_inverted_version_ranges_and_excess_damage_rects() -> Result<(), WireError> {
+    use ae_ipc_schema::{
+        FrameSeq as LegacyFrameSeq, KernelToRenderer, MAX_RING_DAMAGE, NavId as LegacyNavId,
+        RendererToKernel, ViewId as LegacyViewId, decode_kernel_message, decode_renderer_message,
+        encode_kernel_message, encode_renderer_message,
+    };
+
+    // Inverted Hello version range must be rejected on decode.
+    let mut hello = encode_kernel_message(&KernelToRenderer::Hello {
+        min_version: 4,
+        max_version: 5,
+    })?;
+    assert_eq!(
+        decode_kernel_message(&hello)?,
+        KernelToRenderer::Hello {
+            min_version: 4,
+            max_version: 5,
+        }
+    );
+    let len = hello.len();
+    hello[len - 4..len - 2].copy_from_slice(&5u16.to_le_bytes());
+    hello[len - 2..len].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(
+        decode_kernel_message(&hello),
+        Err(WireError::EmptyVersionRange)
+    );
+
+    // Inverted Reject version range must be rejected on decode.
+    let mut reject = encode_renderer_message(&RendererToKernel::Reject {
+        min_version: 4,
+        max_version: 5,
+    })?;
+    assert_eq!(
+        decode_renderer_message(&reject)?,
+        RendererToKernel::Reject {
+            min_version: 4,
+            max_version: 5,
+        }
+    );
+    let len = reject.len();
+    reject[len - 4..len - 2].copy_from_slice(&5u16.to_le_bytes());
+    reject[len - 2..len].copy_from_slice(&4u16.to_le_bytes());
+    assert_eq!(
+        decode_renderer_message(&reject),
+        Err(WireError::EmptyVersionRange)
+    );
+
+    // FrameReady damage accepts MAX_RING_DAMAGE (8) rects and rejects 9 on both encode and decode.
+    assert_eq!(MAX_RING_DAMAGE, 8);
+    let view = nz(LegacyViewId::new(1))?;
+    let damage_8 = vec![(0u32, 0u32, 4u32, 4u32); MAX_RING_DAMAGE];
+    let frame_ok = RendererToKernel::FrameReady {
+        view,
+        nav: LegacyNavId::new(1),
+        frame: LegacyFrameSeq::FIRST,
+        copied: 64,
+        damage: damage_8.clone(),
+    };
+    let mut frame_bytes = encode_renderer_message(&frame_ok)?;
+    assert_eq!(decode_renderer_message(&frame_bytes)?, frame_ok);
+
+    let mut damage_9 = damage_8;
+    damage_9.push((0, 0, 4, 4));
+    assert_eq!(
+        encode_renderer_message(&RendererToKernel::FrameReady {
+            view,
+            nav: LegacyNavId::new(1),
+            frame: LegacyFrameSeq::FIRST,
+            copied: 64,
+            damage: damage_9,
+        }),
+        Err(WireError::BlobTooLong)
+    );
+
+    // Mutate wire damage count from 8 to 9 and append one 16-byte RawRect.
+    let count_offset = frame_bytes
+        .len()
+        .checked_sub(MAX_RING_DAMAGE * 16 + 2)
+        .ok_or(WireError::UnexpectedEof)?;
+    frame_bytes[count_offset..count_offset + 2].copy_from_slice(
+        &u16::try_from(MAX_RING_DAMAGE + 1)
+            .map_err(|_| WireError::BlobTooLong)?
+            .to_le_bytes(),
+    );
+    frame_bytes.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_renderer_message(&frame_bytes),
+        Err(WireError::BlobTooLong)
+    );
+    Ok(())
+}

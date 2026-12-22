@@ -14,7 +14,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
     const MAX_FIND_MATCHES = 1024;
     const MAX_FORM_BODY_BYTES = 65536;
     const MAX_CHUNK_BYTES = 65536;
-    const MAX_U16_ITEMS = 65535;
+    const MAX_RING_DAMAGE = 8;
 
     enum LegacyShutdownReason {
         Clean = 0,
@@ -506,7 +506,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             nav: NavId,
             frame: FrameSeq,
             copied: u32,
-            damage: vec16<RawRect>[MAX_U16_ITEMS],
+            damage: vec16<RawRect>[MAX_RING_DAMAGE],
         }
         AccessibilityDone = 21 {
             view: ViewId,

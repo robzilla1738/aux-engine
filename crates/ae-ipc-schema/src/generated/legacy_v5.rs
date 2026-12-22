@@ -63,8 +63,8 @@ pub const MAX_FORM_BODY_BYTES: usize = 65536;
 /// Bound constant `MAX_CHUNK_BYTES`.
 pub const MAX_CHUNK_BYTES: usize = 65536;
 
-/// Bound constant `MAX_U16_ITEMS`.
-pub const MAX_U16_ITEMS: usize = 65535;
+/// Bound constant `MAX_RING_DAMAGE`.
+pub const MAX_RING_DAMAGE: usize = 8;
 
 /// Enum `LegacyShutdownReason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3553,7 +3553,7 @@ pub fn encode_legacy_renderer_into(
             nav.encode(&mut w);
             frame.encode(&mut w);
             w.write_u32(*copied);
-            w.write_len16(damage.len(), MAX_U16_ITEMS)?;
+            w.write_len16(damage.len(), MAX_RING_DAMAGE)?;
             for item in damage {
                 item.encode(&mut w)?;
             }
@@ -3744,7 +3744,7 @@ pub fn decode_legacy_renderer(
             frame: FrameSeq::decode(&mut r)?,
             copied: r.read_u32()?,
             damage: {
-                let count = r.read_vec16_len(MAX_U16_ITEMS)?;
+                let count = r.read_vec16_len(MAX_RING_DAMAGE)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     items.push(RawRect::decode(&mut r)?);

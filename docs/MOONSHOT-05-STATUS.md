@@ -23,8 +23,8 @@ amount of work (Wikipedia full-page capture), both dimensions are reported.
 | Gate | Result | Evidence / note |
 | --- | --- | --- |
 | Linux x86-64 `cargo xtask verify` | **PASS, exit 0 — 5,079 passed, 0 failed, 13 ignored** across 269 result groups; 54 ledgered Tier 1/2 crates, 215/215 unsafe blocks, 0 unsafe violations, Oxlint 0 warnings/errors | Boat VM `bx_uuv9a5qv` (Ubuntu 24.04 x86-64, 8 vCPU, 15 GiB, rustc 1.99.0), final code tree `dea78bec9`; log sha256 `def490a63423e01409c10c4203686c23738a184eb025113b23d206d58f928f81` (`evidence/moonshot05/verify-linux-x86_64-final.log`, receipt `evidence/moonshot05/receipts/verify-linux-x86_64.json`); verified again on the tree including scoreboard truth, Miri/Clippy portability, TLS config cache, and scaled progressive concurrency fixtures (00:17:05 UTC, 2026-12-22). |
-| Linux arm64 `cargo xtask verify` | **unmeasured locally** | No local arm64 runner; GitHub Actions `Verify (Linux arm64)` runs on `ubuntu-24.04-arm` for the pushed commit. |
-| macOS arm64 `cargo xtask verify` | **pending locally (host-blocked)**; GitHub Actions native `macos-15` runs for the pushed commit | Local host remains blocked by unreachable `MTLCompilerService` (launchd/XPC error 141), not an engine verdict. |
+| Linux arm64 `cargo xtask verify` | **PASS in GitHub Actions** — `Verify (Linux arm64)` succeeded in CI run [50933751438](https://github.com/robzilla1738/aux-engine/actions/runs/50933751438) on commit `81e6c6b03` | No local arm64 runner; native `ubuntu-24.04-arm` job passed all verify steps. |
+| macOS arm64 `cargo xtask verify` | **PASS in GitHub Actions** — `Verify (macOS arm64)` succeeded in CI run [50933751438](https://github.com/robzilla1738/aux-engine/actions/runs/50933751438) on commit `81e6c6b03` | Native `macos-15` job passed Clippy, workspace tests, native Test262 and WPT rendering. Local macOS host remains blocked by unreachable `MTLCompilerService` (launchd/XPC error 141), not an engine verdict. |
 | Full WPT corpus (all standard directories, wptserve + testdriver) | **FAIL — 5/134,275 passed, 134,270 unmeasured counted as failures** (134,266 not selected + 4 selected items blocked by missing worker/jsshell runtime dependencies); 30 missing dependencies recorded | Whole denominator: 134,275 manifest items, 272 standard directories (282 top-level), 0 items in excluded directories on the pinned checkout. Receipt: `evidence/moonshot05/receipts/conformance-wpt-full-corpus.json`; denominator/dependency/smoke raw receipts under `evidence/moonshot05/conformance/`. |
 | Full Test262 tier0-interpreter | **PASS — 52,336/52,336** (existing full receipt) | `evidence/test262-full-2026-12-19.json`. |
 | Full Test262 tier1-baseline-jit | **FAIL — unrun; 52,336 enumerated cases counted as failures** | Receipt `evidence/moonshot05/receipts/conformance-test262-full-tier1-baseline-jit.json`. |
@@ -221,6 +221,16 @@ priority recognizable is up (13→15) and priority meaningful is 16→15.
 - Release binary build for all final measurements:
   `evidence/moonshot05/final/release-build-linux-x86_64.log` (5 binaries built
   from `e25d6b224`, exit 0).
+- GitHub Actions on commit `81e6c6b03`: CI run
+  [50933751438](https://github.com/robzilla1738/aux-engine/actions/runs/50933751438)
+  **success** (Linux x86-64, Linux arm64, macOS arm64 Verify, Miri Strict
+  Provenance, Linux/macOS pinned corpora/oracles), Perf Lab run
+  [50933751234](https://github.com/robzilla1738/aux-engine/actions/runs/50933751234)
+  **success** (Linux x86-64, Linux arm64, macOS arm64 pinned labs), and
+  Scoreboard run
+  [50933751281](https://github.com/robzilla1738/aux-engine/actions/runs/50933751281)
+  **success** (generated status/regression gate). This docs-only CI-status
+  addendum is the final tip; the code tree and receipts are unchanged.
 - `cargo xtask verify` runs fmt, Clippy `-D warnings`, workspace tests,
   cargo-deny, unsafe-ledger ratchet, anti-slop audit, Oxlint, WPT exclusion
   check, and binding parity; all passed on the final code tree. Post-verify
@@ -292,8 +302,9 @@ the 134,270 unrun WPT items and 52,336 unrun tier1/tier3 Test262 cases.
    death-poll gaps; broker non-blocking HTTP assets are cache/local only;
    verify GPU/Metal path on a host with working launchd/XPC or in CI. Owner:
    shell/host.
-8. **CI/verification — cross-platform gates**: confirm GitHub Actions
+8. **CI/verification — keep cross-platform gates green**: GitHub Actions
    `Verify (Linux x86-64)`, `Verify (Linux arm64)`, `Verify (macOS arm64)`,
-   Miri Strict Provenance, oracles, and scoreboard jobs on the pushed commit;
-   local macOS verify remains host-blocked by `MTLCompilerService`. Owner:
-   integrator.
+   Miri Strict Provenance, oracles, Perf Lab, and scoreboard jobs all passed on
+   commit `81e6c6b03` (CI run 50933751438, Perf Lab 50933751234, Scoreboard
+   50933751281); preserve that matrix on future changes. Local macOS verify
+   remains host-blocked by `MTLCompilerService`. Owner: integrator.

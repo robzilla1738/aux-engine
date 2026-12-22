@@ -68,7 +68,7 @@ pub use op::{
 
 #[cfg(test)]
 mod tests {
-    use super::{Constant, Program, compile_script};
+    use super::{Constant, Op, Program, compile_script};
     use ae_js_syntax::parse_script;
 
     #[test]
@@ -151,9 +151,52 @@ mod tests {
         let source = decoded
             .functions
             .iter()
-            .find_map(|func| func.source.as_deref());
+            .find_map(|func| func.source.as_deref().map(String::as_str));
         if source != Some("function f() { return 1; }") {
             return Err(format!("unexpected function source text: {source:?}"));
+        }
+        Ok(())
+    }
+
+    /// ECMA-262 §10.2.11 steps 15–22: the arguments object may be left out only
+    /// when no reference and no direct eval can reach it.
+    #[test]
+    fn arguments_object_is_created_only_when_it_can_be_reached() -> Result<(), String> {
+        let cases = [
+            ("function f(a, b) { return a + b; }", false),
+            ("function f(a, b = a) { return () => a + b; }", false),
+            ("function f(a) { return `${a}`; }", false),
+            ("function f(a) { return arguments; }", true),
+            ("function f(a = arguments) { return a; }", true),
+            ("function f(a) { return `${arguments.length}`; }", true),
+            (r"function f(a) { return \u0061rguments; }", true),
+            ("function f(a) { return () => arguments; }", true),
+            ("function f(a) { return eval('argu' + 'ments'); }", true),
+            ("function f(a) { return () => eval(a); }", true),
+            (
+                "function f(a) { return class { [arguments[0]]() {} }; }",
+                true,
+            ),
+            ("function f(a) { var arguments; return a; }", true),
+            ("function f(a) { { function arguments() {} } }", true),
+            ("function f(a) { return a; } f(); arguments = 1;", false),
+            ("function f(arguments) { return arguments; }", false),
+        ];
+        for (source, expected) in cases {
+            let script = parse_script(source).map_err(|err| err.to_string())?;
+            let program = compile_script(&script).map_err(|err| err.to_string())?;
+            let function = program
+                .functions
+                .iter()
+                .find(|func| func.name.as_deref() == Some("f"))
+                .ok_or_else(|| format!("no function f in {source}"))?;
+            let created = function
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::MakeArguments { .. }));
+            if created != expected {
+                return Err(format!("arguments object created = {created}: {source}"));
+            }
         }
         Ok(())
     }

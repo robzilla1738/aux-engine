@@ -349,7 +349,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = value.cell {
             self.def_val(
                 cell,
-                &PKey::Str("\0select".to_owned()),
+                &PKey::Str("\0select".into()),
                 select_wrapper,
                 false,
                 false,
@@ -475,7 +475,14 @@ impl<'gc> Interp<'gc> {
                     continue;
                 }
                 let wrapper = self.dom_wrap(*handle)?;
-                self.def_val(cell, &PKey::Str(candidate), wrapper, false, false, true)?;
+                self.def_val(
+                    cell,
+                    &PKey::Str(candidate.into()),
+                    wrapper,
+                    false,
+                    false,
+                    true,
+                )?;
             }
         }
         Ok(())

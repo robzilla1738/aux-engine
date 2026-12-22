@@ -370,7 +370,7 @@ impl<'gc> Interp<'gc> {
             ("\0dtItem.data", data),
             ("\0dtItem.file", file),
         ] {
-            self.def_val(cell, &PKey::Str(key.to_owned()), value, true, false, false)?;
+            self.def_val(cell, &PKey::Str(key.into()), value, true, false, false)?;
         }
         Ok(Val::from_cell(cell))
     }
@@ -386,7 +386,7 @@ impl<'gc> Interp<'gc> {
         };
         self.def_val(
             cell,
-            &PKey::Str("\0dtList.items".to_owned()),
+            &PKey::Str("\0dtList.items".into()),
             array,
             true,
             false,
@@ -434,7 +434,7 @@ impl<'gc> Interp<'gc> {
         let effect_allowed = self.new_string("uninitialized")?;
         self.def_val(
             cell,
-            &PKey::Str("\0dt.brand".to_owned()),
+            &PKey::Str("\0dt.brand".into()),
             Val::bool(true),
             true,
             false,
@@ -442,7 +442,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0dt.dropEffect".to_owned()),
+            &PKey::Str("\0dt.dropEffect".into()),
             drop_effect,
             true,
             false,
@@ -450,7 +450,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0dt.effectAllowed".to_owned()),
+            &PKey::Str("\0dt.effectAllowed".into()),
             effect_allowed,
             true,
             false,
@@ -464,7 +464,7 @@ impl<'gc> Interp<'gc> {
         let items = self.new_array()?;
         self.def_val(
             list_cell,
-            &PKey::Str("\0dtList.brand".to_owned()),
+            &PKey::Str("\0dtList.brand".into()),
             Val::bool(true),
             true,
             false,
@@ -472,7 +472,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             list_cell,
-            &PKey::Str("\0dtList.items".to_owned()),
+            &PKey::Str("\0dtList.items".into()),
             items,
             true,
             false,
@@ -480,7 +480,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0dt.items".to_owned()),
+            &PKey::Str("\0dt.items".into()),
             Val::from_cell(list_cell),
             true,
             false,
@@ -505,7 +505,7 @@ impl<'gc> Interp<'gc> {
         let text = self.to_string(value)?;
         if allowed.contains(&text.as_str()) {
             let stored = self.new_string(&text)?;
-            self.def_val(cell, &PKey::Str(key.to_owned()), stored, true, false, false)?;
+            self.def_val(cell, &PKey::Str(key.into()), stored, true, false, false)?;
         }
         Ok(Val::undef())
     }
@@ -524,7 +524,7 @@ impl<'gc> Interp<'gc> {
         let image_val = self.dom_wrap(image)?;
         self.def_val(
             cell,
-            &PKey::Str("\0dt.dragImage".to_owned()),
+            &PKey::Str("\0dt.dragImage".into()),
             image_val,
             true,
             false,
@@ -532,7 +532,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0dt.dragX".to_owned()),
+            &PKey::Str("\0dt.dragX".into()),
             Val::number(x),
             true,
             false,
@@ -540,7 +540,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0dt.dragY".to_owned()),
+            &PKey::Str("\0dt.dragY".into()),
             Val::number(y),
             true,
             false,
@@ -613,7 +613,7 @@ impl<'gc> Interp<'gc> {
             let data_val = self.new_string(&data)?;
             self.def_val(
                 item_cell,
-                &PKey::Str("\0dtItem.data".to_owned()),
+                &PKey::Str("\0dtItem.data".into()),
                 data_val,
                 true,
                 false,
@@ -629,7 +629,7 @@ impl<'gc> Interp<'gc> {
         let data_val = self.new_string(&data)?;
         self.def_val(
             item_cell,
-            &PKey::Str("\0dtItem.data".to_owned()),
+            &PKey::Str("\0dtItem.data".into()),
             data_val,
             true,
             false,
@@ -719,7 +719,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = this.cell {
             self.def_val(
                 cell,
-                &PKey::Str("\0dt.files".to_owned()),
+                &PKey::Str("\0dt.files".into()),
                 list,
                 true,
                 false,
@@ -752,7 +752,7 @@ impl<'gc> Interp<'gc> {
                 let data_val = self.new_string(&data)?;
                 self.def_val(
                     item_cell,
-                    &PKey::Str("\0dtItem.data".to_owned()),
+                    &PKey::Str("\0dtItem.data".into()),
                     data_val,
                     true,
                     false,
@@ -768,7 +768,7 @@ impl<'gc> Interp<'gc> {
             let data_val = self.new_string(&data)?;
             self.def_val(
                 item_cell,
-                &PKey::Str("\0dtItem.data".to_owned()),
+                &PKey::Str("\0dtItem.data".into()),
                 data_val,
                 true,
                 false,

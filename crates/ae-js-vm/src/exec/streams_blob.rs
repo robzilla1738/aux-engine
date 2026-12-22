@@ -859,7 +859,7 @@ impl<'gc> Interp<'gc> {
         let u8_arr = self.text_codec_new_uint8_array(bytes)?;
         self.def_val(
             cell,
-            &PKey::Str("\0bytes".to_owned()),
+            &PKey::Str("\0bytes".into()),
             u8_arr,
             false,
             false,
@@ -867,7 +867,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0type".to_owned()),
+            &PKey::Str("\0type".into()),
             mime_val,
             false,
             false,
@@ -896,7 +896,7 @@ impl<'gc> Interp<'gc> {
         let u8_arr = self.text_codec_new_uint8_array(bytes)?;
         self.def_val(
             cell,
-            &PKey::Str("\0bytes".to_owned()),
+            &PKey::Str("\0bytes".into()),
             u8_arr,
             false,
             false,
@@ -904,7 +904,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0type".to_owned()),
+            &PKey::Str("\0type".into()),
             mime_val,
             false,
             false,
@@ -912,7 +912,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0name".to_owned()),
+            &PKey::Str("\0name".into()),
             name_val,
             false,
             false,
@@ -920,7 +920,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0lastModified".to_owned()),
+            &PKey::Str("\0lastModified".into()),
             Val::number(last_modified),
             false,
             false,
@@ -1328,7 +1328,7 @@ impl<'gc> Interp<'gc> {
         let read_reqs = self.new_array()?;
         self.def_val(
             stream_cell,
-            &PKey::Str("\0state".to_owned()),
+            &PKey::Str("\0state".into()),
             state_str,
             true,
             false,
@@ -1336,7 +1336,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             stream_cell,
-            &PKey::Str("\0storedError".to_owned()),
+            &PKey::Str("\0storedError".into()),
             Val::undef(),
             true,
             false,
@@ -1344,7 +1344,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             stream_cell,
-            &PKey::Str("\0reader".to_owned()),
+            &PKey::Str("\0reader".into()),
             Val::undef(),
             true,
             false,
@@ -1352,7 +1352,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             stream_cell,
-            &PKey::Str("\0controller".to_owned()),
+            &PKey::Str("\0controller".into()),
             ctrl,
             true,
             false,
@@ -1360,7 +1360,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             stream_cell,
-            &PKey::Str("\0disturbed".to_owned()),
+            &PKey::Str("\0disturbed".into()),
             Val::bool(false),
             true,
             false,
@@ -1368,7 +1368,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             stream_cell,
-            &PKey::Str("\0readRequests".to_owned()),
+            &PKey::Str("\0readRequests".into()),
             read_reqs,
             true,
             false,
@@ -1377,7 +1377,7 @@ impl<'gc> Interp<'gc> {
 
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0stream".to_owned()),
+            &PKey::Str("\0stream".into()),
             stream,
             true,
             false,
@@ -1385,7 +1385,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0queue".to_owned()),
+            &PKey::Str("\0queue".into()),
             queue,
             true,
             false,
@@ -1393,7 +1393,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0queueTotalSize".to_owned()),
+            &PKey::Str("\0queueTotalSize".into()),
             Val::number(0.0),
             true,
             false,
@@ -1401,7 +1401,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0highWaterMark".to_owned()),
+            &PKey::Str("\0highWaterMark".into()),
             Val::number(hwm),
             true,
             false,
@@ -1409,7 +1409,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0sizeAlg".to_owned()),
+            &PKey::Str("\0sizeAlg".into()),
             Val::undef(),
             true,
             false,
@@ -1417,7 +1417,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0pullAlg".to_owned()),
+            &PKey::Str("\0pullAlg".into()),
             Val::undef(),
             true,
             false,
@@ -1425,7 +1425,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0cancelAlg".to_owned()),
+            &PKey::Str("\0cancelAlg".into()),
             Val::undef(),
             true,
             false,
@@ -1433,7 +1433,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0sourceObj".to_owned()),
+            &PKey::Str("\0sourceObj".into()),
             Val::undef(),
             true,
             false,
@@ -1441,7 +1441,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0started".to_owned()),
+            &PKey::Str("\0started".into()),
             Val::bool(false),
             true,
             false,
@@ -1449,7 +1449,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0closeRequested".to_owned()),
+            &PKey::Str("\0closeRequested".into()),
             Val::bool(false),
             true,
             false,
@@ -1457,7 +1457,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0pulling".to_owned()),
+            &PKey::Str("\0pulling".into()),
             Val::bool(false),
             true,
             false,
@@ -1465,7 +1465,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             ctrl_cell,
-            &PKey::Str("\0pullAgain".to_owned()),
+            &PKey::Str("\0pullAgain".into()),
             Val::bool(false),
             true,
             false,
@@ -1967,7 +1967,7 @@ impl<'gc> Interp<'gc> {
         }
         self.def_val(
             reader_cell,
-            &PKey::Str("\0stream".to_owned()),
+            &PKey::Str("\0stream".into()),
             stream,
             true,
             false,
@@ -1975,7 +1975,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             reader_cell,
-            &PKey::Str("\0closedPromise".to_owned()),
+            &PKey::Str("\0closedPromise".into()),
             Val::from_cell(closed_p),
             true,
             false,
@@ -2745,7 +2745,7 @@ impl<'gc> Interp<'gc> {
         })?;
         self.def_val(
             cell,
-            &PKey::Str("\0reader".to_owned()),
+            &PKey::Str("\0reader".into()),
             reader,
             true,
             false,
@@ -2753,7 +2753,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0preventCancel".to_owned()),
+            &PKey::Str("\0preventCancel".into()),
             Val::bool(prevent_cancel),
             true,
             false,
@@ -2761,7 +2761,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0finished".to_owned()),
+            &PKey::Str("\0finished".into()),
             Val::bool(false),
             true,
             false,

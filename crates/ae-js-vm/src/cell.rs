@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use ae_gc::cage::CompressedPtr;
 use ae_gc::snapshot::{SnapshotCodec, SnapshotEdgeBuilder};
 use ae_gc::{GcField, PointerUpdater, SnapshotError, Trace, Tracer};
+use ae_js_syntax::SourceText;
 
+use crate::name::Name;
 use crate::value;
 
 /// Ordinary object.
@@ -336,7 +338,7 @@ pub(crate) const BIND_IMPORT: u8 = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Key {
     /// String key. Lone surrogates are not represented.
-    Str(String),
+    Str(Name),
     /// Symbol id.
     Sym(u32),
 }
@@ -484,7 +486,7 @@ pub(crate) struct PromiseReaction {
 #[derive(Debug)]
 pub(crate) struct Binding {
     /// Name.
-    pub name: String,
+    pub name: Name,
     /// [`BIND_VAR`], [`BIND_LET`], or [`BIND_CONST`].
     pub kind: u8,
     /// `const` is not mutable.
@@ -506,14 +508,14 @@ pub(crate) struct Binding {
 /// Lazy `O(1)` lookup index for own properties on cells with many properties.
 #[derive(Debug, Default)]
 pub(crate) struct PropIndex {
-    str_keys: HashMap<String, usize>,
+    str_keys: HashMap<Name, usize>,
     sym_keys: HashMap<u32, usize>,
 }
 
 /// Lazy `O(1)` lookup index for environment bindings on scopes with many bindings.
 #[derive(Debug, Default)]
 pub(crate) struct BindingIndex {
-    names: HashMap<String, usize>,
+    names: HashMap<Name, usize>,
 }
 
 /// Maximum gap allowed when growing the dense array backing [`ElementTable`].
@@ -852,11 +854,13 @@ pub(crate) struct JsCell {
     pub number: f64,
     /// Function name, error name, or binding name cache.
     pub name: String,
-    /// String contents, error message, regexp source, or — for a function
-    /// cell — the exact source text of the production that created it
-    /// (`[[SourceText]]`, ECMA-262 §20.2.3.5). Empty for built-ins, bound
-    /// functions, and other engine-made callables.
+    /// String contents, error message, or regexp source.
     pub text: String,
+    /// Exact source text of the production that created this function
+    /// (`[[SourceText]]`, ECMA-262 §20.2.3.5), shared with the compiled
+    /// function and every other closure over it. `None` for built-ins, bound
+    /// functions, other engine-made callables, and every non-function cell.
+    pub source_text: Option<SourceText>,
     /// `[[Prototype]]`.
     pub proto: GcField<JsCell>,
     /// Own string and symbol properties, in insertion order.
@@ -969,6 +973,7 @@ impl JsCell {
             number: 0.0,
             name: String::new(),
             text: String::new(),
+            source_text: None,
             proto: GcField::null(),
             props: Vec::new(),
             prop_index: None,
@@ -1024,6 +1029,27 @@ impl JsCell {
         self.extra
             .as_deref()
             .map_or(&[], |e| e.code_units.as_slice())
+    }
+
+    /// Whether the cell is a primitive String rather than a String wrapper
+    /// object (ECMA-262 §6.1.4, §10.4.3).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_primitive_string(&self) -> bool {
+        self.kind == KIND_STRING && !self.derived && !self.extensible
+    }
+
+    /// The text of a string cell, unless the text may only approximate the
+    /// string's code units.
+    ///
+    /// A string with unpaired surrogates keeps its units beside a copy of the
+    /// text in which each one became U+FFFD. That replacement takes three
+    /// bytes, so as many bytes as units means that the text is ASCII and exact.
+    #[inline]
+    #[must_use]
+    pub(crate) fn exact_text(&self) -> Option<&str> {
+        let units = self.code_units_slice().len();
+        (units == 0 || units == self.text.len()).then_some(self.text.as_str())
     }
 
     /// Borrow indexed elements table if allocated.
@@ -1189,9 +1215,21 @@ impl JsCell {
     /// `O(1)` own string-property slot lookup when indexed, linear scan on small objects.
     #[inline]
     #[must_use]
-    pub(crate) fn prop_pos_str(&self, key: &str) -> Option<usize> {
+    pub(crate) fn prop_pos_name(&self, key: &Name) -> Option<usize> {
         if let Some(index) = &self.prop_index {
             return index.str_keys.get(key).copied();
+        }
+        self.props
+            .iter()
+            .position(|prop| matches!(&prop.key, Key::Str(found) if found == key))
+    }
+
+    /// [`Self::prop_pos_name`] for a key that is not held as a [`Name`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn prop_pos_str(&self, key: &str) -> Option<usize> {
+        if let Some(index) = &self.prop_index {
+            return index.str_keys.get(key.as_bytes()).copied();
         }
         self.props
             .iter()
@@ -1278,7 +1316,7 @@ impl JsCell {
     pub(crate) fn binding_pos(&self, name: &str) -> Option<usize> {
         let env = self.env_bindings.as_deref()?;
         if let Some(index) = &env.index {
-            return index.names.get(name).copied();
+            return index.names.get(name.as_bytes()).copied();
         }
         env.list.iter().position(|b| b.name == name)
     }
@@ -1480,6 +1518,10 @@ unsafe impl Trace for JsCell {
             update_slot(&mut extra.capability_reject, updater);
         }
     }
+
+    // Every edge above is owned directly by the cell, its `Vec`s, or its boxes. None sits in a
+    // `Cell`, `RefCell`, or lock, so replacing one takes `&mut JsCell` from the collector.
+    const BARRIERED_EDGES: bool = true;
 }
 
 impl SnapshotCodec for JsCell {
@@ -1501,7 +1543,12 @@ impl SnapshotCodec for JsCell {
         push_f64(&mut out, self.length);
         push_f64(&mut out, self.number);
         push_str(&mut out, &self.name);
-        push_str(&mut out, &self.text);
+        // A function keeps its source text in the `text` slot of the encoding,
+        // which no function cell uses for anything else.
+        push_str(
+            &mut out,
+            self.source_text.as_deref().map_or(&self.text, |text| text),
+        );
         push_str(&mut out, self.flags_str());
         let keys = self.keys_slice();
         push_u32(&mut out, u32_len(keys.len())?);
@@ -1660,7 +1707,12 @@ impl SnapshotCodec for JsCell {
         cell.length = cur.f64()?;
         cell.number = cur.f64()?;
         cell.name = cur.str()?;
-        cell.text = cur.str()?;
+        let text = cur.str()?;
+        if cell.kind == KIND_FUNCTION && cell.native_id == 0 && !text.is_empty() {
+            cell.source_text = Some(SourceText::new(text));
+        } else {
+            cell.text = text;
+        }
         let flags = cur.str()?;
         if !flags.is_empty() {
             cell.extra_mut().flags = flags;
@@ -1730,7 +1782,7 @@ impl SnapshotCodec for JsCell {
                 (GcField::null(), 0)
             };
             cell.push_binding(Binding {
-                name,
+                name: name.into(),
                 kind,
                 mutable,
                 initialized,
@@ -1967,7 +2019,7 @@ fn encode_key(out: &mut Vec<u8>, key: &Key) {
 
 fn decode_key(cur: &mut Cursor<'_>) -> Result<Key, SnapshotError> {
     match cur.u8()? {
-        1 => Ok(Key::Str(cur.str()?)),
+        1 => Ok(Key::Str(cur.str()?.into())),
         2 => Ok(Key::Sym(cur.u32()?)),
         _ => Err(SnapshotError::CodecError("bad property key".to_owned())),
     }

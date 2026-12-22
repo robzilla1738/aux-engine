@@ -268,7 +268,14 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         let value = Val::from_cell(cell);
-        self.def_val(cache_cell, &PKey::Str(key), value, true, false, false)?;
+        self.def_val(
+            cache_cell,
+            &PKey::Str(key.into()),
+            value,
+            true,
+            false,
+            false,
+        )?;
         Ok(value)
     }
 
@@ -768,7 +775,14 @@ impl<'gc> Interp<'gc> {
         }
         let collection =
             self.dom_live_collection(scope, source, "", proto_root, collection_kind)?;
-        self.def_val(cache_cell, &PKey::Str(key), collection, true, false, false)?;
+        self.def_val(
+            cache_cell,
+            &PKey::Str(key.into()),
+            collection,
+            true,
+            false,
+            false,
+        )?;
         Ok(collection)
     }
 
@@ -1342,7 +1356,7 @@ impl<'gc> Interp<'gc> {
                     let new_key = format!("n{new_handle}");
                     vm.def_val(
                         cache_root.get(vm),
-                        &PKey::Str(new_key),
+                        &PKey::Str(new_key.into()),
                         Val::from_cell(cell_root.get(vm)),
                         true,
                         false,
@@ -3508,7 +3522,7 @@ impl<'gc> Interp<'gc> {
         };
         self.def_val(
             win_cell,
-            &PKey::Str("document".to_owned()),
+            &PKey::Str("document".into()),
             doc_val,
             false,
             true,
@@ -3516,7 +3530,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             win_cell,
-            &PKey::Str("window".to_owned()),
+            &PKey::Str("window".into()),
             win_val,
             false,
             true,
@@ -3524,7 +3538,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             win_cell,
-            &PKey::Str("self".to_owned()),
+            &PKey::Str("self".into()),
             win_val,
             false,
             true,
@@ -3532,7 +3546,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             win_cell,
-            &PKey::Str("parent".to_owned()),
+            &PKey::Str("parent".into()),
             parent_win,
             false,
             true,
@@ -3540,13 +3554,20 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             win_cell,
-            &PKey::Str("top".to_owned()),
+            &PKey::Str("top".into()),
             parent_win,
             false,
             true,
             true,
         )?;
-        self.def_val(cache_cell, &PKey::Str(key), win_val, true, false, false)?;
+        self.def_val(
+            cache_cell,
+            &PKey::Str(key.into()),
+            win_val,
+            true,
+            false,
+            false,
+        )?;
         Ok(win_val)
     }
 
@@ -3598,7 +3619,7 @@ impl<'gc> Interp<'gc> {
         let cell = window.cell.ok_or_else(|| host("window lost its global"))?;
         self.def_val(
             cell,
-            &PKey::Str(Self::dom_handler_slot(index)),
+            &PKey::Str(Self::dom_handler_slot(index).into()),
             value,
             true,
             false,
@@ -3761,7 +3782,7 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         let value = Val::from_cell(cell);
-        self.def_val(cache, &PKey::Str(key), value, true, false, false)?;
+        self.def_val(cache, &PKey::Str(key.into()), value, true, false, false)?;
         Ok(value)
     }
 
@@ -4361,7 +4382,14 @@ impl<'gc> Interp<'gc> {
             implementation
         })?;
         let value = Val::from_cell(cell);
-        self.def_val(cache_cell, &PKey::Str(key), value, true, false, false)?;
+        self.def_val(
+            cache_cell,
+            &PKey::Str(key.into()),
+            value,
+            true,
+            false,
+            false,
+        )?;
         Ok(value)
     }
 
@@ -4483,7 +4511,14 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         let value = Val::from_cell(cell);
-        self.def_val(cache_cell, &PKey::Str(key), value, true, false, false)?;
+        self.def_val(
+            cache_cell,
+            &PKey::Str(key.into()),
+            value,
+            true,
+            false,
+            false,
+        )?;
         Ok(value)
     }
 

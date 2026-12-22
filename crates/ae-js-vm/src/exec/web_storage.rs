@@ -289,7 +289,7 @@ impl<'gc> Interp<'gc> {
                 if let (Some(cell), Ok(text)) = (value.cell, self.new_string(&name)) {
                     let _ = self.def_val(
                         cell,
-                        &crate::exec::PKey::Str("name".to_owned()),
+                        &crate::exec::PKey::Str("name".into()),
                         text,
                         true,
                         false,

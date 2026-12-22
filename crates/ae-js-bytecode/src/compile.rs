@@ -8,7 +8,7 @@ use std::fmt::{self, Write as _};
 
 use ae_js_syntax::{
     Arg, AssignOp, BinOp, Binding, Catch, Class, ClassElement, Expr, ForInit, ForLeft, Func,
-    MethodKind, ModuleItem, NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase,
+    MethodKind, ModuleItem, NumericLegacy, ObjProp, PropKey, Script, SourceText, Stmt, SwitchCase,
     TemplatePart, UnaryOp, UpdateOp, VarDecl, VarKind,
 };
 
@@ -743,7 +743,7 @@ struct FuncMeta {
     script: bool,
     no_arguments: bool,
     /// [[SourceText]] of the function's grammar production, when it has one.
-    source: Option<String>,
+    source: Option<SourceText>,
 }
 
 #[derive(Default)]
@@ -5719,7 +5719,9 @@ impl Compiler {
         if !arrow {
             let shadowed = func.params.iter().any(|param| is_arguments(&param.binding))
                 || func.rest.as_deref().is_some_and(is_arguments);
-            if !shadowed {
+            // Without a mention nothing can observe the object, and building
+            // one costs a cell, its elements and three properties per call.
+            if !shadowed && func.mentions_arguments {
                 // ECMA-262 §9.2.12 ordering: the arguments object exists
                 // before any formal initializes, so parameter defaults read
                 // it exactly as body code does.

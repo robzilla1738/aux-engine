@@ -302,7 +302,7 @@ impl<'gc> Interp<'gc> {
             ("attributeNamespace", attribute_namespace),
             ("oldValue", old_value),
         ] {
-            self.def_val(cell, &PKey::Str(name.to_owned()), value, false, true, true)?;
+            self.def_val(cell, &PKey::Str(name.into()), value, false, true, true)?;
         }
         Ok(Val::from_cell(cell))
     }

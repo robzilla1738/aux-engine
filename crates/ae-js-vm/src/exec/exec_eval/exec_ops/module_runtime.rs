@@ -871,7 +871,7 @@ impl<'gc> Interp<'gc> {
             let url = vm.new_string(&id)?;
             vm.def_val(
                 obj_root.get(vm),
-                &PKey::Str("url".to_owned()),
+                &PKey::Str("url".into()),
                 url,
                 true,
                 true,
@@ -892,7 +892,7 @@ impl<'gc> Interp<'gc> {
                 .map_err(fail_gc)?;
             vm.def_val(
                 obj_root.get(vm),
-                &PKey::Str("resolve".to_owned()),
+                &PKey::Str("resolve".into()),
                 Val::from_cell(resolve_fn),
                 true,
                 true,
@@ -1091,7 +1091,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(env, |cell, _| {
                 cell.push_binding(crate::cell::Binding {
-                    name: "*module-source*".to_owned(),
+                    name: "*module-source*".into(),
                     kind: crate::cell::BIND_CONST,
                     mutable: false,
                     initialized: true,

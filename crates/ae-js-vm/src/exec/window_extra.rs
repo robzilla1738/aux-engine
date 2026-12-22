@@ -221,7 +221,7 @@ fn replace_global_property<'gc>(
     let Some(cell) = global.cell else {
         return Err(host("window lost its global cell"));
     };
-    vm.def_val(cell, &PKey::Str(name.to_owned()), value, true, true, true)?;
+    vm.def_val(cell, &PKey::Str(name.into()), value, true, true, true)?;
     Ok(Val::undef())
 }
 
@@ -308,7 +308,7 @@ pub(crate) fn install<'gc>(
                 (BRAND_BARPROP, value::bool_bits(true)),
                 (SLOT_BAR_VISIBLE, value::bool_bits(false)),
             ] {
-                let mut prop = crate::cell::Prop::data(Key::Str(key.to_owned()), bits);
+                let mut prop = crate::cell::Prop::data(Key::Str(key.into()), bits);
                 prop.writable = false;
                 prop.enumerable = false;
                 prop.configurable = false;

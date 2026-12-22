@@ -136,13 +136,18 @@ impl<'gc> Interp<'gc> {
     /// collector's forwarding table, then written back in the same order while
     /// rebuilding every cached NaN-box word via `Val::from_cell`.
     pub(crate) fn safepoint_collect(&mut self) -> Result<(), Fail<'gc>> {
-        let mut ptrs = Vec::new();
+        // One buffer serves every safepoint of a run. It is empty in between,
+        // so the addresses in it are never read after a later collection.
+        let mut ptrs = std::mem::take(&mut self.safepoint_roots);
         self.gather_stack_ptrs(&mut ptrs);
         self.scope
             .collect_minor_with_stack_roots(&mut ptrs)
             .map_err(fail_gc)?;
         self.gc_epoch = self.gc_epoch.saturating_add(1);
-        self.apply_stack_ptrs(&ptrs)
+        self.apply_stack_ptrs(&ptrs)?;
+        ptrs.clear();
+        self.safepoint_roots = ptrs;
+        Ok(())
     }
 
     fn gather_stack_ptrs(&self, out: &mut Vec<CompressedPtr>) {

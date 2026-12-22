@@ -5,12 +5,13 @@
 //! Lives completely outside the 32 GiB virtual heap cage in normal host memory,
 //! making it unreachable by arbitrary in-cage [`CompressedPtr`] offsets:
 //! - [`TypeDescriptor`] table (sizes, alignments, trace/update/drop function pointers)
+//! - Object-start map validated by every checked access (`CellStarts`)
 //! - Authoritative per-cell metadata (`CellRecord`) and sharded concurrent mark directory
 //! - Lock-free epoch-stamped tri-color mark bitmap slab (`MarkSlab`)
 //! - Out-of-cage hidden-class / shape descriptor slots (`ShapeDescriptor`)
 
 use std::any::{TypeId, type_name};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -18,6 +19,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use ae_base::NodeSlot;
 
 use crate::cage::{CAGE_ALIGNMENT, CageMapping, CompressedPtr, HeapCage, VerifiedCell};
+use crate::cell_starts::{CellStart, CellStarts};
 use crate::error::GcError;
 use crate::rooting::{PointerUpdater, Trace, Tracer};
 
@@ -83,6 +85,8 @@ impl std::hash::Hasher for CellHasher {
 pub(crate) type CellBuildHasher = std::hash::BuildHasherDefault<CellHasher>;
 /// Cell metadata map keyed by cage offset.
 pub(crate) type CellMap<V> = HashMap<CompressedPtr, V, CellBuildHasher>;
+/// Set of cells keyed by cage offset.
+pub(crate) type CellSet = HashSet<CompressedPtr, CellBuildHasher>;
 
 /// Tri-color SATB marking state for a GC cell (stored out-of-cage in Trusted Space).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +182,9 @@ pub struct TypeDescriptor {
     pub concurrent_trace_safe: bool,
     /// `true` when `T::MAY_HAVE_DOM_SLOT` is set (e.g. `DomNodeCell<T>`).
     pub may_have_dom_slot: bool,
+    /// `true` when `T::BARRIERED_EDGES` is set, so an old-space cell of this type is visited by a
+    /// minor scavenge only after a barrier transaction opened it.
+    pub barriered_edges: bool,
     pub(crate) trace_fn: TraceFn,
     pub(crate) trace_sync_fn: Option<SyncTraceFn>,
     pub(crate) update_fn: UpdateFn,
@@ -208,10 +215,6 @@ pub(crate) struct CellRecord {
     pub(crate) align: usize,
     pub(crate) region: CellRegion,
     pub(crate) dom_slot: Option<NodeSlot>,
-    /// Set when Final Remark declares the cell irrevocably dead. The tombstone
-    /// rides on the record so a validated access costs one map probe instead
-    /// of two; the record itself stays until sweep frees the metadata.
-    pub(crate) pending_death: bool,
     /// Position of this cell's entry in the dense [`TrustedSpace::live_list`].
     /// Maintained by insert/remove/relocate so Final Remark can scan live cells
     /// with cache-dense iteration instead of hashing the whole cell map.
@@ -220,6 +223,20 @@ pub(crate) struct CellRecord {
     /// Monotonic nursery bump allocations bypass the `BTreeMap` in O(1) using per-semispace
     /// high-water marks and set this flag to `false`.
     pub(crate) in_extents_map: bool,
+}
+
+/// Proof that a cage range held no cell when it was checked.
+///
+/// Only [`TrustedSpace::validate_non_overlapping`] creates one. It has to be used before any other
+/// cell is inserted or moved, so callers check and consume it for one cell at a time.
+#[derive(Debug)]
+pub(crate) struct FreeSpan {
+    ptr: CompressedPtr,
+    start: usize,
+    end: usize,
+    semi_idx: Option<usize>,
+    /// The range lies above every cell of its nursery semi-space.
+    use_fast_path: bool,
 }
 
 /// Dense live-cell entry for the Final Remark white scan.
@@ -465,8 +482,11 @@ impl ConcurrentCellDirectory {
 #[derive(Debug)]
 pub struct TrustedSpace {
     descriptors: Vec<TypeDescriptor>,
-    type_id_to_desc: HashMap<TypeId, TypeDescriptorId>,
+    type_id_to_desc: HashMap<TypeId, TypeDescriptorId, CellBuildHasher>,
     cells: CellMap<CellRecord>,
+    /// Start address and type of every cell in `cells`, plus the tombstone Final Remark sets on a
+    /// dead cell whose record waits for sweep. Validated accesses read only this map.
+    starts: CellStarts,
     /// Dense list of every live cell, parallel to `cells` and indexed by
     /// [`CellRecord::live_index`]. Insert appends, remove swap-removes, relocate
     /// rewrites in place; Final Remark scans this instead of the hash map.
@@ -506,8 +526,9 @@ impl TrustedSpace {
     pub(crate) fn with_nursery_bounds(nursery_start: usize, nursery_semi_bytes: usize) -> Self {
         Self {
             descriptors: Vec::new(),
-            type_id_to_desc: HashMap::new(),
+            type_id_to_desc: HashMap::default(),
             cells: CellMap::default(),
+            starts: CellStarts::default(),
             live_list: Vec::new(),
             live_extents: BTreeMap::new(),
             nursery_start,
@@ -572,6 +593,7 @@ impl TrustedSpace {
             align: align_of::<T>(),
             concurrent_trace_safe: trace_sync_fn.is_some(),
             may_have_dom_slot: T::MAY_HAVE_DOM_SLOT,
+            barriered_edges: T::BARRIERED_EDGES,
             trace_fn: trace_trampoline::<T>,
             trace_sync_fn,
             update_fn: update_trampoline::<T>,
@@ -706,21 +728,17 @@ impl TrustedSpace {
         }
     }
 
-    fn record_cell_extent(
-        &mut self,
-        start: usize,
-        end: usize,
-        semi_idx: Option<usize>,
-        use_fast_path: bool,
-    ) -> bool {
-        if use_fast_path && let Some(idx) = semi_idx {
-            self.nursery_semi_high[idx] = end;
+    fn record_cell_extent(&mut self, span: &FreeSpan) -> bool {
+        if span.use_fast_path
+            && let Some(idx) = span.semi_idx
+        {
+            self.nursery_semi_high[idx] = span.end;
             self.nursery_fast_count[idx] += 1;
             false
         } else {
-            self.live_extents.insert(start, end);
-            if let Some(idx) = semi_idx {
-                self.nursery_semi_high[idx] = self.nursery_semi_high[idx].max(end);
+            self.live_extents.insert(span.start, span.end);
+            if let Some(idx) = span.semi_idx {
+                self.nursery_semi_high[idx] = self.nursery_semi_high[idx].max(span.end);
             }
             true
         }
@@ -739,16 +757,19 @@ impl TrustedSpace {
         })
     }
 
-    fn validate_non_overlapping_detailed(
+    /// Validates that `[ptr, ptr + size.max(CAGE_ALIGNMENT))` does not overlap any live or
+    /// pending-death cell currently tracked in Trusted Space.
+    pub(crate) fn validate_non_overlapping(
         &self,
         ptr: CompressedPtr,
         size: usize,
-    ) -> Result<(usize, usize, Option<usize>, bool), GcError> {
-        if let Some(record) = self.cells.get(&ptr) {
-            if record.pending_death {
-                return Err(GcError::InvalidPointer(ptr));
-            }
-            return Err(GcError::DuplicateCell(ptr));
+    ) -> Result<FreeSpan, GcError> {
+        if self.starts.is_occupied(ptr) {
+            return Err(if self.starts.is_pending_death(ptr) {
+                GcError::InvalidPointer(ptr)
+            } else {
+                GcError::DuplicateCell(ptr)
+            });
         }
         let start = ptr.offset().ok_or(GcError::InvalidPointer(ptr))?;
         let eff_size = size.max(CAGE_ALIGNMENT);
@@ -758,7 +779,13 @@ impl TrustedSpace {
 
         if let Some(semi_idx) = self.nursery_semi_index(start, end) {
             if start >= self.nursery_semi_high[semi_idx] {
-                return Ok((start, end, Some(semi_idx), true));
+                return Ok(FreeSpan {
+                    ptr,
+                    start,
+                    end,
+                    semi_idx: Some(semi_idx),
+                    use_fast_path: true,
+                });
             }
             if let Some((&_prev_start, &prev_end)) = self.live_extents.range(..end).next_back()
                 && prev_end > start
@@ -772,7 +799,13 @@ impl TrustedSpace {
                     "allocated cell range overlaps an existing live cell",
                 ));
             }
-            return Ok((start, end, Some(semi_idx), false));
+            return Ok(FreeSpan {
+                ptr,
+                start,
+                end,
+                semi_idx: Some(semi_idx),
+                use_fast_path: false,
+            });
         }
 
         if let Some((&_prev_start, &prev_end)) = self.live_extents.range(..end).next_back()
@@ -795,18 +828,13 @@ impl TrustedSpace {
                 "allocated cell range overlaps an existing live cell",
             ));
         }
-        Ok((start, end, None, false))
-    }
-
-    /// Validates that `[ptr, ptr + size.max(CAGE_ALIGNMENT))` does not overlap any live or
-    /// pending-death cell currently tracked in Trusted Space.
-    pub(crate) fn validate_non_overlapping(
-        &self,
-        ptr: CompressedPtr,
-        size: usize,
-    ) -> Result<(usize, usize), GcError> {
-        let (start, end, _, _) = self.validate_non_overlapping_detailed(ptr, size)?;
-        Ok((start, end))
+        Ok(FreeSpan {
+            ptr,
+            start,
+            end,
+            semi_idx: None,
+            use_fast_path: false,
+        })
     }
 
     pub(crate) fn insert_cell(
@@ -824,15 +852,14 @@ impl TrustedSpace {
         let size = desc.size;
         let align = desc.align;
         let trace_sync = desc.trace_sync_fn;
-        let (start, end, semi_idx, use_fast_path) =
-            self.validate_non_overlapping_detailed(ptr, size)?;
+        let span = self.validate_non_overlapping(ptr, size)?;
 
         let mark_slot = self.alloc_mark_slot()?;
         if let Some(epoch) = allocate_black_epoch {
             self.mark_slab.mark_black(mark_slot, epoch);
         }
 
-        let in_extents_map = self.record_cell_extent(start, end, semi_idx, use_fast_path);
+        let in_extents_map = self.record_cell_extent(&span);
         let record = CellRecord {
             ptr,
             descriptor_id,
@@ -841,7 +868,6 @@ impl TrustedSpace {
             align,
             region,
             dom_slot,
-            pending_death: false,
             live_index: u32::try_from(self.live_list.len()).unwrap_or(u32::MAX),
             in_extents_map,
         };
@@ -851,6 +877,7 @@ impl TrustedSpace {
             in_directory: false,
         });
         self.cells.insert(ptr, record);
+        self.starts.insert(ptr, descriptor_id);
         // Concurrent publication is deliberately a separate second phase. The heap first finishes
         // object initialization, metadata registration, and allocation-edge capture; only then may
         // the background marker observe this cell in the lock-free directory.
@@ -875,7 +902,7 @@ impl TrustedSpace {
             let Some(record) = self.cells.get(&ptr) else {
                 continue;
             };
-            if record.pending_death {
+            if self.starts.is_pending_death(ptr) {
                 continue;
             }
             let trace_sync = self
@@ -932,6 +959,7 @@ impl TrustedSpace {
 
     pub(crate) fn remove_cell(&mut self, ptr: CompressedPtr) -> Option<CellRecord> {
         let record = self.cells.remove(&ptr)?;
+        self.starts.remove(ptr);
         // Keep the dense live list in lockstep via swap-remove, repairing the moved
         // entry's back-pointer. The index is always in range by construction; the
         // fallback retains consistency if that invariant ever broke.
@@ -963,30 +991,23 @@ impl TrustedSpace {
         Some(record)
     }
 
+    /// Moves the metadata of the cell at `old_ptr` to `destination`.
+    ///
+    /// Taking the [`FreeSpan`] ties the move to one overlap check: the caller proves the
+    /// destination free, copies the object bytes there, and hands that same proof over.
     pub(crate) fn relocate_cell(
         &mut self,
         old_ptr: CompressedPtr,
-        new_ptr: CompressedPtr,
+        destination: &FreeSpan,
         new_region: CellRegion,
     ) -> Result<CellRecord, GcError> {
-        let existing = *self
-            .cells
-            .get(&old_ptr)
-            .ok_or(GcError::InvalidPointer(old_ptr))?;
-        let new_span = if old_ptr == new_ptr {
-            None
-        } else {
-            Some(self.validate_non_overlapping_detailed(new_ptr, existing.size)?)
-        };
         let mut record = self
             .cells
             .remove(&old_ptr)
             .ok_or(GcError::InvalidPointer(old_ptr))?;
-        if let Some((new_start, new_end, new_semi, use_fast_path)) = new_span {
-            self.release_cell_extent(old_ptr, record.size, record.in_extents_map);
-            record.in_extents_map =
-                self.record_cell_extent(new_start, new_end, new_semi, use_fast_path);
-        }
+        let new_ptr = destination.ptr;
+        self.release_cell_extent(old_ptr, record.size, record.in_extents_map);
+        record.in_extents_map = self.record_cell_extent(destination);
         record.ptr = new_ptr;
         record.region = new_region;
         // The mark slot travels with the object; only the address changes in the dense list.
@@ -1015,6 +1036,12 @@ impl TrustedSpace {
             None
         };
 
+        let pending_death = self.starts.is_pending_death(old_ptr);
+        self.starts.remove(old_ptr);
+        self.starts.insert(new_ptr, record.descriptor_id);
+        if pending_death {
+            self.starts.set_pending_death(new_ptr);
+        }
         self.cells.insert(new_ptr, record);
         if self.directory_active {
             self.directory.insert(
@@ -1033,10 +1060,22 @@ impl TrustedSpace {
         Ok(record)
     }
 
+    /// Moves a cell's metadata from `moved_to` back to where `original` describes it.
+    pub(crate) fn undo_relocation(
+        &mut self,
+        moved_to: CompressedPtr,
+        original: &CellRecord,
+    ) -> Result<(), GcError> {
+        let span = self.validate_non_overlapping(original.ptr, original.size)?;
+        self.relocate_cell(moved_to, &span, original.region)?;
+        Ok(())
+    }
+
     /// Clears all live cell metadata during `GcHeap::drop` before cell destructors run so
     /// heap teardown invalidates every cell in bulk without O(N log N) `BTreeMap` removals.
     pub(crate) fn clear_for_drop(&mut self) {
         self.cells.clear();
+        self.starts.clear();
         self.live_list.clear();
         self.live_extents.clear();
         self.nursery_fast_count = [0, 0];
@@ -1088,8 +1127,8 @@ impl TrustedSpace {
     /// Single-pass Final Remark white collection over the dense live list.
     ///
     /// Spec: SPEC.md §9 (brief final remark). Walks one contiguous array with direct
-    /// mark-word reads instead of hashing the whole cell map, stamps `pending_death`
-    /// inline so swept cells can never validate as capabilities again, and appends the
+    /// mark-word reads instead of hashing the whole cell map, stamps the pending-death
+    /// tombstone inline so swept cells can never validate as capabilities again, and appends the
     /// white (dead) set to the caller-supplied buffer so the STW remark performs no
     /// allocation in the steady state.
     ///
@@ -1101,7 +1140,7 @@ impl TrustedSpace {
         dead: &'a mut Vec<CompressedPtr>,
     ) -> &'a [CompressedPtr] {
         // Disjoint field borrows: the dense list is read-only here while pending-death
-        // stamps go through the cell map. White cells are rare, so only they pay a map probe.
+        // stamps go to the start map, one byte store per white cell.
         // Hoist the segment-0 borrow: nearly all live slots live there, so the hot path
         // is one bounds check plus an atomic load per cell. Slots outside segment 0
         // take the general path per slot (heaps with more issued slots than one
@@ -1114,17 +1153,15 @@ impl TrustedSpace {
                 } else {
                     self.mark_slab.color_of(entry.mark_slot, epoch) == MarkColor::White
                 };
-                if is_white && let Some(record) = self.cells.get_mut(&entry.ptr) {
-                    record.pending_death = true;
+                if is_white {
+                    self.starts.set_pending_death(entry.ptr);
                     dead.push(entry.ptr);
                 }
             }
         } else {
             for entry in &self.live_list {
-                if self.mark_slab.color_of(entry.mark_slot, epoch) == MarkColor::White
-                    && let Some(record) = self.cells.get_mut(&entry.ptr)
-                {
-                    record.pending_death = true;
+                if self.mark_slab.color_of(entry.mark_slot, epoch) == MarkColor::White {
+                    self.starts.set_pending_death(entry.ptr);
                     dead.push(entry.ptr);
                 }
             }
@@ -1134,9 +1171,7 @@ impl TrustedSpace {
 
     /// Returns `true` if `ptr` has been marked pending death by Final Remark.
     pub(crate) fn is_pending_death(&self, ptr: CompressedPtr) -> bool {
-        self.cells
-            .get(&ptr)
-            .is_some_and(|record| record.pending_death)
+        self.starts.is_pending_death(ptr)
     }
 
     /// Validates that `ptr` is a live cell of concrete Rust type `T`, minting a [`VerifiedCell<T>`].
@@ -1145,22 +1180,40 @@ impl TrustedSpace {
         &self,
         ptr: CompressedPtr,
     ) -> Result<VerifiedCell<T>, GcError> {
-        let record = self.cells.get(&ptr).ok_or(GcError::InvalidPointer(ptr))?;
-        if record.pending_death {
-            return Err(GcError::InvalidPointer(ptr));
+        if let CellStart::Live(id) = self.starts.get(ptr)
+            && let Some(desc) = self.descriptors.get(id.0 as usize)
+            && desc.type_id == TypeId::of::<T>()
+        {
+            return Ok(VerifiedCell::new_verified(ptr));
         }
+        self.verify_live_in_full(ptr)
+    }
+
+    /// [`Self::verify_live`] for everything but a match on the first look: a type whose descriptor
+    /// index does not fit the start map, or an error to describe.
+    #[cold]
+    #[inline(never)]
+    fn verify_live_in_full<T: 'static>(
+        &self,
+        ptr: CompressedPtr,
+    ) -> Result<VerifiedCell<T>, GcError> {
+        let descriptor_id = match self.starts.get(ptr) {
+            CellStart::Live(id) => id,
+            CellStart::LiveWide => {
+                self.cells
+                    .get(&ptr)
+                    .ok_or(GcError::InvalidPointer(ptr))?
+                    .descriptor_id
+            }
+            CellStart::Dead => return Err(GcError::InvalidPointer(ptr)),
+        };
         let desc = self
             .descriptors
-            .get(record.descriptor_id.0 as usize)
+            .get(descriptor_id.0 as usize)
             .ok_or(GcError::InvalidPointer(ptr))?;
+        // Size and alignment need no separate check: every cell takes them from its descriptor,
+        // and one `TypeId` has one layout.
         if desc.type_id != TypeId::of::<T>() {
-            return Err(GcError::TypeMismatch {
-                ptr,
-                expected: type_name::<T>(),
-                actual: desc.type_name,
-            });
-        }
-        if record.size != size_of::<T>() || record.align != align_of::<T>() {
             return Err(GcError::TypeMismatch {
                 ptr,
                 expected: type_name::<T>(),
@@ -1172,10 +1225,29 @@ impl TrustedSpace {
 
     /// Validates that `ptr` is any live cell (for type-erased `Gc<'gc, ()>`).
     pub(crate) fn verify_any_live(&self, ptr: CompressedPtr) -> Result<(), GcError> {
-        match self.cells.get(&ptr) {
-            Some(record) if !record.pending_death => Ok(()),
-            _ => Err(GcError::InvalidPointer(ptr)),
+        match self.starts.get(ptr) {
+            CellStart::Dead => Err(GcError::InvalidPointer(ptr)),
+            CellStart::Live(_) | CellStart::LiveWide => Ok(()),
         }
+    }
+
+    /// Whether `ptr` is a live cell whose type can never own a DOM node slot. `false` also covers
+    /// every cell the start map alone cannot answer for.
+    pub(crate) fn type_has_no_dom_slot(&self, ptr: CompressedPtr) -> bool {
+        matches!(self.starts.get(ptr), CellStart::Live(id)
+            if self.descriptors.get(id.0 as usize).is_some_and(|desc| !desc.may_have_dom_slot))
+    }
+
+    /// Whether the start map and the cell records name the same cells with the same types.
+    pub(crate) fn starts_match_records(&self) -> bool {
+        self.starts.occupied_count() == self.cells.len()
+            && self.cells.values().all(|record| {
+                self.starts.is_occupied(record.ptr)
+                    && match self.starts.get(record.ptr) {
+                        CellStart::Live(id) => id == record.descriptor_id,
+                        CellStart::LiveWide | CellStart::Dead => true,
+                    }
+            })
     }
 }
 

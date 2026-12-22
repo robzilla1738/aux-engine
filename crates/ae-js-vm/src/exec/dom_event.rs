@@ -400,7 +400,7 @@ impl<'gc> Interp<'gc> {
         }
         self.def_accessor_with_configurable(
             event,
-            &PKey::Str("isTrusted".to_owned()),
+            &PKey::Str("isTrusted".into()),
             Some(getter),
             None,
             true,
@@ -1093,7 +1093,7 @@ impl<'gc> Interp<'gc> {
             if let Some(win_cell) = window.get(vm).cell {
                 vm.def_val(
                     win_cell,
-                    &PKey::Str("\0currentEvent".to_owned()),
+                    &PKey::Str("\0currentEvent".into()),
                     event.get(vm),
                     true,
                     false,
@@ -1104,7 +1104,7 @@ impl<'gc> Interp<'gc> {
             if let Some(win_cell) = window.get(vm).cell {
                 let restore = vm.def_val(
                     win_cell,
-                    &PKey::Str("\0currentEvent".to_owned()),
+                    &PKey::Str("\0currentEvent".into()),
                     previous.get(vm),
                     true,
                     false,
@@ -1163,7 +1163,7 @@ impl<'gc> Interp<'gc> {
             let orig_target_str = vm.new_string(&orig_target_key)?;
             vm.def_val(
                 event_cell,
-                &PKey::Str("\0origTargetKey".to_owned()),
+                &PKey::Str("\0origTargetKey".into()),
                 orig_target_str,
                 true,
                 false,
@@ -1873,7 +1873,7 @@ impl<'gc> Interp<'gc> {
             if let Some(wc) = win.cell {
                 self.def_val(
                     wc,
-                    &PKey::Str("\0currentEvent".to_owned()),
+                    &PKey::Str("\0currentEvent".into()),
                     Val::undef(),
                     true,
                     false,
@@ -1890,7 +1890,7 @@ impl<'gc> Interp<'gc> {
             if let Some(wc) = win.cell {
                 let _ = self.def_val(
                     wc,
-                    &PKey::Str("\0currentEvent".to_owned()),
+                    &PKey::Str("\0currentEvent".into()),
                     prev,
                     true,
                     false,
@@ -2429,7 +2429,7 @@ impl<'gc> Interp<'gc> {
             if let Some(reg_cell) = reg_root.get(vm).cell {
                 vm.def_val(
                     reg_cell,
-                    &PKey::Str("\0buckets".to_owned()),
+                    &PKey::Str("\0buckets".into()),
                     buckets_root.get(vm),
                     true,
                     false,
@@ -2474,7 +2474,7 @@ impl<'gc> Interp<'gc> {
                 if let Some(bc) = buckets_root.get(vm).cell {
                     vm.def_val(
                         bc,
-                        &PKey::Str(bucket_key),
+                        &PKey::Str(bucket_key.into()),
                         b_root.get(vm),
                         true,
                         false,
@@ -2672,7 +2672,7 @@ impl<'gc> Interp<'gc> {
         key: &str,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        self.def_val(cell, &PKey::Str(key.to_owned()), value, true, false, true)
+        self.def_val(cell, &PKey::Str(key.into()), value, true, false, true)
     }
 
     /// Reads one hidden UI-event member; missing storage answers `undefined` so
@@ -3825,7 +3825,7 @@ impl<'gc> Interp<'gc> {
             let new_v = self.new_string(&new_state)?;
             self.def_val(
                 cell,
-                &PKey::Str("oldState".to_owned()),
+                &PKey::Str("oldState".into()),
                 old_v,
                 false,
                 true,
@@ -3833,7 +3833,7 @@ impl<'gc> Interp<'gc> {
             )?;
             self.def_val(
                 cell,
-                &PKey::Str("newState".to_owned()),
+                &PKey::Str("newState".into()),
                 new_v,
                 false,
                 true,
@@ -4589,7 +4589,7 @@ impl crate::Realm {
                 let Some(doc_cell) = doc_root.get(vm).cell() else {
                     return Ok(());
                 };
-                let key = PKey::Str("currentScript".to_owned());
+                let key = PKey::Str("currentScript".into());
                 vm.def_val(doc_cell, &key, value_root.get(vm), true, true, true)
             })
             .map_err(|fail| vm.fail_to_vm(fail))

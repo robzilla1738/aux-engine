@@ -14,7 +14,7 @@
 //! references must use [`WeakRef<T>`] or ephemerons.
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -29,6 +29,7 @@ use crate::cage::{
 };
 use crate::error::{GcError, InvariantViolation, SnapshotError};
 use crate::external_table::{ExternalHandle, ExternalPointerTable, ExternalTypeTag};
+use crate::forwarding::ForwardingTable;
 use crate::immix::{IMMIX_MEDIUM_THRESHOLD, ImmixSpace, ImmixSweepStats};
 use crate::nursery::NurserySpace;
 use crate::rooting::{
@@ -44,6 +45,10 @@ use crate::weak::{
     EphemeronMapId, EphemeronTable, FinalizationRecord, FinalizationRegistryId, FinalizationTable,
     WeakRef, WeakTable,
 };
+
+mod minor;
+
+use minor::MinorScratch;
 
 /// Default nursery semi-space capacity (8 MiB per semi-space, 16 MiB total nursery region).
 pub const DEFAULT_NURSERY_SEMI_SPACE_BYTES: usize = 8 * 1024 * 1024;
@@ -86,7 +91,7 @@ pub struct MinorGcStats {
     pub objects_promoted: usize,
     /// Unreachable nursery objects dropped and reclaimed.
     pub dead_objects_swept: usize,
-    /// Old-space owners present in the rebuilt remembered set.
+    /// Old-space owners that still point into the nursery after the scavenge.
     pub remembered_owners: usize,
     /// Duration of the minor stop-the-world scavenge.
     pub duration_ns: u64,
@@ -157,7 +162,8 @@ pub struct GcHeapStats {
     pub concurrent_marked: u64,
     /// SATB pre-write barrier captures over the heap lifetime.
     pub satb_barrier_hits: u64,
-    /// Remembered old-space owner objects.
+    /// Old-space owners a barrier opened since the last scavenge, or that it left pointing into
+    /// the nursery.
     pub remembered_owners: usize,
     /// Allocated weak-handle slots in Trusted Space, including reusable retired slots.
     pub weak_slots: usize,
@@ -222,6 +228,10 @@ pub struct GcHeap {
     pause_stats: PauseStats,
     pending_major_sweep: Option<PendingMajorSweep>,
     remark_scratch: RemarkScratch,
+    minor_scratch: MinorScratch,
+    /// Whether every scavenge first proves the remembered set complete by reading all of old
+    /// space. On in debug builds.
+    verify_remembered_set: bool,
     nursery_semi_space_bytes: usize,
     tenure_age: u8,
     minor_collections: u64,
@@ -320,6 +330,8 @@ impl GcHeap {
             pause_stats: PauseStats::new(),
             pending_major_sweep: None,
             remark_scratch: RemarkScratch::default(),
+            minor_scratch: MinorScratch::default(),
+            verify_remembered_set: cfg!(debug_assertions),
             nursery_semi_space_bytes: config.nursery_semi_space_bytes,
             tenure_age: config.tenure_age,
             minor_collections: 0,
@@ -431,10 +443,8 @@ impl GcHeap {
         f: impl FnOnce(&mut T) -> R,
     ) -> Result<R, GcError> {
         let pause_guard = self.satb.pause_guard();
-        for old in self.trace_children(ptr) {
-            self.record_satb_pre_write(old);
-        }
         let verified = self.trusted.verify_live::<T>(ptr)?;
+        self.open_for_mutation(ptr);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let cell = match self.cage.cell_mut(&verified).map_err(GcError::Cage) {
                 Ok(cell) => cell,
@@ -443,9 +453,6 @@ impl GcHeap {
             Ok::<R, GcError>(f(cell))
         }));
         self.sync_dom_slot_ownership(ptr);
-        for new_edge in self.trace_children(ptr) {
-            self.record_generational_post_write(ptr, new_edge);
-        }
         drop(pause_guard);
         match outcome {
             Ok(result) => result,
@@ -895,394 +902,11 @@ impl GcHeap {
         Ok((remark, sweep))
     }
 
-    /// Runs one copying minor scavenge at an explicit safepoint.
-    ///
-    /// Spec: SPEC.md §9 (bump nursery, copying scavenger, forwarding, remembered sets).
-    /// The collector performs discovery before moving so allocation failure aborts before any
-    /// object bytes or Trusted Space records are relocated.
-    ///
-    /// Host-driven in-eval safepoint: `stack_roots` are live interpreter-stack
-    /// capabilities (registers, environments, argument stacks) that are not
-    /// otherwise rooted. They participate in young-generation discovery exactly
-    /// like named roots and are rewritten in place through the evacuation
-    /// forwarding table, so the interpreter resumes with valid handles.
-    ///
-    /// # Errors
-    /// Propagates allocation, commit, and internal synchronization errors. If destination
-    /// preflight fails, no object has been relocated and existing handles/roots remain valid.
-    pub fn collect_minor_with_stack_roots(
-        &mut self,
-        stack_roots: &mut [CompressedPtr],
-    ) -> Result<MinorGcStats, GcError> {
-        self.flush_orphaned_dom_slots();
-        if self.pending_major_sweep.is_some() {
-            self.sweep_major()?;
-        }
-        let stw_start = Instant::now();
-        let pause_guard = self.satb.pause_guard();
-        if self.satb.is_active() {
-            self.drain_satb_nursery_before_minor();
-        }
-        let discovery = self.discover_minor_live_with_stack(stack_roots);
-        let live_young = discovery.live_young;
-        let old_owners_with_young_edges = discovery.old_owners_with_young_edges;
-        let plans = self.prepare_minor_evacuation_plans(&live_young)?;
-        let evacuation = match self.execute_minor_evacuation(plans) {
-            Ok(evacuation) => evacuation,
-            Err(err) => {
-                self.nursery.reset_to_space_after_aborted_scavenge();
-                return Err(err);
-            }
-        };
-        let forwarding = evacuation.forwarding;
-        let promoted = evacuation.promoted;
-        if !forwarding.is_empty() {
-            for slot in stack_roots.iter_mut() {
-                if let Some(&moved) = forwarding.get(slot) {
-                    *slot = moved;
-                }
-            }
-        }
-        let dead_young: Vec<CompressedPtr> = self
-            .nursery
-            .active_from_space_ptrs()
-            .iter()
-            .copied()
-            .filter(|ptr| !live_young.contains_key(ptr))
-            .collect();
-        self.update_minor_object_pointers(&forwarding, &old_owners_with_young_edges);
-        self.apply_forwarding_everywhere(&forwarding)?;
-        let mut swept = 0usize;
-        let mut first_destructor_panic: Option<Box<dyn Any + Send>> = None;
-        for ptr in dead_young {
-            let (cell_swept, destructor_panic) = self.sweep_dead_cell(ptr)?;
-            if first_destructor_panic.is_none() {
-                first_destructor_panic = destructor_panic;
-            }
-            if cell_swept {
-                swept += 1;
-            }
-        }
-        self.nursery.finish_scavenge(&mut self.cage, true)?;
-        let remembered_count = self.rebuild_remembered_set(promoted);
-        self.process_weakness_after_collection();
-        let elapsed = stw_start.elapsed();
-        self.pause_stats.record(elapsed);
-        self.minor_collections = self.minor_collections.saturating_add(1);
-        drop(pause_guard);
-        if let Some(payload) = first_destructor_panic {
-            resume_unwind(payload);
-        }
-        Ok(MinorGcStats {
-            survivors_copied: evacuation.survivors,
-            objects_promoted: evacuation.promoted_count,
-            dead_objects_swept: swept,
-            remembered_owners: remembered_count,
-            duration_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
-        })
-    }
-
-    /// Runs one copying minor scavenge at an explicit safepoint.
-    ///
-    /// Spec: SPEC.md §9 (bump nursery, copying scavenger, forwarding, remembered sets).
-    /// The collector performs discovery before moving so allocation failure aborts before any
-    /// object bytes or Trusted Space records are relocated.
-    ///
-    /// # Errors
-    /// Propagates allocation, commit, and internal synchronization errors. If destination
-    /// preflight fails, no object has been relocated and existing handles/roots remain valid.
-    pub fn collect_minor(&mut self) -> Result<MinorGcStats, GcError> {
-        self.flush_orphaned_dom_slots();
-        if self.pending_major_sweep.is_some() {
-            self.sweep_major()?;
-        }
-        let stw_start = Instant::now();
-        let pause_guard = self.satb.pause_guard();
-
-        // If a concurrent SATB major cycle is active, trace all pending SATB nursery worklists
-        // (gray, !Sync mutator-gray, SATB pre-write buffer, and mutated nursery owners) BEFORE
-        // minor GC sweeps dead nursery objects so no old-space targets reachable through dying
-        // nursery holders are lost.
-        if self.satb.is_active() {
-            self.drain_satb_nursery_before_minor();
-        }
-
-        let discovery = self.discover_minor_live();
-        let live_young = discovery.live_young;
-        let old_owners_with_young_edges = discovery.old_owners_with_young_edges;
-        let plans = self.prepare_minor_evacuation_plans(&live_young)?;
-
-        let evacuation = match self.execute_minor_evacuation(plans) {
-            Ok(evacuation) => evacuation,
-            Err(err) => {
-                self.nursery.reset_to_space_after_aborted_scavenge();
-                return Err(err);
-            }
-        };
-        let forwarding = evacuation.forwarding;
-        let promoted = evacuation.promoted;
-        let dead_young: Vec<CompressedPtr> = self
-            .nursery
-            .active_from_space_ptrs()
-            .iter()
-            .copied()
-            .filter(|ptr| !live_young.contains_key(ptr))
-            .collect();
-
-        self.update_minor_object_pointers(&forwarding, &old_owners_with_young_edges);
-        self.apply_forwarding_everywhere(&forwarding)?;
-
-        let mut swept = 0usize;
-        let mut first_destructor_panic: Option<Box<dyn Any + Send>> = None;
-        for ptr in dead_young {
-            let (cell_swept, destructor_panic) = self.sweep_dead_cell(ptr)?;
-            if first_destructor_panic.is_none() {
-                first_destructor_panic = destructor_panic;
-            }
-            if cell_swept {
-                swept += 1;
-            }
-        }
-
-        self.nursery.finish_scavenge(&mut self.cage, true)?;
-        let remembered_count = self.rebuild_remembered_set(promoted);
-        self.process_weakness_after_collection();
-
-        let elapsed = stw_start.elapsed();
-        self.pause_stats.record(elapsed);
-        self.minor_collections = self.minor_collections.saturating_add(1);
-        drop(pause_guard);
-        if let Some(payload) = first_destructor_panic {
-            resume_unwind(payload);
-        }
-        Ok(MinorGcStats {
-            survivors_copied: evacuation.survivors,
-            objects_promoted: evacuation.promoted_count,
-            dead_objects_swept: swept,
-            remembered_owners: remembered_count,
-            duration_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
-        })
-    }
-
-    /// Drains every pending SATB reference rooted in or passing through From-Space nursery
-    /// objects while the background SATB worker is paused, shading any old-space targets before
-    /// minor collection sweeps unreachable nursery cells.
-    fn drain_satb_nursery_before_minor(&mut self) {
-        let epoch = self.satb.current_epoch();
-        let (matching_gray, matching_satb) = self
-            .satb
-            .take_matching_work(|ptr| self.nursery.in_from_space(ptr));
-
-        let mut young_gray = VecDeque::from(matching_gray);
-        for ptr in matching_satb {
-            if self.trusted.try_mark_gray(ptr, epoch) {
-                young_gray.push_back(ptr);
-            }
-        }
-        // Catch any From-Space cell currently marked Gray regardless of queue placement.
-        for &ptr in self.nursery.active_from_space_ptrs() {
-            if self.trusted.color_of(ptr, epoch) == MarkColor::Gray {
-                young_gray.push_back(ptr);
-            }
-        }
-
-        let mut old_sync_gray = Vec::new();
-        let mut old_local_gray = Vec::new();
-        let mut children = Vec::with_capacity(16);
-
-        // Also capture outgoing edges of any mutated From-Space owner (allocated Black during
-        // active SATB) before minor GC can sweep it.
-        let mutated_young: Vec<CompressedPtr> = self
-            .satb_mutated_owners
-            .iter()
-            .copied()
-            .filter(|&ptr| self.nursery.in_from_space(ptr))
-            .collect();
-        for owner in mutated_young {
-            self.trace_children_into(owner, &mut children);
-            for &child in &children {
-                if self.trusted.try_mark_gray(child, epoch) {
-                    if self.nursery.in_from_space(child) {
-                        young_gray.push_back(child);
-                    } else if self.is_concurrent_trace_safe(child) {
-                        old_sync_gray.push(child);
-                    } else {
-                        old_local_gray.push(child);
-                    }
-                }
-            }
-        }
-
-        while let Some(ptr) = young_gray.pop_front() {
-            if self.trusted.color_of(ptr, epoch) != MarkColor::Gray {
-                continue;
-            }
-            self.trace_children_into(ptr, &mut children);
-            for &child in &children {
-                if self.trusted.try_mark_gray(child, epoch) {
-                    if self.nursery.in_from_space(child) {
-                        young_gray.push_back(child);
-                    } else if self.is_concurrent_trace_safe(child) {
-                        old_sync_gray.push(child);
-                    } else {
-                        old_local_gray.push(child);
-                    }
-                }
-            }
-            self.trusted.mark_black(ptr, epoch);
-        }
-
-        self.satb.push_gray_batch(old_sync_gray, old_local_gray);
-    }
-
     fn is_concurrent_trace_safe(&self, ptr: CompressedPtr) -> bool {
         self.trusted
             .get_cell(ptr)
             .and_then(|record| self.trusted.descriptor(record.descriptor_id))
             .is_some_and(|descriptor| descriptor.concurrent_trace_safe)
-    }
-
-    fn prepare_minor_evacuation_plans(
-        &mut self,
-        live_young: &BTreeMap<CompressedPtr, u8>,
-    ) -> Result<Vec<YoungEvacuationPlan>, GcError> {
-        let mut plans = Vec::with_capacity(live_young.len());
-        let mut survivor_upper_bound = 0usize;
-        for (&ptr, &age) in live_young {
-            let Some(record) = self.trusted.get_cell(ptr).copied() else {
-                continue;
-            };
-            let eff_align = record.align.max(CAGE_ALIGNMENT);
-            let eff_size = record.size.max(CAGE_ALIGNMENT);
-            survivor_upper_bound = survivor_upper_bound
-                .saturating_add(eff_size)
-                .saturating_add(eff_align.saturating_sub(1));
-            plans.push(YoungEvacuationPlan {
-                old_ptr: ptr,
-                record,
-                next_age: age.saturating_add(1),
-                promote: age.saturating_add(1) >= self.nursery.tenure_age(),
-                destination: None,
-            });
-        }
-
-        // If even the alignment worst case does not fit in To-Space, promote survivors instead of
-        // risking mid-copy evacuation failure. Semi-space capacity remains a hard reservation.
-        if survivor_upper_bound > self.nursery.semi_space_capacity() {
-            for plan in &mut plans {
-                plan.promote = true;
-            }
-        }
-
-        let immix_checkpoint = self.immix.checkpoint();
-        for plan in &mut plans {
-            if let Err(err) = self.preflight_minor_destination(plan) {
-                self.nursery.reset_to_space_after_aborted_scavenge();
-                if self
-                    .immix
-                    .rollback_to_checkpoint(&mut self.cage, immix_checkpoint)
-                    .is_err()
-                {
-                    return Err(GcError::InvalidConfiguration(
-                        "minor evacuation allocation rollback failed; heap metadata is inconsistent",
-                    ));
-                }
-                return Err(err);
-            }
-        }
-        Ok(plans)
-    }
-
-    fn preflight_minor_destination(
-        &mut self,
-        plan: &mut YoungEvacuationPlan,
-    ) -> Result<(), GcError> {
-        if plan.promote {
-            let alloc = self.immix.alloc_small(
-                &mut self.cage,
-                plan.record.size,
-                plan.record.align,
-                None,
-            )?;
-            plan.destination = Some(EvacuationDestination {
-                ptr: alloc.ptr,
-                region: CellRegion::Immix {
-                    block_id: alloc.block_id,
-                    start_line: alloc.start_line,
-                    line_count: alloc.line_count,
-                },
-            });
-            return Ok(());
-        }
-
-        let Some(ptr) =
-            self.nursery
-                .try_alloc_survivor(&mut self.cage, plan.record.size, plan.record.align)?
-        else {
-            return Err(GcError::OutOfMemory {
-                requested_bytes: plan.record.size,
-            });
-        };
-        plan.destination = Some(EvacuationDestination {
-            ptr,
-            region: CellRegion::Nursery { age: plan.next_age },
-        });
-        Ok(())
-    }
-
-    fn execute_minor_evacuation(
-        &mut self,
-        plans: Vec<YoungEvacuationPlan>,
-    ) -> Result<MinorEvacuationOutcome, GcError> {
-        let mut forwarding = HashMap::with_capacity(plans.len());
-        let mut promoted = Vec::new();
-        let mut survivors = 0usize;
-        let mut promoted_count = 0usize;
-        let mut completed: Vec<(CompressedPtr, CompressedPtr, CellRegion)> = Vec::new();
-        for plan in plans {
-            let Some(destination) = plan.destination else {
-                continue;
-            };
-            let step = (|| -> Result<(), GcError> {
-                self.trusted
-                    .validate_non_overlapping(destination.ptr, plan.record.size)?;
-                self.cage
-                    .relocate_bytes(plan.old_ptr, destination.ptr, plan.record.size)?;
-                self.trusted
-                    .relocate_cell(plan.old_ptr, destination.ptr, destination.region)?;
-                Ok(())
-            })();
-            if let Err(err) = step {
-                // Source bytes are never destroyed by copying. Roll back every completed Trusted
-                // Space move in reverse order so all handles/roots still denote intact source cells.
-                for (old_ptr, new_ptr, region) in completed.iter().rev().copied() {
-                    if self
-                        .trusted
-                        .relocate_cell(new_ptr, old_ptr, region)
-                        .is_err()
-                    {
-                        return Err(GcError::InvalidConfiguration(
-                            "minor evacuation rollback failed after relocation error",
-                        ));
-                    }
-                }
-                return Err(err);
-            }
-            completed.push((plan.old_ptr, destination.ptr, destination.region));
-            forwarding.insert(plan.old_ptr, destination.ptr);
-            if matches!(destination.region, CellRegion::Immix { .. }) {
-                promoted.push(destination.ptr);
-                promoted_count += 1;
-            } else {
-                survivors += 1;
-            }
-        }
-        Ok(MinorEvacuationOutcome {
-            forwarding,
-            promoted,
-            survivors,
-            promoted_count,
-        })
     }
 
     /// Creates an offset-preserving cold heap snapshot.
@@ -1346,15 +970,8 @@ impl GcHeap {
         Self::restore_snapshot_cells(&mut heap, snapshot, &type_map)?;
         Self::restore_ephemerons(&mut heap, snapshot)?;
         // Snapshot bytes do not carry collector-local remembered-set side metadata. Rebuild it
-        // from authoritative restored object edges before any collection can run. This is also
-        // validated again at minor safepoints by the complete old-owner scan.
-        let restored_old_owners: Vec<CompressedPtr> = heap
-            .trusted
-            .cells_iter()
-            .filter(|record| !matches!(record.region, CellRegion::Nursery { .. }))
-            .map(|record| record.ptr)
-            .collect();
-        let _remembered = heap.rebuild_remembered_set(restored_old_owners);
+        // from authoritative restored object edges before any collection can run.
+        heap.remember_restored_owners();
         let restored = Self::restore_snapshot_roots(&mut heap, snapshot, &type_map)?;
         Ok((heap, restored))
     }
@@ -1713,6 +1330,16 @@ impl GcHeap {
         self.audit_region_ownership_and_cell_overlap(&mut violations);
         self.audit_immix_block_metadata(&mut violations);
         self.audit_root_weak_and_ephemeron_references(&mut violations);
+        if !self.trusted.starts_match_records() {
+            violations.push(InvariantViolation::new(
+                "object-start map disagrees with the cell records",
+            ));
+        }
+        if let Some(owner) = self.find_unremembered_owner() {
+            violations.push(InvariantViolation::new(format!(
+                "old-space cell {owner:?} points into the nursery but is not remembered"
+            )));
+        }
 
         if violations.is_empty() {
             Ok(())
@@ -2119,7 +1746,11 @@ impl GcHeap {
     ) -> Result<CompressedPtr, GcError> {
         let size = size_of::<T>();
         let align = align_of::<T>();
-        let dom_slot = value.dom_node_slot();
+        let dom_slot = if T::MAY_HAVE_DOM_SLOT {
+            value.dom_node_slot()
+        } else {
+            None
+        };
         let active_epoch = self.satb.is_active().then(|| self.satb.current_epoch());
 
         let (ptr, region) = if let Some(block_offset) = sparse_block_offset {
@@ -2217,27 +1848,41 @@ impl GcHeap {
                 self.satb.record_pre_write(child);
             }
             if owner_is_old && self.nursery.in_from_space(child) {
-                self.nursery.remembered_mut().record_old_to_young(owner);
+                self.nursery.remembered_mut().record_opened(owner);
             }
+        }
+        if owner_is_old {
+            self.remember_if_unbarriered(owner);
+        }
+    }
+
+    /// Runs both write barriers for a transaction that is about to receive `&mut` access to
+    /// `owner`, before any mutator code runs.
+    ///
+    /// Every current edge is captured for SATB, and an old-space owner enters the remembered set
+    /// whatever the transaction goes on to write. Deciding here, instead of comparing edges
+    /// afterwards, keeps the barrier O(1) and leaves nothing for a closure that panics, stores a
+    /// second edge or misjudges its own contract to get wrong.
+    fn open_for_mutation(&mut self, owner: CompressedPtr) {
+        if self.satb.is_active() {
+            for old in self.trace_children(owner) {
+                self.satb.record_pre_write(old);
+            }
+            self.satb_mutated_owners.insert(owner);
+        }
+        self.remember_opened_owner(owner);
+    }
+
+    #[inline]
+    fn remember_opened_owner(&mut self, owner: CompressedPtr) {
+        if !self.nursery.contains(owner) {
+            self.nursery.remembered_mut().record_opened(owner);
         }
     }
 
     fn record_satb_pre_write(&mut self, old: CompressedPtr) {
         if self.satb.is_active() {
             self.satb.record_pre_write(old);
-        }
-    }
-
-    fn record_generational_post_write(&mut self, owner: CompressedPtr, new: CompressedPtr) {
-        if self.satb.is_active() {
-            self.satb_mutated_owners.insert(owner);
-        }
-        let owner_is_old = self
-            .trusted
-            .get_cell(owner)
-            .is_some_and(|record| !matches!(record.region, CellRegion::Nursery { .. }));
-        if owner_is_old && self.nursery.in_from_space(new) {
-            self.nursery.remembered_mut().record_old_to_young(owner);
         }
     }
 
@@ -2262,16 +1907,6 @@ impl GcHeap {
         };
         let mut tracer = Tracer::new_in_range(out, range.0, range.1);
         (descriptor.trace_fn)(&self.cage, record.ptr, &mut tracer);
-    }
-
-    fn cell_has_from_space_edge(&self, ptr: CompressedPtr) -> bool {
-        let Some(record) = self.trusted.get_cell(ptr) else {
-            return false;
-        };
-        let range = self.nursery.active_from_space_raw_range();
-        let mut out = Vec::new();
-        self.trace_record_children_in_range(record, range, &mut out);
-        !out.is_empty()
     }
 
     fn trace_children_into(&self, ptr: CompressedPtr, out: &mut Vec<CompressedPtr>) {
@@ -2311,41 +1946,9 @@ impl GcHeap {
         traced
     }
 
-    /// Updates in-object pointers after a copying minor scavenge.
-    ///
-    /// Spec: SPEC.md §9 (generational forwarding updates).
-    /// Only pre-scavenge old-space objects discovered with a From-Space edge and newly evacuated
-    /// young survivors/promoted cells can contain a forwarded From-Space address.
-    fn update_minor_object_pointers(
-        &mut self,
-        forwarding: &HashMap<CompressedPtr, CompressedPtr>,
-        old_owners_with_young_edges: &[CompressedPtr],
-    ) {
-        if forwarding.is_empty() {
-            return;
-        }
-        for &ptr in old_owners_with_young_edges
-            .iter()
-            .chain(forwarding.values())
-        {
-            let Some(record) = self.trusted.get_cell(ptr) else {
-                continue;
-            };
-            let Some(update_fn) = self
-                .trusted
-                .descriptor(record.descriptor_id)
-                .map(|descriptor| descriptor.update_fn)
-            else {
-                continue;
-            };
-            let mut updater = PointerUpdater::new(forwarding);
-            update_fn(&mut self.cage, ptr, &mut updater);
-        }
-    }
-
     fn update_all_object_pointers(
         &mut self,
-        forwarding: &HashMap<CompressedPtr, CompressedPtr>,
+        forwarding: &ForwardingTable,
         skip: Option<&HashSet<CompressedPtr>>,
     ) {
         if forwarding.is_empty() {
@@ -2368,10 +1971,7 @@ impl GcHeap {
         }
     }
 
-    fn apply_forwarding_everywhere(
-        &mut self,
-        forwarding: &HashMap<CompressedPtr, CompressedPtr>,
-    ) -> Result<(), GcError> {
+    fn apply_forwarding_everywhere(&mut self, forwarding: &ForwardingTable) -> Result<(), GcError> {
         if forwarding.is_empty() {
             return Ok(());
         }
@@ -2380,7 +1980,7 @@ impl GcHeap {
             registry.apply_forwarding(forwarding);
         }
         for entry in &mut self.named_roots.values_mut() {
-            if let Some(&moved) = forwarding.get(&entry.ptr) {
+            if let Some(moved) = forwarding.get(entry.ptr) {
                 entry.ptr = moved;
             }
         }
@@ -2391,7 +1991,7 @@ impl GcHeap {
         if !self.satb_mutated_owners.is_empty() {
             let mut forwarded_owners = BTreeSet::new();
             for owner in std::mem::take(&mut self.satb_mutated_owners) {
-                let next = forwarding.get(&owner).copied().unwrap_or(owner);
+                let next = forwarding.resolve(owner);
                 forwarded_owners.insert(next);
             }
             self.satb_mutated_owners = forwarded_owners;
@@ -2464,6 +2064,10 @@ impl GcHeap {
     /// barrier transaction replaces it, the previous slot is queued unless another live cell
     /// still records that exact index and generation.
     fn sync_dom_slot_ownership(&mut self, ptr: CompressedPtr) {
+        // Every barrier transaction ends here. A cell of a type without a slot never records one.
+        if self.trusted.type_has_no_dom_slot(ptr) {
+            return;
+        }
         let Some(record) = self.trusted.get_cell(ptr) else {
             return;
         };
@@ -2581,95 +2185,6 @@ impl GcHeap {
         }
     }
 
-    fn discover_minor_live(&self) -> MinorDiscovery {
-        self.discover_minor_live_with_stack(&[])
-    }
-
-    fn discover_minor_live_with_stack(&self, stack_roots: &[CompressedPtr]) -> MinorDiscovery {
-        let mut discovery = MinorDiscovery::default();
-        let mut owner_children = Vec::with_capacity(16);
-        let mut young_stack = Vec::with_capacity(64);
-        let mut young_children = Vec::with_capacity(16);
-        let mut seeds = Vec::new();
-        if let Ok(registry) = self.roots.lock() {
-            registry.collect_live_ptrs(&mut seeds);
-        }
-        self.finalization.collect_held_roots(&mut seeds);
-        for ptr in seeds {
-            discovery.scan_root(ptr, self, &mut young_stack, &mut young_children);
-        }
-        // Host-driven in-eval safepoint: interpreter-stack capabilities are
-        // live roots for this scavenge. They are not otherwise registered,
-        // so each one seeds young-generation discovery exactly like a named
-        // root. SPEC.md §9 (precise rooting at safepoints).
-        for ptr in stack_roots.iter().copied() {
-            discovery.scan_root(ptr, self, &mut young_stack, &mut young_children);
-        }
-        // Generational correctness must never depend on the mutator having perfectly intercepted
-        // every interior write. Scan all old-space owners for nursery edges at the minor safepoint,
-        // filtering directly in `Tracer` to From-Space compressed pointers so old->old edges never
-        // touch the scratch vector.
-        let from_range = self.nursery.active_from_space_raw_range();
-        for record in self.trusted.cells_iter() {
-            if matches!(record.region, CellRegion::Nursery { .. }) {
-                continue;
-            }
-            self.trace_record_children_in_range(record, from_range, &mut owner_children);
-            if !owner_children.is_empty() {
-                for &child in &owner_children {
-                    discovery.scan_young(child, self, &mut young_stack, &mut young_children);
-                }
-                discovery.old_owners_with_young_edges.push(record.ptr);
-            }
-        }
-
-        loop {
-            let mut added = Vec::new();
-            for (key, value) in self.ephemerons.entries_iter() {
-                let key_live = if self.nursery.in_from_space(key) {
-                    discovery.live_young.contains_key(&key)
-                } else {
-                    self.trusted.get_cell(key).is_some()
-                };
-                if key_live
-                    && self.nursery.in_from_space(value)
-                    && !discovery.visited_young.contains(&value)
-                {
-                    added.push(value);
-                }
-            }
-            if added.is_empty() {
-                break;
-            }
-            for value in added {
-                discovery.scan_young(value, self, &mut young_stack, &mut young_children);
-            }
-        }
-        discovery
-    }
-
-    fn rebuild_remembered_set(&mut self, promoted_objects: Vec<CompressedPtr>) -> usize {
-        let mut candidates: BTreeSet<CompressedPtr> = self.nursery.remembered().owners().collect();
-        candidates.extend(promoted_objects);
-        let mut owners = BTreeSet::new();
-        let mut children = Vec::with_capacity(16);
-        for owner in candidates {
-            if self.trusted.get_cell(owner).is_none() {
-                continue;
-            }
-            self.trace_children_into(owner, &mut children);
-            if children
-                .iter()
-                .any(|&child| self.nursery.in_from_space(child))
-            {
-                owners.insert(owner);
-            }
-        }
-        let count = owners.len();
-        self.nursery.remembered_mut().replace_owners(owners);
-        count
-    }
-
     fn process_weakness_after_collection(&mut self) {
         let is_live = |ptr: CompressedPtr| self.trusted.get_cell(ptr).is_some();
         let _ = self.weak.clear_unmarked(is_live);
@@ -2722,7 +2237,7 @@ impl GcHeap {
             }
         }
 
-        let mut forwarding = HashMap::with_capacity(plans.len());
+        let mut forwarding = ForwardingTable::with_capacity(plans.len());
         let mut completed = Vec::new();
         for (record, alloc) in plans {
             let region = CellRegion::Immix {
@@ -2731,20 +2246,17 @@ impl GcHeap {
                 line_count: alloc.line_count,
             };
             let step = (|| -> Result<(), GcError> {
-                self.trusted
+                let span = self
+                    .trusted
                     .validate_non_overlapping(alloc.ptr, record.size)?;
                 self.cage
                     .relocate_bytes(record.ptr, alloc.ptr, record.size)?;
-                self.trusted.relocate_cell(record.ptr, alloc.ptr, region)?;
+                self.trusted.relocate_cell(record.ptr, &span, region)?;
                 Ok(())
             })();
             if let Err(err) = step {
-                for (old_ptr, new_ptr, old_region) in completed.iter().rev().copied() {
-                    if self
-                        .trusted
-                        .relocate_cell(new_ptr, old_ptr, old_region)
-                        .is_err()
-                    {
+                for (original, moved_to) in completed.iter().rev() {
+                    if self.trusted.undo_relocation(*moved_to, original).is_err() {
                         return Err(GcError::InvalidConfiguration(
                             "immix evacuation rollback failed after relocation error",
                         ));
@@ -2752,8 +2264,8 @@ impl GcHeap {
                 }
                 return Err(err);
             }
-            completed.push((record.ptr, alloc.ptr, record.region));
             forwarding.insert(record.ptr, alloc.ptr);
+            completed.push((record, alloc.ptr));
         }
         let count = forwarding.len();
         self.update_all_object_pointers(&forwarding, None);
@@ -2762,29 +2274,6 @@ impl GcHeap {
             .release_evacuated_block(&mut self.cage, block_id)?;
         Ok(count)
     }
-}
-
-#[derive(Debug)]
-struct MinorEvacuationOutcome {
-    forwarding: HashMap<CompressedPtr, CompressedPtr>,
-    promoted: Vec<CompressedPtr>,
-    survivors: usize,
-    promoted_count: usize,
-}
-
-#[derive(Debug)]
-struct EvacuationDestination {
-    ptr: CompressedPtr,
-    region: CellRegion,
-}
-
-#[derive(Debug)]
-struct YoungEvacuationPlan {
-    old_ptr: CompressedPtr,
-    record: CellRecord,
-    next_age: u8,
-    promote: bool,
-    destination: Option<EvacuationDestination>,
 }
 
 /// Mutation-epoch guard. Reclaims abandoned DOM slots and resumes the SATB worker on both
@@ -2842,61 +2331,6 @@ impl Drop for GcHeap {
         self.release_dom_slots_unconditionally(&owned_slots);
         if let Some(payload) = first_destructor_panic {
             resume_unwind(payload);
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct MinorDiscovery {
-    visited_young: HashSet<CompressedPtr>,
-    live_young: BTreeMap<CompressedPtr, u8>,
-    old_owners_with_young_edges: Vec<CompressedPtr>,
-}
-
-impl MinorDiscovery {
-    /// Seeds a root edge. Old-space roots are not recursively scanned: old-to-young edges are
-    /// discovered directly from old-space owners, which keeps minor collection generational
-    /// instead of degenerating into a full-heap trace.
-    fn scan_root(
-        &mut self,
-        ptr: CompressedPtr,
-        heap: &GcHeap,
-        stack: &mut Vec<CompressedPtr>,
-        children: &mut Vec<CompressedPtr>,
-    ) {
-        if heap.nursery.in_from_space(ptr) {
-            self.scan_young(ptr, heap, stack, children);
-        }
-    }
-
-    fn scan_young(
-        &mut self,
-        seed: CompressedPtr,
-        heap: &GcHeap,
-        stack: &mut Vec<CompressedPtr>,
-        children: &mut Vec<CompressedPtr>,
-    ) {
-        stack.clear();
-        stack.push(seed);
-        while let Some(ptr) = stack.pop() {
-            if ptr.is_null() || !self.visited_young.insert(ptr) {
-                continue;
-            }
-            let Some(record) = heap.trusted.get_cell(ptr).copied() else {
-                continue;
-            };
-            if !heap.nursery.in_from_space(ptr) {
-                continue;
-            }
-            if let CellRegion::Nursery { age } = record.region {
-                self.live_young.insert(ptr, age);
-            }
-            heap.trace_record_children_into(&record, children);
-            for &child in &*children {
-                if heap.nursery.in_from_space(child) && !self.visited_young.contains(&child) {
-                    stack.push(child);
-                }
-            }
         }
     }
 }
@@ -3024,9 +2458,9 @@ impl<'gc> GcScope<'gc> {
 
     /// Mutates object payload data inside a GC barrier transaction.
     ///
-    /// All outgoing edges are captured before the closure receives `&mut T` (SATB pre-write),
-    /// and the mutated edge set is scanned before the transaction returns (generational post-write).
-    /// Unlike a bare `&mut T` escape, whole-object replacement cannot bypass either barrier.
+    /// Before the closure receives `&mut T`, all outgoing edges are captured for an active SATB
+    /// cycle and an old-space owner is remembered for the next minor scavenge. Unlike a bare
+    /// `&mut T` escape, whole-object replacement cannot bypass either barrier.
     ///
     /// # Errors
     /// Propagates pointer/type validation errors.
@@ -3037,19 +2471,8 @@ impl<'gc> GcScope<'gc> {
     ) -> Result<R, GcError> {
         let pause_guard = self.heap.satb.pause_guard();
         let owner_ptr = handle.compressed();
-        let satb_active = self.heap.satb.is_active();
-        if satb_active {
-            let old_edges = self.heap.trace_children(owner_ptr);
-            for old in old_edges {
-                self.heap.record_satb_pre_write(old);
-            }
-        }
         let verified = self.heap.trusted.verify_live::<T>(owner_ptr)?;
-        let owner_is_old = self
-            .heap
-            .trusted
-            .get_cell(owner_ptr)
-            .is_some_and(|record| !matches!(record.region, CellRegion::Nursery { .. }));
+        self.heap.open_for_mutation(owner_ptr);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let cell = match self.heap.cage.cell_mut(&verified).map_err(GcError::Cage) {
                 Ok(cell) => cell,
@@ -3058,22 +2481,8 @@ impl<'gc> GcScope<'gc> {
             let token = GcBarrierToken::new();
             Ok::<R, GcError>(f(cell, &token))
         }));
-        // Even when the mutation closure panics, scan the possibly-partially-mutated edge set
-        // before unwinding leaves the GC barrier transaction. Slot ownership is updated first so
-        // a panicking trace cannot skip returning a replaced `NodeSlot`.
+        // Runs even when the closure panicked, so a replaced `NodeSlot` is always returned.
         self.heap.sync_dom_slot_ownership(owner_ptr);
-        if satb_active {
-            self.heap.satb_mutated_owners.insert(owner_ptr);
-        }
-        if owner_is_old
-            && !self.heap.nursery.remembered().contains(owner_ptr)
-            && self.heap.cell_has_from_space_edge(owner_ptr)
-        {
-            self.heap
-                .nursery
-                .remembered_mut()
-                .record_old_to_young(owner_ptr);
-        }
         drop(pause_guard);
         match outcome {
             Ok(result) => result,
@@ -3084,13 +2493,13 @@ impl<'gc> GcScope<'gc> {
     /// Mutates object payload data inside a GC barrier transaction that
     /// rewrites exactly one edge slot.
     ///
-    /// `edge` selects the one [`GcField`] the closure may replace. The
-    /// collector records that field's pre-image (SATB pre-write) before the
-    /// closure runs and the value it holds afterwards (generational
-    /// remembered-set update), both in O(1) instead of tracing every outgoing
-    /// edge. This is the transaction form of [`GcScope::write_field`] and suits
-    /// wide containers — array elements, dense property tables — where the
-    /// whole-object scan would make a single store cost O(size).
+    /// `edge` selects the one [`GcField`] the closure may replace. Before the
+    /// closure runs, the collector records that field's pre-image for an active
+    /// SATB cycle and remembers an old-space owner, both in O(1) instead of
+    /// tracing every outgoing edge. This is the transaction form of
+    /// [`GcScope::write_field`] and suits wide containers — array elements,
+    /// dense property tables — where capturing the whole object during marking
+    /// would make a single store cost O(size).
     ///
     /// The closure must leave every other outgoing edge of `handle` untouched;
     /// use [`GcScope::mutate_cell`] when a transaction can rewrite an arbitrary
@@ -3116,35 +2525,27 @@ impl<'gc> GcScope<'gc> {
                 edge(object).raw()
             };
             self.heap.record_satb_pre_write(old_ptr);
+            self.heap.satb_mutated_owners.insert(owner_ptr);
         }
+        self.heap.remember_opened_owner(owner_ptr);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let cell = match self.heap.cage.cell_mut(&verified).map_err(GcError::Cage) {
                 Ok(cell) => cell,
                 Err(err) => return Err(err),
             };
             let token = GcBarrierToken::new();
-            let value = f(cell, &token);
-            // Read the edge back so a caller that declines to store a new value
-            // still records the true post-image.
-            Ok::<(R, CompressedPtr), GcError>((value, edge(cell).raw()))
+            Ok::<R, GcError>(f(cell, &token))
         }));
-        // Slot ownership is refreshed before the post-write so a panicking
-        // closure cannot skip returning a replaced `NodeSlot`.
+        // Runs even when the closure panicked, so a replaced `NodeSlot` is always returned.
         self.heap.sync_dom_slot_ownership(owner_ptr);
-        let new_ptr = match &outcome {
-            Ok(Ok((_, ptr))) => *ptr,
-            _ => CompressedPtr::NULL,
-        };
-        self.heap.record_generational_post_write(owner_ptr, new_ptr);
         drop(pause_guard);
         match outcome {
-            Ok(Ok((value, _))) => Ok(value),
-            Ok(Err(err)) => Err(err),
+            Ok(result) => result,
             Err(payload) => resume_unwind(payload),
         }
     }
 
-    /// Mutates non-edge payload of a cell without a write barrier.
+    /// Mutates non-edge payload of a cell without an SATB pre-write.
     ///
     /// The closure runs without a [`GcBarrierToken`], so it cannot mint a new
     /// edge, and it must leave every [`GcField`] of `T` untouched — an edge
@@ -3162,10 +2563,14 @@ impl<'gc> GcScope<'gc> {
         f: impl FnOnce(&mut T) -> R,
     ) -> Result<R, GcError> {
         // The background marker must not observe the payload while the
-        // closure holds exclusive access, but no edge changes, so neither
-        // barrier arm runs.
+        // closure holds exclusive access. No edge changes, so there is nothing
+        // to capture for SATB; an old-space owner is still remembered, because
+        // the remembered set covers every handed-out `&mut` and not only those
+        // whose closure promises to write an edge.
         let pause_guard = self.heap.satb.pause_guard();
-        let verified = self.heap.trusted.verify_live::<T>(handle.compressed())?;
+        let owner_ptr = handle.compressed();
+        let verified = self.heap.trusted.verify_live::<T>(owner_ptr)?;
+        self.heap.remember_opened_owner(owner_ptr);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let cell = self.heap.cage.cell_mut(&verified).map_err(GcError::Cage)?;
             Ok::<R, GcError>(f(cell))
@@ -3244,8 +2649,12 @@ impl<'gc> GcScope<'gc> {
             selector(object).swap_with_barrier(new_ptr)
         };
         debug_assert_eq!(overwritten, old_ptr);
-        self.heap
-            .record_generational_post_write(owner.compressed(), new_ptr);
+        if self.heap.satb.is_active() {
+            self.heap.satb_mutated_owners.insert(owner.compressed());
+        }
+        if self.heap.nursery.in_from_space(new_ptr) {
+            self.heap.remember_opened_owner(owner.compressed());
+        }
         Ok(())
     }
 

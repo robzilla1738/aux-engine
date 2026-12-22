@@ -610,7 +610,7 @@ impl<'gc> Interp<'gc> {
         })?;
         self.def_val(
             cell,
-            &PKey::Str("\0x".to_owned()),
+            &PKey::Str("\0x".into()),
             Val::number(rect.x),
             true,
             false,
@@ -618,7 +618,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0y".to_owned()),
+            &PKey::Str("\0y".into()),
             Val::number(rect.y),
             true,
             false,
@@ -626,7 +626,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0w".to_owned()),
+            &PKey::Str("\0w".into()),
             Val::number(rect.width),
             true,
             false,
@@ -634,7 +634,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0h".to_owned()),
+            &PKey::Str("\0h".into()),
             Val::number(rect.height),
             true,
             false,
@@ -836,17 +836,10 @@ impl<'gc> Interp<'gc> {
             c.primitive_id = BRAND_RESIZE_OBSERVER;
             c
         })?;
+        self.def_val(cell, &PKey::Str("\0cb".into()), callback, true, false, true)?;
         self.def_val(
             cell,
-            &PKey::Str("\0cb".to_owned()),
-            callback,
-            true,
-            false,
-            true,
-        )?;
-        self.def_val(
-            cell,
-            &PKey::Str("\0targets".to_owned()),
+            &PKey::Str("\0targets".into()),
             targets,
             true,
             false,
@@ -973,7 +966,7 @@ impl<'gc> Interp<'gc> {
         })?;
         self.def_val(
             size_cell,
-            &PKey::Str("inlineSize".to_owned()),
+            &PKey::Str("inlineSize".into()),
             Val::number(inline_size),
             false,
             true,
@@ -981,7 +974,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             size_cell,
-            &PKey::Str("blockSize".to_owned()),
+            &PKey::Str("blockSize".into()),
             Val::number(block_size),
             false,
             true,
@@ -1134,17 +1127,10 @@ impl<'gc> Interp<'gc> {
             c.text = canonical_margin;
             c
         })?;
+        self.def_val(cell, &PKey::Str("\0cb".into()), callback, true, false, true)?;
         self.def_val(
             cell,
-            &PKey::Str("\0cb".to_owned()),
-            callback,
-            true,
-            false,
-            true,
-        )?;
-        self.def_val(
-            cell,
-            &PKey::Str("\0root".to_owned()),
+            &PKey::Str("\0root".into()),
             root_val,
             false,
             false,
@@ -1152,7 +1138,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0rootHandle".to_owned()),
+            &PKey::Str("\0rootHandle".into()),
             root_h_val,
             false,
             false,
@@ -1160,7 +1146,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0rootMargin".to_owned()),
+            &PKey::Str("\0rootMargin".into()),
             margin_str_val,
             false,
             false,
@@ -1168,7 +1154,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0thresholds".to_owned()),
+            &PKey::Str("\0thresholds".into()),
             th_arr,
             false,
             false,
@@ -1176,7 +1162,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0targets".to_owned()),
+            &PKey::Str("\0targets".into()),
             targets,
             true,
             false,
@@ -1184,7 +1170,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0records".to_owned()),
+            &PKey::Str("\0records".into()),
             queued_entries,
             true,
             false,
@@ -1347,7 +1333,7 @@ impl<'gc> Interp<'gc> {
             ("intersectionRatio", Val::number(ratio_num)),
             ("target", target_v),
         ] {
-            self.def_val(entry_cell, &PKey::Str(k.to_owned()), v, false, true, true)?;
+            self.def_val(entry_cell, &PKey::Str(k.into()), v, false, true, true)?;
         }
         apply_new_target(self, Val::from_cell(entry_cell), new_target)
     }
@@ -1672,7 +1658,7 @@ impl<'gc> Interp<'gc> {
                 let val = val_root.get(vm);
                 vm.def_val(
                     entry_root.get(vm),
-                    &PKey::Str(k.to_owned()),
+                    &PKey::Str(k.into()),
                     val,
                     false,
                     true,
@@ -1956,7 +1942,7 @@ impl<'gc> Interp<'gc> {
                         ] {
                             vm.def_val(
                                 entry_root.get(vm),
-                                &PKey::Str(k.to_owned()),
+                                &PKey::Str(k.into()),
                                 v,
                                 false,
                                 true,

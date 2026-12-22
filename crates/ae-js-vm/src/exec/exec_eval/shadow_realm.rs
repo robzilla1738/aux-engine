@@ -484,7 +484,7 @@ impl<'gc> Interp<'gc> {
             .read_field(callee, |cell| &cell.realm)
             .map_err(fail_gc)?
             .ok_or_else(|| host("export getter realm is missing"))?;
-        if !self.own_has(exports, &PKey::Str(export.clone()))? {
+        if !self.own_has(exports, &PKey::Str(export.as_str().into()))? {
             return Err(self.type_error("ShadowRealm importValue export was not found"));
         }
         let value = self.get_str(exports, &export)?;
@@ -574,7 +574,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn measure_name_and_length(&mut self, target: Val<'gc>) -> Result<(f64, String), Fail<'gc>> {
-        let length_key = PKey::Str("length".to_owned());
+        let length_key = PKey::Str("length".into());
         let mut length = 0.0;
         if self.own_has(target, &length_key)? {
             let target_len = self.get_str(target, "length")?;
@@ -603,7 +603,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         let created = self.define_own_property(
             object,
-            &PKey::Str(key.to_owned()),
+            &PKey::Str(key.into()),
             PropertyDesc {
                 value: Some(value),
                 writable: Some(false),

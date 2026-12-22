@@ -7511,7 +7511,7 @@ fn error_ctor<'gc>(
         // ECMA-262 §20.5.1.1: the own `message` property exists only when
         // construction received a message argument — otherwise the instance
         // inherits the prototype's.
-        vm.delete(err, PKey::Str("message".to_owned()), false)?;
+        vm.delete(err, PKey::Str("message".into()), false)?;
     }
     // error-cause: an object options argument contributes a non-enumerable
     // own `cause` property when it carries one (ECMA-262 §20.5.1.1).
@@ -11750,9 +11750,9 @@ fn str_code_point_at<'gc>(
 fn str_raw<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
     let template = args.first().copied().unwrap_or_else(Val::undef);
     let cooked = vm.to_object(template)?;
-    let raw_val = vm.get(cooked, crate::exec::PKey::Str("raw".to_owned()), cooked)?;
+    let raw_val = vm.get(cooked, crate::exec::PKey::Str("raw".into()), cooked)?;
     let raw = vm.to_object(raw_val)?;
-    let len_val = vm.get(raw, crate::exec::PKey::Str("length".to_owned()), raw)?;
+    let len_val = vm.get(raw, crate::exec::PKey::Str("length".into()), raw)?;
     let segments = vm.to_integer(len_val)?.max(0.0);
     if segments <= 0.0 {
         return vm.new_string("");
@@ -11991,7 +11991,7 @@ fn json_parse<'gc>(
         // §25.5.1 step 8-10: the root internalizes through a fresh wrapper
         // object under the empty key, exactly like nested properties.
         let holder = vm.new_object()?;
-        vm.create_data_property_or_throw(holder, &PKey::Str(String::new()), parsed)?;
+        vm.create_data_property_or_throw(holder, &PKey::Str(String::new().into()), parsed)?;
         // The root value's source slice keys under the synthetic holder.
         if let Some(cell) = holder.cell() {
             spans.insert(
@@ -12832,7 +12832,7 @@ fn json_raw_json<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Val<'gc>,
     let out = vm.new_object()?;
     vm.set_prototype(out, Val::null(), true)?;
     let text_val = vm.new_string(&text)?;
-    vm.create_data_property_or_throw(out, &PKey::Str("rawJSON".to_owned()), text_val)?;
+    vm.create_data_property_or_throw(out, &PKey::Str("rawJSON".into()), text_val)?;
     vm.mutate_raw_json_brand(out, true)?;
     let _ = vm.set_integrity_level(out, true)?;
     Ok(out)
@@ -13887,7 +13887,7 @@ fn def_dom_attribute_pair<'gc>(
     getter: Option<Gc<'gc, JsCell>>,
     setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
-    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.to_owned()), getter, setter, true)
+    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.into()), getter, setter, true)
 }
 
 /// Defines one Web IDL attribute with a getter and optional setter.
@@ -14114,7 +14114,7 @@ fn install_reflect_specs<'gc>(
         def_accessor_pair_key_enumerable(
             scope,
             proto,
-            Key::Str(name.to_owned()),
+            Key::Str(name.into()),
             Some(getter),
             setter,
             true,
@@ -19883,7 +19883,7 @@ pub(crate) fn install_dom<'gc>(
     def_gc_key(
         scope,
         cache,
-        Key::Str(format!("i{document_handle}")),
+        Key::Str(format!("i{document_handle}").into()),
         implementation,
         true,
         false,
@@ -20078,7 +20078,7 @@ pub(crate) fn install_dom<'gc>(
     def_gc_key(
         scope,
         cache,
-        Key::Str(format!("n{document_handle}")),
+        Key::Str(format!("n{document_handle}").into()),
         document,
         true,
         false,
@@ -22971,7 +22971,7 @@ pub(crate) fn restore_promise_intrinsics(
             prop.configurable = true;
         } else {
             let mut prop = Prop::data(
-                Key::Str("Promise".to_owned()),
+                Key::Str("Promise".into()),
                 value::heap_bits(ctor.compressed().raw()),
             );
             prop.value.edge = token.field(ctor);
@@ -23068,7 +23068,7 @@ pub(crate) fn restore_aggregate_error_intrinsics(
             prop.configurable = true;
         } else {
             let mut prop = Prop::data(
-                Key::Str("AggregateError".to_owned()),
+                Key::Str("AggregateError".into()),
                 value::heap_bits(ctor.compressed().raw()),
             );
             prop.value.edge = token.field(ctor);
@@ -23411,7 +23411,7 @@ fn install_iterator_intrinsics<'gc>(
     def_accessor_pair_key(
         scope,
         iterator_proto,
-        Key::Str("constructor".to_owned()),
+        Key::Str("constructor".into()),
         Some(ctor_get),
         Some(ctor_set),
     )?;
@@ -23870,7 +23870,7 @@ pub(crate) fn def_gc<'gc>(
     def_gc_key(
         scope,
         obj,
-        Key::Str(key.to_owned()),
+        Key::Str(key.into()),
         value,
         writable,
         enumerable,
@@ -23921,7 +23921,7 @@ pub(crate) fn def_accessor_pair<'gc>(
     getter: Option<Gc<'gc, JsCell>>,
     setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
-    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.to_owned()), getter, setter, true)
+    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.into()), getter, setter, true)
 }
 
 /// Defines one `[LegacyUnforgeable]` Web IDL attribute accessor pair.
@@ -23938,7 +23938,7 @@ pub(crate) fn def_unforgeable_accessor_pair<'gc>(
     setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
     scope.mutate_cell(obj, |cell, token| {
-        let mut prop = Prop::data(Key::Str(key.to_owned()), value::undef());
+        let mut prop = Prop::data(Key::Str(key.into()), value::undef());
         prop.accessor = true;
         prop.writable = false;
         prop.enumerable = true;
@@ -23965,7 +23965,7 @@ fn def_builtin_accessor_pair<'gc>(
     getter: Option<Gc<'gc, JsCell>>,
     setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
-    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.to_owned()), getter, setter, false)
+    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.into()), getter, setter, false)
 }
 
 /// [`def_accessor_pair`] spelled out with enumerable accessors, for the
@@ -23979,7 +23979,7 @@ pub(crate) fn def_enumerable_accessor_pair<'gc>(
     getter: Option<Gc<'gc, JsCell>>,
     setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
-    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.to_owned()), getter, setter, true)
+    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.into()), getter, setter, true)
 }
 
 fn def_accessor_pair_key<'gc>(
@@ -24050,7 +24050,7 @@ pub(crate) fn def_num<'gc>(
     configurable: bool,
 ) -> Result<(), GcError> {
     scope.mutate_cell(obj, |cell, _| {
-        let mut prop = Prop::data(Key::Str(key.to_owned()), bits);
+        let mut prop = Prop::data(Key::Str(key.into()), bits);
         prop.writable = writable;
         prop.enumerable = enumerable;
         prop.configurable = configurable;

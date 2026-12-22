@@ -2597,7 +2597,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Err(BailoutReason::BindingAlreadyDeclared { name: text }));
         }
         if view.parent.is_null()
-            && let Some(prop) = self.prop_at(self.global, &PKey::Str(text.clone()))?
+            && let Some(prop) = self.prop_at(self.global, &PKey::Str(text.as_str().into()))?
             && !prop.configurable
         {
             return Ok(Err(BailoutReason::BindingAlreadyDeclared { name: text }));

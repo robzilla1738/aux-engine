@@ -75,7 +75,7 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         let value = Val::from_cell(cell);
-        self.def_val(cache, &PKey::Str(key), value, true, false, false)?;
+        self.def_val(cache, &PKey::Str(key.into()), value, true, false, false)?;
         Ok(value)
     }
 
@@ -1026,7 +1026,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.dom_range_id_cell(this)?;
         self.def_val(
             cell,
-            &PKey::Str(RANGE_ATTR_ROOT.to_owned()),
+            &PKey::Str(RANGE_ATTR_ROOT.into()),
             Val::bool(true),
             true,
             false,
@@ -1034,7 +1034,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str(RANGE_ATTR_NODE.to_owned()),
+            &PKey::Str(RANGE_ATTR_NODE.into()),
             attr,
             true,
             false,
@@ -1048,7 +1048,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.dom_range_id_cell(this)?;
         self.def_val(
             cell,
-            &PKey::Str(RANGE_ATTR_ROOT.to_owned()),
+            &PKey::Str(RANGE_ATTR_ROOT.into()),
             Val::bool(false),
             true,
             false,

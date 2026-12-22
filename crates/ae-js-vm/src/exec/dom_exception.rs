@@ -132,7 +132,7 @@ impl<'gc> Interp<'gc> {
                     let name_value = self.new_string(name)?;
                     self.def_val(
                         cell,
-                        &PKey::Str("name".to_owned()),
+                        &PKey::Str("name".into()),
                         name_value,
                         true,
                         false,

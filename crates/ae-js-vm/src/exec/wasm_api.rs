@@ -661,7 +661,7 @@ fn def_enum_accessor<'gc>(
     setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
     scope.mutate_cell(object, |cell, token| {
-        let mut prop = Prop::data(Key::Str(name.to_owned()), crate::value::undef());
+        let mut prop = Prop::data(Key::Str(name.into()), crate::value::undef());
         prop.accessor = true;
         prop.writable = false;
         prop.enumerable = true;

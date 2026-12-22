@@ -189,7 +189,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = this.cell {
             self.def_val(
                 cell,
-                &PKey::Str(key.to_owned()),
+                &PKey::Str(key.into()),
                 Val::number(clamped),
                 true,
                 false,

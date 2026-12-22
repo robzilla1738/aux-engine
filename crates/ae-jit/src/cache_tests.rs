@@ -87,7 +87,7 @@ fn a_third_shape_deopts_as_megamorphic() -> Test {
         run.bailouts,
         vec![ae_js_vm::jit::Bailout {
             function: 1,
-            pc: 10,
+            pc: 7,
             reason: BailoutReason::MegamorphicProperty {
                 key: "x".to_owned(),
             },
@@ -118,7 +118,7 @@ fn an_accessor_deopts_without_running_the_getter() -> Test {
         run.bailouts,
         vec![ae_js_vm::jit::Bailout {
             function: 1,
-            pc: 10,
+            pc: 7,
             reason: BailoutReason::AccessorProperty {
                 key: "x".to_owned(),
             },
@@ -148,7 +148,7 @@ fn an_inherited_property_is_never_read_as_an_own_slot() -> Test {
         run.bailouts,
         vec![ae_js_vm::jit::Bailout {
             function: 1,
-            pc: 10,
+            pc: 7,
             reason: BailoutReason::MissingOwnProperty {
                 key: "x".to_owned(),
             },
@@ -207,7 +207,7 @@ fn a_store_to_a_read_only_property_deopts() -> Test {
         run.bailouts,
         vec![ae_js_vm::jit::Bailout {
             function: 1,
-            pc: 11,
+            pc: 8,
             reason: BailoutReason::PropertyNotWritable {
                 key: "x".to_owned(),
             },
@@ -228,7 +228,7 @@ fn a_store_to_a_non_string_key_deopts() -> Test {
         run.bailouts,
         vec![ae_js_vm::jit::Bailout {
             function: 1,
-            pc: 12,
+            pc: 9,
             reason: BailoutReason::StoreKeyNotString,
         }],
         "{run:?}"
@@ -264,12 +264,12 @@ fn the_store_region_is_a_typed_plan() -> Test {
     // region's result; its guard runs at entry so a deopt has nothing to undo.
     let program = crate::tier1_function(STORER, 1)?.map_err(|reason| reason.to_string())?;
     let plan = program.plan();
-    assert_eq!(plan.start_pc, 11);
-    assert_eq!(plan.return_pc, 18);
+    assert_eq!(plan.start_pc, 8);
+    assert_eq!(plan.return_pc, 15);
     assert_eq!(plan.guards.len(), 2);
     assert_eq!(plan.stores.len(), 1);
     assert_eq!(plan.stores[0].guard, 1);
-    assert_eq!(plan.stores[0].pc, 17);
+    assert_eq!(plan.stores[0].pc, 14);
     assert_eq!(plan.guards[1].pc, plan.start_pc);
     assert_eq!(plan.guards[1].slots, Vec::new());
     Ok(())
@@ -287,7 +287,7 @@ fn a_forced_deopt_before_a_deferred_store_leaves_nothing_to_undo() -> Test {
         1,
         Tier1Options {
             attempts: 1,
-            force_deopt_at: Some(17),
+            force_deopt_at: Some(14),
         },
     )?;
     let mut realm = Realm::new()?;
@@ -298,7 +298,7 @@ fn a_forced_deopt_before_a_deferred_store_leaves_nothing_to_undo() -> Test {
         run.bailouts,
         vec![ae_js_vm::jit::Bailout {
             function: 1,
-            pc: 11,
+            pc: 8,
             reason: BailoutReason::Forced,
         }],
         "{run:?}"
@@ -320,7 +320,7 @@ fn an_array_receiver_deopts_instead_of_reading_its_property_list() -> Test {
         run.bailouts,
         vec![ae_js_vm::jit::Bailout {
             function: 1,
-            pc: 10,
+            pc: 7,
             reason: BailoutReason::NotPlainObject {
                 key: "x".to_owned(),
             },

@@ -285,7 +285,7 @@ impl<'gc> Interp<'gc> {
         let array = self.new_array()?;
         self.def_val(
             cell,
-            &PKey::Str("\0fileList.files".to_owned()),
+            &PKey::Str("\0fileList.files".into()),
             array,
             true,
             false,
@@ -316,7 +316,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = list.cell {
             self.def_val(
                 cell,
-                &PKey::Str("\0fileList.files".to_owned()),
+                &PKey::Str("\0fileList.files".into()),
                 array,
                 true,
                 false,
@@ -411,7 +411,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = this.cell {
             self.def_val(
                 cell,
-                &PKey::Str("\0input.files".to_owned()),
+                &PKey::Str("\0input.files".into()),
                 files,
                 true,
                 false,
@@ -432,7 +432,7 @@ impl<'gc> Interp<'gc> {
             if let Some(cell) = this.cell {
                 self.def_val(
                     cell,
-                    &PKey::Str("\0input.files".to_owned()),
+                    &PKey::Str("\0input.files".into()),
                     Val::null(),
                     true,
                     false,
@@ -445,7 +445,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = this.cell {
             self.def_val(
                 cell,
-                &PKey::Str("\0input.files".to_owned()),
+                &PKey::Str("\0input.files".into()),
                 value,
                 true,
                 false,

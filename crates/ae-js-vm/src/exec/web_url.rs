@@ -630,7 +630,7 @@ impl<'gc> Interp<'gc> {
             }
             let mut params = Params::new();
             for name in self.own_keys(init, true)? {
-                let value = self.get(init, PKey::Str(name.clone()), init)?;
+                let value = self.get(init, PKey::Str(name.as_str().into()), init)?;
                 let value = self.to_string(value)?;
                 params.append(name, value);
             }

@@ -428,7 +428,7 @@ impl<'gc> Interp<'gc> {
         })?;
         let out = Val::from_cell(out_cell);
         state.memory.insert(raw, out);
-        let message = self.own_property(source, &PKey::Str("message".to_owned()))?;
+        let message = self.own_property(source, &PKey::Str("message".into()))?;
         if let Some(message) = message
             && !message.accessor
         {
@@ -436,7 +436,7 @@ impl<'gc> Interp<'gc> {
             let text = self.new_string(&text)?;
             self.def_val(
                 out_cell,
-                &PKey::Str("message".to_owned()),
+                &PKey::Str("message".into()),
                 text,
                 true,
                 false,

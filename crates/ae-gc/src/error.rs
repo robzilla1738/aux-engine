@@ -297,6 +297,9 @@ pub enum GcError {
     },
     /// Heap region sizing or collector phase configuration is internally inconsistent.
     InvalidConfiguration(&'static str),
+    /// Remembered-set verification found an old-space cell that points into the nursery but was
+    /// never recorded, so a scavenge would have freed a reachable object. Nothing was moved.
+    MissedWriteBarrier(CompressedPtr),
 }
 
 impl fmt::Display for GcError {
@@ -335,6 +338,10 @@ impl fmt::Display for GcError {
                 write!(f, "GC allocation size {size} exceeds supported bounds")
             }
             Self::InvalidConfiguration(msg) => write!(f, "invalid GC heap configuration: {msg}"),
+            Self::MissedWriteBarrier(ptr) => write!(
+                f,
+                "old-space cell {ptr:?} points into the nursery but is missing from the remembered set"
+            ),
         }
     }
 }

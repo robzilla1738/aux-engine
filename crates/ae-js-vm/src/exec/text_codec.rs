@@ -245,7 +245,7 @@ impl<'gc> Interp<'gc> {
         // WHATWG Encoding §7.4 (`TextEncoderEncodeIntoResult` member order).
         self.def_val(
             cell,
-            &PKey::Str("read".to_owned()),
+            &PKey::Str("read".into()),
             Val::number(read as f64),
             true,
             true,
@@ -253,7 +253,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("written".to_owned()),
+            &PKey::Str("written".into()),
             Val::number(written as f64),
             true,
             true,

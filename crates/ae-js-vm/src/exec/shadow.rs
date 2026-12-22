@@ -54,7 +54,14 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         let value = Val::from_cell(cell);
-        self.def_val(cache_cell, &PKey::Str(key), value, true, false, false)?;
+        self.def_val(
+            cache_cell,
+            &PKey::Str(key.into()),
+            value,
+            true,
+            false,
+            false,
+        )?;
         Ok(value)
     }
 

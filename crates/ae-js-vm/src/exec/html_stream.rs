@@ -231,7 +231,7 @@ impl<'gc> Interp<'gc> {
         .map_err(|_| host("GC failure"))?;
         self.def_val(
             sink_cell,
-            &PKey::Str("write".to_owned()),
+            &PKey::Str("write".into()),
             Val::from_cell(write_fn),
             true,
             true,
@@ -239,7 +239,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             sink_cell,
-            &PKey::Str("close".to_owned()),
+            &PKey::Str("close".into()),
             Val::from_cell(close_fn),
             true,
             true,
@@ -247,7 +247,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             sink_cell,
-            &PKey::Str("abort".to_owned()),
+            &PKey::Str("abort".into()),
             Val::from_cell(abort_fn),
             true,
             true,
@@ -255,7 +255,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             sink_cell,
-            &PKey::Str(SLOT_TARGET.to_owned()),
+            &PKey::Str(SLOT_TARGET.into()),
             this,
             false,
             false,
@@ -263,7 +263,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             sink_cell,
-            &PKey::Str(SLOT_OP.to_owned()),
+            &PKey::Str(SLOT_OP.into()),
             Val::number(encode_op(mode, sanitize)),
             false,
             false,
@@ -272,7 +272,7 @@ impl<'gc> Interp<'gc> {
         let empty = self.new_string("")?;
         self.def_val(
             sink_cell,
-            &PKey::Str(SLOT_BUFFER.to_owned()),
+            &PKey::Str(SLOT_BUFFER.into()),
             empty,
             true,
             false,
@@ -301,7 +301,7 @@ impl<'gc> Interp<'gc> {
         };
         self.def_val(
             cell,
-            &PKey::Str(SLOT_BUFFER.to_owned()),
+            &PKey::Str(SLOT_BUFFER.into()),
             value,
             true,
             false,
@@ -338,7 +338,7 @@ impl<'gc> Interp<'gc> {
         let empty = self.new_string("")?;
         self.def_val(
             cell,
-            &PKey::Str(SLOT_BUFFER.to_owned()),
+            &PKey::Str(SLOT_BUFFER.into()),
             empty,
             true,
             false,

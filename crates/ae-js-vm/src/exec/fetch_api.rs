@@ -1248,7 +1248,7 @@ impl<'gc> Interp<'gc> {
                     if !is_byte_string(s) {
                         return Err(self.type_error("Header record key is not a ByteString"));
                     }
-                    s.clone()
+                    s.clone().into()
                 }
                 PKey::Sym(_) => {
                     return Err(self.type_error("Cannot convert a Symbol value to a ByteString"));
@@ -1461,7 +1461,7 @@ impl<'gc> Interp<'gc> {
         })?;
         self.def_val(
             iter_cell,
-            &PKey::Str("\0target".to_owned()),
+            &PKey::Str("\0target".into()),
             this,
             true,
             false,
@@ -1469,7 +1469,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             iter_cell,
-            &PKey::Str("\0index".to_owned()),
+            &PKey::Str("\0index".into()),
             Val::number(0.0),
             true,
             false,
@@ -1477,7 +1477,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             iter_cell,
-            &PKey::Str("\0kind".to_owned()),
+            &PKey::Str("\0kind".into()),
             Val::number(f64::from(mode)),
             false,
             false,
@@ -1584,17 +1584,10 @@ impl<'gc> Interp<'gc> {
         match body {
             Some(ExtractedBody::Bytes(vec)) => {
                 let u8_arr = self.text_codec_new_uint8_array(vec)?;
+                self.def_val(cell, &PKey::Str("\0body".into()), u8_arr, true, false, true)?;
                 self.def_val(
                     cell,
-                    &PKey::Str("\0body".to_owned()),
-                    u8_arr,
-                    true,
-                    false,
-                    true,
-                )?;
-                self.def_val(
-                    cell,
-                    &PKey::Str("\0stream".to_owned()),
+                    &PKey::Str("\0stream".into()),
                     Val::undef(),
                     true,
                     false,
@@ -1602,7 +1595,7 @@ impl<'gc> Interp<'gc> {
                 )?;
                 self.def_val(
                     cell,
-                    &PKey::Str("\0hasBody".to_owned()),
+                    &PKey::Str("\0hasBody".into()),
                     Val::bool(true),
                     true,
                     false,
@@ -1612,7 +1605,7 @@ impl<'gc> Interp<'gc> {
             Some(ExtractedBody::Stream(stream)) => {
                 self.def_val(
                     cell,
-                    &PKey::Str("\0body".to_owned()),
+                    &PKey::Str("\0body".into()),
                     Val::null(),
                     true,
                     false,
@@ -1620,7 +1613,7 @@ impl<'gc> Interp<'gc> {
                 )?;
                 self.def_val(
                     cell,
-                    &PKey::Str("\0stream".to_owned()),
+                    &PKey::Str("\0stream".into()),
                     stream,
                     true,
                     false,
@@ -1628,7 +1621,7 @@ impl<'gc> Interp<'gc> {
                 )?;
                 self.def_val(
                     cell,
-                    &PKey::Str("\0hasBody".to_owned()),
+                    &PKey::Str("\0hasBody".into()),
                     Val::bool(true),
                     true,
                     false,
@@ -1638,7 +1631,7 @@ impl<'gc> Interp<'gc> {
             None => {
                 self.def_val(
                     cell,
-                    &PKey::Str("\0body".to_owned()),
+                    &PKey::Str("\0body".into()),
                     Val::null(),
                     true,
                     false,
@@ -1646,7 +1639,7 @@ impl<'gc> Interp<'gc> {
                 )?;
                 self.def_val(
                     cell,
-                    &PKey::Str("\0stream".to_owned()),
+                    &PKey::Str("\0stream".into()),
                     Val::null(),
                     true,
                     false,
@@ -1654,7 +1647,7 @@ impl<'gc> Interp<'gc> {
                 )?;
                 self.def_val(
                     cell,
-                    &PKey::Str("\0hasBody".to_owned()),
+                    &PKey::Str("\0hasBody".into()),
                     Val::bool(false),
                     true,
                     false,
@@ -1664,7 +1657,7 @@ impl<'gc> Interp<'gc> {
         }
         self.def_val(
             cell,
-            &PKey::Str("\0bodyUsed".to_owned()),
+            &PKey::Str("\0bodyUsed".into()),
             Val::bool(false),
             true,
             false,
@@ -1672,7 +1665,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0abortReason".to_owned()),
+            &PKey::Str("\0abortReason".into()),
             Val::undef(),
             true,
             false,
@@ -2313,25 +2306,18 @@ impl<'gc> Interp<'gc> {
             ("\0duplex", "half"),
         ] {
             let sv = self.new_string(s)?;
-            self.def_val(cell, &PKey::Str(k.to_owned()), sv, true, false, true)?;
+            self.def_val(cell, &PKey::Str(k.into()), sv, true, false, true)?;
         }
         for (k, b) in [
             ("\0keepalive", keepalive),
             ("\0isReloadNavigation", is_reload_nav),
             ("\0isHistoryNavigation", is_history_nav),
         ] {
-            self.def_val(
-                cell,
-                &PKey::Str(k.to_owned()),
-                Val::bool(b),
-                true,
-                false,
-                true,
-            )?;
+            self.def_val(cell, &PKey::Str(k.into()), Val::bool(b), true, false, true)?;
         }
         self.def_val(
             cell,
-            &PKey::Str("\0headers".to_owned()),
+            &PKey::Str("\0headers".into()),
             headers_obj,
             false,
             false,
@@ -2339,7 +2325,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0signal".to_owned()),
+            &PKey::Str("\0signal".into()),
             signal,
             false,
             false,
@@ -2394,13 +2380,13 @@ impl<'gc> Interp<'gc> {
             "\0isHistoryNavigation",
         ] {
             let v = self.get_str(obj, k)?;
-            self.def_val(cloned, &PKey::Str(k.to_owned()), v, true, false, true)?;
+            self.def_val(cloned, &PKey::Str(k.into()), v, true, false, true)?;
         }
         let src_signal = self.get_str(obj, "\0signal")?;
         let cloned_signal = self.abort_mint_dependent_signal(Some(src_signal))?;
         self.def_val(
             cloned,
-            &PKey::Str("\0signal".to_owned()),
+            &PKey::Str("\0signal".into()),
             cloned_signal,
             false,
             false,
@@ -2414,7 +2400,7 @@ impl<'gc> Interp<'gc> {
         let headers_copy = self.alloc_headers_with_guard(&pairs, &guard)?;
         self.def_val(
             cloned,
-            &PKey::Str("\0headers".to_owned()),
+            &PKey::Str("\0headers".into()),
             headers_copy,
             false,
             false,
@@ -2452,23 +2438,16 @@ impl<'gc> Interp<'gc> {
         let st_v = self.new_string(status_text)?;
         self.def_val(
             cell,
-            &PKey::Str("\0type".to_owned()),
+            &PKey::Str("\0type".into()),
             type_v,
             false,
             false,
             true,
         )?;
+        self.def_val(cell, &PKey::Str("\0url".into()), url_v, false, false, true)?;
         self.def_val(
             cell,
-            &PKey::Str("\0url".to_owned()),
-            url_v,
-            false,
-            false,
-            true,
-        )?;
-        self.def_val(
-            cell,
-            &PKey::Str("\0redirected".to_owned()),
+            &PKey::Str("\0redirected".into()),
             Val::bool(redirected),
             false,
             false,
@@ -2476,7 +2455,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0status".to_owned()),
+            &PKey::Str("\0status".into()),
             Val::number(f64::from(status)),
             false,
             false,
@@ -2484,7 +2463,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0statusText".to_owned()),
+            &PKey::Str("\0statusText".into()),
             st_v,
             false,
             false,
@@ -2492,7 +2471,7 @@ impl<'gc> Interp<'gc> {
         )?;
         self.def_val(
             cell,
-            &PKey::Str("\0headers".to_owned()),
+            &PKey::Str("\0headers".into()),
             headers_obj,
             false,
             false,

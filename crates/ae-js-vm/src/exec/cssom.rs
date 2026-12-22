@@ -3156,7 +3156,7 @@ impl<'gc> Interp<'gc> {
             return Ok(existing);
         }
         let arr = self.new_array()?;
-        self.def_val(cache, &PKey::Str(key), arr, true, false, true)?;
+        self.def_val(cache, &PKey::Str(key.into()), arr, true, false, true)?;
         Ok(arr)
     }
 
@@ -3192,7 +3192,7 @@ impl<'gc> Interp<'gc> {
 
         let cache = self.cssom_cache_cell()?;
         let key = format!("adopted:{root}");
-        self.def_val(cache, &PKey::Str(key), stored, true, false, true)?;
+        self.def_val(cache, &PKey::Str(key.into()), stored, true, false, true)?;
 
         // Register `root` in `ADOPTED_ROOTS_KEY` so future mutations on any constructed
         // stylesheet re-sync this tree scope automatically.
@@ -4147,7 +4147,7 @@ impl<'gc> Interp<'gc> {
                 let name_val = self.new_string(&name)?;
                 self.def_val(
                     anim_cell,
-                    &PKey::Str("animationName".to_owned()),
+                    &PKey::Str("animationName".into()),
                     name_val,
                     false,
                     true,
@@ -4194,7 +4194,7 @@ impl<'gc> Interp<'gc> {
         if let Some(pt_cell) = pt.cell {
             self.def_val(
                 pt_cell,
-                &PKey::Str("x".to_owned()),
+                &PKey::Str("x".into()),
                 Val::number(x),
                 false,
                 true,
@@ -4202,7 +4202,7 @@ impl<'gc> Interp<'gc> {
             )?;
             self.def_val(
                 pt_cell,
-                &PKey::Str("y".to_owned()),
+                &PKey::Str("y".into()),
                 Val::number(y),
                 false,
                 true,

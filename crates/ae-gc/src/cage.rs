@@ -515,15 +515,14 @@ impl HeapCage {
         if first_chunk == last_chunk {
             return u32::try_from(first_chunk).is_ok_and(|id| self.chunk_is_committed(id));
         }
-        for chunk in first_chunk..=last_chunk {
-            let Ok(chunk_id) = u32::try_from(chunk) else {
-                return false;
-            };
-            if !self.chunk_is_committed(chunk_id) {
-                return false;
-            }
-        }
-        true
+        self.are_chunks_committed(first_chunk..=last_chunk)
+    }
+
+    /// [`Self::is_range_committed`] for a range that spans chunks, which few cells do.
+    #[cold]
+    #[inline(never)]
+    fn are_chunks_committed(&self, mut chunks: std::ops::RangeInclusive<usize>) -> bool {
+        chunks.all(|chunk| u32::try_from(chunk).is_ok_and(|id| self.chunk_is_committed(id)))
     }
 
     /// Reserves `[start, start + len)` for exactly one cage-region owner, rejecting all overlap.

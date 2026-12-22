@@ -474,7 +474,7 @@ pub(crate) fn bound_function<'gc>(
     ] {
         vm.define_own_property(
             function,
-            &PKey::Str(name.to_owned()),
+            &PKey::Str(name.into()),
             PropertyDesc {
                 value: Some(value),
                 writable: Some(false),
@@ -526,12 +526,7 @@ fn fallback_symbol<'gc>(vm: &mut Interp<'gc>, callee: Val<'gc>) -> Result<PKey, 
     let mut symbol = vm.get_str(holder_val, FALLBACK_SYMBOL)?;
     if vm.symbol_id(symbol).is_none() {
         symbol = vm.new_symbol(Some("IntlLegacyConstructedSymbol".to_owned()));
-        define_hidden(
-            vm,
-            holder_val,
-            PKey::Str(FALLBACK_SYMBOL.to_owned()),
-            symbol,
-        )?;
+        define_hidden(vm, holder_val, PKey::Str(FALLBACK_SYMBOL.into()), symbol)?;
     }
     match vm.symbol_id(symbol) {
         Some(id) => Ok(PKey::Sym(id)),
@@ -993,7 +988,7 @@ pub(crate) fn canonicalize_locale_list<'gc>(
         let key = if k < 4_294_967_295.0 {
             PKey::Index(k as u32)
         } else {
-            PKey::Str(format!("{k}"))
+            PKey::Str(format!("{k}").into())
         };
         if vm.has(object, &key)? {
             let value = vm.get(object, key, object)?;

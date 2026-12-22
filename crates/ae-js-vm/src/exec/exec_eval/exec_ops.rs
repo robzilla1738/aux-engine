@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 mod array_from;
 mod array_map;
 mod module_runtime;
+mod plain_access;
 
 use ae_gc::{EphemeronMapId, Gc};
 use ae_js_bytecode::{
@@ -32,6 +33,7 @@ use crate::cell::{
     KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE,
     Key, MapEntry, Prop, Slot,
 };
+use crate::name::{Name, UniqueNames};
 use crate::native::{
     self, N_BOUND, SYM_ASYNC_ITERATOR, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
     WEAK_SYMBOL_KEYS,
@@ -224,22 +226,33 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
         receiver: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Some(cell) = obj.cell
+            && let Some(value) = self.plain_get(obj, cell, key, receiver)?
+        {
+            return Ok(value);
+        }
         if self.is_nullish(obj) {
             let label = match key {
                 PKey::Str(name) => name.clone(),
-                PKey::Index(idx) => idx.to_string(),
-                PKey::Sym(_) => "Symbol".to_owned(),
+                PKey::Index(idx) => idx.to_string().into(),
+                PKey::Sym(_) => "Symbol".into(),
             };
             return Err(self.type_error(&format!(
                 "Cannot read properties of null or undefined (reading '{label}')"
             )));
         }
-        if let Some(text) = self.primitive_string(obj)? {
+        if self.is_primitive_string(obj)? {
             if is_length(key) {
-                return Ok(Val::number(string_length(&text)));
+                return Ok(Val::number(self.string_unit_count(obj)? as f64));
             }
-            if let Some(unit) = index_char(&text, key) {
+            if let PKey::Index(index) = key
+                && let Some(unit) = self.string_unit(obj, *index)?
+            {
                 return self.new_string_units(&[unit]);
+            }
+            let proto = self.string_proto;
+            if let Some(value) = self.plain_get_from_proto(proto, key, receiver)? {
+                return Ok(value);
             }
             return self.walk_get(Some(self.string_proto), key, receiver);
         }
@@ -351,8 +364,8 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(obj) {
             let label = match &key {
                 PKey::Str(name) => name.clone(),
-                PKey::Index(idx) => idx.to_string(),
-                PKey::Sym(_) => "Symbol".to_owned(),
+                PKey::Index(idx) => idx.to_string().into(),
+                PKey::Sym(_) => "Symbol".into(),
             };
             return Err(self.type_error(&format!(
                 "Cannot set properties of null or undefined (setting '{label}')"
@@ -546,17 +559,7 @@ impl<'gc> Interp<'gc> {
     fn key_index(key: &PKey) -> Option<u32> {
         match key {
             PKey::Index(index) => Some(*index),
-            PKey::Str(text) => {
-                if text.is_empty() || text.len() > 10 {
-                    return None;
-                }
-                let parsed: u32 = text.parse().ok()?;
-                if parsed.to_string() == *text {
-                    Some(parsed)
-                } else {
-                    None
-                }
-            }
+            PKey::Str(text) => canonical_u32(text.as_bytes()),
             PKey::Sym(_) => None,
         }
     }
@@ -641,8 +644,8 @@ impl<'gc> Interp<'gc> {
                 _ => self.type_error("Cannot delete properties of null or undefined"),
             });
         }
-        if let Some(text) = self.primitive_string(obj)? {
-            if is_length(&key) || index_char(&text, &key).is_some() {
+        if self.is_primitive_string(obj)? {
+            if self.is_string_unit_key(obj, &key)? {
                 return self.reject_delete(strict);
             }
             return Ok(true);
@@ -694,11 +697,8 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_REGEXP && is_named(&key, "lastIndex") {
             return self.reject_delete(strict);
         }
-        if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            if is_length(&key) || index_char(&text, &key).is_some() {
-                return self.reject_delete(strict);
-            }
+        if kind == KIND_STRING && self.is_string_unit_key(Val::from_cell(cell), &key)? {
+            return self.reject_delete(strict);
         }
         // Web IDL §3.9.4: a supported index or a visible named property with no
         // deleter reports failure; an unsupported index succeeds immediately.
@@ -840,6 +840,11 @@ impl<'gc> Interp<'gc> {
         // write routes through the same trap-aware internal method as every
         // other definition — proxy handlers observe it exactly once, and
         // typed-array, storage, and array exotic behavior all apply.
+        if let Some(cell) = obj.cell
+            && self.plain_create(cell, key, value)?
+        {
+            return Ok(true);
+        }
         self.define_own_property(
             obj,
             key,
@@ -955,7 +960,7 @@ impl<'gc> Interp<'gc> {
         if index < 4_294_967_295 {
             self.has(obj, &PKey::Index(index as u32))
         } else {
-            self.has(obj, &PKey::Str(index.to_string()))
+            self.has(obj, &PKey::Str(index.to_string().into()))
         }
     }
 
@@ -963,7 +968,7 @@ impl<'gc> Interp<'gc> {
         if index < 4_294_967_295 {
             self.get(obj, PKey::Index(index as u32), obj)
         } else {
-            self.get(obj, PKey::Str(index.to_string()), obj)
+            self.get(obj, PKey::Str(index.to_string().into()), obj)
         }
     }
 
@@ -1141,7 +1146,7 @@ impl<'gc> Interp<'gc> {
         if index < 4_294_967_295 {
             self.set(obj, PKey::Index(index as u32), value, obj, true)
         } else {
-            self.set(obj, PKey::Str(index.to_string()), value, obj, true)
+            self.set(obj, PKey::Str(index.to_string().into()), value, obj, true)
         }
     }
 
@@ -1149,7 +1154,7 @@ impl<'gc> Interp<'gc> {
         if index < 4_294_967_295 {
             let _removed = self.delete(obj, PKey::Index(index as u32), true)?;
         } else {
-            let _removed = self.delete(obj, PKey::Str(index.to_string()), true)?;
+            let _removed = self.delete(obj, PKey::Str(index.to_string().into()), true)?;
         }
         Ok(())
     }
@@ -1161,7 +1166,7 @@ impl<'gc> Interp<'gc> {
                 // LengthOfArrayLike is Get(O, "length"): an own data property
                 // created with defineProperty shadows the typed-array length
                 // accessor on the prototype.
-                if let Some(desc) = self.own_property(obj, &PKey::Str("length".to_owned()))? {
+                if let Some(desc) = self.own_property(obj, &PKey::Str("length".into()))? {
                     if !desc.accessor {
                         return self.to_number(desc.value);
                     }
@@ -1198,7 +1203,7 @@ impl<'gc> Interp<'gc> {
                 }
                 if self.define_own_property(
                     obj,
-                    &PKey::Str("length".to_owned()),
+                    &PKey::Str("length".into()),
                     PropertyDesc::data_value(Val::number(len)),
                 )? {
                     return Ok(());
@@ -1223,7 +1228,7 @@ impl<'gc> Interp<'gc> {
         for key in keys {
             let key_text = match &key {
                 PKey::Index(index) => index.to_string(),
-                PKey::Str(text) => text.clone(),
+                PKey::Str(text) => text.clone().into(),
                 PKey::Sym(_) => continue,
             };
             let enumerable = self
@@ -1332,7 +1337,7 @@ impl<'gc> Interp<'gc> {
         for key in self.own_property_keys(obj)? {
             let text = match key {
                 PKey::Index(index) => index.to_string(),
-                PKey::Str(text) => text,
+                PKey::Str(text) => text.into(),
                 PKey::Sym(_) => continue,
             };
             if enumerable_only {
@@ -1418,7 +1423,7 @@ impl<'gc> Interp<'gc> {
                 .iter()
                 .position(|text| text == "length")
                 .map_or(0, |index| index.saturating_add(1));
-            named.insert(at, "name".to_owned());
+            named.insert(at, "name".into());
         }
         let mut keys = Vec::new();
         for (index, _) in indexed {
@@ -1859,30 +1864,30 @@ impl<'gc> Interp<'gc> {
             let mut desc = PropertyDesc::empty();
             let mut data = None;
             let mut get = None;
-            if vm.has(obj.get(vm), &PKey::Str("enumerable".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("enumerable".into()))? {
                 let value = vm.get_str(obj.get(vm), "enumerable")?;
                 desc.enumerable = Some(vm.to_boolean(value)?);
             }
-            if vm.has(obj.get(vm), &PKey::Str("configurable".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("configurable".into()))? {
                 let value = vm.get_str(obj.get(vm), "configurable")?;
                 desc.configurable = Some(vm.to_boolean(value)?);
             }
-            if vm.has(obj.get(vm), &PKey::Str("value".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("value".into()))? {
                 let value = vm.get_str(obj.get(vm), "value")?;
                 data = Some(vm.root_native(value));
             }
-            if vm.has(obj.get(vm), &PKey::Str("writable".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("writable".into()))? {
                 let value = vm.get_str(obj.get(vm), "writable")?;
                 desc.writable = Some(vm.to_boolean(value)?);
             }
-            if vm.has(obj.get(vm), &PKey::Str("get".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("get".into()))? {
                 let getter = vm.get_str(obj.get(vm), "get")?;
                 if !vm.is_undefined(getter) && !vm.is_callable(getter)? {
                     return Err(vm.type_error("Getter must be a function"));
                 }
                 get = Some(vm.root_native(getter));
             }
-            if vm.has(obj.get(vm), &PKey::Str("set".to_owned()))? {
+            if vm.has(obj.get(vm), &PKey::Str("set".into()))? {
                 let setter = vm.get_str(obj.get(vm), "set")?;
                 if !vm.is_undefined(setter) && !vm.is_callable(setter)? {
                     return Err(vm.type_error("Setter must be a function"));
@@ -2184,11 +2189,8 @@ impl<'gc> Interp<'gc> {
         // String indices, string length, and RegExp source/flags are immutable
         // virtual properties. Validation has already rejected every observable
         // mutation, so a successful validating descriptor is a no-op.
-        if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            if is_length(key) || index_char(&text, key).is_some() {
-                return Ok(());
-            }
+        if kind == KIND_STRING && self.is_string_unit_key(Val::from_cell(cell), key)? {
+            return Ok(());
         }
         if kind == KIND_REGEXP && is_named(key, "lastIndex") && !accessor {
             // Attribute mutations ride along: freeze and defineProperty can
@@ -2354,7 +2356,7 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         desc: PropertyDesc<'gc>,
     ) -> Result<bool, Fail<'gc>> {
-        let key = PKey::Str("length".to_owned());
+        let key = PKey::Str("length".into());
         let Some(value) = desc.value else {
             return self.ordinary_define_property(cell, &key, desc);
         };
@@ -3275,7 +3277,7 @@ impl<'gc> Interp<'gc> {
             for index in 0..len {
                 vm.charge_step()?;
                 let element = vm.get_index64(result.get(vm), index)?;
-                if vm.primitive_string(element)?.is_none() && vm.symbol_id(element).is_none() {
+                if !vm.is_primitive_string(element)? && vm.symbol_id(element).is_none() {
                     return Err(
                         vm.type_error("Proxy ownKeys trap must return only strings and symbols")
                     );
@@ -3568,7 +3570,7 @@ impl<'gc> Interp<'gc> {
         // property, with `name` synthesised empty from the cell field.
         self.define_own_property(
             Val::from_cell(revoke),
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             PropertyDesc {
                 value: Some(Val::number(0.0)),
                 writable: Some(false),
@@ -3579,10 +3581,10 @@ impl<'gc> Interp<'gc> {
             },
         )?;
         let result = self.new_object()?;
-        self.create_data_property_or_throw(result, &PKey::Str("proxy".to_owned()), proxy)?;
+        self.create_data_property_or_throw(result, &PKey::Str("proxy".into()), proxy)?;
         self.create_data_property_or_throw(
             result,
-            &PKey::Str("revoke".to_owned()),
+            &PKey::Str("revoke".into()),
             Val::from_cell(revoke),
         )?;
         Ok(result)
@@ -3742,7 +3744,7 @@ impl<'gc> Interp<'gc> {
                 // with an existing lexical binding; ordinary configurable
                 // var-created properties are shadowed exactly as a fresh
                 // `<script>` shadows them (ECMA-262 §16.1.7 step 8).
-                let key = PKey::Str(name.to_owned());
+                let key = PKey::Str(name.into());
                 if let Some(view) = self.prop_at(self.global, &key)? {
                     if !view.configurable {
                         return Err(self.syntax_error(&format!(
@@ -3821,7 +3823,7 @@ impl<'gc> Interp<'gc> {
             );
         }
         let global = self.global;
-        let key = PKey::Str(name.to_owned());
+        let key = PKey::Str(name.into());
         // CreateGlobalVarBinding is non-configurable for script-level
         // declarations, but eval-instantiated globals are configurable
         // (ECMA-262 §19.2.1.1 steps 13-14 — the attribute depends on the
@@ -3932,7 +3934,7 @@ impl<'gc> Interp<'gc> {
             current = self.env_snap(env)?.parent;
         }
         let global = self.global;
-        let key = PKey::Str(name.to_owned());
+        let key = PKey::Str(name.into());
         if self.prop_at(global, &key)?.is_some() {
             let global_val = Val::from_cell(global);
             self.set(global_val, key.clone(), value, global_val, false)?;
@@ -3941,6 +3943,9 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn get_name(&mut self, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Some(value) = self.plain_name(name)? {
+            return Ok(value);
+        }
         let found = self.lookup(name)?;
         self.read_found(name, found)
     }
@@ -4301,14 +4306,14 @@ impl<'gc> Interp<'gc> {
         // one at entry — the op runs before any body scope opens — and the
         // positional names ride the cell's key list, empty where a duplicate
         // shadow leaves the index unmapped.
-        let mut mapped = {
-            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
-            self.meta(frame.func)?.mapped_params.clone()
-        };
         // CreateMappedArgumentsObject links only the indices backed by an
         // actual argument — positions at or beyond the argument count never
         // enter the map even when a formal exists there (ECMA-262 §10.4.4.7).
-        mapped.truncate(count);
+        let mapped: Vec<String> = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            let formals = &self.byte_func(frame.func)?.mapped_params;
+            formals.iter().take(count).cloned().collect()
+        };
         let param_env = if mapped.is_empty() {
             None
         } else {
@@ -4333,7 +4338,7 @@ impl<'gc> Interp<'gc> {
         length.writable = Some(true);
         length.enumerable = Some(false);
         length.configurable = Some(true);
-        self.define_own_property(obj, &PKey::Str("length".to_owned()), length)?;
+        self.define_own_property(obj, &PKey::Str("length".into()), length)?;
         // ECMA-262 §10.4.4.6–7 use the callee realm's intrinsic. Looking up
         // the public property could run a user getter before the body.
         let values = self
@@ -4358,14 +4363,14 @@ impl<'gc> Interp<'gc> {
                 callee_desc.setter = Some(set);
                 callee_desc.enumerable = Some(false);
                 callee_desc.configurable = Some(false);
-                self.define_own_property(obj, &PKey::Str("callee".to_owned()), callee_desc)?;
+                self.define_own_property(obj, &PKey::Str("callee".into()), callee_desc)?;
             }
         } else {
             let mut callee_desc = PropertyDesc::data_value(callee);
             callee_desc.writable = Some(true);
             callee_desc.enumerable = Some(false);
             callee_desc.configurable = Some(true);
-            self.define_own_property(obj, &PKey::Str("callee".to_owned()), callee_desc)?;
+            self.define_own_property(obj, &PKey::Str("callee".into()), callee_desc)?;
         }
         Ok(obj)
     }
@@ -4385,8 +4390,7 @@ impl<'gc> Interp<'gc> {
         let Some(proto) = function_proto else {
             return Ok(None);
         };
-        let Some(desc) =
-            self.own_property(Val::from_cell(proto), &PKey::Str("caller".to_owned()))?
+        let Some(desc) = self.own_property(Val::from_cell(proto), &PKey::Str("caller".into()))?
         else {
             return Ok(None);
         };
@@ -4511,12 +4515,17 @@ impl<'gc> Interp<'gc> {
         // One resolution (ECMA-262 §13.3.6.1). A second lookup would fire
         // `has` and `@@unscopables` again before GetBindingValue.
         self.with_native_roots(|vm| {
-            let found = vm.lookup(name)?;
-            let this_root = match &found {
-                Some(Found::Object(obj)) => Some(vm.root_native(*obj)),
-                _ => None,
+            let (callee, this_root) = match vm.plain_name(name)? {
+                Some(callee) => (callee, None),
+                None => {
+                    let found = vm.lookup(name)?;
+                    let this_root = match &found {
+                        Some(Found::Object(obj)) => Some(vm.root_native(*obj)),
+                        _ => None,
+                    };
+                    (vm.read_found(name, found)?, this_root)
+                }
             };
-            let callee = vm.read_found(name, found)?;
             let callee_root = vm.root_native(callee);
             let args = vm.take_args()?;
             let this = this_root.map_or_else(Val::undef, |r| r.get(vm));
@@ -4618,7 +4627,7 @@ impl<'gc> Interp<'gc> {
         // The base constructor can collect, so reload the constructor from its frame.
         let callee = Val::from_cell(self.super_constructor(owner)?);
         let snap = self.func_snap(callee)?;
-        let inits = self.meta(snap.func_id)?.field_inits;
+        let inits = self.byte_func(snap.func_id)?.field_inits.clone();
         self.run_inits(&inits, result, snap.env, callee)
     }
 
@@ -4725,11 +4734,12 @@ impl<'gc> Interp<'gc> {
         } else {
             None
         };
-        let name = meta.name.clone();
+        let compiled = self.byte_func(func)?;
+        let name = compiled.name.clone().unwrap_or_default();
         // The closure carries its `[[SourceText]]` so `Function.prototype
         // .toString` stays correct even after the program that produced it is
         // no longer the running one (eval, other realms, snapshots).
-        let source = meta.source.clone().unwrap_or_default();
+        let source = compiled.source.clone();
         let length = f64::from(meta.length);
         let strict = meta.strict;
         let arrow = meta.arrow;
@@ -4755,7 +4765,7 @@ impl<'gc> Interp<'gc> {
             cell.env = token.field_option(env);
             cell.func_id = func;
             cell.name = name;
-            cell.text = source;
+            cell.source_text = source;
             cell.length = length;
             cell.strict = strict;
             cell.arrow = arrow;
@@ -4786,7 +4796,7 @@ impl<'gc> Interp<'gc> {
         let function = Val::from_cell(cell);
         self.def_val(
             cell,
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             Val::number(length),
             false,
             false,
@@ -4796,13 +4806,13 @@ impl<'gc> Interp<'gc> {
         let name_val = self.new_string(&name)?;
         self.def_val(
             cell,
-            &PKey::Str("name".to_owned()),
+            &PKey::Str("name".into()),
             name_val,
             false,
             false,
             true,
         )?;
-        let is_generator_fn = self.meta(func)?.is_generator && !meta.arrow;
+        let is_generator_fn = meta.is_generator && !meta.arrow;
         if is_generator_fn {
             let proto_parent = if meta.is_async {
                 self.async_generator_proto
@@ -4812,7 +4822,7 @@ impl<'gc> Interp<'gc> {
             let prototype = self.alloc_ordinary(proto_parent)?;
             self.def_val(
                 cell,
-                &PKey::Str("prototype".to_owned()),
+                &PKey::Str("prototype".into()),
                 prototype,
                 true,
                 false,
@@ -4826,7 +4836,7 @@ impl<'gc> Interp<'gc> {
             };
             self.def_val(
                 proto_cell,
-                &PKey::Str("constructor".to_owned()),
+                &PKey::Str("constructor".into()),
                 function,
                 true,
                 false,
@@ -4834,7 +4844,7 @@ impl<'gc> Interp<'gc> {
             )?;
             self.def_val(
                 cell,
-                &PKey::Str("prototype".to_owned()),
+                &PKey::Str("prototype".into()),
                 prototype,
                 true,
                 false,
@@ -5015,10 +5025,11 @@ impl<'gc> Interp<'gc> {
         // Spec: ECMA-262 §14.6.5 (`ForIn/OfHeadEvaluation`) — a null or
         // undefined source completes the loop without iterating rather than
         // throwing; the enumerator is simply empty.
-        let keys = if self.is_nullish(obj) {
+        let keys: Vec<String> = if self.is_nullish(obj) {
             Vec::new()
         } else {
-            self.collect_for_in(obj)?
+            let names = self.collect_for_in(obj)?;
+            names.into_iter().map(String::from).collect()
         };
         let proto = self.iter_proto;
         // The object rides along on the enumerator: properties deleted
@@ -5266,7 +5277,7 @@ impl<'gc> Interp<'gc> {
             self.create_data_property_or_throw(out, &PKey::Index(index as u32), *value)?;
         }
         let len_val = Val::number(f64::from(len));
-        self.set(out, PKey::Str("length".to_owned()), len_val, out, true)?;
+        self.set(out, PKey::Str("length".into()), len_val, out, true)?;
         Ok(out)
     }
 
@@ -5630,7 +5641,7 @@ impl<'gc> Interp<'gc> {
                 let key_val = interp.key_value(key)?;
                 interp.array_push_val(keys_arr, key_val)?;
                 if let PKey::Str(name) = key {
-                    keys.push(name.clone());
+                    keys.push(name.clone().into());
                 }
                 Ok(true)
             })(self);
@@ -5904,7 +5915,7 @@ impl<'gc> Interp<'gc> {
     /// or an unpaired surrogate — those become a `\xNN`/`\uNNNN` escape so the
     /// result is a valid pattern under every flag combination.
     pub(crate) fn regexp_escape(&mut self, input: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        if self.primitive_string(input)?.is_none() {
+        if !self.is_primitive_string(input)? {
             return Err(self.type_error("RegExp.escape requires a string"));
         }
         let units = self.string_units(input)?;
@@ -7003,7 +7014,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.iter_home_set(this, value, PKey::Str("constructor".to_owned()))
+        self.iter_home_set(this, value, PKey::Str("constructor".into()))
     }
     /// `%IteratorPrototype% [ @@toStringTag ]` getter — the constant tag
     /// string, independent of the receiver (ECMA-262 §27.1.3.14).
@@ -7192,7 +7203,7 @@ impl<'gc> Interp<'gc> {
         len_desc.configurable = Some(true);
         self.define_own_property(
             Val::from_cell(next_fn),
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             len_desc,
         )?;
         let name_val = self.new_string("next")?;
@@ -7202,7 +7213,7 @@ impl<'gc> Interp<'gc> {
         name_desc.configurable = Some(true);
         self.define_own_property(
             Val::from_cell(next_fn),
-            &PKey::Str("name".to_owned()),
+            &PKey::Str("name".into()),
             name_desc,
         )?;
         // Built-in prototype methods are writable and configurable but never
@@ -7211,7 +7222,7 @@ impl<'gc> Interp<'gc> {
         next_desc.writable = Some(true);
         next_desc.enumerable = Some(false);
         next_desc.configurable = Some(true);
-        self.define_own_property(proto, &PKey::Str("next".to_owned()), next_desc)?;
+        self.define_own_property(proto, &PKey::Str("next".into()), next_desc)?;
         let tag_val = self.new_string(tag)?;
         let mut desc = PropertyDesc::data_value(tag_val);
         desc.writable = Some(false);
@@ -7222,7 +7233,7 @@ impl<'gc> Interp<'gc> {
         cache.writable = Some(false);
         cache.enumerable = Some(false);
         cache.configurable = Some(false);
-        self.define_own_property(root, &PKey::Str(cache_key.to_owned()), cache)?;
+        self.define_own_property(root, &PKey::Str(cache_key.into()), cache)?;
         Ok(proto)
     }
 
@@ -7256,7 +7267,7 @@ impl<'gc> Interp<'gc> {
         self.create_data_str(proto, "return", ret_fn)?;
         self.define_own_property(
             iter_proto,
-            &PKey::Str(KEY.to_owned()),
+            &PKey::Str(KEY.into()),
             PropertyDesc {
                 value: Some(proto),
                 writable: Some(false),
@@ -9372,7 +9383,7 @@ impl<'gc> Interp<'gc> {
         // already been replaced.
         self.set(
             this,
-            PKey::Str("lastIndex".to_owned()),
+            PKey::Str("lastIndex".into()),
             Val::number(0.0),
             this,
             true,
@@ -9585,9 +9596,9 @@ impl<'gc> Interp<'gc> {
                 for name in keys {
                     let item = self.json_internalize(value, &name, reviver, spans)?;
                     if self.is_undefined(item) {
-                        self.delete(value, PKey::Str(name.clone()), false)?;
+                        self.delete(value, PKey::Str(name.as_str().into()), false)?;
                     } else {
-                        self.create_data_property(value, &PKey::Str(name), item)?;
+                        self.create_data_property(value, &PKey::Str(name.into()), item)?;
                     }
                 }
             }
@@ -9610,7 +9621,7 @@ impl<'gc> Interp<'gc> {
                         let source_val = self.new_string(source)?;
                         self.create_data_property_or_throw(
                             context,
-                            &PKey::Str("source".to_owned()),
+                            &PKey::Str("source".into()),
                             source_val,
                         )?;
                     }
@@ -10559,7 +10570,7 @@ impl<'gc> Interp<'gc> {
                 // String and number entries — primitive or boxed — contribute
                 // their string conversion; everything else is skipped
                 // (ECMA-262 §25.5.2 step 4.c).
-                let convertible = self.primitive_string(item)?.is_some()
+                let convertible = self.is_primitive_string(item)?
                     || self.as_number(item).is_some()
                     || (self.is_object(item)?
                         && matches!(
@@ -10577,7 +10588,7 @@ impl<'gc> Interp<'gc> {
             list = Some(keys);
         }
         let holder = self.new_object()?;
-        self.create_data_property(holder, &PKey::Str(String::new()), value)?;
+        self.create_data_property(holder, &PKey::Str(String::new().into()), value)?;
         let mut seen = Vec::new();
         // Both the value and the wrapper holder stay pinned, and are re-read
         // through their pins, for the whole walk.
@@ -10607,7 +10618,7 @@ impl<'gc> Interp<'gc> {
         // property reads on the target, not its creation-time internals —
         // the length passes through ToIntegerOrInfinity before the partial
         // count comes off, and a non-string name contributes nothing.
-        let mut length = if self.own_has(target, &PKey::Str("length".to_owned()))? {
+        let mut length = if self.own_has(target, &PKey::Str("length".into()))? {
             let raw = self.get_str(target, "length")?;
             // ECMA-262 §20.2.3.2 step 6: only a Number length participates at
             // all — every other type falls to the zero default without any
@@ -10688,7 +10699,7 @@ impl<'gc> Interp<'gc> {
         let function = Val::from_cell(cell);
         self.def_val(
             cell,
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             Val::number(length),
             false,
             false,
@@ -10698,7 +10709,7 @@ impl<'gc> Interp<'gc> {
         let name_val = self.new_string(&label)?;
         self.def_val(
             cell,
-            &PKey::Str("name".to_owned()),
+            &PKey::Str("name".into()),
             name_val,
             false,
             false,
@@ -10789,7 +10800,7 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         self.def_val(
             cell,
-            &PKey::Str("name".to_owned()),
+            &PKey::Str("name".into()),
             name_val,
             false,
             false,
@@ -10815,10 +10826,10 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        if object.kind != KIND_FUNCTION || object.native_id != 0 || object.text.is_empty() {
+        if object.kind != KIND_FUNCTION || object.native_id != 0 {
             return Ok(None);
         }
-        Ok(Some(object.text.clone()))
+        Ok(object.source_text.as_deref().cloned())
     }
 
     pub(crate) fn binary(
@@ -11171,6 +11182,9 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
         receiver: Val<'gc>,
     ) -> Result<bool, Fail<'gc>> {
+        if receiver.cell == Some(start) && self.plain_set(start, key, value)? {
+            return Ok(true);
+        }
         // ECMA-262 §10.4.4.4 — arguments exotic `[[Set]]`: while the index is
         // linked and the receiver is the arguments object itself the write
         // reaches the formal binding first; the ordinary write below keeps
@@ -11311,8 +11325,8 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(obj) {
             return Err(self.type_error("Cannot convert undefined or null to object"));
         }
-        if let Some(text) = self.primitive_string(obj)? {
-            if is_length(key) || index_char(&text, key).is_some() {
+        if self.is_primitive_string(obj)? {
+            if self.is_string_unit_key(obj, key)? {
                 return Ok(true);
             }
             return self.walk_has(Some(self.string_proto), key);
@@ -11421,11 +11435,8 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_REGEXP && is_named(key, "lastIndex") {
             return Ok(true);
         }
-        if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            if is_length(key) || index_char(&text, key).is_some() {
-                return Ok(true);
-            }
+        if kind == KIND_STRING && self.is_string_unit_key(Val::from_cell(cell), key)? {
+            return Ok(true);
         }
         if self.prop_at(cell, key)?.is_some() {
             return Ok(true);
@@ -11557,19 +11568,19 @@ impl<'gc> Interp<'gc> {
         &mut self,
         cell: Gc<'gc, JsCell>,
         enumerable_only: bool,
-    ) -> Result<Vec<String>, Fail<'gc>> {
+    ) -> Result<Vec<Name>, Fail<'gc>> {
         let kind = self.kind(cell)?;
-        let mut keys = Vec::new();
+        let mut keys = UniqueNames::default();
         // RegExp `lastIndex` is an own data property created at construction,
         // so it heads the chronological string-key order even though the
         // value rides the cell's number slot (ECMA-262 §22.2.3.1).
         if kind == KIND_REGEXP {
-            keys.push("lastIndex".to_owned());
+            keys.insert("lastIndex".into());
         }
         if kind == KIND_TYPED_ARRAY {
             let count = self.typed_array_key_count(cell)?;
             for index in 0..count {
-                keys.push(index.to_string());
+                keys.insert(index.to_string().into());
             }
         }
         if kind == KIND_STRING {
@@ -11579,10 +11590,10 @@ impl<'gc> Interp<'gc> {
                 let Ok(index) = u32::try_from(index) else {
                     break;
                 };
-                keys.push(index.to_string());
+                keys.insert(index.to_string().into());
             }
             if !enumerable_only {
-                keys.push("length".to_owned());
+                keys.insert("length".into());
             }
         }
         if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
@@ -11594,25 +11605,20 @@ impl<'gc> Interp<'gc> {
                 .map(crate::cell::ElementTable::keys_vec)
                 .unwrap_or_default();
             for index in indexes {
-                let text = index.to_string();
-                if !keys.iter().any(|key| key == &text) {
-                    keys.push(text);
-                }
+                keys.insert(index.to_string().into());
             }
             if !enumerable_only {
-                keys.push("length".to_owned());
+                keys.insert("length".into());
             }
         }
         if kind == KIND_WEB_STORAGE {
             // Web IDL §3.9.6: visible supported names precede ordinary own
             // string properties in OwnPropertyKeys.
             for text in self.storage_keys(cell)? {
-                if !keys.iter().any(|key| key == &text) {
-                    keys.push(text);
-                }
+                keys.insert(text.into());
             }
         }
-        let props: Vec<(String, bool)> = {
+        let props: Vec<(Name, bool)> = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             let mut found = Vec::new();
             for prop in &object.props {
@@ -11626,12 +11632,9 @@ impl<'gc> Interp<'gc> {
             if enumerable_only && !enumerable {
                 continue;
             }
-            if keys.iter().any(|key| key == &text) {
-                continue;
-            }
-            keys.push(text);
+            keys.insert(text);
         }
-        Ok(keys)
+        Ok(keys.into_names())
     }
 
     fn fn_name_deleted(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
@@ -11879,7 +11882,7 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(this)? {
             return Err(self.type_error("Error stack setter requires an object receiver"));
         }
-        if self.primitive_string(value)?.is_none() {
+        if !self.is_primitive_string(value)? {
             return Err(self.type_error("Error stack value must be a string"));
         }
         // The setter applies [[Set]] semantics against the receiver's *own*
@@ -11888,7 +11891,7 @@ impl<'gc> Interp<'gc> {
         // with no own property a fresh data property shadows the inherited
         // accessor. The prototype chain is never consulted — otherwise the
         // inherited setter would invoke itself without terminating.
-        let key = PKey::Str("stack".to_owned());
+        let key = PKey::Str("stack".into());
         if let Some(own) = self.own_property(this, &key)? {
             if own.accessor {
                 // SetterThatIgnoresPrototypeProperties step 5: an own accessor
@@ -12002,7 +12005,7 @@ impl<'gc> Interp<'gc> {
         })?;
         self.define_own_property(
             Val::from_cell(eval_fn),
-            &PKey::Str("length".to_owned()),
+            &PKey::Str("length".into()),
             PropertyDesc {
                 value: Some(Val::number(1.0)),
                 writable: Some(false),
@@ -12709,13 +12712,13 @@ impl<'gc> Interp<'gc> {
         }
         let extensible = self.extensible(self.global_val())?;
         for name in &var_names {
-            let key = PKey::Str(name.clone());
+            let key = PKey::Str(name.as_str().into());
             if self.prop_at(global, &key)?.is_none() && !extensible {
                 return Err(self.type_error(&format!("cannot declare global variable '{name}'")));
             }
         }
         for name in &fn_names {
-            let key = PKey::Str(name.clone());
+            let key = PKey::Str(name.as_str().into());
             match self.prop_at(global, &key)? {
                 None => {
                     if !extensible {
@@ -12880,11 +12883,10 @@ impl<'gc> Interp<'gc> {
         initialized: bool,
         deletable: bool,
     ) -> Result<(), Fail<'gc>> {
-        let owned = name.to_owned();
         self.scope
             .mutate_cell_payload(env, |cell| {
                 cell.push_binding(Binding {
-                    name: owned,
+                    name: name.into(),
                     kind,
                     mutable,
                     initialized,
@@ -12999,7 +13001,9 @@ impl<'gc> Interp<'gc> {
         if mark > self.arg_stack.len() {
             return Err(host("bad argument mark"));
         }
-        Ok(self.arg_stack.split_off(mark))
+        let mut args = self.slot_pool.take();
+        args.extend(self.arg_stack.drain(mark..));
+        Ok(args)
     }
 
     fn launch(
@@ -13155,7 +13159,7 @@ impl<'gc> Interp<'gc> {
             let arg_roots: Vec<_> = args.iter().map(|&a| vm.root_native(a)).collect();
             let instance = vm.make_instance(new_target_root.get(vm))?;
             let instance_root = vm.root_native(instance);
-            let inits = vm.meta(snap.func_id)?.field_inits;
+            let inits = vm.byte_func(snap.func_id)?.field_inits.clone();
             if !inits.is_empty() {
                 vm.run_inits(
                     &inits,
@@ -13329,7 +13333,7 @@ impl<'gc> Interp<'gc> {
         };
         let ctor = self.get(
             Val::from_cell(cur_proto),
-            PKey::Str("constructor".to_owned()),
+            PKey::Str("constructor".into()),
             obj,
         )?;
         if !self.is_object(ctor)? {
@@ -13512,10 +13516,14 @@ impl<'gc> Interp<'gc> {
         } else {
             None
         };
+        let regs = crate::frame::Registers::pooled(
+            value::u32_as_usize(meta.registers),
+            &mut self.slot_pool,
+        );
         self.frames.push(Frame {
             func,
             pc: 0,
-            regs: crate::frame::Registers::new(value::u32_as_usize(meta.registers)),
+            regs,
             env_base,
             entry_envs: env_base,
             this_bits: this.bits,
@@ -13720,7 +13728,10 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         self.envs.truncate(entry);
-        self.frames.pop();
+        if let Some(frame) = self.frames.pop() {
+            self.slot_pool.give(frame.regs.into_slots());
+            self.slot_pool.give(frame.args);
+        }
         if ctor_reference {
             return Err(self
                 .reference_error("Must call super constructor in derived class before returning"));
@@ -13804,10 +13815,10 @@ impl<'gc> Interp<'gc> {
         Ok(None)
     }
 
-    fn collect_for_in(&mut self, obj: Val<'gc>) -> Result<Vec<String>, Fail<'gc>> {
+    fn collect_for_in(&mut self, obj: Val<'gc>) -> Result<Vec<Name>, Fail<'gc>> {
         let mut keys = Vec::new();
         let mut seen = ChainSeen::new();
-        let mut seen_names: Vec<String> = Vec::new();
+        let mut seen_names = UniqueNames::default();
         let start = if self.is_object(obj)? {
             obj
         } else {
@@ -13832,7 +13843,7 @@ impl<'gc> Interp<'gc> {
                 // §7.1.17 canonical numeric strings).
                 let text = match &key {
                     PKey::Str(text) => text.clone(),
-                    PKey::Index(index) => index.to_string(),
+                    PKey::Index(index) => index.to_string().into(),
                     PKey::Sym(_) => continue,
                 };
                 // Shadowing is settled at collection time by first
@@ -13840,10 +13851,9 @@ impl<'gc> Interp<'gc> {
                 // still hides an enumerable prototype member, so the dedup
                 // set tracks every seen name rather than only the
                 // enumerable survivors (ECMA-262 §14.7.5.11 step 4.c).
-                if seen_names.iter().any(|found| found == &text) {
+                if !seen_names.insert(text.clone()) {
                     continue;
                 }
-                seen_names.push(text.clone());
                 let enumerable = match self.own_property(cursor, &key)? {
                     Some(own) => own.enumerable,
                     None => false,
@@ -14193,7 +14203,7 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(Some(self.to_string(value.get(self))?));
         }
-        if self.primitive_string(value.get(self))?.is_some() {
+        if self.is_primitive_string(value.get(self))? {
             let units = self.string_units(value.get(self))?;
             return Ok(Some(json_escape_units(&units)));
         }
@@ -14300,7 +14310,66 @@ impl<'gc> Interp<'gc> {
         Ok(join_json('{', '}', gap, depth, &parts, true))
     }
 
+    /// The text of a primitive string whose code units it stands for exactly.
+    fn exact_text(&self, val: Val<'gc>) -> Result<Option<&str>, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(None);
+        };
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        Ok(object
+            .is_primitive_string()
+            .then(|| object.exact_text())
+            .flatten())
+    }
+
+    /// Concatenation of two operands that need no `ToPrimitive`, when at least
+    /// one is a String and both texts are exact. Well-formed texts join into
+    /// the same string as their code units do (ECMA-262 §13.15.3 step 1.c).
+    fn concat_text(
+        &mut self,
+        left: Val<'gc>,
+        right: Val<'gc>,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let joined = match (self.exact_text(left)?, self.exact_text(right)?) {
+            (Some(left), Some(right)) => {
+                let mut joined = String::with_capacity(left.len().saturating_add(right.len()));
+                joined.push_str(left);
+                joined.push_str(right);
+                joined
+            }
+            // Only an object can run script on conversion, and an object is a
+            // cell.
+            (Some(_), None) if right.cell.is_none() => {
+                let suffix = self.to_string(right)?;
+                let object = self
+                    .scope
+                    .get(left.cell.ok_or_else(|| host("missing string"))?);
+                let text = object.map_err(fail_gc)?.text.as_str();
+                let mut joined = String::with_capacity(text.len().saturating_add(suffix.len()));
+                joined.push_str(text);
+                joined.push_str(&suffix);
+                joined
+            }
+            (None, Some(_)) if left.cell.is_none() => {
+                let mut joined = self.to_string(left)?;
+                let object = self
+                    .scope
+                    .get(right.cell.ok_or_else(|| host("missing string"))?);
+                joined.push_str(&object.map_err(fail_gc)?.text);
+                joined
+            }
+            _ => return Ok(None),
+        };
+        self.new_string_owned(joined).map(Some)
+    }
+
     fn add(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if let (Some(left), Some(right)) = (self.as_number(left), self.as_number(right)) {
+            return Ok(Val::number(left + right));
+        }
+        if let Some(joined) = self.concat_text(left, right)? {
+            return Ok(joined);
+        }
         // Spec: ECMA-262 §13.15.3. A String on either side concatenates
         // (a `BigInt` stringifies); otherwise both sides are `ToNumeric` and
         // a `BigInt`/Number mix is a `TypeError`.
@@ -14317,9 +14386,7 @@ impl<'gc> Interp<'gc> {
             let left = vm.root_native(left);
             let right = vm.to_primitive(right.get(vm), Hint::Default)?;
             let right = vm.root_native(right);
-            if vm.primitive_string(left.get(vm))?.is_some()
-                || vm.primitive_string(right.get(vm))?.is_some()
-            {
+            if vm.is_primitive_string(left.get(vm))? || vm.is_primitive_string(right.get(vm))? {
                 // String concatenation is defined over UTF-16 code units; going
                 // through the lossy display text would replace lone surrogates.
                 let mut units = vm.string_units(left.get(vm))?;
@@ -14343,6 +14410,16 @@ impl<'gc> Interp<'gc> {
     }
 
     fn compare(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<Option<bool>, Fail<'gc>> {
+        if let (Some(left), Some(right)) = (self.as_number(left), self.as_number(right)) {
+            return Ok(left.partial_cmp(&right).map(core::cmp::Ordering::is_lt));
+        }
+        // The bytes of ASCII text sort as its code units do.
+        if let (Some(left), Some(right)) = (self.exact_text(left)?, self.exact_text(right)?)
+            && left.is_ascii()
+            && right.is_ascii()
+        {
+            return Ok(Some(left < right));
+        }
         // Spec: ECMA-262 §7.2.13 (`Abstract Relational Comparison`). `None`
         // is the spec's *undefined* (NaN, or an unparseable String against a
         // `BigInt`).
@@ -14358,8 +14435,8 @@ impl<'gc> Interp<'gc> {
             // Abstract Relational Comparison compares Strings by UTF-16 code
             // units, not by Unicode scalar values, so an astral character sorts
             // below every BMP code point at or above U+D800 (ECMA-262 §7.2.13).
-            let left_is_string = vm.primitive_string(left.get(vm))?.is_some();
-            let right_is_string = vm.primitive_string(right.get(vm))?.is_some();
+            let left_is_string = vm.is_primitive_string(left.get(vm))?;
+            let right_is_string = vm.is_primitive_string(right.get(vm))?;
             if left_is_string && right_is_string {
                 let l = vm.string_units(left.get(vm))?;
                 let r = vm.string_units(right.get(vm))?;
@@ -14504,13 +14581,20 @@ fn number_exponentiate(base: f64, exponent: f64) -> f64 {
     base.powf(exponent)
 }
 
-fn string_length(text: &str) -> f64 {
-    utf16_units(text).len() as f64
-}
-
-fn index_char(text: &str, key: &PKey) -> Option<u16> {
-    let PKey::Index(index) = key else { return None };
-    utf16_units(text).get(value::u32_as_usize(*index)).copied()
+/// The number whose decimal spelling (ECMA-262 §7.1.21) is exactly `text`.
+///
+/// Runs for every string-keyed access on an exotic object, so it rejects an
+/// ordinary name at its first byte and never allocates.
+fn canonical_u32(text: &[u8]) -> Option<u32> {
+    match text {
+        [b'0'] => return Some(0),
+        [b'1'..=b'9', ..] if text.len() <= 10 => {}
+        _ => return None,
+    }
+    text.iter().try_fold(0_u32, |value, byte| {
+        let digit = byte.is_ascii_digit().then(|| u32::from(byte - b'0'))?;
+        value.checked_mul(10)?.checked_add(digit)
+    })
 }
 
 fn is_length(key: &PKey) -> bool {

@@ -263,7 +263,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = record.cell else {
             return Err(host("custom element record is not an object"));
         };
-        self.def_val(cell, &PKey::Str(field.to_owned()), value, true, false, true)
+        self.def_val(cell, &PKey::Str(field.into()), value, true, false, true)
     }
 
     /// Records a custom element and its upgrade state.
@@ -288,7 +288,7 @@ impl<'gc> Interp<'gc> {
             };
             vm.def_val(
                 elements,
-                &PKey::Str(format!("n{handle}")),
+                &PKey::Str(format!("n{handle}").into()),
                 record.get(vm),
                 true,
                 false,
@@ -354,7 +354,14 @@ impl<'gc> Interp<'gc> {
                     .scope
                     .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
                     .map_err(fail_gc)?;
-                vm.def_val(cache_cell, &PKey::Str(key), wrapper, true, false, false)?;
+                vm.def_val(
+                    cache_cell,
+                    &PKey::Str(key.into()),
+                    wrapper,
+                    true,
+                    false,
+                    false,
+                )?;
                 wrapper
             } else {
                 cached
@@ -1320,7 +1327,7 @@ impl<'gc> Interp<'gc> {
             };
             vm.def_val(
                 when,
-                &PKey::Str(name),
+                &PKey::Str(name.into()),
                 state_root.get(vm),
                 true,
                 false,
@@ -1418,7 +1425,7 @@ impl<'gc> Interp<'gc> {
             };
             vm.def_val(
                 when,
-                &PKey::Str(name.to_owned()),
+                &PKey::Str(name.into()),
                 Val::undef(),
                 true,
                 false,

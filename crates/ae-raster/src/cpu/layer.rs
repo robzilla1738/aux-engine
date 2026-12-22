@@ -234,7 +234,7 @@ pub(super) fn backdrop_bounds(
     Some((dst, dst.expand(pad, width, height)))
 }
 
-fn command_pixel_bounds(
+pub(super) fn command_pixel_bounds(
     command: &DisplayCommand,
     width: u32,
     height: u32,

@@ -6,13 +6,19 @@
 //! Spec: Aux Engine SPEC §13 (Exact Deterministic CPU Rasterizer);
 //! SVG 2 §9.4.3 (fill rules); Compositing and Blending 1 §5.1 (`source-over`).
 
+mod analytic;
 mod filter;
+mod format;
 mod glyph;
 mod image;
 mod layer;
 mod path;
+mod simd;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fast;
+mod tile;
 
 use crate::RasterError;
 use crate::color::{ColorSpace, LinearColor, PremulLinearColor, srgb_decode, srgb_encode};
@@ -20,6 +26,7 @@ use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, Path};
 use crate::scene::{DisplayCommand, DisplayScene, Image};
 use filter::rasterize_backdrop_filter;
+pub use format::{CompactSurface, PixelFormat, Rgba8Premul, RgbaF16, f16_to_f32, f32_to_f16};
 use glyph::rasterize_glyph_run;
 pub use image::composite_srgb_sprite_over_bg;
 use image::rasterize_image;
@@ -37,6 +44,8 @@ use path::rasterize_rect;
 pub use path::rect_coverage;
 pub use path::sample_is_filled;
 use path::visit_path_coverage;
+pub use simd::SimdBackend;
+pub use tile::{DEFAULT_TILE_SIZE, FastCpuRasterizer, FastRasterOptions};
 
 /// Anti-aliasing sample count per axis used by the canonical rasterizer.
 pub const REFERENCE_SAMPLES_PER_AXIS: u32 = 8;

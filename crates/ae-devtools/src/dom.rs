@@ -192,7 +192,7 @@ impl Session {
         }
     }
 
-    pub(super) fn cdp_dom_push_nodes(request: &Json, id: Json) -> Json {
+    pub(super) fn cdp_dom_push_nodes(&mut self, request: &Json, id: Json) -> Json {
         let Some(Json::Array(items)) = request.params_field("backendNodeIds") else {
             return missing_param(id, "DOM.pushNodesByBackendIdsToFrontend", "backendNodeIds");
         };
@@ -205,32 +205,24 @@ impl Session {
                     "DOM.pushNodesByBackendIdsToFrontend backendNodeIds must be numbers",
                 );
             };
+            let exists = if let Some(bridge) = self.document.as_deref_mut() {
+                bridge.node(handle).is_ok()
+            } else {
+                self.snapshot
+                    .nodes()
+                    .iter()
+                    .any(|node| u64::from(node.id) == handle)
+            };
+            if !exists {
+                return rpc_error(
+                    id,
+                    SERVER_ERROR,
+                    &format!("DOM.pushNodesByBackendIdsToFrontend: node {handle} not found"),
+                );
+            }
             node_ids.push(Json::number(&handle));
         }
         rpc_ok(id, Json::object([("nodeIds", Json::Array(node_ids))]))
-    }
-
-    pub(super) fn cdp_dom_focus(&mut self, request: &Json, id: Json) -> Json {
-        let Some(handle) = node_id(request) else {
-            return missing_node_id(id, "DOM.focus");
-        };
-        let exists = if let Some(bridge) = self.document.as_deref_mut() {
-            bridge.node(handle).is_ok()
-        } else {
-            self.snapshot
-                .nodes()
-                .iter()
-                .any(|node| u64::from(node.id) == handle)
-        };
-        if exists {
-            rpc_ok(id, Json::object([]))
-        } else {
-            rpc_error(
-                id,
-                SERVER_ERROR,
-                &format!("DOM.focus: node {handle} not found"),
-            )
-        }
     }
 
     pub(super) fn cdp_dom_perform_search(&mut self, request: &Json, id: Json) -> Json {

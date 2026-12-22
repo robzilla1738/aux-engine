@@ -241,7 +241,12 @@ impl Session {
                     );
                 }
                 if self.page_enabled {
-                    self.push_event(frame_navigated_event(&self.current_url, "aux-frame-1"));
+                    let loader_id = format!("aux-loader-{}", self.cdp_navigation.max(1));
+                    self.push_event(frame_navigated_event(
+                        &self.current_url,
+                        "aux-frame-1",
+                        &loader_id,
+                    ));
                 }
                 Ok(Json::object([
                     ("navigation", Json::string(&navigation)),

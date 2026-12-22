@@ -59,7 +59,7 @@ impl Session {
                 Json::object([("frameId", Json::string(&frame_id))]),
             ),
         ]));
-        self.push_event(frame_navigated_event(url, &frame_id));
+        self.push_event(frame_navigated_event(url, &frame_id, &loader_id));
         for name in ["DOMContentLoaded", "load"] {
             self.push_event(Json::object([
                 ("method", Json::string("Page.lifecycleEvent")),
@@ -116,13 +116,15 @@ impl Session {
     }
 
     pub(super) fn cdp_page_reload(&mut self, id: Json) -> Json {
+        self.cdp_navigation = self.cdp_navigation.saturating_add(1);
+        let loader_id = format!("aux-loader-{}", self.cdp_navigation);
         let url = self.current_url.clone();
-        self.push_event(frame_navigated_event(&url, "aux-frame-1"));
+        self.push_event(frame_navigated_event(&url, "aux-frame-1", &loader_id));
         rpc_ok(
             id,
             Json::object([
                 ("frameId", Json::string("aux-frame-1")),
-                ("loaderId", Json::string("aux-loader-1")),
+                ("loaderId", Json::string(&loader_id)),
             ]),
         )
     }
@@ -217,23 +219,6 @@ impl Session {
                 ]),
             ),
         }
-    }
-
-    pub(super) fn cdp_get_properties(request: &Json, id: Json) -> Json {
-        if request
-            .params_field("objectId")
-            .and_then(Json::as_str)
-            .is_none()
-        {
-            return missing_param(id, "Runtime.getProperties", "objectId");
-        }
-        rpc_ok(
-            id,
-            Json::object([
-                ("result", Json::Array(Vec::new())),
-                ("internalProperties", Json::Array(Vec::new())),
-            ]),
-        )
     }
 }
 
@@ -352,15 +337,15 @@ pub(super) fn window_bounds_json() -> Json {
     ])
 }
 
-pub(super) fn frame_tree(url: &str) -> Json {
+pub(super) fn frame_tree(url: &str, loader_id: &str) -> Json {
     let frame = Json::object([
         ("id", Json::string("aux-frame-1")),
-        ("loaderId", Json::string("aux-loader-1")),
+        ("loaderId", Json::string(loader_id)),
         ("url", Json::string(url)),
         ("domainAndRegistry", Json::string("")),
-        ("securityOrigin", Json::string(url)),
+        ("securityOrigin", Json::string(&url_origin(url))),
         ("mimeType", Json::string("text/html")),
-        ("secureContext", Json::Bool(true)),
+        ("secureContext", Json::Bool(is_secure_context(url))),
         ("isInMainFrame", Json::Bool(true)),
     ]);
     Json::object([("frame", frame), ("childFrames", Json::Array(Vec::new()))])
@@ -399,36 +384,36 @@ pub(super) fn layout_metrics() -> Json {
     ])
 }
 
-pub(super) fn page_target_info(url: &str) -> Json {
+pub(super) fn page_target_info(url: &str, attached: bool) -> Json {
     Json::object([
         ("targetId", Json::string("aux-target-1")),
         ("type", Json::string("page")),
         ("title", Json::string("")),
         ("url", Json::string(url)),
-        ("attached", Json::Bool(false)),
+        ("attached", Json::Bool(attached)),
         ("canAccessOpener", Json::Bool(false)),
         ("browserContextId", Json::string("aux-browser-context-1")),
     ])
 }
 
-pub(super) fn target_created_event() -> Json {
+pub(super) fn target_created_event(url: &str) -> Json {
     Json::object([
         ("method", Json::string("Target.targetCreated")),
         (
             "params",
-            Json::object([("targetInfo", page_target_info("about:blank"))]),
+            Json::object([("targetInfo", page_target_info(url, false))]),
         ),
     ])
 }
 
-pub(super) fn target_attached_event() -> Json {
+pub(super) fn target_attached_event(session_id: &str, url: &str, attached: bool) -> Json {
     Json::object([
         ("method", Json::string("Target.attachedToTarget")),
         (
             "params",
             Json::object([
-                ("sessionId", Json::string("aux-session-1")),
-                ("targetInfo", page_target_info("about:blank")),
+                ("sessionId", Json::string(session_id)),
+                ("targetInfo", page_target_info(url, attached)),
                 ("waitingForDebugger", Json::Bool(false)),
             ]),
         ),
@@ -486,7 +471,7 @@ pub(super) fn json_to_js_literal(value: &Json) -> Option<String> {
     }
 }
 
-pub(super) fn frame_navigated_event(url: &str, frame_id: &str) -> Json {
+pub(super) fn frame_navigated_event(url: &str, frame_id: &str, loader_id: &str) -> Json {
     Json::object([
         ("method", Json::string("Page.frameNavigated")),
         (
@@ -495,15 +480,34 @@ pub(super) fn frame_navigated_event(url: &str, frame_id: &str) -> Json {
                 "frame",
                 Json::object([
                     ("id", Json::string(frame_id)),
-                    ("loaderId", Json::string("aux-loader-1")),
+                    ("loaderId", Json::string(loader_id)),
                     ("url", Json::string(url)),
                     ("domainAndRegistry", Json::string("")),
-                    ("securityOrigin", Json::string(url)),
+                    ("securityOrigin", Json::string(&url_origin(url))),
                     ("mimeType", Json::string("text/html")),
-                    ("secureContext", Json::Bool(true)),
+                    ("secureContext", Json::Bool(is_secure_context(url))),
                     ("isInMainFrame", Json::Bool(true)),
                 ]),
             )]),
         ),
     ])
+}
+
+fn url_origin(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://")
+        && matches!(scheme, "http" | "https" | "ws" | "wss")
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return format!("{scheme}://{authority}");
+    }
+    "null".to_owned()
+}
+
+fn is_secure_context(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("file://")
 }

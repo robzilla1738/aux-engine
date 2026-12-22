@@ -23,7 +23,8 @@ use ae_url::Url;
 const USAGE: &str = "usage: ae-shell-headless <expression> | \
                      ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--trace <path.json>] [--js-tier <0..3|label>] [--builtin-fonts] [--probe-interactions] | \
                      ae-shell-headless serve | \
-                     ae-shell-headless webdriver [--host <ip>] [--port <n>]";
+                     ae-shell-headless webdriver [--host <ip>] [--port <n>] | \
+                     ae-shell-headless (--remote-debugging-port=<n> | --remote-debugging-pipe) [--remote-debugging-host=<ip>] [--width=<px>] [--height=<px>] [<url>]";
 
 fn main() -> ExitCode {
     ae_base::stack::declare_main_thread();
@@ -42,7 +43,11 @@ fn main() -> ExitCode {
 }
 
 fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
-    let mut args = args.into_iter();
+    let collected: Vec<OsString> = args.into_iter().collect();
+    if ae_shell_headless::cdp_backend::has_remote_debugging_flag(&collected) {
+        return ae_shell_headless::cdp_backend::run_cdp_cli(collected);
+    }
+    let mut args = collected.into_iter();
     let Some(raw) = args.next() else {
         return Err(USAGE.to_owned());
     };

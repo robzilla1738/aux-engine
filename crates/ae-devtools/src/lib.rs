@@ -36,7 +36,7 @@
 
 mod accessibility;
 mod bidi;
-mod cdp;
+pub mod cdp;
 mod dom;
 mod json;
 mod network;
@@ -117,6 +117,11 @@ pub struct Session {
     compiled_scripts: BTreeMap<String, String>,
     next_script_id: u64,
     cdp_navigation: u64,
+    discover_targets: bool,
+    auto_attach: bool,
+    auto_attach_flatten: bool,
+    next_session_id: u64,
+    attached_sessions: BTreeMap<String, String>,
     bidi_subscriptions: BTreeSet<String>,
     bidi_subscription_ids: BTreeMap<String, BTreeSet<String>>,
     bidi_contexts: Vec<BidiContextState>,
@@ -308,6 +313,11 @@ impl Session {
             compiled_scripts: BTreeMap::new(),
             next_script_id: 0,
             cdp_navigation: 0,
+            discover_targets: false,
+            auto_attach: false,
+            auto_attach_flatten: false,
+            next_session_id: 0,
+            attached_sessions: BTreeMap::new(),
             bidi_subscriptions: BTreeSet::new(),
             bidi_subscription_ids: BTreeMap::new(),
             bidi_contexts: vec![BidiContextState {

@@ -131,10 +131,39 @@ impl Session {
         rpc_ok(id, Json::object([("nodes", Json::Array(nodes))]))
     }
 
-    pub(super) fn cdp_accessibility_children(&self, id: Json) -> Json {
+    pub(super) fn cdp_accessibility_children(&self, request: &Json, id: Json) -> Json {
+        let Some(node_id_str) = request.params_field("nodeId").and_then(Json::as_str) else {
+            return rpc_error(
+                id,
+                INVALID_PARAMS,
+                "Accessibility.getChildAXNodes requires params.nodeId",
+            );
+        };
+        let Some(raw_id) = node_id_str
+            .strip_prefix("ax-")
+            .and_then(|digits| digits.parse::<u32>().ok())
+        else {
+            return rpc_error(
+                id,
+                INVALID_PARAMS,
+                "Accessibility.getChildAXNodes: invalid nodeId",
+            );
+        };
         let tree = accessibility_tree(&self.snapshot);
-        let nodes = all_ax_nodes(&tree);
-        rpc_ok(id, Json::object([("nodes", Json::Array(nodes))]))
+        let flat = flatten_ax(&tree);
+        let Some((_, _, node)) = flat.iter().find(|(nid, _, _)| *nid == raw_id) else {
+            return rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("Accessibility.getChildAXNodes: node {node_id_str} not found"),
+            );
+        };
+        let children: Vec<Json> = node
+            .children
+            .iter()
+            .map(|child| ax_node_json(child, Some(raw_id)))
+            .collect();
+        rpc_ok(id, Json::object([("nodes", Json::Array(children))]))
     }
 }
 

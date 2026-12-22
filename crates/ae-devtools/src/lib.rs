@@ -85,9 +85,9 @@ pub struct Session {
     current_url: String,
     page_enabled: bool,
     runtime_enabled: bool,
+    dom_enabled: bool,
     accessibility_enabled: bool,
     debugger_enabled: bool,
-    debugger_paused: bool,
     next_search_id: u64,
     search_results: BTreeMap<String, Vec<u32>>,
     scripts_on_new_document: BTreeMap<String, String>,
@@ -276,9 +276,9 @@ impl Session {
             current_url: "about:blank".to_owned(),
             page_enabled: false,
             runtime_enabled: false,
+            dom_enabled: false,
             accessibility_enabled: false,
             debugger_enabled: false,
-            debugger_paused: false,
             next_search_id: 0,
             search_results: BTreeMap::new(),
             scripts_on_new_document: BTreeMap::new(),
@@ -858,28 +858,15 @@ impl Session {
                 id,
                 Json::object([("sessionId", Json::string("aux-browser-session-1"))]),
             ),
-            "Target.detachFromTarget" | "Target.activateTarget" | "Target.sendMessageToTarget" => {
-                rpc_error(
-                    id,
-                    SERVER_ERROR,
-                    &format!("{method}: unsupported by this standalone session"),
-                )
-            }
-            "Target.createTarget" => {
-                self.next_bidi_id = self.next_bidi_id.saturating_add(1);
-                let target_id = format!("aux-target-{}", self.next_bidi_id + 1);
-                rpc_ok(id, Json::object([("targetId", Json::string(&target_id))]))
-            }
-            "Target.closeTarget" => {
-                if request
-                    .params_field("targetId")
-                    .and_then(Json::as_str)
-                    .is_none()
-                {
-                    return missing_param(id, method, "targetId");
-                }
-                rpc_ok(id, Json::object([("success", Json::Bool(true))]))
-            }
+            "Target.detachFromTarget"
+            | "Target.activateTarget"
+            | "Target.sendMessageToTarget"
+            | "Target.createTarget"
+            | "Target.closeTarget" => rpc_error(
+                id,
+                SERVER_ERROR,
+                &format!("{method}: unsupported by this standalone session"),
+            ),
             "Page.enable" => {
                 self.page_enabled = true;
                 rpc_ok(id, Json::object([]))
@@ -1015,7 +1002,14 @@ impl Session {
                 Ok(root) => rpc_ok(id, Json::object([("root", root)])),
                 Err(error) => rpc_error(id, SERVER_ERROR, &error.to_string()),
             },
-            "DOM.enable" | "DOM.disable" => rpc_ok(id, Json::object([])),
+            "DOM.enable" => {
+                self.dom_enabled = true;
+                rpc_ok(id, Json::object([]))
+            }
+            "DOM.disable" => {
+                self.dom_enabled = false;
+                rpc_ok(id, Json::object([]))
+            }
             "DOM.hideHighlight" | "DOM.showHighlight" => rpc_error(
                 id,
                 SERVER_ERROR,
@@ -1173,7 +1167,12 @@ impl Session {
             | "Debugger.setBreakpoint"
             | "Debugger.setBreakpointByUrl"
             | "Debugger.getScriptSource"
-            | "Debugger.getPossibleBreakpoints" => rpc_error(
+            | "Debugger.getPossibleBreakpoints"
+            | "Debugger.resume"
+            | "Debugger.stepOver"
+            | "Debugger.stepInto"
+            | "Debugger.stepOut"
+            | "Debugger.pause" => rpc_error(
                 id,
                 SERVER_ERROR,
                 &format!("{method}: unsupported by this standalone session"),
@@ -1199,25 +1198,6 @@ impl Session {
                         ]),
                     ),
                 }
-            }
-            "Debugger.resume" | "Debugger.stepOver" | "Debugger.stepInto" | "Debugger.stepOut" => {
-                self.debugger_paused = false;
-                rpc_ok(id, Json::object([]))
-            }
-            "Debugger.pause" => {
-                self.debugger_paused = true;
-                self.push_event(Json::object([
-                    ("method", Json::string("Debugger.paused")),
-                    (
-                        "params",
-                        Json::object([
-                            ("callFrames", Json::Array(Vec::new())),
-                            ("reason", Json::string("other")),
-                            ("hitBreakpoints", Json::Array(Vec::new())),
-                        ]),
-                    ),
-                ]));
-                rpc_ok(id, Json::object([]))
             }
             "Performance.enable"
             | "Performance.disable"
@@ -4991,6 +4971,13 @@ mod tests {
             r#"{"id":101,"method":"Inspector.disable"}"#,
             r#"{"id":102,"method":"Storage.getUsageAndQuota","params":{"origin":"https://example.test"}}"#,
             r#"{"id":103,"method":"Storage.clearDataForOrigin","params":{"origin":"https://example.test"}}"#,
+            r#"{"id":104,"method":"Target.createTarget","params":{"url":"https://example.test"}}"#,
+            r#"{"id":105,"method":"Target.closeTarget","params":{"targetId":"aux-target-1"}}"#,
+            r#"{"id":106,"method":"Debugger.resume"}"#,
+            r#"{"id":107,"method":"Debugger.stepOver"}"#,
+            r#"{"id":108,"method":"Debugger.stepInto"}"#,
+            r#"{"id":109,"method":"Debugger.stepOut"}"#,
+            r#"{"id":110,"method":"Debugger.pause"}"#,
         ];
         for req in cdp_noops {
             let resp = parsed(&session.cdp(req))?;

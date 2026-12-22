@@ -38,6 +38,10 @@ const BPF_K: u16 = 0x00;
 /// Linux `seccomp_data` offsets.
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
+/// Offset of `args[0]` low 32 bits (little-endian: `flags` for `clone`).
+const OFFSET_ARG0_LO: u32 = 16;
+/// Offset of `args[0]` high 32 bits (little-endian).
+const OFFSET_ARG0_HI: u32 = OFFSET_ARG0_LO + 4;
 /// Offset of `args[2]` low 32 bits (little-endian: `prot` for `mmap` and `mprotect`).
 const OFFSET_ARG2_LO: u32 = 16 + 2 * 8;
 /// Offset of `args[2]` high 32 bits (little-endian).
@@ -59,8 +63,15 @@ pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 pub const ERRNO_EPERM: u32 = 1;
 /// `EACCES` on Linux (x86-64 and ARM64).
 pub const ERRNO_EACCES: u32 = 13;
+/// `ENOSYS` on Linux (x86-64 and ARM64); makes glibc fall back from `clone3` to `clone`.
+pub const ERRNO_ENOSYS: u32 = 38;
 /// `PROT_EXEC` bit for `mmap` / `mprotect` `prot` flags.
 pub const PROT_EXEC: u32 = 0x4;
+/// `clone(2)` flags required for in-process threads (e.g., GC marker threads).
+const CLONE_VM: u32 = 0x0000_0100;
+const CLONE_THREAD: u32 = 0x0001_0000;
+/// `clone(2)` namespace flags forbidden inside a sandboxed process.
+const FORBIDDEN_CLONE_FLAGS: u32 = 0x7E02_0000;
 
 /// Maximum classic BPF program length accepted by Linux (`BPF_MAXINSNS`).
 pub const MAX_BPF_INSNS: usize = 4096;
@@ -110,6 +121,8 @@ struct SyscallTable {
     deny_eperm: &'static [u32],
     mmap: u32,
     mprotect: u32,
+    clone: u32,
+    clone3: u32,
 }
 
 /// Verified Linux x86-64 ABI syscall numbers (`arch/x86/entry/syscalls/syscall_64.tbl`).
@@ -262,7 +275,6 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
         49,  // bind
         50,  // listen
         53,  // socketpair
-        56,  // clone
         57,  // fork
         58,  // vfork
         59,  // execve
@@ -273,10 +285,11 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
         310, // process_vm_readv
         311, // process_vm_writev
         322, // execveat
-        435, // clone3
     ],
     mmap: 9,
     mprotect: 10,
+    clone: 56,
+    clone3: 435,
 };
 
 /// Verified Linux ARM64 ABI syscall numbers (`include/uapi/asm-generic/unistd.h`).
@@ -405,17 +418,17 @@ const AARCH64_TABLE: SyscallTable = SyscallTable {
         201, // listen
         202, // accept
         203, // connect
-        220, // clone
         221, // execve
         242, // accept4
         268, // setns
         270, // process_vm_readv
         271, // process_vm_writev
         281, // execveat
-        435, // clone3
     ],
     mmap: 222,
     mprotect: 226,
+    clone: 220,
+    clone3: 435,
 };
 
 const fn table_for(arch: LinuxArch) -> &'static SyscallTable {
@@ -502,6 +515,30 @@ pub fn build_filter(arch: LinuxArch, filter: SeccompFilter, allow_fs: bool) -> V
         prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     }
 
+    // 3b. Return ENOSYS for `clone3` so pthread falls back to `clone`, whose `flags`
+    // register can be verified without pointer dereferencing. Allow `clone` only for
+    // in-process threads (`CLONE_THREAD | CLONE_VM`, zero `CLONE_NEW*` bits, hi32 == 0).
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, table.clone3, 0, 1));
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_ENOSYS));
+
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, table.clone, 0, 11));
+    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_HI));
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM));
+    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
+    prog.push(jump(
+        BPF_JMP | BPF_JSET | BPF_K,
+        FORBIDDEN_CLONE_FLAGS,
+        0,
+        1,
+    ));
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM));
+    prog.push(jump(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 1, 0));
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM));
+    prog.push(jump(BPF_JMP | BPF_JSET | BPF_K, CLONE_VM, 1, 0));
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM));
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+
     // 4. Explicit `EACCES` denials for filesystem syscalls when `!allow_fs`.
     if !allow_fs {
         for &nr in table.deny_eacces {
@@ -538,7 +575,13 @@ pub fn build_filter(arch: LinuxArch, filter: SeccompFilter, allow_fs: bool) -> V
 /// # Errors
 /// Returns a diagnostic if an instruction index or opcode is out of bounds.
 #[cfg(test)]
-pub fn eval_filter(prog: &[SockFilter], arch: u32, nr: u32, arg2: u64) -> Result<u32, String> {
+pub fn eval_filter(
+    prog: &[SockFilter],
+    arch: u32,
+    nr: u32,
+    arg0: u64,
+    arg2: u64,
+) -> Result<u32, String> {
     let mut acc: u32 = 0;
     let mut pc: usize = 0;
     while pc < prog.len() {
@@ -548,6 +591,11 @@ pub fn eval_filter(prog: &[SockFilter], arch: u32, nr: u32, arg2: u64) -> Result
                 acc = match insn.k {
                     OFFSET_NR => nr,
                     OFFSET_ARCH => arch,
+                    OFFSET_ARG0_LO => u32::try_from(arg0 & u64::from(u32::MAX))
+                        .map_err(|_| "arg0 lo overflow".to_owned())?,
+                    OFFSET_ARG0_HI => {
+                        u32::try_from(arg0 >> 32).map_err(|_| "arg0 hi overflow".to_owned())?
+                    }
                     OFFSET_ARG2_LO => u32::try_from(arg2 & u64::from(u32::MAX))
                         .map_err(|_| "arg2 lo overflow".to_owned())?,
                     OFFSET_ARG2_HI => {
@@ -583,129 +631,155 @@ pub fn eval_filter(prog: &[SockFilter], arch: u32, nr: u32, arg2: u64) -> Result
 #[cfg(test)]
 mod tests {
     use super::{
-        ERRNO_EACCES, ERRNO_EPERM, LinuxArch, MAX_BPF_INSNS, PROT_EXEC, SECCOMP_RET_ALLOW,
-        SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, build_filter, eval_filter,
+        CLONE_THREAD, CLONE_VM, ERRNO_EACCES, ERRNO_ENOSYS, ERRNO_EPERM, LinuxArch, MAX_BPF_INSNS,
+        PROT_EXEC, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, build_filter,
+        eval_filter,
     };
     use crate::SeccompFilter;
 
+    struct ArchCase {
+        arch: LinuxArch,
+        wrong_arch: u32,
+        openat: u32,
+        socket: u32,
+        connect: u32,
+        clone: u32,
+        clone3: u32,
+        execve: u32,
+        ptrace: u32,
+        mmap: u32,
+        mprotect: u32,
+        memfd: u32,
+        sendto: u32,
+        recvfrom: u32,
+        getcwd: u32,
+    }
+
+    fn verify_strict_case(case: &ArchCase) {
+        let thread_flags = u64::from(CLONE_VM | CLONE_THREAD) | 0x003D_0E00;
+        let prog = build_filter(case.arch, SeccompFilter::Strict, false);
+        assert!(
+            prog.len() < MAX_BPF_INSNS,
+            "{:?} exceeded BPF_MAXINSNS",
+            case.arch
+        );
+
+        let a = case.arch.audit_arch();
+        assert_eq!(
+            eval_filter(&prog, case.wrong_arch, case.memfd, 0, 0),
+            Ok(SECCOMP_RET_KILL_PROCESS)
+        );
+        assert_eq!(
+            eval_filter(&prog, a, case.openat, 0, 0),
+            Ok(SECCOMP_RET_ERRNO | ERRNO_EACCES)
+        );
+        assert_eq!(
+            eval_filter(&prog, a, case.getcwd, 0, 0),
+            Ok(SECCOMP_RET_ERRNO | ERRNO_EACCES)
+        );
+        for blocked in [case.socket, case.connect, case.execve, case.ptrace] {
+            assert_eq!(
+                eval_filter(&prog, a, blocked, 0, 0),
+                Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM),
+                "{:?} syscall {blocked} must return EPERM",
+                case.arch
+            );
+        }
+        // clone3 falls back via ENOSYS; clone allows only in-process threads without CLONE_NEW*.
+        assert_eq!(
+            eval_filter(&prog, a, case.clone3, 0, 0),
+            Ok(SECCOMP_RET_ERRNO | ERRNO_ENOSYS)
+        );
+        for bad_flags in [17_u64, thread_flags | 0x1000_0000, thread_flags | (1 << 32)] {
+            assert_eq!(
+                eval_filter(&prog, a, case.clone, bad_flags, 0),
+                Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
+            );
+        }
+        assert_eq!(
+            eval_filter(&prog, a, case.clone, thread_flags, 0),
+            Ok(SECCOMP_RET_ALLOW)
+        );
+        for prot_nr in [case.mmap, case.mprotect] {
+            assert_eq!(
+                eval_filter(&prog, a, prot_nr, 0, 0x3),
+                Ok(SECCOMP_RET_ALLOW)
+            );
+            assert_eq!(
+                eval_filter(&prog, a, prot_nr, 0, u64::from(PROT_EXEC) | 0x1),
+                Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
+            );
+            assert_eq!(
+                eval_filter(&prog, a, prot_nr, 0, 1_u64 << 32),
+                Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
+            );
+        }
+        for allowed in [case.memfd, case.sendto, case.recvfrom] {
+            assert_eq!(eval_filter(&prog, a, allowed, 0, 0), Ok(SECCOMP_RET_ALLOW));
+        }
+        assert_eq!(
+            eval_filter(&prog, a, 9999, 0, 0),
+            Ok(SECCOMP_RET_KILL_PROCESS)
+        );
+    }
+
     #[test]
     fn strict_filter_validates_arch_and_blocks_probes_on_x86_64_and_aarch64() {
-        for (
-            arch,
-            wrong_arch,
-            openat,
-            socket,
-            connect,
-            fork,
-            execve,
-            ptrace,
-            mmap,
-            mprotect,
-            memfd,
-            sendto,
-            recvfrom,
-            getcwd,
-        ) in [
-            (
-                LinuxArch::X86_64,
-                LinuxArch::Aarch64.audit_arch(),
-                257_u32,
-                41_u32,
-                42_u32,
-                57_u32,
-                59_u32,
-                101_u32,
-                9_u32,
-                10_u32,
-                319_u32,
-                44_u32,
-                45_u32,
-                79_u32,
-            ),
-            (
-                LinuxArch::Aarch64,
-                LinuxArch::X86_64.audit_arch(),
-                56_u32,
-                198_u32,
-                203_u32,
-                220_u32, // clone
-                221_u32,
-                117_u32,
-                222_u32,
-                226_u32,
-                279_u32,
-                206_u32,
-                207_u32,
-                17_u32,
-            ),
-        ] {
-            let prog = build_filter(arch, SeccompFilter::Strict, false);
-            assert!(prog.len() < MAX_BPF_INSNS, "{arch:?} exceeded BPF_MAXINSNS");
-
-            let a = arch.audit_arch();
-            assert_eq!(
-                eval_filter(&prog, wrong_arch, memfd, 0),
-                Ok(SECCOMP_RET_KILL_PROCESS)
-            );
-            assert_eq!(
-                eval_filter(&prog, a, openat, 0),
-                Ok(SECCOMP_RET_ERRNO | ERRNO_EACCES)
-            );
-            assert_eq!(
-                eval_filter(&prog, a, getcwd, 0),
-                Ok(SECCOMP_RET_ERRNO | ERRNO_EACCES)
-            );
-            for blocked in [socket, connect, fork, execve, ptrace] {
-                assert_eq!(
-                    eval_filter(&prog, a, blocked, 0),
-                    Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM),
-                    "{arch:?} syscall {blocked} must return EPERM"
-                );
-            }
-            // PROT_READ | PROT_WRITE (0x3) allowed; PROT_EXEC (0x4) denied.
-            assert_eq!(eval_filter(&prog, a, mmap, 0x3), Ok(SECCOMP_RET_ALLOW));
-            assert_eq!(
-                eval_filter(&prog, a, mmap, u64::from(PROT_EXEC) | 0x1),
-                Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
-            );
-            assert_eq!(eval_filter(&prog, a, mprotect, 0x3), Ok(SECCOMP_RET_ALLOW));
-            assert_eq!(
-                eval_filter(&prog, a, mprotect, u64::from(PROT_EXEC) | 0x1),
-                Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
-            );
-            // High 32 bits in `prot` must also be rejected.
-            assert_eq!(
-                eval_filter(&prog, a, mprotect, 1_u64 << 32),
-                Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
-            );
-            // memfd_create and sendto/recvfrom on the inherited IPC socket remain allowed.
-            assert_eq!(eval_filter(&prog, a, memfd, 0), Ok(SECCOMP_RET_ALLOW));
-            assert_eq!(eval_filter(&prog, a, sendto, 0), Ok(SECCOMP_RET_ALLOW));
-            assert_eq!(eval_filter(&prog, a, recvfrom, 0), Ok(SECCOMP_RET_ALLOW));
-            // Unlisted syscall kills the process.
-            assert_eq!(eval_filter(&prog, a, 9999, 0), Ok(SECCOMP_RET_KILL_PROCESS));
-        }
+        verify_strict_case(&ArchCase {
+            arch: LinuxArch::X86_64,
+            wrong_arch: LinuxArch::Aarch64.audit_arch(),
+            openat: 257,
+            socket: 41,
+            connect: 42,
+            clone: 56,
+            clone3: 435,
+            execve: 59,
+            ptrace: 101,
+            mmap: 9,
+            mprotect: 10,
+            memfd: 319,
+            sendto: 44,
+            recvfrom: 45,
+            getcwd: 79,
+        });
+        verify_strict_case(&ArchCase {
+            arch: LinuxArch::Aarch64,
+            wrong_arch: LinuxArch::X86_64.audit_arch(),
+            openat: 56,
+            socket: 198,
+            connect: 203,
+            clone: 220,
+            clone3: 435,
+            execve: 221,
+            ptrace: 117,
+            mmap: 222,
+            mprotect: 226,
+            memfd: 279,
+            sendto: 206,
+            recvfrom: 207,
+            getcwd: 17,
+        });
     }
 
     #[test]
     fn role_filters_grant_only_their_brokered_syscalls() {
         let net = build_filter(LinuxArch::X86_64, SeccompFilter::NetworkBroker, false);
         let a = LinuxArch::X86_64.audit_arch();
-        assert_eq!(eval_filter(&net, a, 41, 0), Ok(SECCOMP_RET_ALLOW)); // socket
-        assert_eq!(eval_filter(&net, a, 42, 0), Ok(SECCOMP_RET_ALLOW)); // connect
+        assert_eq!(eval_filter(&net, a, 41, 0, 0), Ok(SECCOMP_RET_ALLOW)); // socket
+        assert_eq!(eval_filter(&net, a, 42, 0, 0), Ok(SECCOMP_RET_ALLOW)); // connect
         assert_eq!(
-            eval_filter(&net, a, 257, 0),
+            eval_filter(&net, a, 257, 0, 0),
             Ok(SECCOMP_RET_ERRNO | ERRNO_EACCES)
         );
         assert_eq!(
-            eval_filter(&net, a, 59, 0),
+            eval_filter(&net, a, 59, 0, 0),
             Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
         );
 
         let storage = build_filter(LinuxArch::X86_64, SeccompFilter::Strict, true);
-        assert_eq!(eval_filter(&storage, a, 257, 0), Ok(SECCOMP_RET_ALLOW)); // openat (confined by Landlock)
+        assert_eq!(eval_filter(&storage, a, 257, 0, 0), Ok(SECCOMP_RET_ALLOW)); // openat (confined by Landlock)
         assert_eq!(
-            eval_filter(&storage, a, 42, 0),
+            eval_filter(&storage, a, 42, 0, 0),
             Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM)
         );
     }

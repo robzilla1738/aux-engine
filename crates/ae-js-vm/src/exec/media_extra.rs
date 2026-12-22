@@ -1681,5 +1681,4 @@ impl<'gc> Interp<'gc> {
 }
 
 #[cfg(test)]
-#[path = "media_extra_tests.rs"]
 mod tests;

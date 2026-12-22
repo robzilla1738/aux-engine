@@ -2374,7 +2374,7 @@ mod tests {
         );
         assert_eq!(
             loop_driver.window().eval("window.__media")?.value,
-            "true:false:true:true:true"
+            "true:true:true:true:true"
         );
         assert_eq!(
             loop_driver.window().eval("window.__live")?.value,

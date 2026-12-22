@@ -3,6 +3,7 @@
 //! Spec: Aux Engine SPEC §13 (Paint Property Trees); Chromium `PaintNG` design
 //! invariants for Transform/Clip/Effect/Scroll tree separation (clean-room implementation).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_raster::{AffineTransform, BlendMode, FillRule, Image, LinearColor, Path, Point, Rect};
@@ -31,6 +32,383 @@ tree_id!(ClipNodeId);
 tree_id!(EffectNodeId);
 tree_id!(ScrollNodeId);
 
+/// Column-major 4x4 homogeneous transformation matrix.
+///
+/// Matches CSS Transforms Module Level 2 §10 ordering where `m[col * 4 + row]`
+/// transforms column vector `[x, y, z, 1]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Matrix4 {
+    /// Column-major entries `[m11, m12, m13, m14, m21, ..., m44]`.
+    pub m: [f32; 16],
+}
+
+impl Matrix4 {
+    /// Identity 4x4 matrix.
+    pub const IDENTITY: Self = Self {
+        m: [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    };
+
+    /// Constructs a matrix from column-major CSS `matrix3d()` values.
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] if any entry is non-finite.
+    pub fn from_cols(m: [f32; 16]) -> Result<Self, PaintError> {
+        if !m.iter().all(|v| v.is_finite()) {
+            return Err(PaintError::Validation(
+                "3D transform matrix must have finite components".into(),
+            ));
+        }
+        Ok(Self { m })
+    }
+
+    /// Promotes a 2D affine transform onto the `z = 0` plane.
+    #[must_use]
+    pub const fn from_affine(t: AffineTransform) -> Self {
+        Self {
+            m: [
+                t.a, t.b, 0.0, 0.0, //
+                t.c, t.d, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                t.e, t.f, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// 3D translation matrix.
+    #[must_use]
+    pub const fn translation(tx: f32, ty: f32, tz: f32) -> Self {
+        Self {
+            m: [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                tx, ty, tz, 1.0,
+            ],
+        }
+    }
+
+    /// 3D scale matrix.
+    #[must_use]
+    pub const fn scale(sx: f32, sy: f32, sz: f32) -> Self {
+        Self {
+            m: [
+                sx, 0.0, 0.0, 0.0, //
+                0.0, sy, 0.0, 0.0, //
+                0.0, 0.0, sz, 0.0, //
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// Rotation around the X axis (CSS Transforms 2 §10.1).
+    #[must_use]
+    pub fn rotation_x(radians: f32) -> Self {
+        let (sin, cos) = radians.sin_cos();
+        Self {
+            m: [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, cos, sin, 0.0, //
+                0.0, -sin, cos, 0.0, //
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// Rotation around the Y axis (CSS Transforms 2 §10.1).
+    #[must_use]
+    pub fn rotation_y(radians: f32) -> Self {
+        let (sin, cos) = radians.sin_cos();
+        Self {
+            m: [
+                cos, 0.0, -sin, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                sin, 0.0, cos, 0.0, //
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// Rotation around the Z axis (CSS Transforms 1 §6).
+    #[must_use]
+    pub fn rotation_z(radians: f32) -> Self {
+        let (sin, cos) = radians.sin_cos();
+        Self {
+            m: [
+                cos, sin, 0.0, 0.0, //
+                -sin, cos, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// Rodrigues rotation around arbitrary axis `(x, y, z)` (CSS Transforms 2 §10.1).
+    #[must_use]
+    pub fn rotation_3d(x: f32, y: f32, z: f32, radians: f32) -> Self {
+        let len = (x * x + y * y + z * z).sqrt();
+        if len <= 1.0e-6 || !len.is_finite() {
+            return Self::IDENTITY;
+        }
+        let ux = x / len;
+        let uy = y / len;
+        let uz = z / len;
+        let (sin, cos) = radians.sin_cos();
+        let one_minus_cos = 1.0 - cos;
+        Self {
+            m: [
+                cos + ux * ux * one_minus_cos,
+                uy * ux * one_minus_cos + uz * sin,
+                uz * ux * one_minus_cos - uy * sin,
+                0.0,
+                ux * uy * one_minus_cos - uz * sin,
+                cos + uy * uy * one_minus_cos,
+                uz * uy * one_minus_cos + ux * sin,
+                0.0,
+                ux * uz * one_minus_cos + uy * sin,
+                uy * uz * one_minus_cos - ux * sin,
+                cos + uz * uz * one_minus_cos,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ],
+        }
+    }
+
+    /// Perspective projection matrix with distance `d > 0` (CSS Transforms 2 §10.1).
+    #[must_use]
+    pub fn perspective(distance: f32) -> Self {
+        let d = distance.max(1.0);
+        Self {
+            m: [
+                1.0,
+                0.0,
+                0.0,
+                0.0, //
+                0.0,
+                1.0,
+                0.0,
+                0.0, //
+                0.0,
+                0.0,
+                1.0,
+                -1.0 / d, //
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ],
+        }
+    }
+
+    /// 2D skew matrix embedded in 3D space.
+    #[must_use]
+    pub fn skew(horiz_rad: f32, vert_rad: f32) -> Self {
+        Self {
+            m: [
+                1.0,
+                vert_rad.tan(),
+                0.0,
+                0.0,
+                horiz_rad.tan(),
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ],
+        }
+    }
+
+    /// Returns `self * rhs` (column-major product applying `rhs` first).
+    #[must_use]
+    pub fn multiply(self, rhs: Self) -> Self {
+        let a = self.m;
+        let b = rhs.m;
+        let mut out = [0.0_f32; 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                out[col * 4 + row] = a[row] * b[col * 4]
+                    + a[4 + row] * b[col * 4 + 1]
+                    + a[8 + row] * b[col * 4 + 2]
+                    + a[12 + row] * b[col * 4 + 3];
+            }
+        }
+        Self { m: out }
+    }
+
+    /// Flattens the matrix onto the `z = 0` plane (CSS Transforms 2 §4.1).
+    ///
+    /// Preserves `(x, y, w)` projection while discarding Z output so a `flat`
+    /// parent does not tilt its child's depth back into 3D space.
+    #[must_use]
+    pub const fn flatten_to_2d(self) -> Self {
+        let mut m = self.m;
+        m[2] = 0.0;
+        m[6] = 0.0;
+        m[8] = 0.0;
+        m[9] = 0.0;
+        m[10] = 1.0;
+        m[11] = 0.0;
+        m[14] = 0.0;
+        Self { m }
+    }
+
+    /// Whether this matrix has zero Z/perspective distortion (exact 2D affine).
+    #[must_use]
+    pub fn is_affine_2d(&self) -> bool {
+        let m = self.m;
+        let eps = 1.0e-5;
+        m[2].abs() <= eps
+            && m[3].abs() <= eps
+            && m[6].abs() <= eps
+            && m[7].abs() <= eps
+            && m[8].abs() <= eps
+            && m[9].abs() <= eps
+            && m[11].abs() <= eps
+            && m[14].abs() <= eps
+            && (m[10] - 1.0).abs() <= eps
+            && (m[15] - 1.0).abs() <= eps
+    }
+
+    /// Whether this matrix is within tolerance of [`Self::IDENTITY`].
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.m
+            .iter()
+            .zip(Self::IDENTITY.m.iter())
+            .all(|(a, b)| (a - b).abs() <= 1.0e-5)
+    }
+
+    /// Extracts the 2D affine matrix when `self` has no perspective terms.
+    #[must_use]
+    pub fn to_affine_2d(&self) -> Option<AffineTransform> {
+        let m = self.m;
+        let eps = 1.0e-5;
+        if m[3].abs() <= eps && m[7].abs() <= eps && (m[15] - 1.0).abs() <= eps {
+            AffineTransform::new(m[0], m[1], m[4], m[5], m[12], m[13]).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Transforms a 3D point `(x, y, z, 1)` into homogeneous `(x', y', z', w')`.
+    #[must_use]
+    pub fn transform_point4(&self, x: f32, y: f32, z: f32) -> [f32; 4] {
+        let m = self.m;
+        [
+            m[0] * x + m[4] * y + m[8] * z + m[12],
+            m[1] * x + m[5] * y + m[9] * z + m[13],
+            m[2] * x + m[6] * y + m[10] * z + m[14],
+            m[3] * x + m[7] * y + m[11] * z + m[15],
+        ]
+    }
+
+    /// Projects a point on the `z = 0` plane to `(x/w, y/w, z/w)`, returning
+    /// `None` if the point lies at or behind the eye plane (`w <= 1e-4`).
+    #[must_use]
+    pub fn project_point(&self, x: f32, y: f32) -> Option<(f32, f32, f32)> {
+        let [px, py, pz, pw] = self.transform_point4(x, y, 0.0);
+        if !pw.is_finite() || pw <= 1.0e-4 {
+            return None;
+        }
+        let inv_w = 1.0 / pw;
+        let sx = px * inv_w;
+        let sy = py * inv_w;
+        let sz = pz * inv_w;
+        (sx.is_finite() && sy.is_finite() && sz.is_finite()).then_some((sx, sy, sz))
+    }
+
+    /// Returns whether the back side of the `z = 0` plane faces the viewer
+    /// at local point `(x, y)` (CSS Transforms 2 §4.3).
+    #[must_use]
+    pub fn is_backface_at(&self, x: f32, y: f32) -> bool {
+        let (Some(p0), Some(px), Some(py)) = (
+            self.project_point(x, y),
+            self.project_point(x + 1.0, y),
+            self.project_point(x, y + 1.0),
+        ) else {
+            // If behind the camera plane, fall back to the raw Z normal component.
+            let m = self.m;
+            return m[0] * m[5] - m[1] * m[4] < 0.0;
+        };
+        let cross = (px.0 - p0.0) * (py.1 - p0.1) - (px.1 - p0.1) * (py.0 - p0.0);
+        cross < 0.0
+    }
+
+    /// Inverts the 3x3 planar homography mapping local `(x, y, 1)` on `z = 0`
+    /// to projected screen `(x', y', w')` (used for hit testing and
+    /// perspective-correct texture sampling).
+    #[must_use]
+    pub fn inverse_planar_homography(&self) -> Option<[f32; 9]> {
+        let mat = self.m;
+        // Row-major 3x3 homography H:
+        // [ mat[0]  mat[4]  mat[12] ]
+        // [ mat[1]  mat[5]  mat[13] ]
+        // [ mat[3]  mat[7]  mat[15] ]
+        let (h00, h01, h02) = (f64::from(mat[0]), f64::from(mat[4]), f64::from(mat[12]));
+        let (h10, h11, h12) = (f64::from(mat[1]), f64::from(mat[5]), f64::from(mat[13]));
+        let (h20, h21, h22) = (f64::from(mat[3]), f64::from(mat[7]), f64::from(mat[15]));
+        let c00 = h11 * h22 - h12 * h21;
+        let c01 = -(h10 * h22 - h12 * h20);
+        let c02 = h10 * h21 - h11 * h20;
+        let det = h00 * c00 + h01 * c01 + h02 * c02;
+        if !det.is_finite() || det.abs() <= 1.0e-12 {
+            return None;
+        }
+        let inv = 1.0 / det;
+        let out = [
+            c00 * inv,
+            -(h01 * h22 - h02 * h21) * inv,
+            (h01 * h12 - h02 * h11) * inv,
+            c01 * inv,
+            (h00 * h22 - h02 * h20) * inv,
+            -(h00 * h12 - h02 * h10) * inv,
+            c02 * inv,
+            -(h00 * h21 - h01 * h20) * inv,
+            (h00 * h11 - h01 * h10) * inv,
+        ];
+        #[allow(clippy::cast_possible_truncation)]
+        let narrow: [f32; 9] = out.map(|v| v as f32);
+        narrow.iter().all(|v| v.is_finite()).then_some(narrow)
+    }
+
+    /// Applies an inverted 3x3 planar homography from [`Self::inverse_planar_homography`].
+    #[must_use]
+    pub fn apply_homography(inv: [f32; 9], point: Point) -> Option<Point> {
+        let px = f64::from(point.x);
+        let py = f64::from(point.y);
+        let w = f64::from(inv[6]) * px + f64::from(inv[7]) * py + f64::from(inv[8]);
+        if !w.is_finite() || w.abs() <= 1.0e-9 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let x = ((f64::from(inv[0]) * px + f64::from(inv[1]) * py + f64::from(inv[2])) / w) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let y = ((f64::from(inv[3]) * px + f64::from(inv[4]) * py + f64::from(inv[5])) / w) as f32;
+        (x.is_finite() && y.is_finite()).then_some(Point { x, y })
+    }
+
+    /// Maps a screen-space point back onto the local `z = 0` plane.
+    #[must_use]
+    pub fn unproject_point(&self, point: Point) -> Option<Point> {
+        let inv = self.inverse_planar_homography()?;
+        Self::apply_homography(inv, point)
+    }
+}
+
 /// Transform property node.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransformNode {
@@ -45,6 +423,10 @@ pub struct TransformNode {
 #[derive(Debug, Clone)]
 pub struct TransformTree {
     nodes: Vec<TransformNode>,
+    local_3d: HashMap<TransformNodeId, Matrix4>,
+    perspective: HashMap<TransformNodeId, Matrix4>,
+    preserve_3d: HashSet<TransformNodeId>,
+    backface_hidden: HashSet<TransformNodeId>,
 }
 
 impl Default for TransformTree {
@@ -62,7 +444,179 @@ impl TransformTree {
                 parent: None,
                 local: AffineTransform::IDENTITY,
             }],
+            local_3d: HashMap::new(),
+            perspective: HashMap::new(),
+            preserve_3d: HashSet::new(),
+            backface_hidden: HashSet::new(),
         }
+    }
+
+    /// Inserts a child transform node carrying a full 4x4 homogeneous matrix.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] if the parent id is invalid or `matrix` has non-finite entries.
+    pub fn insert_3d(
+        &mut self,
+        parent: TransformNodeId,
+        matrix: Matrix4,
+    ) -> Result<TransformNodeId, PaintError> {
+        let _ = Matrix4::from_cols(matrix.m)?;
+        let affine = matrix.to_affine_2d().unwrap_or(AffineTransform::IDENTITY);
+        let id = self.insert(parent, affine)?;
+        if !matrix.is_affine_2d() {
+            self.local_3d.insert(id, matrix);
+        }
+        Ok(id)
+    }
+
+    /// Records a container's `perspective` projection matrix applied to direct
+    /// children (CSS Transforms 2 §3.1).
+    pub fn set_perspective(&mut self, id: TransformNodeId, matrix: Matrix4) {
+        self.perspective.insert(id, matrix);
+    }
+
+    /// Marks `id` as establishing a 3D rendering context (`transform-style: preserve-3d`).
+    pub fn set_preserve_3d(&mut self, id: TransformNodeId) {
+        self.preserve_3d.insert(id);
+    }
+
+    /// Marks `id` as hiding its back face when rotated away from the viewer.
+    pub fn set_backface_hidden(&mut self, id: TransformNodeId) {
+        self.backface_hidden.insert(id);
+    }
+
+    /// Fast O(1) check whether the entire tree contains only 2D affine transforms.
+    #[must_use]
+    pub fn is_all_2d(&self) -> bool {
+        self.local_3d.is_empty() && self.perspective.is_empty() && self.backface_hidden.is_empty()
+    }
+
+    /// Returns whether `id` or any of its ancestors carries a 3D matrix,
+    /// perspective projection, or `backface-visibility: hidden`.
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] on invalid ids or cycles.
+    pub fn has_3d(&self, mut id: TransformNodeId) -> Result<bool, PaintError> {
+        if self.is_all_2d() {
+            return Ok(false);
+        }
+        let mut hops = 0usize;
+        while hops <= self.nodes.len() {
+            if self.local_3d.contains_key(&id) || self.backface_hidden.contains(&id) {
+                return Ok(true);
+            }
+            let node = self.node(id)?;
+            let Some(parent) = node.parent else {
+                return Ok(false);
+            };
+            if self.perspective.contains_key(&parent) {
+                return Ok(true);
+            }
+            if parent == id {
+                return Err(PaintError::Validation(
+                    "transform tree contains a self-cycle".into(),
+                ));
+            }
+            id = parent;
+            hops += 1;
+        }
+        Ok(false)
+    }
+
+    /// Returns whether `id` hides its back face when facing away from the viewer.
+    #[must_use]
+    pub fn is_backface_hidden(&self, id: TransformNodeId) -> bool {
+        self.backface_hidden.contains(&id)
+    }
+
+    /// Returns the outermost `preserve-3d` rendering context root containing `id`,
+    /// or `None` if `id` does not participate in a `preserve-3d` scene.
+    ///
+    /// Spec: CSS Transforms 2 §4.1 (3D Rendering Context).
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] if `id` is out of range or cyclic.
+    pub fn preserve_3d_context_root(
+        &self,
+        mut id: TransformNodeId,
+    ) -> Result<Option<TransformNodeId>, PaintError> {
+        if self.preserve_3d.is_empty() {
+            return Ok(None);
+        }
+        let mut context_root: Option<TransformNodeId> = None;
+        let mut hops = 0usize;
+        while hops <= self.nodes.len() {
+            let node = self.node(id)?;
+            let Some(parent) = node.parent else {
+                break;
+            };
+            if parent == id {
+                return Err(PaintError::Validation(
+                    "transform tree contains a self-cycle".into(),
+                ));
+            }
+            if self.preserve_3d.contains(&parent) {
+                context_root = Some(parent);
+            } else {
+                // Once we reach a `flat` parent above a `preserve-3d` chain, stop.
+                if context_root.is_some() {
+                    break;
+                }
+            }
+            id = parent;
+            hops += 1;
+        }
+        Ok(context_root)
+    }
+
+    /// Returns the local 4x4 matrix stored at `id`.
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] if `id` is out of range.
+    pub fn local_3d(&self, id: TransformNodeId) -> Result<Matrix4, PaintError> {
+        if let Some(m) = self.local_3d.get(&id) {
+            return Ok(*m);
+        }
+        Ok(Matrix4::from_affine(self.node(id)?.local))
+    }
+
+    /// Composes full 4x4 transform from `id` to root space, honoring container
+    /// `perspective` matrices and flattening across `transform-style: flat`
+    /// boundaries per CSS Transforms 2 §2.1 & §3.1.
+    ///
+    /// # Errors
+    /// Returns an error if any id in the parent chain is invalid.
+    pub fn to_root_3d(&self, mut id: TransformNodeId) -> Result<Matrix4, PaintError> {
+        let mut chain = Vec::new();
+        loop {
+            let node = self.node(id)?;
+            chain.push(id);
+            let Some(parent) = node.parent else {
+                break;
+            };
+            if parent == id {
+                return Err(PaintError::Validation(
+                    "transform tree contains a self-cycle".into(),
+                ));
+            }
+            id = parent;
+        }
+        // Compose bottom-up from the leaf to root so each `flat` ancestor flattens
+        // its accumulated descendant matrix before applying its own transform.
+        let mut acc = Matrix4::IDENTITY;
+        for (idx, &node_id) in chain.iter().enumerate() {
+            let local = self.local_3d(node_id)?;
+            acc = local.multiply(acc);
+            if let Some(&parent_id) = chain.get(idx + 1) {
+                if let Some(&persp) = self.perspective.get(&parent_id) {
+                    acc = persp.multiply(acc);
+                }
+                if parent_id != TransformNodeId::ROOT && !self.preserve_3d.contains(&parent_id) {
+                    acc = acc.flatten_to_2d();
+                }
+            }
+        }
+        Ok(acc)
     }
 
     /// Inserts a child transform node.

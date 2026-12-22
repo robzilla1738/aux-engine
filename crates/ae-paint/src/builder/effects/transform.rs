@@ -2,23 +2,25 @@ use super::PropertyDiagnostics;
 use super::TransformPlan;
 use super::angle_radians;
 use super::finite;
-use super::is_identity;
 use super::is_zero_length;
 use super::length;
 use super::number;
 use super::scale_factor;
+use crate::properties::Matrix4;
 use ae_css::parser::ComponentValue;
 use ae_css::tokenizer::Token;
 use ae_css::values::ValueContext;
 use ae_layout::PhysicalRect;
-use ae_raster::AffineTransform;
 use ae_style::ComputedStyle;
 use ae_style::PropertyValue;
-/// Resolves `translate`, `rotate`, `scale`, `transform`, and `transform-origin`.
+
+/// Resolves `translate`, `rotate`, `scale`, `transform`, `transform-origin`,
+/// `perspective`, `perspective-origin`, `transform-style`, and
+/// `backface-visibility`.
 ///
 /// Spec: CSS Transforms 1 §5 (`transform`, `transform-origin`) and
-/// CSS Transforms 2 §2.1 (individual transform properties compose in the order
-/// `translate` -> `rotate` -> `scale` -> `transform`).
+/// CSS Transforms 2 §§2–4 (individual properties, `perspective`, `preserve-3d`,
+/// `backface-visibility`).
 pub(super) fn transform_plan(
     style: &ComputedStyle,
     fragment_rect: PhysicalRect,
@@ -29,69 +31,189 @@ pub(super) fn transform_plan(
     let has_rotate = style.get("rotate").is_some();
     let has_scale = style.get("scale").is_some();
     let has_transform = style.get("transform").is_some();
-    if !(has_translate || has_rotate || has_scale || has_transform) {
-        return TransformPlan::Identity;
-    }
-    let Some(width) = finite(fragment_rect.width) else {
-        diagnostics.unsupported_transforms += 1;
-        return TransformPlan::Unsupported;
-    };
-    let Some(height) = finite(fragment_rect.height) else {
-        diagnostics.unsupported_transforms += 1;
-        return TransformPlan::Unsupported;
-    };
-    let mut matrix = AffineTransform::IDENTITY;
-    if let Some(declared) = style.get("translate") {
-        let Some(m) = individual_translate_matrix(declared, width, height, ctx) else {
+    let perspective = parse_perspective(style, fragment_rect, ctx);
+    let preserve_3d = matches!(
+        style.get("transform-style"),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("preserve-3d")
+    );
+    let backface_hidden = matches!(
+        style.get("backface-visibility"),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("hidden")
+    );
+
+    let has_any_transform = has_translate || has_rotate || has_scale || has_transform;
+    let matrix = if has_any_transform {
+        let Some(width) = finite(fragment_rect.width) else {
             diagnostics.unsupported_transforms += 1;
             return TransformPlan::Unsupported;
         };
-        matrix = matrix.multiply(m);
-    }
-    if let Some(declared) = style.get("rotate") {
-        let Some(m) = individual_rotate_matrix(declared) else {
+        let Some(height) = finite(fragment_rect.height) else {
             diagnostics.unsupported_transforms += 1;
             return TransformPlan::Unsupported;
         };
-        matrix = matrix.multiply(m);
-    }
-    if let Some(declared) = style.get("scale") {
-        let Some(m) = individual_scale_matrix(declared) else {
-            diagnostics.unsupported_transforms += 1;
-            return TransformPlan::Unsupported;
-        };
-        matrix = matrix.multiply(m);
-    }
-    if let Some(declared) = style.get("transform") {
-        let m = match declared {
-            PropertyValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("none") => {
-                AffineTransform::IDENTITY
-            }
-            PropertyValue::Tokens(values) => {
-                let Some(m) = transform_matrix(values, fragment_rect, ctx) else {
-                    diagnostics.unsupported_transforms += 1;
-                    return TransformPlan::Unsupported;
-                };
-                m
-            }
-            _ => {
+        let mut matrix = Matrix4::IDENTITY;
+        if let Some(declared) = style.get("translate") {
+            let Some(m) = individual_translate_matrix(declared, width, height, ctx) else {
                 diagnostics.unsupported_transforms += 1;
                 return TransformPlan::Unsupported;
-            }
+            };
+            matrix = matrix.multiply(m);
+        }
+        if let Some(declared) = style.get("rotate") {
+            let Some(m) = individual_rotate_matrix(declared) else {
+                diagnostics.unsupported_transforms += 1;
+                return TransformPlan::Unsupported;
+            };
+            matrix = matrix.multiply(m);
+        }
+        if let Some(declared) = style.get("scale") {
+            let Some(m) = individual_scale_matrix(declared) else {
+                diagnostics.unsupported_transforms += 1;
+                return TransformPlan::Unsupported;
+            };
+            matrix = matrix.multiply(m);
+        }
+        if let Some(declared) = style.get("transform") {
+            let m = match declared {
+                PropertyValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("none") => {
+                    Matrix4::IDENTITY
+                }
+                PropertyValue::Tokens(values) => {
+                    let Some(m) = transform_matrix(values, fragment_rect, ctx) else {
+                        diagnostics.unsupported_transforms += 1;
+                        return TransformPlan::Unsupported;
+                    };
+                    m
+                }
+                _ => {
+                    diagnostics.unsupported_transforms += 1;
+                    return TransformPlan::Unsupported;
+                }
+            };
+            matrix = matrix.multiply(m);
+        }
+        matrix
+    } else {
+        Matrix4::IDENTITY
+    };
+
+    let local = if matrix.is_identity() {
+        Matrix4::IDENTITY
+    } else {
+        let Some((origin_x, origin_y, origin_z)) = transform_origin(style, fragment_rect, ctx)
+        else {
+            diagnostics.unsupported_transform_origins += 1;
+            return TransformPlan::Unsupported;
         };
-        matrix = matrix.multiply(m);
-    }
-    if is_identity(matrix) {
+        Matrix4::translation(origin_x, origin_y, origin_z)
+            .multiply(matrix)
+            .multiply(Matrix4::translation(-origin_x, -origin_y, -origin_z))
+    };
+
+    if local.is_identity() && perspective.is_none() && !preserve_3d && !backface_hidden {
         return TransformPlan::Identity;
     }
-    let Some((origin_x, origin_y)) = transform_origin(style, fragment_rect, ctx) else {
-        diagnostics.unsupported_transform_origins += 1;
-        return TransformPlan::Unsupported;
+    if perspective.is_none()
+        && !preserve_3d
+        && !backface_hidden
+        && local.is_affine_2d()
+        && let Some(affine) = local.to_affine_2d()
+    {
+        return TransformPlan::Local(affine);
+    }
+    TransformPlan::Local3d {
+        matrix: local,
+        perspective,
+        preserve_3d,
+        backface_hidden,
+    }
+}
+
+/// Parses `perspective` + `perspective-origin` into a container projection matrix.
+///
+/// Spec: CSS Transforms 2 §3.1.
+fn parse_perspective(
+    style: &ComputedStyle,
+    fragment_rect: PhysicalRect,
+    ctx: &ValueContext,
+) -> Option<Matrix4> {
+    let raw = style.get("perspective")?;
+    let d = match raw {
+        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => return None,
+        PropertyValue::LengthPercentage(lp) => finite(lp.resolve(ctx)?)?,
+        PropertyValue::Tokens(tokens) => {
+            let args = argument_values(tokens)?;
+            let [tok] = args[..] else {
+                return None;
+            };
+            if let ComponentValue::PreservedToken(Token::Ident(kw)) = tok
+                && kw.eq_ignore_ascii_case("none")
+            {
+                return None;
+            }
+            length(tok, finite(fragment_rect.width)?, ctx)?
+        }
+        _ => return None,
     };
-    let local = AffineTransform::translation(origin_x, origin_y)
-        .multiply(matrix)
-        .multiply(AffineTransform::translation(-origin_x, -origin_y));
-    TransformPlan::Local(local)
+    if !d.is_finite() || d <= 0.0 {
+        return None;
+    }
+    let width = finite(fragment_rect.width)?;
+    let height = finite(fragment_rect.height)?;
+    let left = finite(fragment_rect.x)?;
+    let top = finite(fragment_rect.y)?;
+    let (ox, oy) = perspective_origin(style, width, height, ctx);
+    let px = left + ox;
+    let py = top + oy;
+    Some(
+        Matrix4::translation(px, py, 0.0)
+            .multiply(Matrix4::perspective(d))
+            .multiply(Matrix4::translation(-px, -py, 0.0)),
+    )
+}
+
+fn perspective_origin(
+    style: &ComputedStyle,
+    width: f32,
+    height: f32,
+    ctx: &ValueContext,
+) -> (f32, f32) {
+    let Some(tokens) = origin_tokens(style.get("perspective-origin")) else {
+        return (width * 0.5, height * 0.5);
+    };
+    let origin_box = OriginBox {
+        width,
+        height,
+        left: 0.0,
+        top: 0.0,
+    };
+    let mut x: Option<f32> = None;
+    let mut y: Option<f32> = None;
+    for token in &tokens {
+        match token {
+            OriginToken::Keyword(keyword) => {
+                if assign_origin_keyword(keyword, &mut x, &mut y, origin_box).is_none() {
+                    return (width * 0.5, height * 0.5);
+                }
+            }
+            OriginToken::Value(value) => {
+                if x.is_none() {
+                    let Some(val) = origin_length(value, width, ctx) else {
+                        return (width * 0.5, height * 0.5);
+                    };
+                    let _ = set_once(&mut x, val);
+                } else if y.is_none() {
+                    let Some(val) = origin_length(value, height, ctx) else {
+                        return (width * 0.5, height * 0.5);
+                    };
+                    let _ = set_once(&mut y, val);
+                } else {
+                    return (width * 0.5, height * 0.5);
+                }
+            }
+        }
+    }
+    (x.unwrap_or(width * 0.5), y.unwrap_or(height * 0.5))
 }
 
 /// Parses the individual `translate` property (CSS Transforms 2 §2.2).
@@ -100,22 +222,20 @@ fn individual_translate_matrix(
     width: f32,
     height: f32,
     ctx: &ValueContext,
-) -> Option<AffineTransform> {
+) -> Option<Matrix4> {
     match declared {
-        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => {
-            Some(AffineTransform::IDENTITY)
-        }
+        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => Some(Matrix4::IDENTITY),
         PropertyValue::LengthPercentage(lp) => {
             let local = ValueContext {
                 percentage_basis: Some(f64::from(width)),
                 ..*ctx
             };
             let tx = finite(lp.resolve(&local)?)?;
-            Some(AffineTransform::translation(tx, 0.0))
+            Some(Matrix4::translation(tx, 0.0, 0.0))
         }
         PropertyValue::Percentage(p) => {
             let tx = finite(f64::from(width) * (*p) / 100.0)?;
-            Some(AffineTransform::translation(tx, 0.0))
+            Some(Matrix4::translation(tx, 0.0, 0.0))
         }
         PropertyValue::Tokens(values) => {
             let args: Vec<&ComponentValue> = values
@@ -126,20 +246,19 @@ fn individual_translate_matrix(
                 [ComponentValue::PreservedToken(Token::Ident(kw))]
                     if kw.eq_ignore_ascii_case("none") =>
                 {
-                    Some(AffineTransform::IDENTITY)
+                    Some(Matrix4::IDENTITY)
                 }
-                [x] => Some(AffineTransform::translation(length(x, width, ctx)?, 0.0)),
-                [x, y] => Some(AffineTransform::translation(
+                [x] => Some(Matrix4::translation(length(x, width, ctx)?, 0.0, 0.0)),
+                [x, y] => Some(Matrix4::translation(
                     length(x, width, ctx)?,
                     length(y, height, ctx)?,
+                    0.0,
                 )),
-                [x, y, z] => {
-                    let _ = length(z, width, ctx)?;
-                    Some(AffineTransform::translation(
-                        length(x, width, ctx)?,
-                        length(y, height, ctx)?,
-                    ))
-                }
+                [x, y, z] => Some(Matrix4::translation(
+                    length(x, width, ctx)?,
+                    length(y, height, ctx)?,
+                    length(z, width, ctx)?,
+                )),
                 _ => None,
             }
         }
@@ -148,11 +267,9 @@ fn individual_translate_matrix(
 }
 
 /// Parses the individual `rotate` property (CSS Transforms 2 §2.3).
-fn individual_rotate_matrix(declared: &PropertyValue) -> Option<AffineTransform> {
+fn individual_rotate_matrix(declared: &PropertyValue) -> Option<Matrix4> {
     match declared {
-        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => {
-            Some(AffineTransform::IDENTITY)
-        }
+        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => Some(Matrix4::IDENTITY),
         PropertyValue::Tokens(values) => {
             let args: Vec<&ComponentValue> = values
                 .iter()
@@ -162,18 +279,18 @@ fn individual_rotate_matrix(declared: &PropertyValue) -> Option<AffineTransform>
                 [ComponentValue::PreservedToken(Token::Ident(kw))]
                     if kw.eq_ignore_ascii_case("none") =>
                 {
-                    Some(AffineTransform::IDENTITY)
+                    Some(Matrix4::IDENTITY)
                 }
-                [angle] => rotate_z_matrix(angle_radians(angle)?),
+                [angle] => Some(Matrix4::rotation_z(angle_radians(angle)?)),
                 [ComponentValue::PreservedToken(Token::Ident(axis)), angle]
                 | [angle, ComponentValue::PreservedToken(Token::Ident(axis))] => {
                     let rad = angle_radians(angle)?;
                     if axis.eq_ignore_ascii_case("x") {
-                        Some(AffineTransform::scale(1.0, rad.cos()))
+                        Some(Matrix4::rotation_x(rad))
                     } else if axis.eq_ignore_ascii_case("y") {
-                        Some(AffineTransform::scale(rad.cos(), 1.0))
+                        Some(Matrix4::rotation_y(rad))
                     } else if axis.eq_ignore_ascii_case("z") {
-                        rotate_z_matrix(rad)
+                        Some(Matrix4::rotation_z(rad))
                     } else {
                         None
                     }
@@ -187,18 +304,16 @@ fn individual_rotate_matrix(declared: &PropertyValue) -> Option<AffineTransform>
 }
 
 /// Parses the individual `scale` property (CSS Transforms 2 §2.4).
-fn individual_scale_matrix(declared: &PropertyValue) -> Option<AffineTransform> {
+fn individual_scale_matrix(declared: &PropertyValue) -> Option<Matrix4> {
     match declared {
-        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => {
-            Some(AffineTransform::IDENTITY)
-        }
+        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => Some(Matrix4::IDENTITY),
         PropertyValue::Number(n) => {
             let s = finite(*n)?;
-            Some(AffineTransform::scale(s, s))
+            Some(Matrix4::scale(s, s, 1.0))
         }
         PropertyValue::Percentage(p) => {
             let s = finite(*p / 100.0)?;
-            Some(AffineTransform::scale(s, s))
+            Some(Matrix4::scale(s, s, 1.0))
         }
         PropertyValue::Tokens(values) => {
             let args: Vec<&ComponentValue> = values
@@ -209,17 +324,18 @@ fn individual_scale_matrix(declared: &PropertyValue) -> Option<AffineTransform> 
                 [ComponentValue::PreservedToken(Token::Ident(kw))]
                     if kw.eq_ignore_ascii_case("none") =>
                 {
-                    Some(AffineTransform::IDENTITY)
+                    Some(Matrix4::IDENTITY)
                 }
                 [s] => {
                     let f = scale_factor(s)?;
-                    Some(AffineTransform::scale(f, f))
+                    Some(Matrix4::scale(f, f, 1.0))
                 }
-                [sx, sy] => Some(AffineTransform::scale(scale_factor(sx)?, scale_factor(sy)?)),
-                [sx, sy, sz] => {
-                    let _ = scale_factor(sz)?;
-                    Some(AffineTransform::scale(scale_factor(sx)?, scale_factor(sy)?))
-                }
+                [sx, sy] => Some(Matrix4::scale(scale_factor(sx)?, scale_factor(sy)?, 1.0)),
+                [sx, sy, sz] => Some(Matrix4::scale(
+                    scale_factor(sx)?,
+                    scale_factor(sy)?,
+                    scale_factor(sz)?,
+                )),
                 _ => None,
             }
         }
@@ -227,23 +343,18 @@ fn individual_scale_matrix(declared: &PropertyValue) -> Option<AffineTransform> 
     }
 }
 
-fn rotate_z_matrix(radians: f32) -> Option<AffineTransform> {
-    let (sin, cos) = radians.sin_cos();
-    AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0).ok()
-}
-
-/// Composes a `<transform-list>` left to right into one matrix.
+/// Composes a `<transform-list>` left to right into one 4x4 matrix.
 ///
-/// Spec: CSS Transforms 1 §5 — the list is post-multiplied, so the rightmost function is the
-/// first applied to a point.
+/// Spec: CSS Transforms 1 §5 — the list is post-multiplied, so the rightmost
+/// function is the first applied to a point.
 fn transform_matrix(
     values: &[ComponentValue],
     fragment_rect: PhysicalRect,
     ctx: &ValueContext,
-) -> Option<AffineTransform> {
+) -> Option<Matrix4> {
     let width = finite(fragment_rect.width)?;
     let height = finite(fragment_rect.height)?;
-    let mut matrix = AffineTransform::IDENTITY;
+    let mut matrix = Matrix4::IDENTITY;
     for value in values {
         match value {
             ComponentValue::PreservedToken(Token::Whitespace) => {}
@@ -256,32 +367,31 @@ fn transform_matrix(
     Some(matrix)
 }
 
-/// Builds the matrix of one `<transform-function>`.
+/// Builds the 4x4 matrix of one `<transform-function>`.
 ///
-/// Spec: CSS Transforms 1 §6 (`matrix()`, `translate()`, `scale()`, `rotate()`, `skew()`).
-/// CSS Transforms 2 §6 allows space-separated arguments, percentage `translate()`/`scale()`,
-/// and 2D-planar 3D equivalents (`translate3d`, `translateZ`, `scale3d`, `scaleZ`, `rotateZ`,
-/// `perspective`, and affine `matrix3d`).
-#[allow(clippy::many_single_char_names)]
+/// Spec: CSS Transforms 1 §6; CSS Transforms 2 §§6, 10.
 fn transform_function(
     name: &str,
     values: &[ComponentValue],
     width: f32,
     height: f32,
     ctx: &ValueContext,
-) -> Option<AffineTransform> {
+) -> Option<Matrix4> {
     let arguments = argument_values(values)?;
     match name.to_ascii_lowercase().as_str() {
         "matrix" | "matrix3d" => parse_matrix_transform(name, &arguments),
-        "translate" | "translate3d" | "translatex" | "translatey" => {
+        "translate" | "translate3d" | "translatex" | "translatey" | "translatez" => {
             parse_translate_transform(name, &arguments, width, height, ctx)
         }
-        "translatez" | "perspective" => {
+        "perspective" => {
             let [z] = arguments[..] else {
                 return None;
             };
-            let _ = length(z, width, ctx)?;
-            Some(AffineTransform::IDENTITY)
+            let d = length(z, width, ctx)?;
+            if !d.is_finite() || d <= 0.0 {
+                return None;
+            }
+            Some(Matrix4::perspective(d))
         }
         "scale" | "scale3d" | "scalex" | "scaley" | "scalez" => {
             parse_scale_transform(name, &arguments)
@@ -294,12 +404,12 @@ fn transform_function(
     }
 }
 
-fn parse_matrix_transform(name: &str, arguments: &[&ComponentValue]) -> Option<AffineTransform> {
+fn parse_matrix_transform(name: &str, arguments: &[&ComponentValue]) -> Option<Matrix4> {
     if name.eq_ignore_ascii_case("matrix") {
         let [m0, m1, m2, m3, m4, m5] = arguments[..] else {
             return None;
         };
-        return AffineTransform::new(
+        let affine = ae_raster::AffineTransform::new(
             number(m0)?,
             number(m1)?,
             number(m2)?,
@@ -307,7 +417,8 @@ fn parse_matrix_transform(name: &str, arguments: &[&ComponentValue]) -> Option<A
             number(m4)?,
             number(m5)?,
         )
-        .ok();
+        .ok()?;
+        return Some(Matrix4::from_affine(affine));
     }
     if arguments.len() != 16 {
         return None;
@@ -316,12 +427,7 @@ fn parse_matrix_transform(name: &str, arguments: &[&ComponentValue]) -> Option<A
     for (slot, arg) in m.iter_mut().zip(arguments) {
         *slot = number(arg)?;
     }
-    // Only orthographic 2D-planar matrix3d (no perspective/Z shear) maps exactly to 2D affine.
-    if m[2] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0 && (m[15] - 1.0).abs() <= 1e-6 {
-        AffineTransform::new(m[0], m[1], m[4], m[5], m[12], m[13]).ok()
-    } else {
-        None
-    }
+    Matrix4::from_cols(m).ok()
 }
 
 fn parse_translate_transform(
@@ -330,49 +436,47 @@ fn parse_translate_transform(
     width: f32,
     height: f32,
     ctx: &ValueContext,
-) -> Option<AffineTransform> {
+) -> Option<Matrix4> {
     match (name.to_ascii_lowercase().as_str(), arguments) {
         ("translate" | "translatex", [x]) => {
-            Some(AffineTransform::translation(length(x, width, ctx)?, 0.0))
+            Some(Matrix4::translation(length(x, width, ctx)?, 0.0, 0.0))
         }
-        ("translate", [x, y]) => Some(AffineTransform::translation(
+        ("translate", [x, y]) => Some(Matrix4::translation(
             length(x, width, ctx)?,
             length(y, height, ctx)?,
+            0.0,
         )),
-        ("translate3d", [x, y, z]) => {
-            let _ = length(z, width, ctx)?;
-            Some(AffineTransform::translation(
-                length(x, width, ctx)?,
-                length(y, height, ctx)?,
-            ))
-        }
-        ("translatey", [y]) => Some(AffineTransform::translation(0.0, length(y, height, ctx)?)),
+        ("translate3d", [x, y, z]) => Some(Matrix4::translation(
+            length(x, width, ctx)?,
+            length(y, height, ctx)?,
+            length(z, width, ctx)?,
+        )),
+        ("translatey", [y]) => Some(Matrix4::translation(0.0, length(y, height, ctx)?, 0.0)),
+        ("translatez", [z]) => Some(Matrix4::translation(0.0, 0.0, length(z, width, ctx)?)),
         _ => None,
     }
 }
 
-fn parse_scale_transform(name: &str, arguments: &[&ComponentValue]) -> Option<AffineTransform> {
+fn parse_scale_transform(name: &str, arguments: &[&ComponentValue]) -> Option<Matrix4> {
     match (name.to_ascii_lowercase().as_str(), arguments) {
         ("scale", [x]) => {
             let factor = scale_factor(x)?;
-            Some(AffineTransform::scale(factor, factor))
+            Some(Matrix4::scale(factor, factor, 1.0))
         }
-        ("scale", [x, y]) => Some(AffineTransform::scale(scale_factor(x)?, scale_factor(y)?)),
-        ("scale3d", [x, y, z]) => {
-            let _ = scale_factor(z)?;
-            Some(AffineTransform::scale(scale_factor(x)?, scale_factor(y)?))
-        }
-        ("scalex", [x]) => Some(AffineTransform::scale(scale_factor(x)?, 1.0)),
-        ("scaley", [y]) => Some(AffineTransform::scale(1.0, scale_factor(y)?)),
-        ("scalez", [z]) => {
-            let _ = scale_factor(z)?;
-            Some(AffineTransform::IDENTITY)
-        }
+        ("scale", [x, y]) => Some(Matrix4::scale(scale_factor(x)?, scale_factor(y)?, 1.0)),
+        ("scale3d", [x, y, z]) => Some(Matrix4::scale(
+            scale_factor(x)?,
+            scale_factor(y)?,
+            scale_factor(z)?,
+        )),
+        ("scalex", [x]) => Some(Matrix4::scale(scale_factor(x)?, 1.0, 1.0)),
+        ("scaley", [y]) => Some(Matrix4::scale(1.0, scale_factor(y)?, 1.0)),
+        ("scalez", [z]) => Some(Matrix4::scale(1.0, 1.0, scale_factor(z)?)),
         _ => None,
     }
 }
 
-fn parse_rotate_transform(name: &str, arguments: &[&ComponentValue]) -> Option<AffineTransform> {
+fn parse_rotate_transform(name: &str, arguments: &[&ComponentValue]) -> Option<Matrix4> {
     if name.eq_ignore_ascii_case("rotate3d") {
         let [x, y, z, angle] = arguments[..] else {
             return None;
@@ -380,58 +484,37 @@ fn parse_rotate_transform(name: &str, arguments: &[&ComponentValue]) -> Option<A
         let (nx, ny, nz) = (number(x)?, number(y)?, number(z)?);
         let radians = angle_radians(angle)?;
         if radians == 0.0 {
-            return Some(AffineTransform::IDENTITY);
+            return Some(Matrix4::IDENTITY);
         }
-        if nx == 0.0 && ny == 0.0 && nz != 0.0 {
-            let signed = if nz < 0.0 { -radians } else { radians };
-            return rotate_z_matrix(signed);
-        }
-        if ny == 0.0 && nz == 0.0 && nx != 0.0 {
-            return Some(AffineTransform::scale(1.0, radians.cos()));
-        }
-        if nx == 0.0 && nz == 0.0 && ny != 0.0 {
-            return Some(AffineTransform::scale(radians.cos(), 1.0));
-        }
-        return None;
+        return Some(Matrix4::rotation_3d(nx, ny, nz, radians));
     }
     let [angle] = arguments[..] else {
         return None;
     };
     let radians = angle_radians(angle)?;
     if name.eq_ignore_ascii_case("rotatex") {
-        // Spec: CSS Transforms 2 §6 — orthographic 2D projection of X-axis rotation.
-        return Some(AffineTransform::scale(1.0, radians.cos()));
+        return Some(Matrix4::rotation_x(radians));
     }
     if name.eq_ignore_ascii_case("rotatey") {
-        // Spec: CSS Transforms 2 §6 — orthographic 2D projection of Y-axis rotation.
-        return Some(AffineTransform::scale(radians.cos(), 1.0));
+        return Some(Matrix4::rotation_y(radians));
     }
-    rotate_z_matrix(radians)
+    Some(Matrix4::rotation_z(radians))
 }
 
-fn parse_skew_transform(name: &str, arguments: &[&ComponentValue]) -> Option<AffineTransform> {
+fn parse_skew_transform(name: &str, arguments: &[&ComponentValue]) -> Option<Matrix4> {
     match (name.to_ascii_lowercase().as_str(), arguments) {
-        ("skew" | "skewx", [ax]) => {
-            let tx = angle_radians(ax)?.tan();
-            AffineTransform::new(1.0, 0.0, tx, 1.0, 0.0, 0.0).ok()
-        }
-        ("skew", [ax, ay]) => {
-            let tx = angle_radians(ax)?.tan();
-            let ty = angle_radians(ay)?.tan();
-            AffineTransform::new(1.0, ty, tx, 1.0, 0.0, 0.0).ok()
-        }
-        ("skewy", [ay]) => {
-            let ty = angle_radians(ay)?.tan();
-            AffineTransform::new(1.0, ty, 0.0, 1.0, 0.0, 0.0).ok()
-        }
+        ("skew" | "skewx", [ax]) => Some(Matrix4::skew(angle_radians(ax)?, 0.0)),
+        ("skew", [ax, ay]) => Some(Matrix4::skew(angle_radians(ax)?, angle_radians(ay)?)),
+        ("skewy", [ay]) => Some(Matrix4::skew(0.0, angle_radians(ay)?)),
         _ => None,
     }
 }
 
 /// Flattens a function's argument component values.
 ///
-/// Whitespace and commas are separators in both the legacy comma-separated and the current
-/// space-separated syntax; an empty argument list or an empty comma-separated group is invalid.
+/// Whitespace and commas are separators in both the legacy comma-separated and
+/// the current space-separated syntax; an empty argument list or an empty
+/// comma-separated group is invalid.
 pub(super) fn argument_values(values: &[ComponentValue]) -> Option<Vec<&ComponentValue>> {
     let mut arguments = Vec::new();
     let mut group_is_empty = true;
@@ -456,26 +539,20 @@ pub(super) fn argument_values(values: &[ComponentValue]) -> Option<Vec<&Componen
 /// Border-box dimensions and offset used to resolve `transform-origin`.
 #[derive(Debug, Clone, Copy)]
 struct OriginBox {
-    /// Border-box width.
     width: f32,
-    /// Border-box height.
     height: f32,
-    /// Border-box left edge in document space.
     left: f32,
-    /// Border-box top edge in document space.
     top: f32,
 }
 
-/// Resolves `transform-origin` to a document-space point.
+/// Resolves `transform-origin` to a 3D document-space point `(x, y, z)`.
 ///
-/// The initial value is `50% 50%` (CSS Transforms 1 §5.1). Percentages resolve against the border
-/// box, keywords fill their own axis, and a third (z) value must be zero because the property
-/// tree is 2D.
+/// Spec: CSS Transforms 1 §5.1; CSS Transforms 2 §3.2.
 fn transform_origin(
     style: &ComputedStyle,
     fragment_rect: PhysicalRect,
     ctx: &ValueContext,
-) -> Option<(f32, f32)> {
+) -> Option<(f32, f32, f32)> {
     let origin_box = OriginBox {
         width: finite(fragment_rect.width)?,
         height: finite(fragment_rect.height)?,
@@ -485,6 +562,7 @@ fn transform_origin(
     let tokens = origin_tokens(style.get("transform-origin"))?;
     let mut x: Option<f32> = None;
     let mut y: Option<f32> = None;
+    let mut z: Option<f32> = None;
     for token in &tokens {
         match token {
             OriginToken::Keyword(keyword) => {
@@ -495,7 +573,14 @@ fn transform_origin(
                     set_once(&mut x, origin_length(value, origin_box.width, ctx)?)?;
                 } else if y.is_none() {
                     set_once(&mut y, origin_length(value, origin_box.height, ctx)?)?;
-                } else if !origin_is_zero(value) {
+                } else if z.is_none() {
+                    let zv = if origin_is_zero(value) {
+                        0.0
+                    } else {
+                        origin_length(value, origin_box.width, ctx)?
+                    };
+                    set_once(&mut z, zv)?;
+                } else {
                     return None;
                 }
             }
@@ -503,33 +588,23 @@ fn transform_origin(
     }
     let origin_x = origin_box.left + x.unwrap_or(origin_box.width * 0.5);
     let origin_y = origin_box.top + y.unwrap_or(origin_box.height * 0.5);
-    Some((origin_x, origin_y))
+    let origin_z = z.unwrap_or(0.0);
+    Some((origin_x, origin_y, origin_z))
 }
 
-/// One component of a computed `transform-origin`.
 #[derive(Debug, Clone, Copy)]
 enum OriginToken<'a> {
-    /// A bare keyword (`left`, `center`, `top`, …).
     Keyword(&'a str),
-    /// A length, percentage, or function value.
     Value(OriginValue<'a>),
 }
 
-/// One typed `transform-origin` value.
 #[derive(Debug, Clone, Copy)]
 enum OriginValue<'a> {
-    /// A token inside a computed token stream.
     Component(&'a ComponentValue),
-    /// A computed percentage, which [`ae_style`] types instead of leaving it as a token.
     Percentage(f32),
-    /// A computed unitless zero, which is a valid zero length.
     Zero,
 }
 
-/// Splits a computed `transform-origin` into keyword and value tokens.
-///
-/// Returns `None` when the computed value is neither absent (initial `50% 50%`), a single
-/// keyword, nor a token stream.
 fn origin_tokens(value: Option<&PropertyValue>) -> Option<Vec<OriginToken<'_>>> {
     match value {
         None => Some(Vec::new()),
@@ -546,8 +621,6 @@ fn origin_tokens(value: Option<&PropertyValue>) -> Option<Vec<OriginToken<'_>>> 
                 })
                 .collect(),
         ),
-        // A single typed percentage or zero computes to a typed value rather than a token
-        // stream (see `ae_style::computed::compute_value`).
         Some(PropertyValue::Percentage(percent)) => Some(vec![OriginToken::Value(
             OriginValue::Percentage(finite(*percent)?),
         )]),
@@ -558,7 +631,6 @@ fn origin_tokens(value: Option<&PropertyValue>) -> Option<Vec<OriginToken<'_>>> 
     }
 }
 
-/// Resolves one `transform-origin` value against `reference`.
 fn origin_length(value: &OriginValue<'_>, reference: f32, ctx: &ValueContext) -> Option<f32> {
     match value {
         OriginValue::Component(component) => length(component, reference, ctx),
@@ -570,7 +642,6 @@ fn origin_length(value: &OriginValue<'_>, reference: f32, ctx: &ValueContext) ->
     }
 }
 
-/// Whether one `transform-origin` value is an exactly-zero length.
 #[allow(clippy::float_cmp)]
 fn origin_is_zero(value: &OriginValue<'_>) -> bool {
     match value {
@@ -580,7 +651,6 @@ fn origin_is_zero(value: &OriginValue<'_>) -> bool {
     }
 }
 
-/// Applies one `transform-origin` keyword to the free axis.
 fn assign_origin_keyword(
     keyword: &str,
     x: &mut Option<f32>,
@@ -596,8 +666,6 @@ fn assign_origin_keyword(
     } else if keyword.eq_ignore_ascii_case("bottom") {
         set_once(y, origin_box.height)
     } else if keyword.eq_ignore_ascii_case("center") {
-        // `center` is ambiguous, so it fills the first free axis in x-then-y order. That is the
-        // `<position>` grammar's keyword pairing. Spec: CSS Values 4 §9.1.
         if x.is_none() {
             set_once(x, origin_box.width * 0.5)
         } else if y.is_none() {
@@ -610,7 +678,6 @@ fn assign_origin_keyword(
     }
 }
 
-/// Stores `value` in a free axis slot.
 fn set_once(slot: &mut Option<f32>, value: f32) -> Option<()> {
     if slot.is_some() {
         return None;

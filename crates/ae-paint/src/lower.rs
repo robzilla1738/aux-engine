@@ -310,47 +310,82 @@ fn lower_with(
         return Err(PaintError::Validation("device_scale overflows f32".into()));
     }
     let has_scale = (device_scale - 1.0).abs() > f64::EPSILON;
-    let scene_w = if has_scale {
-        scale_dimension(width, device_scale)?
+    let (scene_w, scene_h) = if has_scale {
+        (
+            scale_dimension(width, device_scale)?,
+            scale_dimension(height, device_scale)?,
+        )
     } else {
-        width
-    };
-    let scene_h = if has_scale {
-        scale_dimension(height, device_scale)?
-    } else {
-        height
+        (width, height)
     };
     let scale_tx = AffineTransform::scale(scale_f32, scale_f32);
     let layers = isolation_layers(display_list, trees)?;
     let mut commands = Vec::with_capacity(display_list.items.len());
     let mut cursor = LayerCursor::default();
     let mut caches = LowerCaches::new();
+    let all_2d = trees.transforms.is_all_2d();
     let mut last_scope: Option<(EffectNodeId, Option<ClipNodeId>)> = None;
-    for item in &display_list.items {
+    let mut idx = 0_usize;
+    while idx < display_list.items.len() {
+        let item = &display_list.items[idx];
         if caches.root_opacity(trees, item.effect)? == 0.0 {
+            idx += 1;
             continue;
         }
-        let resolved_clip = caches.resolved_clip(item, trees, has_scale, scale_tx)?;
-        let scope_key = (item.effect, item.clip);
-        if last_scope != Some(scope_key) {
-            sync_scopes(
-                &mut cursor,
-                item.effect,
-                &resolved_clip.complex,
-                resolved_clip.rect,
+        if !all_2d && let Some(ctx_root) = crate::lower_3d::item_context_root(item, trees)? {
+            idx = lower_preserve_3d_run(
+                display_list,
+                idx,
+                ctx_root,
+                scale_f32,
+                has_scale,
                 scale_tx,
+                scene_w,
+                scene_h,
                 trees,
                 &layers,
+                &mut caches,
+                &mut cursor,
+                &mut last_scope,
+                text,
                 &mut commands,
             )?;
-            last_scope = Some(scope_key);
+            continue;
         }
+        let resolved_clip = sync_item_scope(
+            item,
+            has_scale,
+            scale_tx,
+            trees,
+            &layers,
+            &mut caches,
+            &mut cursor,
+            &mut last_scope,
+            &mut commands,
+        )?;
         let opacity = caches.baked_opacity(trees, item.effect, &layers)?;
         let item_clip = if resolved_clip.complex.is_empty() {
             resolved_clip.rect
         } else {
             None
         };
+        if !all_2d && trees.transforms.has_3d(item.transform)? {
+            lower_single_3d_item(
+                idx,
+                item,
+                scale_f32,
+                opacity,
+                item_clip,
+                scene_w,
+                scene_h,
+                trees,
+                &layers,
+                text,
+                &mut commands,
+            )?;
+            idx += 1;
+            continue;
+        }
         push_item(
             item,
             scale_f32,
@@ -361,40 +396,183 @@ fn lower_with(
             text,
             &mut commands,
         )?;
+        idx += 1;
     }
     close_scopes(&mut cursor, 0, scale_tx, trees, &mut commands)?;
     if has_scale {
-        for command in &mut commands {
-            match command {
-                DisplayCommand::EndLayer { filter, .. }
-                | DisplayCommand::EndBlendLayer { filter, .. } => match filter {
-                    LayerFilter::Blur { radius } => *radius *= scale_f32,
-                    LayerFilter::DropShadow { dx, dy, blur, .. } => {
-                        *dx *= scale_f32;
-                        *dy *= scale_f32;
-                        *blur *= scale_f32;
-                    }
-                    _ => {}
-                },
-                DisplayCommand::BackdropFilter { filters, .. } => {
-                    for filter in filters {
-                        match filter {
-                            LayerFilter::Blur { radius } => *radius *= scale_f32,
-                            LayerFilter::DropShadow { dx, dy, blur, .. } => {
-                                *dx *= scale_f32;
-                                *dy *= scale_f32;
-                                *blur *= scale_f32;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        scale_device_filters(&mut commands, scale_f32);
     }
     DisplayScene::new(scene_w, scene_h, background, commands)
         .map_err(|err| PaintError::Raster(err.to_string()))
+}
+
+fn scale_device_filters(commands: &mut [DisplayCommand], scale_f32: f32) {
+    for command in commands {
+        match command {
+            DisplayCommand::EndLayer { filter, .. }
+            | DisplayCommand::EndBlendLayer { filter, .. } => {
+                scale_layer_filter(filter, scale_f32);
+            }
+            DisplayCommand::BackdropFilter { filters, .. } => {
+                for filter in filters {
+                    scale_layer_filter(filter, scale_f32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scale_layer_filter(filter: &mut LayerFilter, scale_f32: f32) {
+    match filter {
+        LayerFilter::Blur { radius } => *radius *= scale_f32,
+        LayerFilter::DropShadow { dx, dy, blur, .. } => {
+            *dx *= scale_f32;
+            *dy *= scale_f32;
+            *blur *= scale_f32;
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_single_3d_item(
+    orig_idx: usize,
+    item: &DisplayItem,
+    scale_f32: f32,
+    opacity: f32,
+    clip: Option<Rect>,
+    scene_w: u32,
+    scene_h: u32,
+    trees: &PaintPropertyTrees,
+    layers: &HashSet<EffectNodeId>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let world = trees.transforms.to_root_3d(item.transform)?;
+    if crate::lower_3d::is_culled_backface(item, world, trees) {
+        return Ok(());
+    }
+    let transfers = direct_transfers(trees, item.effect, layers)?;
+    let poly = crate::lower_3d::item_local_rect(item)
+        .map_or_else(Vec::new, |r| crate::lower_3d::rect_poly_3d(r, world));
+    let scene_item = crate::lower_3d::SceneItem3d {
+        orig_idx,
+        item,
+        world,
+        scale_f32,
+        opacity,
+        clip,
+        transfers,
+        poly,
+        split: false,
+    };
+    crate::lower_3d::lower_item_3d(&scene_item, scene_w, scene_h, text, commands)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_preserve_3d_run(
+    display_list: &DisplayList,
+    start: usize,
+    ctx_root: crate::properties::TransformNodeId,
+    scale_f32: f32,
+    has_scale: bool,
+    scale_tx: AffineTransform,
+    scene_w: u32,
+    scene_h: u32,
+    trees: &PaintPropertyTrees,
+    layers: &HashSet<EffectNodeId>,
+    caches: &mut LowerCaches,
+    cursor: &mut LayerCursor,
+    last_scope: &mut Option<(EffectNodeId, Option<ClipNodeId>)>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<usize, PaintError> {
+    let mut end = start + 1;
+    while end < display_list.items.len() {
+        if crate::lower_3d::item_context_root(&display_list.items[end], trees)? == Some(ctx_root) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let mut batch = Vec::with_capacity(end - start);
+    for (offset, entry) in display_list.items[start..end].iter().enumerate() {
+        if caches.root_opacity(trees, entry.effect)? == 0.0 {
+            continue;
+        }
+        let world = trees.transforms.to_root_3d(entry.transform)?;
+        if crate::lower_3d::is_culled_backface(entry, world, trees) {
+            continue;
+        }
+        let resolved_clip = caches.resolved_clip(entry, trees, has_scale, scale_tx)?;
+        let item_clip = if resolved_clip.complex.is_empty() {
+            resolved_clip.rect
+        } else {
+            None
+        };
+        let opacity = caches.baked_opacity(trees, entry.effect, layers)?;
+        let transfers = direct_transfers(trees, entry.effect, layers)?;
+        let poly = crate::lower_3d::item_local_rect(entry)
+            .map_or_else(Vec::new, |r| crate::lower_3d::rect_poly_3d(r, world));
+        batch.push(crate::lower_3d::SceneItem3d {
+            orig_idx: start + offset,
+            item: entry,
+            world,
+            scale_f32,
+            opacity,
+            clip: item_clip,
+            transfers,
+            poly,
+            split: false,
+        });
+    }
+    let sorted = crate::lower_3d::sort_and_split_preserve_3d(batch);
+    for scene_item in &sorted {
+        let _ = sync_item_scope(
+            scene_item.item,
+            has_scale,
+            scale_tx,
+            trees,
+            layers,
+            caches,
+            cursor,
+            last_scope,
+            commands,
+        )?;
+        crate::lower_3d::lower_item_3d(scene_item, scene_w, scene_h, text, commands)?;
+    }
+    Ok(end)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_item_scope(
+    item: &DisplayItem,
+    has_scale: bool,
+    scale_tx: AffineTransform,
+    trees: &PaintPropertyTrees,
+    layers: &HashSet<EffectNodeId>,
+    caches: &mut LowerCaches,
+    cursor: &mut LayerCursor,
+    last_scope: &mut Option<(EffectNodeId, Option<ClipNodeId>)>,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<Arc<ResolvedClip>, PaintError> {
+    let resolved_clip = caches.resolved_clip(item, trees, has_scale, scale_tx)?;
+    let scope_key = (item.effect, item.clip);
+    if *last_scope != Some(scope_key) {
+        sync_scopes(
+            cursor,
+            item.effect,
+            &resolved_clip.complex,
+            resolved_clip.rect,
+            scale_tx,
+            trees,
+            layers,
+            commands,
+        )?;
+        *last_scope = Some(scope_key);
+    }
+    Ok(resolved_clip)
 }
 
 #[derive(Clone, PartialEq)]
@@ -1106,7 +1284,7 @@ fn raster_filter(filter: FilterEffect) -> LayerFilter {
 }
 
 #[derive(Clone, Copy)]
-enum ColorTransfer {
+pub(crate) enum ColorTransfer {
     Invert(f32),
     Grayscale(f32),
     Brightness(f32),
@@ -1134,9 +1312,9 @@ impl ColorTransfer {
 
 /// Opacity and single-item color transfers applied to one item's own color.
 #[derive(Clone, Copy)]
-struct DirectPaint<'a> {
-    opacity: f32,
-    transfers: &'a [ColorTransfer],
+pub(crate) struct DirectPaint<'a> {
+    pub(crate) opacity: f32,
+    pub(crate) transfers: &'a [ColorTransfer],
 }
 
 #[allow(clippy::float_cmp)]
@@ -1183,7 +1361,7 @@ fn direct_transfers(
     Ok(transfers)
 }
 
-fn transfer_color(mut color: LinearColor, transfers: &[ColorTransfer]) -> LinearColor {
+pub(crate) fn transfer_color(mut color: LinearColor, transfers: &[ColorTransfer]) -> LinearColor {
     for transfer in transfers {
         match *transfer {
             ColorTransfer::Invert(amount) => {
@@ -1946,7 +2124,7 @@ fn resolve_clip(
     })
 }
 
-fn scale_opacity(mut color: LinearColor, opacity: f32) -> LinearColor {
+pub(crate) fn scale_opacity(mut color: LinearColor, opacity: f32) -> LinearColor {
     color.a *= opacity;
     color
 }

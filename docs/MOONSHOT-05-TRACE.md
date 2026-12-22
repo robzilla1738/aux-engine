@@ -5,9 +5,9 @@ Branch: `m05/trace`.
 
 ## Always-on per-page phase tracing
 
-`crates/ae-base/src/phase_trace.rs` defines the shared trace session, the 13
+`crates/ae-base/src/phase_trace.rs` defines the shared trace session, the 14
 required phases (`dns`, `connect`, `tls`, `fetch`, `parse`, `script_compile`,
-`script_run`, `style`, `layout`, `paint`, `raster`, `ipc`, `idle_wait`), RAII
+`script_run`, `style`, `layout`, `paint`, `raster`, `ipc`, `idle_wait`, `fetch_wait`), RAII
 spans, named marks, LCP candidate area, and the stable
 `aux-engine/phase-trace@1` JSON receipt.
 
@@ -26,7 +26,7 @@ Instrumentation points on the real render path:
   `PhaseTrace` into `RenderedPage::phase_trace`.
 - `ae-shell-headless::net_loader`: subresource prefetch worker threads inherit
   the page trace session so their network phases are recorded on the same
-  receipt.
+  receipt. `fetch_wait` covers the page thread while it blocks on them.
 - `ae-renderer`: IPC recv/send spans and a per-load renderer trace session
   (writes `renderer-<pid>-<view>-<nav>-<request>.json` to
   `AE_PHASE_TRACE_DIR` when set). Failed/cancelled loads clear the session.
@@ -44,14 +44,27 @@ ae-shell-headless render page.html out.png --trace trace.json --report report.js
 per-page JSON receipt. `RenderedPage::phase_trace.to_json()` is the same
 receipt for embedders.
 
-Trace schema includes `phases` for all 13 phases with `count`/`total_ns`/
-`max_ns`, `spans` (`phase`/`start_ns`/`duration_ns`), `marks` (`load`,
-`first_paint`), and `timings` (`first_paint_ns`, `lcp_ns`, `load_ns`,
+Trace schema includes `phases` for all 14 phases with `count`/`total_ns`/
+`self_ns`/`max_ns`, `spans` (`phase`/`start_ns`/`duration_ns`/`self_ns`),
+`marks` (`load`, `first_paint`, `script_cutoff`), and `timings` (`first_paint_ns`, `lcp_ns`, `load_ns`,
 `lcp_area_px2`, nullable when unmeasured).
+
+`total_ns` counts a nested span in every phase that encloses it. `self_ns`
+subtracts spans nested on the same thread and page, so the `idle_wait` self time
+is what the post-load drain spent outside script, style, layout and fetch spans.
+
+A script the evaluation deadline stops after `load` leaves the page in whatever
+state it had reached. The render report names that instead of passing the page off
+as finished: `script_cutoffs`, `script_cutoff_messages` and
+`post_load_budget_reached` in `--report`, an `INCOMPLETE` note on the CLI line,
+and one `script_cutoff` mark per stop. The deadline itself is unchanged.
+
+`tools/perf/page_load_lab.py` serves delayed local pages to one or two binaries
+and prints these fields side by side.
 
 Guarding tests:
 
-- `cargo test -p ae-base` (schema has all 13 phases, span/mark/timing
+- `cargo test -p ae-base` (schema has all 14 phases, span/mark/timing
   recording, inert when off, worker session sharing, nested restore).
 - `cargo test -p ae-shell-headless --test phase_trace` (offline render,
   real local HTTP render with DNS/connect/fetch, CLI JSON receipt).

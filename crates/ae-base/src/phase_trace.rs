@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -48,11 +49,14 @@ pub enum Phase {
     Ipc,
     /// Post-load idle wait / animation-frame drain.
     IdleWait,
+    /// The page thread blocked on parallel fetch workers. The transfers
+    /// themselves are [`Self::Fetch`] spans on the worker threads.
+    FetchWait,
 }
 
 impl Phase {
     /// Every phase guaranteed to appear in a trace receipt schema.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Dns,
         Self::Connect,
         Self::Tls,
@@ -66,6 +70,7 @@ impl Phase {
         Self::Raster,
         Self::Ipc,
         Self::IdleWait,
+        Self::FetchWait,
     ];
 
     /// Stable JSON key and diagnostic name for this phase.
@@ -85,6 +90,7 @@ impl Phase {
             Self::Raster => "raster",
             Self::Ipc => "ipc",
             Self::IdleWait => "idle_wait",
+            Self::FetchWait => "fetch_wait",
         }
     }
 }
@@ -98,6 +104,13 @@ pub struct PhaseSpan {
     pub start_ns: u64,
     /// Span duration in nanoseconds.
     pub duration_ns: u64,
+    /// Part of [`Self::duration_ns`] not covered by spans nested inside this
+    /// one on the same thread.
+    ///
+    /// The post-load drain runs scripts, which force style and layout, so
+    /// durations of enclosing phases overlap. Self times never do: on one
+    /// thread they add up to the traced time.
+    pub self_ns: u64,
 }
 
 impl PhaseSpan {
@@ -182,6 +195,16 @@ impl PhaseTrace {
             .iter()
             .filter(|span| span.phase == phase)
             .fold(0u64, |total, span| total.saturating_add(span.duration_ns))
+    }
+
+    /// Sum of [`PhaseSpan::self_ns`] for `phase`, in nanoseconds: time spent in
+    /// this phase and in no phase nested inside it.
+    #[must_use]
+    pub fn phase_self_ns(&self, phase: Phase) -> u64 {
+        self.spans
+            .iter()
+            .filter(|span| span.phase == phase)
+            .fold(0u64, |total, span| total.saturating_add(span.self_ns))
     }
 
     /// Maximum recorded span duration for `phase`, in nanoseconds.
@@ -308,10 +331,11 @@ impl PhaseTrace {
             push_json_string(&mut out, phase.name());
             let _ = write!(
                 out,
-                ":{{\"count\":{},\"total_ns\":{},\"max_ns\":{}}}",
+                ":{{\"count\":{},\"total_ns\":{},\"max_ns\":{},\"self_ns\":{}}}",
                 self.phase_count(*phase),
                 self.phase_total_ns(*phase),
-                self.phase_max_ns(*phase)
+                self.phase_max_ns(*phase),
+                self.phase_self_ns(*phase)
             );
         }
         out.push_str("},\"spans\":[");
@@ -323,8 +347,8 @@ impl PhaseTrace {
             push_json_string(&mut out, span.phase.name());
             let _ = write!(
                 out,
-                ",\"start_ns\":{},\"duration_ns\":{}}}",
-                span.start_ns, span.duration_ns
+                ",\"start_ns\":{},\"duration_ns\":{},\"self_ns\":{}}}",
+                span.start_ns, span.duration_ns, span.self_ns
             );
         }
         out.push_str("],\"marks\":{");
@@ -419,16 +443,19 @@ impl TraceSession {
         }
     }
 
-    fn record_span(&self, phase: Phase, start: Instant, end: Instant) {
+    fn same_page(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    fn record_span(&self, phase: Phase, start: Instant, duration_ns: u64, nested_ns: u64) {
         let mut inner = self.lock();
         let start_ns = u64::try_from(start.saturating_duration_since(inner.start).as_nanos())
             .unwrap_or(u64::MAX);
-        let duration_ns =
-            u64::try_from(end.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX);
         inner.spans.push(PhaseSpan {
             phase,
             start_ns,
             duration_ns,
+            self_ns: duration_ns.saturating_sub(nested_ns),
         });
     }
 
@@ -502,6 +529,17 @@ impl TraceSession {
 
 thread_local! {
     static ACTIVE: RefCell<Option<TraceSession>> = const { RefCell::new(None) };
+    /// Spans open on this thread, outermost first.
+    static OPEN: RefCell<Vec<OpenSpan>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One span still open on the current thread.
+struct OpenSpan {
+    phase: Phase,
+    start: Instant,
+    session: TraceSession,
+    /// Time of the spans that opened and closed directly inside this one.
+    nested_ns: u64,
 }
 
 /// Starts a new page trace session without installing it on a thread.
@@ -580,23 +618,46 @@ impl Drop for RestoreSession {
 }
 
 /// RAII phase span. Records on drop only when a session was active at entry.
+///
+/// Not `Send`: nesting is tracked per thread, so a span ends where it began.
 pub struct PhaseGuard {
-    record: Option<(Phase, Instant, TraceSession)>,
+    /// Position of this span in the thread's open-span stack.
+    depth: Option<usize>,
+    _thread_bound: PhantomData<*const ()>,
 }
 
 impl std::fmt::Debug for PhaseGuard {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PhaseGuard")
-            .field("active", &self.record.is_some())
+            .field("active", &self.depth.is_some())
             .finish()
     }
 }
 
 impl Drop for PhaseGuard {
     fn drop(&mut self) {
-        if let Some((phase, start, session)) = self.record.take() {
-            session.record_span(phase, start, Instant::now());
+        let Some(depth) = self.depth.take() else {
+            return;
+        };
+        let end = Instant::now();
+        // A guard dropped out of order closes the spans opened inside it; their
+        // own guards then find nothing left to record.
+        while let Some(open) = OPEN.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            (stack.len() > depth).then(|| stack.pop()).flatten()
+        }) {
+            let duration_ns = u64::try_from(end.saturating_duration_since(open.start).as_nanos())
+                .unwrap_or(u64::MAX);
+            OPEN.with(|stack| {
+                if let Some(parent) = stack.borrow_mut().last_mut()
+                    && parent.session.same_page(&open.session)
+                {
+                    parent.nested_ns = parent.nested_ns.saturating_add(duration_ns);
+                }
+            });
+            open.session
+                .record_span(open.phase, open.start, duration_ns, open.nested_ns);
         }
     }
 }
@@ -604,8 +665,22 @@ impl Drop for PhaseGuard {
 /// Begins a span for `phase`. Inert when no trace session is active.
 #[must_use]
 pub fn span(phase: Phase) -> PhaseGuard {
-    let record = current_session().map(|session| (phase, Instant::now(), session));
-    PhaseGuard { record }
+    let depth = current_session().map(|session| {
+        OPEN.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            stack.push(OpenSpan {
+                phase,
+                start: Instant::now(),
+                session,
+                nested_ns: 0,
+            });
+            stack.len() - 1
+        })
+    });
+    PhaseGuard {
+        depth,
+        _thread_bound: PhantomData,
+    }
 }
 
 /// Records a named instant mark on the active session.
@@ -646,12 +721,6 @@ pub fn record_script_execution(sample: ScriptExecutionSample) {
     }
 }
 
-/// Runs `body` and records an explicit phase span even when no thread-local
-/// session was active at entry (used by the renderer's manual session setup).
-pub fn record_span_duration(session: &TraceSession, phase: Phase, start: Instant, end: Instant) {
-    session.record_span(phase, start, end);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,6 +746,7 @@ mod tests {
                 "raster",
                 "ipc",
                 "idle_wait",
+                "fetch_wait",
             ]
         );
         let json = PhaseTrace::default().to_json();
@@ -786,6 +856,64 @@ mod tests {
         assert!(json.contains("\"lcp_area_px2\":12345"));
         assert!(json.contains("\"raster\":{\"count\":1"));
         assert_eq!(trace.phase_total_ns(Phase::Ipc), 0);
+    }
+
+    #[test]
+    fn self_time_excludes_nested_spans_and_keeps_total_time() {
+        let ((), trace) = collect_page(|| {
+            let _drain = span(Phase::IdleWait);
+            thread::sleep(Duration::from_millis(2));
+            let _script = span(Phase::ScriptRun);
+            thread::sleep(Duration::from_millis(3));
+            for _ in 0..2 {
+                let _style = span(Phase::Style);
+                thread::sleep(Duration::from_millis(4));
+            }
+        });
+        let total = |phase| trace.phase_total_ns(phase);
+        let own = |phase| trace.phase_self_ns(phase);
+        assert_eq!(own(Phase::Style), total(Phase::Style));
+        assert_eq!(
+            own(Phase::ScriptRun),
+            total(Phase::ScriptRun) - total(Phase::Style)
+        );
+        assert_eq!(
+            own(Phase::IdleWait),
+            total(Phase::IdleWait) - total(Phase::ScriptRun)
+        );
+        assert!(own(Phase::IdleWait) >= 2_000_000);
+        assert!(own(Phase::ScriptRun) >= 3_000_000);
+        assert!(trace.to_json().contains("\"self_ns\":"));
+    }
+
+    #[test]
+    fn a_nested_page_is_not_subtracted_from_the_outer_page() {
+        let ((), outer) = collect_page(|| {
+            let _layout = span(Phase::Layout);
+            let ((), inner) = collect_page(|| {
+                let _paint = span(Phase::Paint);
+                thread::sleep(Duration::from_millis(1));
+            });
+            assert_eq!(inner.phase_count(Phase::Paint), 1);
+        });
+        assert_eq!(
+            outer.phase_self_ns(Phase::Layout),
+            outer.phase_total_ns(Phase::Layout)
+        );
+    }
+
+    #[test]
+    fn out_of_order_guard_drop_records_each_span_once() {
+        let ((), trace) = collect_page(|| {
+            let outer = span(Phase::ScriptRun);
+            let inner = span(Phase::Style);
+            drop(outer);
+            drop(inner);
+            let _next = span(Phase::Layout);
+        });
+        assert_eq!(trace.phase_count(Phase::ScriptRun), 1);
+        assert_eq!(trace.phase_count(Phase::Style), 1);
+        assert_eq!(trace.phase_count(Phase::Layout), 1);
     }
 
     #[test]

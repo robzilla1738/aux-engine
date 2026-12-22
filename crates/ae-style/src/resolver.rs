@@ -12,7 +12,7 @@ mod markers;
 mod presentational;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use ae_css::conditional::{ContainerCondition, SupportsCondition};
 use ae_css::media::MediaEnvironment;
@@ -28,14 +28,15 @@ use crate::cascade::{
     cascade_declarations, cascade_property_key, deferred_shorthand, expand_shorthands,
 };
 use crate::computed::{
-    ComputedStyle, CustomProperties, CustomPropertyLookup, compute_value, cyclic_custom_properties,
-    initial_value, is_inherited_property, substitute_var, tokens_contain_tree_counting,
+    ComputedStyle, CustomProperties, CustomPropertyLookup, PropertyMap, compute_value,
+    cyclic_custom_properties, initial_value, is_inherited_property, substitute_var,
+    tokens_contain_tree_counting,
 };
 use crate::container::ResolvedContainers;
 use crate::element::Element;
 use crate::matcher::{
-    MatchingContext, RuleIndex, matches_complex, matches_part, matches_selector_list,
-    matches_slotted,
+    MatchingContext, RuleIndex, ancestor_mask, compound_mask, matches_complex, matches_part,
+    matches_selector_list, matches_slotted,
 };
 use crate::properties::validate_declaration_value;
 use crate::rule_tree::{RuleStep, RuleTree};
@@ -251,6 +252,16 @@ struct SharedStyle {
     style: Arc<ComputedStyle>,
     /// Pins the parent style whose address is `parent_id`.
     parent: Option<Arc<ComputedStyle>>,
+    /// Last cascade pass that used this record.
+    last_pass: u64,
+}
+
+impl SharedStyle {
+    /// Whether the document timeline is an input of this style: the same test
+    /// that decides whether the cascade samples animations at all.
+    fn samples_clock(&self) -> bool {
+        self.style.get("animation").is_some() || self.style.get("animation-name").is_some()
+    }
 }
 
 const RULE_MASK_ELEMENT: u8 = 1 << 0;
@@ -292,12 +303,13 @@ struct ScopeGroupInfo {
     innermost_uses_scope: bool,
 }
 
-/// Per-sheet matching state. Namespace bindings are lexical to each stylesheet
-/// (CSS Namespaces 3 §2.1), never merged document-wide.
+/// Per-sheet matching state that depends on the stylesheet alone, so every
+/// resolver holding the same sheet shares one copy. Namespace bindings are
+/// lexical to each stylesheet (CSS Namespaces 3 §2.1), never merged
+/// document-wide.
 #[derive(Debug)]
-struct SheetIndex {
+struct CompiledSheet {
     sheet: Arc<Stylesheet>,
-    origin: CascadeOrigin,
     /// Full rule index (used for shadow `::part`/`::slotted` and pseudo-element chains).
     index: RuleIndex,
     /// Rule index containing only rules that can match an ordinary element.
@@ -308,22 +320,55 @@ struct SheetIndex {
     sheet_pseudo_mask: u8,
     namespaces: HashMap<String, String>,
     default_namespace: Option<String>,
-    /// Ordinal in document order (UA sheet = 0); high bits of the composite cascade order.
-    sheet_ord: u64,
     /// Pre-expanded and grammar-validated declarations indexed by `style_rules` index.
     rule_inputs: Vec<Vec<PreExpandedInput>>,
     /// Whether any declaration in `style_rules[i]` contains a tree-counting function.
     rule_has_tree_counting: Vec<bool>,
     /// Bitmask of target pseudo-element categories indexed by `style_rules` index.
     rule_pseudo_mask: Vec<u8>,
-    /// Precomputed cascade layer positions indexed by `style_rules` index.
-    rule_layers: Vec<Vec<u32>>,
     /// Unique non-empty `@scope` chains in this sheet.
     scope_groups: Vec<ScopeGroupInfo>,
     /// Index into `scope_groups` for each rule in `style_rules`, or `None` when unscoped.
     rule_scope_group: Vec<Option<u32>>,
+    /// Ancestor-filter bits each selector of `style_rules[i]` requires.
+    rule_ancestor_masks: Vec<Vec<u128>>,
     /// Whether `style_rules[i].selectors` contains `:scope`.
     rule_uses_scope: Vec<bool>,
+    /// What a mutation can invalidate through this sheet's selectors.
+    invalidation: crate::invalidation::InvalidationAnalysis,
+    /// `PSEUDO_*` bits this sheet selects.
+    pseudo_flags: u8,
+}
+
+/// One stylesheet at its place in a resolver's cascade order.
+#[derive(Debug)]
+struct SheetIndex {
+    compiled: Arc<CompiledSheet>,
+    origin: CascadeOrigin,
+    /// Ordinal in document order (UA sheet = 0); high bits of the composite cascade order.
+    sheet_ord: u64,
+    /// Precomputed cascade layer positions indexed by `style_rules` index.
+    rule_layers: Vec<Vec<u32>>,
+}
+
+impl SheetIndex {
+    fn new(compiled: Arc<CompiledSheet>, origin: CascadeOrigin, sheet_ord: u64) -> Self {
+        let rule_layers = vec![Vec::new(); compiled.sheet.style_rules.len()];
+        Self {
+            compiled,
+            origin,
+            sheet_ord,
+            rule_layers,
+        }
+    }
+}
+
+impl std::ops::Deref for SheetIndex {
+    type Target = CompiledSheet;
+
+    fn deref(&self) -> &CompiledSheet {
+        &self.compiled
+    }
 }
 
 /// Whether `list` contains `:scope` or top-level `&` (`SimpleSelector::Nesting`),
@@ -376,22 +421,7 @@ fn scope_root_bloom_masks(root: &SelectorList) -> Option<Vec<u128>> {
     }
     let mut masks = Vec::with_capacity(root.selectors.len());
     for selector in &root.selectors {
-        let subject = selector.compounds.last()?;
-        let mut mask = 0_u128;
-        for simple in &subject.simples {
-            match simple {
-                SimpleSelector::Id(id) => {
-                    mask |= StyleBloom::mask_with(Some(b'#'), id.as_str(), false);
-                }
-                SimpleSelector::Class(class) => {
-                    mask |= StyleBloom::mask_with(Some(b'.'), class.as_str(), false);
-                }
-                SimpleSelector::Type { name, .. } => {
-                    mask |= StyleBloom::mask_with(None, name.as_str(), true);
-                }
-                _ => {}
-            }
-        }
+        let mask = compound_mask(selector.compounds.last()?);
         if mask == 0 {
             return None;
         }
@@ -466,7 +496,15 @@ fn preexpand_declarations(declarations: &[RawDeclaration]) -> Vec<PreExpandedInp
     out
 }
 
-fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u64) -> SheetIndex {
+/// The UA sheet is immutable for the life of the process, and every shadow root
+/// has its own resolver over it.
+fn compiled_ua_sheet() -> Arc<CompiledSheet> {
+    static COMPILED: LazyLock<Arc<CompiledSheet>> =
+        LazyLock::new(|| Arc::new(compile_sheet(ua_stylesheet())));
+    Arc::clone(&COMPILED)
+}
+
+fn compile_sheet(sheet: Arc<Stylesheet>) -> CompiledSheet {
     let mut namespaces = HashMap::new();
     let mut default_namespace = None;
     for (key, value) in &sheet.namespaces {
@@ -543,23 +581,38 @@ fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u
             rule_uses_scope.push(selector_list_depends_on_scope(&rule.selectors));
         }
     }
-    let rule_layers = vec![Vec::new(); sheet.style_rules.len()];
-    SheetIndex {
+    let mut pseudo_flags = 0_u8;
+    for (pseudo, flag) in [
+        (PseudoElement::FirstLine, PSEUDO_FIRST_LINE),
+        (PseudoElement::FirstLetter, PSEUDO_FIRST_LETTER),
+        (PseudoElement::Before, PSEUDO_BEFORE),
+        (PseudoElement::After, PSEUDO_AFTER),
+    ] {
+        if sheet_selects_pseudo(&sheet, &pseudo) {
+            pseudo_flags |= flag;
+        }
+    }
+    let rule_ancestor_masks = sheet
+        .style_rules
+        .iter()
+        .map(|rule| rule.selectors.selectors.iter().map(ancestor_mask).collect())
+        .collect();
+    CompiledSheet {
+        invalidation: crate::invalidation::analyze_stylesheet(&sheet),
+        pseudo_flags,
         sheet,
-        origin,
         index,
         element_index,
         pseudo_indices,
         sheet_pseudo_mask,
         namespaces,
         default_namespace,
-        sheet_ord,
         rule_inputs,
         rule_has_tree_counting,
         rule_pseudo_mask: rule_pseudo_mask_vec,
-        rule_layers,
         scope_groups,
         rule_scope_group,
+        rule_ancestor_masks,
         rule_uses_scope,
     }
 }
@@ -600,7 +653,18 @@ pub struct StyleResolver {
     /// freezes every running animation at the origin, which is the initial
     /// value: a caller that never opts in never sees time pass.
     animation_time_ms: f64,
+    /// Ordinal of the current cascade over the document, counted from 1.
+    pass: u64,
 }
+
+/// Cascades a shared style outlives its last use by. `getComputedStyle` and
+/// layout cascade in turn with different inputs, and neither may evict the
+/// other's styles.
+const RETAINED_PASSES: u64 = 2;
+
+/// Rule paths are never removed one by one. Past this many the tree and the
+/// styles keyed by it start over.
+const MAX_RULE_NODES: usize = 1 << 17;
 
 const PSEUDO_FIRST_LINE: u8 = 1 << 0;
 const PSEUDO_FIRST_LETTER: u8 = 1 << 1;
@@ -701,49 +765,46 @@ impl StyleResolver {
     /// Creates a resolver with the UA sheet plus author sheets in document order.
     #[must_use]
     pub fn new(author_sheets: &[Arc<Stylesheet>], media: MediaEnvironment) -> Self {
-        let ua_sheet = ua_stylesheet();
-        let mut indices = Vec::new();
-        let mut index_inputs: Vec<(Arc<Stylesheet>, CascadeOrigin)> =
-            vec![(Arc::clone(&ua_sheet), CascadeOrigin::UserAgent)];
+        Self::with_reuse(author_sheets, media, None)
+    }
+
+    /// [`StyleResolver::new`], taking the rule index of every sheet `previous`
+    /// also held instead of building it again.
+    ///
+    /// Only sheet-local state carries over. Cascade order, layer positions,
+    /// conditional rules and shared styles are computed for the new inputs, so
+    /// the result equals a resolver built from nothing.
+    #[must_use]
+    pub fn with_reuse(
+        author_sheets: &[Arc<Stylesheet>],
+        media: MediaEnvironment,
+        previous: Option<&Self>,
+    ) -> Self {
+        let known: HashMap<*const Stylesheet, &Arc<CompiledSheet>> = previous
+            .into_iter()
+            .flat_map(|resolver| &resolver.indices)
+            .map(|entry| (Arc::as_ptr(&entry.sheet), &entry.compiled))
+            .collect();
+        let mut indices = vec![SheetIndex::new(
+            compiled_ua_sheet(),
+            CascadeOrigin::UserAgent,
+            0,
+        )];
         for sheet in author_sheets {
-            index_inputs.push((Arc::clone(sheet), CascadeOrigin::Author));
-        }
-        for (sheet_idx, (sheet, origin)) in index_inputs.into_iter().enumerate() {
-            let sheet_ord = u64::try_from(sheet_idx).unwrap_or(u64::MAX);
-            indices.push(build_sheet_index(sheet, origin, sheet_ord));
-        }
-        let invalidation = indices
-            .iter()
-            .map(|entry| crate::invalidation::analyze_stylesheet(&entry.sheet))
-            .fold(
-                crate::invalidation::InvalidationAnalysis::default(),
-                crate::invalidation::InvalidationAnalysis::union,
+            let compiled = known.get(&Arc::as_ptr(sheet)).map_or_else(
+                || Arc::new(compile_sheet(Arc::clone(sheet))),
+                |compiled| Arc::clone(compiled),
             );
-        let mut pseudo_flags = 0_u8;
-        if indices
-            .iter()
-            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::FirstLine))
-        {
-            pseudo_flags |= PSEUDO_FIRST_LINE;
+            let sheet_ord = u64::try_from(indices.len()).unwrap_or(u64::MAX);
+            indices.push(SheetIndex::new(compiled, CascadeOrigin::Author, sheet_ord));
         }
-        if indices
+        let invalidation = indices.iter().map(|entry| entry.invalidation).fold(
+            crate::invalidation::InvalidationAnalysis::default(),
+            crate::invalidation::InvalidationAnalysis::union,
+        );
+        let pseudo_flags = indices
             .iter()
-            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::FirstLetter))
-        {
-            pseudo_flags |= PSEUDO_FIRST_LETTER;
-        }
-        if indices
-            .iter()
-            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::Before))
-        {
-            pseudo_flags |= PSEUDO_BEFORE;
-        }
-        if indices
-            .iter()
-            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::After))
-        {
-            pseudo_flags |= PSEUDO_AFTER;
-        }
+            .fold(0_u8, |flags, entry| flags | entry.pseudo_flags);
         let pseudo_keys = indices
             .iter()
             .flat_map(|entry| sheet_pseudo_keys(&entry.sheet))
@@ -766,6 +827,7 @@ impl StyleResolver {
             pseudo_keys,
             pseudo_chains,
             animation_time_ms: 0.0,
+            pass: 1,
         };
         resolver.rebuild_conditional_state();
         resolver
@@ -776,9 +838,10 @@ impl StyleResolver {
     ///
     /// Spec: CSS Animations 1 §4.9 and Web Animations 1 §4.4. Non-finite values
     /// are ignored and negative values clamp to the origin, so a host clock that
-    /// has not advanced yet samples at `t = 0`. Changing the time invalidates
-    /// the style-sharing cache: an equal declaration no longer implies an equal
-    /// animated style.
+    /// has not advanced yet samples at `t = 0`. Changing the time drops the
+    /// shared styles that sampled the old one: an equal declaration no longer
+    /// implies an equal animated style. A descendant's share key names its
+    /// parent style, so it follows the parent.
     pub fn set_animation_time_ms(&mut self, ms: f64) {
         if !ms.is_finite() {
             return;
@@ -788,7 +851,49 @@ impl StyleResolver {
             return;
         }
         self.animation_time_ms = ms;
-        self.sharing_cache.clear();
+        self.retain_shared(|record| !record.samples_clock());
+    }
+
+    /// Whether a resolver built from `author_sheets` and `media` would resolve
+    /// every element exactly as this one does.
+    ///
+    /// Sheets compare by identity: a changed sheet is a new allocation, and this
+    /// resolver keeps its own sheets alive, so an address cannot be reused.
+    #[must_use]
+    pub fn built_from(&self, author_sheets: &[Arc<Stylesheet>], media: &MediaEnvironment) -> bool {
+        self.media == *media
+            && self.indices.len() == author_sheets.len() + 1
+            && self
+                .indices
+                .iter()
+                .skip(1)
+                .zip(author_sheets)
+                .all(|(entry, sheet)| {
+                    entry.origin == CascadeOrigin::Author && Arc::ptr_eq(&entry.sheet, sheet)
+                })
+    }
+
+    /// Ends one cascade over a document, before this resolver runs another.
+    ///
+    /// Shared styles stay for the next cascade, which finds the same ones for
+    /// every element whose matched rules, inline text and parent did not change.
+    /// Those no recent cascade asked for are dropped, so a document that keeps
+    /// changing does not accumulate styles.
+    pub fn finish_pass(&mut self) {
+        let oldest = self.pass.saturating_sub(RETAINED_PASSES);
+        self.retain_shared(|record| record.last_pass > oldest);
+        self.pass = self.pass.saturating_add(1);
+        if self.rule_tree.len() > MAX_RULE_NODES {
+            self.sharing_cache.clear();
+            self.rule_tree = RuleTree::new();
+        }
+    }
+
+    fn retain_shared(&mut self, keep: impl Fn(&SharedStyle) -> bool) {
+        self.sharing_cache.retain(|_, bucket| {
+            bucket.retain(&keep);
+            !bucket.is_empty()
+        });
     }
 
     /// The document timeline time CSS animations sample, in milliseconds.
@@ -801,24 +906,13 @@ impl StyleResolver {
     /// document order after existing sheets.
     pub fn add_user_sheet(&mut self, sheet: Arc<Stylesheet>) {
         let sheet_ord = u64::try_from(self.indices.len()).unwrap_or(u64::MAX);
-        let analysis = crate::invalidation::analyze_stylesheet(&sheet);
-        if sheet_selects_pseudo(&sheet, &PseudoElement::FirstLine) {
-            self.pseudo_flags |= PSEUDO_FIRST_LINE;
-        }
-        if sheet_selects_pseudo(&sheet, &PseudoElement::FirstLetter) {
-            self.pseudo_flags |= PSEUDO_FIRST_LETTER;
-        }
-        if sheet_selects_pseudo(&sheet, &PseudoElement::Before) {
-            self.pseudo_flags |= PSEUDO_BEFORE;
-        }
-        if sheet_selects_pseudo(&sheet, &PseudoElement::After) {
-            self.pseudo_flags |= PSEUDO_AFTER;
-        }
         self.pseudo_keys.extend(sheet_pseudo_keys(&sheet));
         self.pseudo_chains.extend(sheet_pseudo_chains(&sheet));
+        let compiled = Arc::new(compile_sheet(sheet));
+        self.pseudo_flags |= compiled.pseudo_flags;
+        self.invalidation = self.invalidation.union(compiled.invalidation);
         self.indices
-            .push(build_sheet_index(sheet, CascadeOrigin::User, sheet_ord));
-        self.invalidation = self.invalidation.union(analysis);
+            .push(SheetIndex::new(compiled, CascadeOrigin::User, sheet_ord));
         self.rebuild_conditional_state();
     }
 
@@ -867,8 +961,9 @@ impl StyleResolver {
                 }
             }
             let ordering = self.layer_orderings.get(entry.origin);
-            for (rule_idx, rule) in entry.sheet.style_rules.iter().enumerate() {
-                entry.rule_layers[rule_idx] = ordering.position(&rule.layer_path, sheet_ord);
+            let rules = &entry.compiled.sheet.style_rules;
+            for (layers, rule) in entry.rule_layers.iter_mut().zip(rules) {
+                *layers = ordering.position(&rule.layer_path, sheet_ord);
             }
         }
         self.markers = Arc::new(markers::MarkerScope::collect(self));
@@ -902,34 +997,6 @@ impl StyleResolver {
         } else {
             self.invalidation.attribute_change
         }
-    }
-
-    /// Builds the ancestor Bloom filter for this element's tree position, keyed the same way
-    /// [`crate::matcher`] builds pruning keys (`#id`, `.class`, bare tag).
-    fn build_bloom<E: Element>(element: &E) -> StyleBloom {
-        let mut bloom = StyleBloom::new();
-        let mut chain = Vec::new();
-        let mut ancestor = element.parent_element();
-        while let Some(current) = ancestor {
-            chain.push(current.clone());
-            ancestor = current.parent_element();
-        }
-        // Push outermost-first so pops during descent mirror traversal order.
-        for current in chain.iter().rev() {
-            // Lowercase tag names to match `matcher::prefix_key` lookups so mixed-case
-            // SVG ancestors (`linearGradient`) and uppercase HTML tags never suffer
-            // Bloom false negatives.
-            bloom.push_with(None, &current.tag_name(), true);
-            if let Some(id) = current.id() {
-                bloom.push_with(Some(b'#'), &id, false);
-            }
-            if let Some(classes) = current.class_attr() {
-                for class in classes.split_ascii_whitespace() {
-                    bloom.push_with(Some(b'.'), class, false);
-                }
-            }
-        }
-        bloom
     }
 
     /// Resolves the full computed style for `element`, recursing through ancestors for
@@ -984,7 +1051,7 @@ impl StyleResolver {
         parts: &[PartStyle<'_, E>],
         lookup: &dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
     ) -> ElementStyles {
-        let element_bloom = Self::build_bloom(element);
+        let element_bloom = StyleBloom::from_bits(element.ancestor_bloom_bits());
         let style = self.resolve_at_with_bloom(
             element,
             None,
@@ -1531,7 +1598,7 @@ impl StyleResolver {
         let bloom = if let Some(bloom) = shared_bloom {
             bloom
         } else {
-            owned_bloom = Self::build_bloom(element);
+            owned_bloom = StyleBloom::from_bits(element.ancestor_bloom_bits());
             &owned_bloom
         };
 
@@ -1704,7 +1771,9 @@ impl StyleResolver {
                 pseudo,
                 pseudo_chain,
                 namespaces: &sheet_entry.namespaces,
-                bloom: matches!(boundary, CascadeBoundary::Own).then_some(bloom),
+                // Quirks mode folds the case of ids and classes, the filter does not.
+                bloom: (matches!(boundary, CascadeBoundary::Own) && !subject.in_quirks_mode())
+                    .then_some(bloom),
                 host: matching_host,
                 default_namespace: sheet_entry.default_namespace.as_deref(),
             };
@@ -1923,9 +1992,10 @@ impl StyleResolver {
             proximity_hash,
             samples_hash,
         };
-        if let Some(hit) = self.sharing_cache.get(&share_key).and_then(|bucket| {
+        let pass = self.pass;
+        if let Some(hit) = self.sharing_cache.get_mut(&share_key).and_then(|bucket| {
             bucket
-                .iter()
+                .iter_mut()
                 .find(|record| {
                     record.inline == inline_text
                         && record.profile == profile_parts
@@ -1937,7 +2007,10 @@ impl StyleResolver {
                             .map_or(0, |arc| Arc::as_ptr(arc).addr())
                             == parent_id
                 })
-                .map(|record| Arc::clone(&record.style))
+                .map(|record| {
+                    record.last_pass = pass;
+                    Arc::clone(&record.style)
+                })
         }) {
             return hit;
         }
@@ -2021,6 +2094,7 @@ impl StyleResolver {
                 sample_display: sampled_display,
                 style: Arc::clone(&style),
                 parent: parent_style,
+                last_pass: pass,
             });
         style
     }
@@ -2102,8 +2176,9 @@ impl StyleResolver {
                 }
                 _ => None,
             },
-            properties: HashMap::with_capacity(
+            properties: PropertyMap::with_capacity_and_hasher(
                 cascaded.len() + parent_style.map_or(0, |parent| parent.properties.len().min(32)),
+                ae_base::fast_hash::FastHashState::default(),
             ),
             custom_properties: custom,
             had_invalid_var: false,
@@ -3760,13 +3835,14 @@ fn rule_match_cached<E: Element>(
     boundary: &CascadeBoundary<'_, E>,
     scope_cache: &mut Option<Vec<Option<ScopeCacheEntry<E>>>>,
 ) -> Option<(ae_css::selector::Specificity, Option<u32>)> {
+    let masks = sheet_entry.rule_ancestor_masks.get(rule_idx)?;
     let Some(group_id) = sheet_entry
         .rule_scope_group
         .get(rule_idx)
         .copied()
         .flatten()
     else {
-        return matching_specificity(rule, element, ctx, boundary)
+        return matching_specificity(rule, masks, element, ctx, boundary)
             .map(|specificity| (specificity, None));
     };
     let group_idx = group_id as usize;
@@ -3781,7 +3857,7 @@ fn rule_match_cached<E: Element>(
         // When `rule.selectors` does not reference `:scope`, matching is independent
         // of the chosen scoping root: test the selector first to avoid walking
         // ancestors for non-matching rules, then take the closest covering root.
-        let specificity = matching_specificity(rule, element, ctx, boundary)?;
+        let specificity = matching_specificity(rule, masks, element, ctx, boundary)?;
         let entries = scope_cache
             .get_or_insert_with(|| (0..sheet_entry.scope_groups.len()).map(|_| None).collect());
         let proximity = match entries.get(group_idx).and_then(Option::as_ref) {
@@ -3820,7 +3896,7 @@ fn rule_match_cached<E: Element>(
             scope: Some(root),
             ..ctx.clone()
         };
-        if let Some(specificity) = matching_specificity(rule, element, &scoped, boundary) {
+        if let Some(specificity) = matching_specificity(rule, masks, element, &scoped, boundary) {
             let wins = best.is_none_or(|(best_spec, best_prox)| {
                 specificity > best_spec || (specificity == best_spec && *proximity < best_prox)
             });
@@ -3874,12 +3950,19 @@ fn simple_contains_host_pseudo(simple: &SimpleSelector) -> bool {
 
 fn matching_specificity<E: Element>(
     rule: &CompiledStyleRule,
+    ancestor_masks: &[u128],
     element: &E,
     ctx: &MatchingContext<'_, E>,
     boundary: &CascadeBoundary<'_, E>,
 ) -> Option<ae_css::selector::Specificity> {
     let mut best = None;
-    for selector in &rule.selectors.selectors {
+    for (selector, mask) in rule.selectors.selectors.iter().zip(ancestor_masks) {
+        if ctx
+            .bloom
+            .is_some_and(|bloom| !bloom.may_contain_mask(*mask))
+        {
+            continue;
+        }
         let matches = match boundary {
             CascadeBoundary::Own => matches_complex(selector, element, ctx),
             CascadeBoundary::Slotted(assigned) => matches_slotted(selector, element, assigned, ctx),
@@ -5384,6 +5467,31 @@ mod probe_regressions {
         let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
         let style = resolver.resolve(&tree.element(span));
         assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn styles_no_recent_cascade_used_are_released() {
+        let tree = Rc::new(TestTree::new());
+        let steady = tree.add("main", None);
+        let changing = tree.add("p", None);
+        let mut resolver = StyleResolver::new(
+            &[Stylesheet::parse("main { color: rgb(1, 1, 1) }")],
+            media_env(),
+        );
+        let first = resolver.resolve(&tree.element(steady));
+        let mut kept = Vec::new();
+        for pass in 0..20 {
+            tree.element(changing)
+                .set_attr("style", &format!("width: {pass}px"));
+            assert!(Arc::ptr_eq(
+                &first,
+                &resolver.resolve(&tree.element(steady))
+            ));
+            let _changed = resolver.resolve(&tree.element(changing));
+            resolver.finish_pass();
+            kept.push(resolver.sharing_cache.values().map(Vec::len).sum::<usize>());
+        }
+        assert_eq!(kept[5], kept[19], "a changing page adds up: {kept:?}");
     }
 
     #[test]

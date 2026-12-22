@@ -204,6 +204,14 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
             page.diagnostics.resource_timeouts
         );
     }
+    if page.diagnostics.script_cutoffs > 0 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            message,
+            ", INCOMPLETE: {} scripts cut off at the evaluation deadline",
+            page.diagnostics.script_cutoffs
+        );
+    }
     Ok(message)
 }
 
@@ -232,6 +240,7 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
     };
     let d = &page.diagnostics;
     let script_error_messages = json_string_array(&page.script_error_messages);
+    let script_cutoff_messages = json_string_array(&page.script_cutoff_messages);
     let console_messages = json_string_array(&page.console_messages);
     let resource_error_messages: Vec<String> = page
         .resource_errors
@@ -259,7 +268,7 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
         r#"{{
   "schema":1,"elapsed_us":{elapsed_us},"script_tier":{script_tier},"script_native_pct":{script_native_pct_whole}.{script_native_pct_frac:02},"script_native_ns":{script_native_ns},"script_interp_ns":{script_interp_ns},"script_native_calls":{script_native_calls},"script_interpreted_steps":{script_interpreted_steps},
   "width":{},"height":{},"png_bytes":{},
-  "scripts_executed":{},"script_errors":{},"script_error_messages":{script_error_messages},"console_messages":{console_messages},"reftest_wait":{},
+  "scripts_executed":{},"script_errors":{},"script_error_messages":{script_error_messages},"script_cutoffs":{},"script_cutoff_messages":{script_cutoff_messages},"post_load_budget_reached":{},"console_messages":{console_messages},"reftest_wait":{},
   "resource_failures":{},"resource_timeouts":{},"resource_error_messages":{resource_error_messages},
   "stylesheets":{},"inert_stylesheets":{},"resolved_elements":{},
   "fragments":{},"dropped_out_of_flow":{},"missing_element_styles":{},
@@ -271,6 +280,8 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
         page.png.len(),
         d.scripts_executed,
         d.script_errors,
+        d.script_cutoffs,
+        d.post_load_budget_reached,
         d.reftest_wait,
         d.resource_failures,
         d.resource_timeouts,

@@ -16,7 +16,7 @@ use ae_shell_headless::render::{RenderOptions, render_html, render_url};
 
 type TestError = Box<dyn std::error::Error>;
 
-const REQUIRED_PHASES: [&str; 13] = [
+const REQUIRED_PHASES: [&str; 14] = [
     "dns",
     "connect",
     "tls",
@@ -30,6 +30,7 @@ const REQUIRED_PHASES: [&str; 13] = [
     "raster",
     "ipc",
     "idle_wait",
+    "fetch_wait",
 ];
 
 fn assert_receipt_schema(json: &str) -> Result<(), String> {

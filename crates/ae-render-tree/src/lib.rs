@@ -64,7 +64,7 @@ mod tests;
 mod transitions;
 mod walk;
 
-pub use scoped::ScopedBuildOptions;
+pub use scoped::{CascadeCache, ScopedBuildOptions};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,7 +91,7 @@ use crate::walk::visit_elements;
 /// resolver's style-sharing cache found identical inputs. Sharing is an implementation detail
 /// of [`ae_style::StyleResolver`]; callers must compare values, not pointers, unless they
 /// deliberately want identity.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct StyleMap {
     styles: HashMap<NodeSlot, Arc<ComputedStyle>>,
     /// `::first-line` styles whose cascade set at least one applicable property.
@@ -360,6 +360,60 @@ impl StyleMap {
     }
 }
 
+/// What finishing one cascade keeps for the next one of the same page.
+#[derive(Debug, Default)]
+struct KeptStyles {
+    /// Values the transition machine compares between cascades.
+    comparable: transitions::ComparableStyles,
+    blockified: BlockifiedStyles,
+}
+
+/// The address of a computed style, the `display` it is rewritten to and
+/// whether its `float` is cleared.
+type BlockifiedKey = (usize, &'static str, bool);
+
+/// Blockified forms of the computed styles elements share.
+///
+/// Elements that share a style share its blockified form too, within a cascade
+/// and in the next, so layout recognizes and resolves it once. Each entry holds
+/// the original, which keeps the address it is keyed by from being reused.
+#[derive(Debug, Default)]
+struct BlockifiedStyles {
+    previous: HashMap<BlockifiedKey, BlockifiedStyle>,
+    current: HashMap<BlockifiedKey, BlockifiedStyle>,
+}
+
+#[derive(Debug)]
+struct BlockifiedStyle {
+    _original: Arc<ComputedStyle>,
+    rewritten: Arc<ComputedStyle>,
+}
+
+impl BlockifiedStyles {
+    fn rewrite(
+        &mut self,
+        style: &Arc<ComputedStyle>,
+        display: &'static str,
+        clear_float: bool,
+        build: impl FnOnce() -> ComputedStyle,
+    ) -> Arc<ComputedStyle> {
+        let key = (Arc::as_ptr(style).addr(), display, clear_float);
+        let previous = &mut self.previous;
+        let entry = self.current.entry(key).or_insert_with(|| {
+            previous.remove(&key).unwrap_or_else(|| BlockifiedStyle {
+                _original: Arc::clone(style),
+                rewritten: Arc::new(build()),
+            })
+        });
+        Arc::clone(&entry.rewritten)
+    }
+
+    /// Ends one cascade. Styles it did not rewrite are released.
+    fn finish_pass(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+    }
+}
+
 /// Entry point for building a [`StyleMap`].
 ///
 /// The type is a namespace, not stateful builder: every call takes the document explicitly,
@@ -445,13 +499,13 @@ impl StyleBuilder {
         Ok(())
     }
 
-    fn finish(mut self, document: &Document) -> StyleMap {
+    fn finish(mut self, document: &Document, kept: &mut KeptStyles) -> StyleMap {
         // CSS Transitions 2 §2. The natural cascade is complete at this point;
         // diffing and patching here keeps transitions out of the cascade inputs,
         // so detection never feeds back into itself.
         transitions::apply_display_transitions(document, &mut self.map);
         transitions::apply_opacity_transitions(document, &mut self.map);
-        transitions::apply_property_transitions(document, &mut self.map);
+        transitions::apply_property_transitions(document, &mut self.map, &mut kept.comparable);
         transitions::apply_css_animation_events(document, &self.map);
         // Inject layout-only hints after inheritance. A nested cell must not
         // inherit the enclosing cell's synthetic row or column span.
@@ -462,7 +516,7 @@ impl StyleBuilder {
                 *style = RenderTree::apply_table_cellpadding_hint(document, node, with_spans);
             }
         }
-        self.apply_computed_display_blockification(document);
+        self.apply_computed_display_blockification(document, &mut kept.blockified);
         self.apply_image_dimension_hints(document);
         self.resolve_first_letter_inheritance(document);
         self.map
@@ -519,7 +573,11 @@ impl StyleBuilder {
     /// tree through `display: contents` and `<slot>` elements) blockify their
     /// computed `display` value.
     #[allow(clippy::too_many_lines)]
-    fn apply_computed_display_blockification(&mut self, document: &Document) {
+    fn apply_computed_display_blockification(
+        &mut self,
+        document: &Document,
+        blockified_styles: &mut BlockifiedStyles,
+    ) {
         use ae_style::computed::PropertyValue;
 
         let mut assigned_to: HashMap<NodeSlot, NodeSlot> = HashMap::new();
@@ -638,25 +696,28 @@ impl StyleBuilder {
 
         for (node, new_display, clear_float, original_display) in updates {
             if let Some(entry) = self.map.styles.get_mut(&node) {
-                let mut owned = (**entry).clone();
-                if !new_display.is_empty() {
-                    if owned.pre_blockified_display.is_none() {
-                        owned.pre_blockified_display = Some(original_display);
+                *entry = blockified_styles.rewrite(entry, new_display, clear_float, || {
+                    let mut owned = (**entry).clone();
+                    if !new_display.is_empty() {
+                        if owned.pre_blockified_display.is_none() {
+                            owned.pre_blockified_display = Some(original_display);
+                        }
+                        owned.properties.insert(
+                            "display".to_owned(),
+                            PropertyValue::Keyword(new_display.to_owned()),
+                        );
                     }
-                    owned.properties.insert(
-                        "display".to_owned(),
-                        PropertyValue::Keyword(new_display.to_owned()),
-                    );
-                }
-                if clear_float {
-                    owned.properties.insert(
-                        "float".to_owned(),
-                        PropertyValue::Keyword("none".to_owned()),
-                    );
-                }
-                *entry = Arc::new(owned);
+                    if clear_float {
+                        owned.properties.insert(
+                            "float".to_owned(),
+                            PropertyValue::Keyword("none".to_owned()),
+                        );
+                    }
+                    owned
+                });
             }
         }
+        blockified_styles.finish_pass();
     }
 
     /// Spec: CSS Pseudo-Elements 4 §2.2 and §3.7 — `::first-letter` is nested inside
@@ -971,7 +1032,7 @@ impl RenderTree {
             );
             builder.insert(document, slot, styles)
         });
-        builder.finish(document)
+        builder.finish(document, &mut KeptStyles::default())
     }
 
     /// Carries HTML `colspan`/`rowspan` into layout as custom properties.
@@ -1147,7 +1208,7 @@ impl RenderTree {
 /// that pseudo-element, inheriting only inherited properties and custom properties
 /// from `originating` while non-inherited properties fall back to initial values.
 fn inherited_only_from_originating(originating: &ComputedStyle) -> ComputedStyle {
-    let mut properties = HashMap::new();
+    let mut properties = ae_style::PropertyMap::default();
     let mut cssom_color_tokens = HashMap::new();
     for (name, value) in &originating.properties {
         if ae_style::computed::is_inherited_property(name) {

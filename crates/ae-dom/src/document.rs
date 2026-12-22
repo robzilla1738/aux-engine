@@ -359,7 +359,7 @@ pub struct ElementTransitions {
     /// The running opacity transition, if any.
     pub active_opacity: Option<ActiveOpacityTransition>,
     /// Last computed natural values for non-opacity/non-display properties.
-    pub natural_properties: std::collections::HashMap<String, String>,
+    pub natural_properties: std::sync::Arc<std::collections::HashMap<String, String>>,
     /// Running non-opacity/non-display property transitions keyed by canonical longhand.
     pub active_properties: std::collections::HashMap<String, ActivePropertyTransition>,
     /// Completed transitions awaiting `transitionend` dispatch, in completion order.

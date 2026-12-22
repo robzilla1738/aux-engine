@@ -23,7 +23,7 @@ use ae_text::{FontSet, builtin_face};
 type TestResult = Result<(), String>;
 
 fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
-    let mut properties = HashMap::new();
+    let mut properties = ae_style::PropertyMap::default();
     for (name, value) in pairs {
         properties.insert(
             (*name).to_owned(),

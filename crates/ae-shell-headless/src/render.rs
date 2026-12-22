@@ -119,7 +119,7 @@ use ae_raster::{
     CpuRasterizer, FaceId, GlyphAtlas, GlyphKey, GlyphMask, LinearColor, OutlineSource, Path,
     RasterError,
 };
-use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
+use ae_render_tree::{CascadeCache, RenderTree, ScopedBuildOptions, StyleMap};
 use ae_runtime::ScriptTier;
 use ae_runtime::dom::layout_tree::{LayoutArena, LayoutTreeError};
 use ae_runtime::dom::stylesheets::{
@@ -331,6 +331,11 @@ pub struct RenderedPage {
     pub resource_errors: Vec<ResourceFailure>,
     /// Display text of script exceptions or host errors during page load.
     pub script_error_messages: Vec<String>,
+    /// One line per script that the post-load evaluation deadline stopped.
+    ///
+    /// The page still renders, in the state that script had reached, so a
+    /// caller comparing two renders needs to know that one was cut short.
+    pub script_cutoff_messages: Vec<String>,
     /// Console messages emitted during page execution (`console.error`, etc.).
     pub console_messages: Vec<String>,
     /// Optional headless interaction probe telemetry (`--probe-interactions`).
@@ -432,6 +437,13 @@ pub struct RenderDiagnostics {
     pub scripts_executed: usize,
     /// Classic inline scripts whose evaluation reported an exception or host error.
     pub script_errors: usize,
+    /// Post-load scripts stopped by the wall-clock evaluation deadline, in this
+    /// document and its frames. They are not counted in [`Self::script_errors`]:
+    /// the page did nothing wrong, the host stopped it.
+    pub script_cutoffs: usize,
+    /// The post-load budget ran out before the animation-frame pump finished.
+    /// The render stopped between frames and later callbacks did not run.
+    pub post_load_budget_reached: bool,
     /// The document element still carries WPT's `reftest-wait` class after
     /// scripts and the deterministic event loop reached idle. Upstream reftest
     /// harnesses treat that state as a timeout rather than screenshotting.
@@ -1552,6 +1564,7 @@ pub fn resolve_live_document_styles(
         &empty_overrides,
         &empty_adopted,
         &empty_containers,
+        &mut cache.caches.cascades,
     )?;
     Ok(cascade.styles)
 }
@@ -1799,6 +1812,13 @@ struct PageRenderCaches {
     /// seeded into the first cascade pass so unchanged container sizes skip
     /// the second full style + layout pass.
     container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
+    /// Resolvers of the last cascade, which the next one continues from.
+    cascades: CascadeCache,
+    /// The cascade of the last style read, for a layout that follows it over an
+    /// unchanged document.
+    last_styles: Option<Cascade>,
+    /// Text, used values and item layouts of the last layout.
+    layouts: ae_layout::LayoutReuse,
 }
 
 /// CSSOM and paint share one loader. A classic script releases the loader
@@ -1808,6 +1828,43 @@ struct PageView {
     opened: RefCell<OpenedLoader>,
     frames: RefCell<HashMap<NodeSlot, LoadedFrame>>,
     caches: RefCell<PageRenderCaches>,
+    post_load: RefCell<PostLoadReport>,
+}
+
+/// What the post-load drain could not finish for one document and its frames.
+#[derive(Debug, Default)]
+struct PostLoadReport {
+    /// One line per script the evaluation deadline stopped.
+    cutoffs: Vec<String>,
+    /// Whether the budget expired before every animation frame was pumped.
+    budget_reached: bool,
+}
+
+impl PostLoadReport {
+    /// Files one post-load failure: a deadline stop is a cutoff, anything else
+    /// is a script error.
+    fn record(&mut self, stage: &str, error: &ae_runtime::RuntimeError, errors: &mut Vec<String>) {
+        let message = error.to_string();
+        if message.contains("evaluation wall-clock deadline exceeded") {
+            phase_trace::mark("script_cutoff");
+            self.cutoffs.push(format!(
+                "{stage} stopped at the evaluation deadline; the page keeps the state it had reached"
+            ));
+        } else {
+            errors.push(message);
+        }
+    }
+
+    /// Adds the report of a nested frame loaded from `source`.
+    fn absorb_frame(&mut self, source: &str, frame: &Self) {
+        self.budget_reached |= frame.budget_reached;
+        self.cutoffs.extend(
+            frame
+                .cutoffs
+                .iter()
+                .map(|line| format!("frame {source}: {line}")),
+        );
+    }
 }
 
 impl PageView {
@@ -1817,6 +1874,7 @@ impl PageView {
             opened: RefCell::new(opened),
             frames: RefCell::new(HashMap::new()),
             caches: RefCell::new(PageRenderCaches::default()),
+            post_load: RefCell::new(PostLoadReport::default()),
         }
     }
 }
@@ -1844,6 +1902,10 @@ impl DocumentView for PageView {
             .opened
             .try_borrow_mut()
             .map_err(|error| DomHostError::Host(error.to_string()))?;
+        let mut caches = self
+            .caches
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
         resolve_styles(
             document,
             &self.options,
@@ -1851,9 +1913,18 @@ impl DocumentView for PageView {
             sheet_overrides,
             adopted_sheets,
             &HashMap::new(),
+            &mut caches.cascades,
         )
-        .map(|page| page.styles)
+        .map(|cascade| {
+            let styles = cascade.styles.clone();
+            caches.last_styles = Some(cascade);
+            styles
+        })
         .map_err(|error| DomHostError::Host(error.to_string()))
+    }
+
+    fn layout_styles_answer_cssom(&self) -> bool {
+        true
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
@@ -1926,6 +1997,29 @@ impl DocumentView for PageView {
         sheet_overrides: &HashMap<NodeSlot, String>,
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<(StyleMap, Fragment, ae_runtime::dom::AnimationLayoutImpact), DomHostError> {
+        self.layout_for_script(document, sheet_overrides, adopted_sheets, false)
+    }
+
+    fn layout_after_styles(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment, ae_runtime::dom::AnimationLayoutImpact), DomHostError> {
+        self.layout_for_script(document, sheet_overrides, adopted_sheets, true)
+    }
+}
+
+impl PageView {
+    /// Lays the page out for a script that measures it. `styles_current` says
+    /// that nothing changed since the last style read, so its cascade serves.
+    fn layout_for_script(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+        styles_current: bool,
+    ) -> Result<(StyleMap, Fragment, ae_runtime::dom::AnimationLayoutImpact), DomHostError> {
         let mut opened = self
             .opened
             .try_borrow_mut()
@@ -1940,13 +2034,15 @@ impl DocumentView for PageView {
             .map_err(|error| DomHostError::Host(error.to_string()))?;
         caches.cssom_overrides.clone_from(sheet_overrides);
         caches.adopted_sheets.clone_from(adopted_sheets);
+        let kept = caches.last_styles.take();
         layout_page_with_frames(
             document,
             &self.options,
             opened.as_page(),
             &frames,
-            Some(&mut caches),
+            &mut caches,
             false,
+            kept.filter(|_| styles_current),
         )
         .map(|page| {
             let impact = ae_runtime::dom::classify_animation_layout_impact(
@@ -2001,6 +2097,7 @@ fn wire_window_url_and_fetch(
                 "Cannot load module '{specifier}' without a page loader"
             ));
         };
+        page.prefetch_module(specifier);
         page.read_script(specifier)
             .ok_or_else(|| format!("Failed to fetch module '{specifier}'"))
     });
@@ -2314,11 +2411,17 @@ fn drive_document_loop(
         &mut scripts.errors,
         &mut loaded_preload_links,
     );
-    let _ = pump_animation_frames(
+    let drained = pump_animation_frames(
         &mut event_loop,
         base.animation_pump_budget,
+        MIN_EVALUATION_LIMIT,
         &mut scripts.errors,
     );
+    // Frames loaded earlier have already added theirs.
+    let mut post_load = view.post_load.borrow_mut();
+    post_load.budget_reached |= drained.budget_reached;
+    post_load.cutoffs.extend(drained.cutoffs);
+    drop(post_load);
     let settled_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, settled_frames, &mut scripts.errors);
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
@@ -2332,6 +2435,10 @@ fn drive_document_loop(
     Ok((event_loop, scripts))
 }
 
+/// Least time one post-load script may run in a budgeted render before the host
+/// stops it, however small the budget is.
+const MIN_EVALUATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// Pumps up to [`RENDER_ANIMATION_STEPS`] animation frames, or until
 /// `budget` expires.
 ///
@@ -2340,38 +2447,33 @@ fn drive_document_loop(
 /// a frame, and the document stays in the state the page's own callbacks left.
 /// Any script/realm failure (such as instruction-fuel exhaustion on a runaway
 /// callback) is recorded in `errors` rather than discarding the rendered page.
+/// A script stopped by the evaluation deadline is returned as a cutoff.
 fn pump_animation_frames(
     event_loop: &mut ae_runtime::EventLoop,
     budget: Option<std::time::Duration>,
+    min_evaluation_limit: std::time::Duration,
     errors: &mut Vec<String>,
-) -> usize {
+) -> PostLoadReport {
+    let mut report = PostLoadReport::default();
     let _idle_span = phase_trace::span(Phase::IdleWait);
     let started = std::time::Instant::now();
     // Bound cooperative macrotask/rAF chains inside a single `pump(1)` to the
-    // embedder's wall-clock budget, plus a hard eval deadline (at least 6s) so
-    // a single long post-load callback cannot stall far past the pump budget.
+    // embedder's wall-clock budget, plus a hard eval deadline so a single long
+    // post-load callback cannot stall far past the pump budget.
     let hard_eval_deadline =
-        budget.map(|b| started + b.saturating_mul(3).max(std::time::Duration::from_secs(6)));
+        budget.map(|b| started + b.saturating_mul(3).max(min_evaluation_limit));
     event_loop
         .window()
         .set_task_deadline(budget.map(|b| started + b));
     event_loop.window().set_eval_deadline(hard_eval_deadline);
-    let mut pumped = 0;
     for _ in 0..RENDER_ANIMATION_STEPS {
         if budget.is_some_and(|budget| started.elapsed() >= budget) {
+            report.budget_reached = true;
             break;
         }
-        match event_loop.pump(1) {
-            Ok(_) => pumped += 1,
-            Err(error) => {
-                let message = error.to_string();
-                if !(budget.is_some()
-                    && message.contains("evaluation wall-clock deadline exceeded"))
-                {
-                    errors.push(message);
-                }
-                break;
-            }
+        if let Err(error) = event_loop.pump(1) {
+            report.record("animation-frame script", &error, errors);
+            break;
         }
     }
     // For budgeted live renders, also settle short post-load fallback timers
@@ -2397,14 +2499,12 @@ fn pump_animation_frames(
                             if outcome.fired == 0 {
                                 break;
                             }
-                            pumped += 1;
-                            let _ = event_loop.pump(1);
+                            if let Err(error) = event_loop.pump(1) {
+                                report.record("animation-frame script", &error, errors);
+                            }
                         }
                         Err(error) => {
-                            let message = error.to_string();
-                            if !message.contains("evaluation wall-clock deadline exceeded") {
-                                errors.push(message);
-                            }
+                            report.record("timer script", &error, errors);
                             break;
                         }
                     }
@@ -2426,7 +2526,7 @@ fn pump_animation_frames(
     {
         document.set_transition_time_ms(1_500.0);
     }
-    pumped
+    report
 }
 
 /// Prepares classic scripts that `load` handlers, timers, or frame callbacks
@@ -2683,6 +2783,9 @@ fn sync_nested_frames(
         let (_, loaded) = window
             .attach_nested_document(slot, &source, Rc::clone(&child_doc))
             .map_err(RenderError::Script)?;
+        view.post_load
+            .borrow_mut()
+            .absorb_frame(frame_label(&source), &child_view.post_load.borrow());
         let nested_frames = child_view.frames.borrow().clone();
         view.frames.borrow_mut().insert(
             slot,
@@ -2698,6 +2801,15 @@ fn sync_nested_frames(
         }
     }
     Ok(newly_loaded)
+}
+
+/// Short name of a nested frame for reports; an inline document has no URL.
+fn frame_label(source: &str) -> &str {
+    if source.starts_with("srcdoc\0") {
+        "srcdoc"
+    } else {
+        source
+    }
 }
 
 /// Whether the document element still carries WPT's `reftest-wait` class.
@@ -2795,6 +2907,11 @@ fn render_prepared_document(
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
     page.script_error_messages.clone_from(&scripts.errors);
+    let post_load = view.post_load.borrow();
+    page.diagnostics.script_cutoffs = post_load.cutoffs.len();
+    page.diagnostics.post_load_budget_reached = post_load.budget_reached;
+    page.script_cutoff_messages.clone_from(&post_load.cutoffs);
+    drop(post_load);
     page.console_messages = console_messages;
     if let Some(ref mut live_loop) = event_loop {
         page.interaction_probe = Some(run_interaction_probe(live_loop));
@@ -3100,8 +3217,13 @@ fn load_classic_script(
 /// only known after the parent text arrives. Images and fonts are independent
 /// replacements; script sources are not collected because execution order is
 /// the load order.
-/// Collects external `<script src>` URLs from `document`.
-fn collect_script_hrefs(document: &Document, out: &mut Vec<String>) -> Result<(), DomError> {
+/// Collects external `<script src>` URLs from `document` into `out`, and the
+/// modules its module scripts are or import into `modules`.
+fn collect_script_hrefs(
+    document: &Document,
+    out: &mut Vec<String>,
+    modules: &mut Vec<String>,
+) -> Result<(), DomError> {
     document.visit_shadow_including_elements(|node, _| {
         if document.element_local_name(node)? != "script"
             || document.element_namespace_uri(node)? != Some(XHTML_NAMESPACE)
@@ -3139,15 +3261,23 @@ fn collect_script_hrefs(document: &Document, out: &mut Vec<String>) -> Result<()
         if !is_js_or_module {
             return Ok(());
         }
-        if raw_type.as_deref() != Some("module") && document.attribute(node, "nomodule")?.is_some()
-        {
+        let is_module = raw_type.as_deref() == Some("module");
+        if !is_module && document.attribute(node, "nomodule")?.is_some() {
             return Ok(());
         }
         if let Some(src) = document.attribute(node, "src")? {
             let trimmed = src.trim();
             if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
+                let hrefs = if is_module { &mut *modules } else { &mut *out };
+                hrefs.push(trimmed.to_owned());
             }
+        } else if is_module {
+            let source = document.text_content(node)?;
+            modules.extend(
+                crate::progressive::extract_static_module_specifiers(&source)
+                    .into_iter()
+                    .filter(|specifier| crate::fetch_pool::names_a_url(specifier)),
+            );
         }
         Ok(())
     })
@@ -3156,18 +3286,20 @@ fn collect_script_hrefs(document: &Document, out: &mut Vec<String>) -> Result<()
 /// Prefetches external `<script src>` resources in parallel into `loader`'s
 /// cache before ordered script execution (WHATWG HTML §4.12.1 & §13.2.5).
 fn prefetch_scripts(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
-    let mut srcs = Vec::new();
-    collect_script_hrefs(document, &mut srcs)?;
-    loader.prefetch(&srcs);
+    let (mut srcs, mut modules) = (Vec::new(), Vec::new());
+    collect_script_hrefs(document, &mut srcs, &mut modules)?;
+    loader.prefetch_with_modules(&srcs, &modules);
     Ok(())
 }
 
-/// Collects `<link rel="stylesheet">` and `<link rel="preload">` URLs.
+/// Collects `<link rel="stylesheet">` URLs, and with `preloaded_modules` also
+/// `<link rel="preload">` ones and, into that list, `<link rel="modulepreload">`.
 ///
-/// Spec: WHATWG HTML §4.6.7.12 (`rel=preload`) and §4.6.7.14 (`rel=stylesheet`).
+/// Spec: WHATWG HTML §4.6.7.9 (`rel=modulepreload`), §4.6.7.12 (`rel=preload`) and
+/// §4.6.7.14 (`rel=stylesheet`).
 fn collect_link_hrefs(
     document: &Document,
-    include_preloads: bool,
+    mut preloaded_modules: Option<&mut Vec<String>>,
     out: &mut Vec<String>,
 ) -> Result<(), DomError> {
     document.visit_shadow_including_elements(|node, _| {
@@ -3188,7 +3320,7 @@ fn collect_link_hrefs(
             }
             return Ok(());
         }
-        if include_preloads
+        if let Some(modules) = preloaded_modules.as_deref_mut()
             && rel
                 .split_ascii_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("modulepreload"))
@@ -3198,11 +3330,11 @@ fn collect_link_hrefs(
             if let Some(href) = document.attribute(node, "href")?
                 && !href.trim().is_empty()
             {
-                out.push(href.to_owned());
+                modules.push(href.to_owned());
             }
             return Ok(());
         }
-        if include_preloads
+        if preloaded_modules.is_some()
             && rel
                 .split_ascii_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("preload"))
@@ -3233,17 +3365,17 @@ fn prefetch_initial_resources(
     media: &MediaEnvironment,
     loader: &dyn PageLoader,
 ) -> Result<(), DomError> {
-    let mut hrefs = Vec::new();
-    collect_script_hrefs(document, &mut hrefs)?;
-    collect_link_hrefs(document, true, &mut hrefs)?;
+    let (mut hrefs, mut modules) = (Vec::new(), Vec::new());
+    collect_script_hrefs(document, &mut hrefs, &mut modules)?;
+    collect_link_hrefs(document, Some(&mut modules), &mut hrefs)?;
     hrefs.extend(img_references(document, media)?);
-    loader.prefetch(&hrefs);
+    loader.prefetch_with_modules(&hrefs, &modules);
     Ok(())
 }
 
 fn prefetch_sheets(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
     let mut hrefs = Vec::new();
-    collect_link_hrefs(document, false, &mut hrefs)?;
+    collect_link_hrefs(document, None, &mut hrefs)?;
     loader.prefetch(&hrefs);
     Ok(())
 }
@@ -3290,7 +3422,7 @@ fn fetch_subresources(
 ) -> Result<(), RenderError> {
     let media = media_environment(base);
     let mut hrefs = Vec::new();
-    collect_link_hrefs(document, false, &mut hrefs).map_err(RenderError::Html)?;
+    collect_link_hrefs(document, None, &mut hrefs).map_err(RenderError::Html)?;
     hrefs.extend(img_references(document, &media).map_err(RenderError::Html)?);
     loader.prefetch(&hrefs);
     let collected = loader
@@ -3401,8 +3533,9 @@ fn layout_with_clamped_scroll(
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
-        Some(caches),
+        caches,
         true,
+        None,
     )?;
     let requested = base.scroll;
     // Spec: CSS Overflow 3 §2.2 — clamp against the document's scrollable
@@ -3432,8 +3565,9 @@ fn layout_with_clamped_scroll(
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
-        Some(caches),
+        caches,
         true,
+        None,
     )?;
     sync_document_animation_visibility(
         document,
@@ -3610,6 +3744,7 @@ fn resolve_styles(
     cssom_overrides: &HashMap<NodeSlot, String>,
     adopted_sheets: &AdoptedSheetMap,
     seeded_container_boxes: &HashMap<NodeSlot, ae_style::ContainerBox>,
+    reuse: &mut CascadeCache,
 ) -> Result<Cascade, RenderError> {
     let _style_span = phase_trace::span(Phase::Style);
     // External stylesheets resolve against the file roots or the document URL
@@ -3645,7 +3780,7 @@ fn resolve_styles(
         ..ScopedBuildOptions::default()
     };
     let mut styles =
-        RenderTree::build_scoped_with_options(document, &sheets, &shadow_sheets, &media, options)
+        RenderTree::build_scoped_reusing(document, &sheets, &shadow_sheets, &media, options, reuse)
             .map_err(RenderError::Styles)?;
     apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
 
@@ -3815,62 +3950,52 @@ fn validate_viewport_width(base: &RenderOptions) -> Result<(), RenderError> {
     Ok(())
 }
 
+/// Cascades and lays out one page. `kept_cascade` replaces the cascade when the
+/// caller knows that it still describes this document.
 fn layout_page_with_frames(
     document: &Document,
     base: &RenderOptions,
     mut loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
-    caches: Option<&mut PageRenderCaches>,
+    caches: &mut PageRenderCaches,
     evaluate_container_queries: bool,
+    kept_cascade: Option<Cascade>,
 ) -> Result<PageLayout, RenderError> {
     validate_viewport_width(base)?;
-    let empty_overrides = HashMap::new();
-    let empty_adopted = HashMap::new();
-    let (cssom_overrides, adopted_sheets, seeded_snapshot) = match caches.as_deref() {
-        Some(caches) => (
+    let seeded_snapshot = if evaluate_container_queries {
+        caches.container_boxes.clone()
+    } else {
+        HashMap::new()
+    };
+    let mut cascade = match kept_cascade {
+        Some(cascade) => cascade,
+        None => resolve_styles(
+            document,
+            base,
+            loader
+                .as_mut()
+                .map(|loader| &mut **loader as &mut dyn PageLoader),
             &caches.cssom_overrides,
             &caches.adopted_sheets,
-            if evaluate_container_queries {
-                caches.container_boxes.clone()
-            } else {
-                HashMap::new()
-            },
-        ),
-        None => (&empty_overrides, &empty_adopted, HashMap::new()),
+            &seeded_snapshot,
+            &mut caches.cascades,
+        )?,
     };
-    let mut cascade = resolve_styles(
-        document,
-        base,
-        loader
-            .as_mut()
-            .map(|loader| &mut **loader as &mut dyn PageLoader),
-        cssom_overrides,
-        adopted_sheets,
-        &seeded_snapshot,
-    )?;
     let page_loader = loader.as_deref();
-    let (font_cache, image_cache, container_cache) = match caches {
-        Some(caches) => (
-            Some(&mut caches.font_set),
-            Some(&mut caches.decoded_images),
-            Some(&mut caches.container_boxes),
-        ),
-        None => (None, None, None),
-    };
     let charset = DocumentCharset::collect(document, &cascade.sheets, &cascade.shadow_sheets);
     let (fonts, font_faces_installed, font_faces_skipped) = assemble_fonts(
         base.system_fonts,
         &cascade.sheets,
         &charset,
         page_loader,
-        font_cache,
+        Some(&mut caches.font_set),
     )?;
     let mut image_store = load_page_images(
         document,
         &cascade.styles,
         &cascade.media,
         page_loader,
-        image_cache,
+        Some(&mut caches.decoded_images),
     )
     .map_err(RenderError::Html)?;
     insert_connected_frame_intrinsics(document, frames, &mut image_store.intrinsic);
@@ -3887,7 +4012,9 @@ fn layout_page_with_frames(
     let (scroll_x, scroll_y) = base.scroll.unwrap_or((0, 0));
     constraint.scroll_inline = f64::from(scroll_x);
     constraint.scroll_block = f64::from(scroll_y);
-    let mut laid = arena.layout(&constraint).map_err(RenderError::Layout)?;
+    let mut laid = arena
+        .layout_reusing(&constraint, &caches.layouts)
+        .map_err(RenderError::Layout)?;
     let container_second_pass = if evaluate_container_queries
         && has_container_queries(&cascade.sheets, &cascade.shadow_sheets)
     {
@@ -3900,13 +4027,11 @@ fn layout_page_with_frames(
                 &mut cascade,
                 measured.clone(),
                 &fonts,
-                &image_store.intrinsic,
-                &image_store.shape_images,
+                &image_store,
                 &constraint,
+                caches,
             )?;
-            if let Some(container_cache) = container_cache {
-                *container_cache = measured;
-            }
+            caches.container_boxes = measured;
             true
         }
     } else {
@@ -3929,21 +4054,22 @@ fn re_layout_for_container_queries(
     cascade: &mut Cascade,
     container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
     fonts: &Arc<FontSet>,
-    intrinsic: &HashMap<NodeSlot, (u32, u32)>,
-    shape_images: &ae_layout::ShapeImageMap,
+    image_store: &PageImages,
     constraint: &ConstraintSpace,
+    caches: &mut PageRenderCaches,
 ) -> Result<ae_layout::LayoutResult, RenderError> {
     let options = ScopedBuildOptions {
         container_boxes,
         animation_time_ms: document.transition_time_ms(),
         ..ScopedBuildOptions::default()
     };
-    let mut styles = RenderTree::build_scoped_with_options(
+    let mut styles = RenderTree::build_scoped_reusing(
         document,
         &cascade.sheets,
         &cascade.shadow_sheets,
         &cascade.media,
         options,
+        &mut caches.cascades,
     )
     .map_err(RenderError::Styles)?;
     apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
@@ -3952,11 +4078,13 @@ fn re_layout_for_container_queries(
         document,
         &cascade.styles,
         Arc::clone(fonts),
-        intrinsic,
-        shape_images.clone(),
+        &image_store.intrinsic,
+        image_store.shape_images.clone(),
     )
     .map_err(RenderError::Layout)?;
-    second_arena.layout(constraint).map_err(RenderError::Layout)
+    second_arena
+        .layout_reusing(constraint, &caches.layouts)
+        .map_err(RenderError::Layout)
 }
 
 /// Spec: CSS Backgrounds 3 §2.11.2. Only the first direct body in the
@@ -4349,6 +4477,8 @@ fn rasterize_document_image_with_glyph_cache(
         font_faces_skipped,
         scripts_executed: 0,
         script_errors: 0,
+        script_cutoffs: 0,
+        post_load_budget_reached: false,
         reftest_wait: false,
         paint: *builder.diagnostics(),
         resource_failures: 0,
@@ -4401,6 +4531,7 @@ fn render_document_with_caches(
         diagnostics,
         resource_errors,
         script_error_messages: Vec::new(),
+        script_cutoff_messages: Vec::new(),
         console_messages: Vec::new(),
         interaction_probe: None,
         phase_trace: PhaseTrace::default(),
@@ -7156,6 +7287,62 @@ document.getElementById('t').style.backgroundColor = 'green';
             page.script_error_messages
         );
         Ok(())
+    }
+
+    /// A script stopped by the evaluation deadline leaves a page that looks
+    /// finished, so the drain must say that it was cut short, and must not
+    /// blame the page with a script error.
+    #[test]
+    fn evaluation_deadline_is_reported_as_a_cutoff() -> TestResult {
+        use std::time::Duration;
+
+        let mut event_loop = ae_runtime::EventLoop::for_document()?;
+        event_loop.window().install_dom()?;
+        event_loop
+            .window()
+            .eval("requestAnimationFrame(function () { while (true) {} });")?;
+        let mut errors = Vec::new();
+        let report = super::pump_animation_frames(
+            &mut event_loop,
+            Some(Duration::from_millis(1)),
+            Duration::ZERO,
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(report.cutoffs.len(), 1, "{report:?}");
+        assert!(
+            report.cutoffs[0].contains("animation-frame script stopped"),
+            "{report:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_that_finishes_reports_no_cutoff() -> TestResult {
+        let mut opts = options(120.0);
+        opts.animation_pump_budget = Some(std::time::Duration::from_secs(30));
+        let page = render_html(
+            "<!doctype html><p id=p>a</p><script>requestAnimationFrame(function(){p.textContent='b';});</script>",
+            &opts,
+        )?;
+        assert_eq!(page.diagnostics.script_cutoffs, 0);
+        assert!(!page.diagnostics.post_load_budget_reached);
+        assert_eq!(page.script_cutoff_messages, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn frame_cutoffs_reach_the_page_report() {
+        let mut page = super::PostLoadReport::default();
+        page.absorb_frame(
+            super::frame_label("srcdoc\0<p>x</p>"),
+            &super::PostLoadReport {
+                cutoffs: vec!["timer script stopped".to_owned()],
+                budget_reached: true,
+            },
+        );
+        assert_eq!(page.cutoffs, ["frame srcdoc: timer script stopped"]);
+        assert!(page.budget_reached);
     }
 
     #[test]

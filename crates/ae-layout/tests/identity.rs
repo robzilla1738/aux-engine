@@ -6,8 +6,6 @@
 //! DOM-backed counterpart lives in `ae-runtime`'s `layout_tree` tests, where the arena's
 //! pre-order slot list is the expectation.
 
-use std::collections::HashMap;
-
 use ae_base::NodeSlot;
 use ae_css::parse_component_values_str;
 use ae_layout::{
@@ -17,7 +15,7 @@ use ae_style::computed::{ComputedStyle, compute_value};
 use ae_text::{FontSet, builtin_face};
 
 fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
-    let mut properties = HashMap::new();
+    let mut properties = ae_style::PropertyMap::default();
     for (name, value) in pairs {
         properties.insert(
             (*name).to_owned(),

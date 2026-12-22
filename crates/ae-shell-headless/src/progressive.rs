@@ -1279,11 +1279,7 @@ fn fetch_critical_resources(
                             if seen_scripts.len() >= MAX_CRITICAL_SCRIPTS {
                                 break;
                             }
-                            if (spec.starts_with("./")
-                                || spec.starts_with("../")
-                                || spec.starts_with('/')
-                                || spec.starts_with("http://")
-                                || spec.starts_with("https://"))
+                            if crate::fetch_pool::names_a_url(&spec)
                                 && let Ok(resolved) = resolve_reference(&result.base, &spec)
                                 && !resolved.starts_with("data:")
                                 && seen_scripts.insert(resolved.clone())

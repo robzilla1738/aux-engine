@@ -31,6 +31,17 @@ impl StyleBloom {
         }
     }
 
+    /// Creates a filter from the union of [`Self::mask_with`] masks. It holds no
+    /// entries to pop.
+    #[must_use]
+    pub const fn from_bits(bits: u128) -> Self {
+        Self {
+            bits,
+            depth: 0,
+            entries: Vec::new(),
+        }
+    }
+
     /// Order-independent hash pair for an inserted key string.
     #[must_use]
     pub fn hashes(key: &str) -> (u32, u32) {

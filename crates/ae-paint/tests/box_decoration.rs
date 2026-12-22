@@ -31,7 +31,7 @@ fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Rect, String> {
 }
 
 fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
-    let mut properties = HashMap::new();
+    let mut properties = ae_style::PropertyMap::default();
     for (name, value) in pairs {
         properties.insert(
             (*name).to_owned(),

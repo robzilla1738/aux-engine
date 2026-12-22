@@ -16,7 +16,7 @@ use ae_css::selector::{
 };
 
 use crate::bloom::StyleBloom;
-use crate::element::Element;
+use crate::element::{Element, HTML_NAMESPACE};
 
 /// Immutable context for one matching pass.
 #[derive(Debug)]
@@ -276,8 +276,7 @@ fn matches_prefix<E: Element>(
             if let Some(bloom) = ctx.bloom
                 && !element.in_quirks_mode()
                 && idx >= 2
-                && let Some(key) = prefix_key(selector, idx - 1)
-                && !bloom.may_contain(&key)
+                && !bloom.may_contain_mask(compound_mask(&selector.compounds[idx - 1]))
             {
                 return false;
             }
@@ -331,7 +330,7 @@ fn matches_class_prefix<E: Element>(element: &E, prefix: &str) -> bool {
 /// Spec: Selectors 5 §8 and HTML §4.3.6. Only native HTML headings
 /// have a level. Namespace prefixes and ARIA annotations do not change it.
 fn heading_level<E: Element>(element: &E) -> Option<i64> {
-    if element.namespace() != "http://www.w3.org/1999/xhtml" {
+    if !element.has_namespace(HTML_NAMESPACE) {
         return None;
     }
     match element.tag_name().as_bytes() {
@@ -340,23 +339,36 @@ fn heading_level<E: Element>(element: &E) -> Option<i64> {
     }
 }
 
-/// Extracts the strongest ancestor-trackable key from the rightmost compound of the
-/// remaining selector prefix `compounds[..=idx]`.
-fn prefix_key(selector: &ComplexSelector, idx: usize) -> Option<String> {
-    let compound = selector.compounds.get(idx)?;
-    let mut class_key = None;
-    let mut type_key = None;
-    for simple in &compound.simples {
-        match simple {
-            SimpleSelector::Id(id) => return Some(format!("#{}", id.as_str())),
-            SimpleSelector::Class(class) => class_key = Some(format!(".{}", class.as_str())),
+/// Ancestor-filter bits an element needs before it can match `compound`: those of
+/// every id, class and type the compound names. A compound with none of them
+/// requires nothing.
+pub(crate) fn compound_mask(compound: &CompoundSelector) -> u128 {
+    compound.simples.iter().fold(0, |mask, simple| {
+        mask | match simple {
+            SimpleSelector::Id(id) => StyleBloom::mask_with(Some(b'#'), id, false),
+            SimpleSelector::Class(class) => StyleBloom::mask_with(Some(b'.'), class, false),
             // Type keys are ASCII-lowercased because HTML type matching is case-insensitive;
-            // the element side of the bloom/index keys is lowercase by construction.
-            SimpleSelector::Type { name, .. } => type_key = Some(name.to_ascii_lowercase()),
-            _ => {}
+            // the element side of the filter is lowercase by construction.
+            SimpleSelector::Type { name, .. } => StyleBloom::mask_with(None, name, true),
+            _ => 0,
         }
-    }
-    class_key.or(type_key)
+    })
+}
+
+/// Bits the ancestor filter of any subject of `selector` must hold.
+///
+/// A compound left of a child or descendant combinator matches an ancestor of
+/// the subject, because the elements a sibling combinator reaches share their
+/// ancestors with it. A compound left of a sibling combinator does not.
+///
+/// Spec: Selectors 4 §14.
+pub(crate) fn ancestor_mask(selector: &ComplexSelector) -> u128 {
+    selector
+        .compounds
+        .iter()
+        .zip(&selector.combinators)
+        .filter(|(_, combinator)| matches!(combinator, Combinator::Child | Combinator::Descendant))
+        .fold(0, |mask, (compound, _)| mask | compound_mask(compound))
 }
 
 /// Spec: CSS Namespaces Level 1 §2.1 — a type/universal selector without a namespace
@@ -372,15 +384,15 @@ fn namespace_matches<E: Element>(
 ) -> bool {
     match constraint {
         None => match ctx.default_namespace {
-            Some(default) => element.namespace() == default,
+            Some(default) => element.has_namespace(default),
             None => true,
         },
         Some(NamespaceConstraint::Any) => true,
-        Some(NamespaceConstraint::None) => element.namespace().is_empty(),
+        Some(NamespaceConstraint::None) => element.has_namespace(""),
         Some(NamespaceConstraint::Prefix(prefix)) => ctx
             .namespaces
             .get(prefix)
-            .is_some_and(|url| *url == element.namespace()),
+            .is_some_and(|url| element.has_namespace(url)),
     }
 }
 
@@ -433,18 +445,7 @@ fn matches_simple<E: Element>(
     match simple {
         SimpleSelector::Universal(ns) => namespace_matches(ns.as_ref(), element, ctx),
         SimpleSelector::Type { namespace, name } => {
-            if !namespace_matches(namespace.as_ref(), element, ctx) {
-                return false;
-            }
-            // Selectors 4 §4.3: in HTML documents, type selectors matching HTML elements
-            // compare ASCII case-insensitively; foreign-content (SVG/MathML) and XML document
-            // elements compare case-sensitively.
-            let tag = element.tag_name();
-            if element.namespace() == "http://www.w3.org/1999/xhtml" {
-                tag.eq_ignore_ascii_case(name)
-            } else {
-                tag == *name
-            }
+            element.has_type(name) && namespace_matches(namespace.as_ref(), element, ctx)
         }
         SimpleSelector::Class(class) if element.in_quirks_mode() => {
             element.class_attr().is_some_and(|attr| {
@@ -455,13 +456,7 @@ fn matches_simple<E: Element>(
         SimpleSelector::Class(class) => element.has_class(class),
         SimpleSelector::ClassPrefix(prefix) => matches_class_prefix(element, prefix),
         // Spec: Selectors 4 §6.7. Quirks mode folds only ASCII letters.
-        SimpleSelector::Id(id) => element.id().is_some_and(|el_id| {
-            if element.in_quirks_mode() {
-                el_id.eq_ignore_ascii_case(id)
-            } else {
-                el_id == *id
-            }
-        }),
+        SimpleSelector::Id(id) => element.has_id(id, element.in_quirks_mode()),
         SimpleSelector::Attribute(attr) => matches_attribute(attr, element, ctx),
         SimpleSelector::PseudoClass(pseudo) => matches_pseudo_class(pseudo, element, ctx),
         SimpleSelector::PseudoElement(pe) => {
@@ -631,7 +626,8 @@ fn matches_pseudo_class<E: Element>(
     element: &E,
     ctx: &MatchingContext<'_, E>,
 ) -> bool {
-    let state = element.state();
+    // Only the arms that read a state pay for collecting it.
+    let state = || element.state();
     match pseudo {
         PseudoClass::Root => element.is_root(),
         PseudoClass::Heading(levels) => heading_level(element)
@@ -726,16 +722,16 @@ fn matches_pseudo_class<E: Element>(
             };
             ranges.iter().any(|range| lang_matches(range, &lang))
         }
-        PseudoClass::AnyLink | PseudoClass::Link => state.link,
-        PseudoClass::Visited => state.visited,
+        PseudoClass::AnyLink | PseudoClass::Link => state().link,
+        PseudoClass::Visited => state().visited,
         // `:local-link` requires comparing the hyperlink target URL against the document
         // URL including fragment position; URL resolution belongs to the navigation/DOM
         // milestone, so matching nothing is the honest conservative behavior rather than
         // overstating every link as local.
         PseudoClass::LocalLink => false,
-        PseudoClass::Target => state.target,
+        PseudoClass::Target => state().target,
         PseudoClass::TargetWithin => {
-            if state.target {
+            if state().target {
                 return true;
             }
             let mut child = element.first_child_element();
@@ -751,12 +747,12 @@ fn matches_pseudo_class<E: Element>(
             Some(scope) => *scope == *element,
             None => element.is_root(),
         },
-        PseudoClass::Hover => state.hover,
-        PseudoClass::Active => state.active,
-        PseudoClass::Focus => state.focus,
-        PseudoClass::FocusVisible => state.focus_visible,
+        PseudoClass::Hover => state().hover,
+        PseudoClass::Active => state().active,
+        PseudoClass::Focus => state().focus,
+        PseudoClass::FocusVisible => state().focus_visible,
         PseudoClass::FocusWithin => {
-            if state.focus || state.focus_within {
+            if state().focus || state().focus_within {
                 return true;
             }
             let mut child = element.first_child_element();
@@ -768,8 +764,8 @@ fn matches_pseudo_class<E: Element>(
             }
             false
         }
-        PseudoClass::Playing => state.playing,
-        PseudoClass::Paused => state.paused,
+        PseudoClass::Playing => state().playing,
+        PseudoClass::Paused => state().paused,
         PseudoClass::Seeking
         | PseudoClass::Buffering
         | PseudoClass::Stalled
@@ -777,37 +773,37 @@ fn matches_pseudo_class<E: Element>(
         | PseudoClass::VolumeLocked => false,
         // Selectors 4 §4.5/HTML §4.11: `:open` matches details/dialog/select elements (and
         // picker-popup inputs) that are actually open — never unopenable elements.
-        PseudoClass::Open => state.open && element_can_open(element),
+        PseudoClass::Open => state().open && element_can_open(element),
         // CSSWG resolved (2024-11, csswg-drafts#11039) to remove `:closed` from Selectors 4;
         // it remains parseable for input recovery but is an unsupported feature that matches
         // nothing, exactly like other unimplemented pseudo-classes.
         PseudoClass::Closed => false,
-        PseudoClass::PopoverOpen => state.popover_open,
-        PseudoClass::Modal => state.modal,
-        PseudoClass::Fullscreen => state.fullscreen,
+        PseudoClass::PopoverOpen => state().popover_open,
+        PseudoClass::Modal => state().modal,
+        PseudoClass::Fullscreen => state().fullscreen,
         PseudoClass::PictureInPicture
         | PseudoClass::ActiveViewTransition
         | PseudoClass::ActiveViewTransitionType(_)
         | PseudoClass::XrOverlay => false,
-        PseudoClass::Enabled => state.enabled,
-        PseudoClass::Disabled => state.disabled,
-        PseudoClass::ReadOnly => state.read_only,
-        PseudoClass::ReadWrite => state.read_write,
-        PseudoClass::PlaceholderShown => state.placeholder_shown,
-        PseudoClass::Autofill => state.autofill,
-        PseudoClass::Default => state.default,
-        PseudoClass::Checked => state.checked,
-        PseudoClass::Unchecked => !state.checked && (state.enabled || state.disabled),
-        PseudoClass::Indeterminate => state.indeterminate,
-        PseudoClass::Valid => state.valid,
-        PseudoClass::Invalid => state.invalid,
-        PseudoClass::InRange => state.in_range,
-        PseudoClass::OutOfRange => state.out_of_range,
-        PseudoClass::Required => state.required,
-        PseudoClass::Optional => state.optional,
-        PseudoClass::UserValid => state.user_valid,
-        PseudoClass::UserInvalid => state.user_invalid,
-        PseudoClass::Blank => state.blank,
+        PseudoClass::Enabled => state().enabled,
+        PseudoClass::Disabled => state().disabled,
+        PseudoClass::ReadOnly => state().read_only,
+        PseudoClass::ReadWrite => state().read_write,
+        PseudoClass::PlaceholderShown => state().placeholder_shown,
+        PseudoClass::Autofill => state().autofill,
+        PseudoClass::Default => state().default,
+        PseudoClass::Checked => state().checked,
+        PseudoClass::Unchecked => !state().checked && (state().enabled || state().disabled),
+        PseudoClass::Indeterminate => state().indeterminate,
+        PseudoClass::Valid => state().valid,
+        PseudoClass::Invalid => state().invalid,
+        PseudoClass::InRange => state().in_range,
+        PseudoClass::OutOfRange => state().out_of_range,
+        PseudoClass::Required => state().required,
+        PseudoClass::Optional => state().optional,
+        PseudoClass::UserValid => state().user_valid,
+        PseudoClass::UserInvalid => state().user_invalid,
+        PseudoClass::Blank => state().blank,
         PseudoClass::Current | PseudoClass::Past | PseudoClass::Future => false,
         PseudoClass::Host => {
             ctx.host.is_some_and(|host| *host == *element) || element.is_shadow_host()
@@ -1236,7 +1232,7 @@ impl RuleIndex {
             out.extend_from_slice(indices);
         }
         if !self.by_attribute.is_empty() {
-            let is_html = element.namespace() == "http://www.w3.org/1999/xhtml";
+            let is_html = element.has_namespace(HTML_NAMESPACE);
             for (attr_name, indices) in &self.by_attribute {
                 let present = element.attribute(attr_name).is_some()
                     || (is_html

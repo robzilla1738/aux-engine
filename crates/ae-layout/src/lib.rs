@@ -29,6 +29,7 @@ mod inline;
 mod marker;
 mod math;
 mod multicol;
+mod reuse;
 pub mod ruby;
 mod shape;
 mod shape_image;
@@ -49,6 +50,7 @@ pub use constraint::ConstraintSpace;
 pub use error::LayoutError;
 pub use exclusion::{Clear, ExclusionSpace, FloatSide};
 pub use fragment::{Fragment, FragmentKind, FragmentTree, PhysicalRect, PositionedGlyph};
+pub use reuse::LayoutReuse;
 pub use shape_image::{ShapeImage, ShapeImageMap};
 pub use svg::{
     SvgAlign, SvgAlignX, SvgAlignY, SvgDiffuseLighting, SvgDraw, SvgFill, SvgLayout, SvgLength,
@@ -64,7 +66,7 @@ pub use svg_path::{
 };
 pub use token::BreakToken;
 pub use tree::{
-    ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_with_break,
+    ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_reusing, layout_with_break,
     layout_with_shape_images,
 };
 pub use used::font_families;

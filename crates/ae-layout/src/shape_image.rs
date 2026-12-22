@@ -83,7 +83,7 @@ pub type ShapeImageMap = HashMap<NodeSlot, ShapeImage>;
 /// Spec: CSS Writing Modes 4 §6.4. Vertical writing modes lay out in a
 /// transposed coordinate system: layout x follows physical y and layout y
 /// follows physical x, with optional reflections from block/inline direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ShapeAxes {
     pub(crate) transposed: bool,
     pub(crate) reflect_x: bool,

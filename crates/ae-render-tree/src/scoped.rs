@@ -14,7 +14,7 @@ use ae_style::StyleResolver;
 use ae_style::resolver::{PartStyle, SlotStyle};
 
 use super::element::{DomElement, FactCache};
-use super::{RenderTree, StyleBuilder, StyleMap};
+use super::{KeptStyles, RenderTree, StyleBuilder, StyleMap};
 
 impl StyleMap {
     /// Assigned children in light-tree order. An empty slice means the
@@ -45,6 +45,48 @@ pub struct ScopedBuildOptions {
     /// samples this same timeline inside the cascade); callers that want a
     /// frozen origin leave the default.
     pub animation_time_ms: f64,
+}
+
+/// Resolvers one page's cascades hand on to the next.
+///
+/// A page cascades again after every mutation a script then measures, over
+/// sheets that rarely change. A resolver kept here still holds the rule index of
+/// each sheet and the styles it shared, so the next cascade repeats only the
+/// matching and the styles whose inputs changed. Reuse never changes a result: a
+/// scope whose sheets or media environment differ gets a new resolver.
+#[derive(Debug, Default)]
+pub struct CascadeCache {
+    /// Resolver of the document (`None`) and of each shadow host's tree.
+    scopes: HashMap<Option<NodeSlot>, StyleResolver>,
+    /// What finishing the last cascade kept.
+    finished: KeptStyles,
+}
+
+impl CascadeCache {
+    /// Takes the resolver kept for `host`, or builds one, for this cascade.
+    fn take(
+        &mut self,
+        host: Option<NodeSlot>,
+        sheets: &[Arc<Stylesheet>],
+        media: &MediaEnvironment,
+        animation_time_ms: f64,
+    ) -> StyleResolver {
+        let mut resolver = match self.scopes.remove(&host) {
+            Some(kept) if kept.built_from(sheets, media) => kept,
+            replaced => StyleResolver::with_reuse(sheets, media.clone(), replaced.as_ref()),
+        };
+        resolver.set_animation_time_ms(animation_time_ms);
+        resolver
+    }
+
+    /// Keeps the resolvers of a finished cascade. Trees it did not visit are gone
+    /// from the document, so theirs are dropped.
+    fn keep(&mut self, mut scopes: HashMap<Option<NodeSlot>, StyleResolver>) {
+        for resolver in scopes.values_mut() {
+            resolver.finish_pass();
+        }
+        self.scopes = scopes;
+    }
 }
 
 impl RenderTree {
@@ -82,6 +124,30 @@ impl RenderTree {
         media: &MediaEnvironment,
         options: ScopedBuildOptions,
     ) -> Result<StyleMap, DomError> {
+        Self::build_scoped_reusing(
+            document,
+            sheets,
+            shadow_sheets,
+            media,
+            options,
+            &mut CascadeCache::default(),
+        )
+    }
+
+    /// [`RenderTree::build_scoped_with_options`] with the resolvers `reuse` kept
+    /// from the previous cascade of the same page. The styles are the same as
+    /// those of a cascade that starts from nothing.
+    ///
+    /// # Errors
+    /// Returns a DOM error if the tree contains a stale or inconsistent link.
+    pub fn build_scoped_reusing(
+        document: &Document,
+        sheets: &[Arc<Stylesheet>],
+        shadow_sheets: &HashMap<NodeSlot, Vec<Arc<Stylesheet>>>,
+        media: &MediaEnvironment,
+        options: ScopedBuildOptions,
+        reuse: &mut CascadeCache,
+    ) -> Result<StyleMap, DomError> {
         let ScopedBuildOptions {
             suppress_visited,
             container_boxes,
@@ -95,9 +161,8 @@ impl RenderTree {
         let part_assignments = PartAssignments::collect(document, document.root())?;
         let element = |node| DomElement::new(document, &cache, node);
         let mut builder = StyleBuilder::default();
-        let mut document_resolver = StyleResolver::new(sheets, media.clone());
-        document_resolver.set_animation_time_ms(animation_time_ms);
-        let mut scopes = HashMap::from([(None, document_resolver)]);
+        let mut scopes =
+            HashMap::from([(None, reuse.take(None, sheets, media, animation_time_ms))]);
         document.visit_shadow_including_elements(|node, host| {
             let slot = cache.assignments.assigned_slot(node);
             // Keep the current resolver mutable while consulting the
@@ -141,11 +206,8 @@ impl RenderTree {
                 }
             }
             let inner = document.shadow_root_for_rendering(node)?.map(|_| {
-                let mut tree = StyleResolver::new(
-                    shadow_sheets.get(&node).map_or(&[], Vec::as_slice),
-                    media.clone(),
-                );
-                tree.set_animation_time_ms(animation_time_ms);
+                let sheets: &[_] = shadow_sheets.get(&node).map_or(&[], Vec::as_slice);
+                let mut tree = reuse.take(Some(node), sheets, media, animation_time_ms);
                 tree.set_font_scope(format!("__ae_ff_{}_", node.index()));
                 tree.inherit_names_from(&outer);
                 tree
@@ -169,7 +231,8 @@ impl RenderTree {
             }
             Ok(())
         })?;
+        reuse.keep(scopes);
         builder.map.assignments = cache.assignments.into_assigned_nodes();
-        Ok(builder.finish(document))
+        Ok(builder.finish(document, &mut reuse.finished))
     }
 }

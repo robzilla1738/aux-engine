@@ -1,0 +1,269 @@
+#![forbid(unsafe_code)]
+
+//! Red-first lifecycle regressions for JS-05:
+//! 1. Continuous allocations in timers, animation frames, and events without
+//!    document end must drive major GC and keep live cells, external handles,
+//!    and RSS bounded.
+//! 2. 80,000 string appends (`s += 'ab'`) must stay below 100 MB peak RSS.
+//!
+//! Spec: SPEC.md §9 (Dual-Region Unified GC, concurrent SATB, lazy sweep).
+
+use std::error::Error;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use ae_gc::GcConfig;
+use ae_runtime::{EventLoop, WindowProxy};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const ONE_MIB: u64 = 1024 * 1024;
+const STRING_APPEND_PEAK_LIMIT_BYTES: u64 = 100 * ONE_MIB;
+
+fn current_rss_bytes() -> Option<u64> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kib.saturating_mul(1024));
+            }
+        }
+    }
+    let output = Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let kib: u64 = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib.saturating_mul(1024))
+}
+
+struct RssSampler {
+    stop: Arc<AtomicBool>,
+    peak_bytes: Arc<AtomicU64>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RssSampler {
+    fn start(interval: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak_bytes = Arc::new(AtomicU64::new(current_rss_bytes().unwrap_or(0)));
+        let stop_bg = Arc::clone(&stop);
+        let peak_bg = Arc::clone(&peak_bytes);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Some(rss) = current_rss_bytes() {
+                    peak_bg.fetch_max(rss, Ordering::Relaxed);
+                }
+                thread::sleep(interval);
+            }
+            if let Some(rss) = current_rss_bytes() {
+                peak_bg.fetch_max(rss, Ordering::Relaxed);
+            }
+        });
+        Self {
+            stop,
+            peak_bytes,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(rss) = current_rss_bytes() {
+            self.peak_bytes.fetch_max(rss, Ordering::Relaxed);
+        }
+        self.peak_bytes.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn continuous_timer_allocations_trigger_major_gc_and_stay_bounded() -> TestResult {
+    let mut event_loop = EventLoop::for_document()?;
+    event_loop.window().eval(
+        "var tickCount = 0; \
+         var lastKeep = null; \
+         setInterval(function () { \
+             var batch = []; \
+             for (var i = 0; i < 400; i++) { \
+                 batch.push({ id: tickCount * 400 + i, text: 'item-' + i + '-' + tickCount }); \
+             } \
+             lastKeep = batch[0]; \
+             tickCount += 1; \
+         }, 16);",
+    )?;
+
+    let before = event_loop.window().gc_stats();
+    for step in 1..=200_i64 {
+        let outcome = event_loop.run_due_timers(step * 16)?;
+        assert!(outcome.errors.is_empty(), "timer errors: {:?}", outcome.errors);
+    }
+    let after = event_loop.window().gc_stats();
+
+    assert_eq!(event_loop.window().eval("tickCount")?.value, "200");
+    assert!(
+        after.major_collections > before.major_collections,
+        "expected major GC to run during continuous timer ticks without document end \
+         (major_collections: {} -> {}, live_cells: {} -> {}, minor_collections: {} -> {})",
+        before.major_collections,
+        after.major_collections,
+        before.live_cells,
+        after.live_cells,
+        before.minor_collections,
+        after.minor_collections,
+    );
+    assert!(
+        after.live_cells < 40_000,
+        "expected live_cells to remain bounded across 200 timer ticks, got {} (major_collections={})",
+        after.live_cells,
+        after.major_collections,
+    );
+    Ok(())
+}
+
+#[test]
+fn continuous_timer_array_buffers_trigger_major_gc_and_reclaim_handles() -> TestResult {
+    let mut event_loop = EventLoop::for_document()?;
+    event_loop.window().eval(
+        "var bufTicks = 0; \
+         setInterval(function () { \
+             var buf = new ArrayBuffer(512 * 1024); \
+             var view = new Uint8Array(buf); \
+             view[0] = bufTicks & 255; \
+             bufTicks += 1; \
+         }, 16);",
+    )?;
+
+    let before = event_loop.window().gc_stats();
+    for step in 1..=160_i64 {
+        let outcome = event_loop.run_due_timers(step * 16)?;
+        assert!(outcome.errors.is_empty(), "timer errors: {:?}", outcome.errors);
+    }
+    let after = event_loop.window().gc_stats();
+
+    assert_eq!(event_loop.window().eval("bufTicks")?.value, "160");
+    assert!(
+        after.external_handles < 64,
+        "expected dead ArrayBuffer backing stores to be reclaimed during timers, got {} live external handles (major_collections: {} -> {})",
+        after.external_handles,
+        before.major_collections,
+        after.major_collections,
+    );
+    Ok(())
+}
+
+#[test]
+fn continuous_animation_frame_allocations_trigger_major_gc_and_stay_bounded() -> TestResult {
+    let mut window = WindowProxy::with_config(GcConfig::default())?;
+    window.eval(
+        "var frameCount = 0; \
+         function step() { \
+             var batch = []; \
+             for (var i = 0; i < 400; i++) { \
+                 batch.push({ f: frameCount, s: 'frame-' + i }); \
+             } \
+             frameCount += 1; \
+             requestAnimationFrame(step); \
+         } \
+         requestAnimationFrame(step);",
+    )?;
+
+    let before = window.gc_stats();
+    for _ in 0..200 {
+        assert_eq!(window.pump_animation_frames()?, 1);
+    }
+    let after = window.gc_stats();
+
+    assert_eq!(window.eval("frameCount")?.value, "200");
+    assert!(
+        after.major_collections > before.major_collections,
+        "expected major GC during continuous rAF loop (major_collections: {} -> {}, live_cells: {} -> {})",
+        before.major_collections,
+        after.major_collections,
+        before.live_cells,
+        after.live_cells,
+    );
+    assert!(
+        after.live_cells < 40_000,
+        "expected bounded live_cells during continuous rAF loop, got {}",
+        after.live_cells,
+    );
+    Ok(())
+}
+
+#[test]
+fn continuous_dom_event_allocations_trigger_major_gc_and_stay_bounded() -> TestResult {
+    let mut window = WindowProxy::with_config(GcConfig::default())?;
+    window.install_dom()?;
+    window.set_document_html("<!doctype html><html><body id='target'></body></html>")?;
+    window.eval(
+        "var eventCount = 0; \
+         document.getElementById('target').addEventListener('load', function () { \
+             var batch = []; \
+             for (var i = 0; i < 400; i++) { \
+                 batch.push({ e: eventCount, t: 'ev-' + i }); \
+             } \
+             eventCount += 1; \
+         });",
+    )?;
+    let body_slot = window
+        .document()
+        .and_then(|doc| doc.get_element_by_id("target").ok().flatten())
+        .ok_or("missing target slot")?;
+
+    let before = window.gc_stats();
+    for _ in 0..200 {
+        window.fire_element_load(body_slot)?;
+    }
+    let after = window.gc_stats();
+
+    assert_eq!(window.eval("eventCount")?.value, "200");
+    assert!(
+        after.major_collections > before.major_collections,
+        "expected major GC during continuous DOM events (major_collections: {} -> {}, live_cells: {} -> {})",
+        before.major_collections,
+        after.major_collections,
+        before.live_cells,
+        after.live_cells,
+    );
+    assert!(
+        after.live_cells < 40_000,
+        "expected bounded live_cells during continuous DOM events, got {}",
+        after.live_cells,
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "measures process peak RSS in isolation; run with --ignored --test-threads=1"]
+fn eighty_thousand_string_appends_peak_below_100mb() -> TestResult {
+    let sampler = RssSampler::start(Duration::from_millis(2));
+    let mut window = WindowProxy::with_config(GcConfig::default())?;
+    let outcome = window.eval(
+        "var s = ''; \
+         for (var i = 0; i < 80000; i++) { \
+             s += 'ab'; \
+         } \
+         s.length",
+    )?;
+    let peak_bytes = sampler.finish();
+    assert_eq!(outcome.value, "160000");
+    assert!(
+        peak_bytes < STRING_APPEND_PEAK_LIMIT_BYTES,
+        "80,000 string appends peaked at {:.1} MiB (limit: 100.0 MiB)",
+        peak_bytes as f64 / ONE_MIB as f64,
+    );
+    Ok(())
+}

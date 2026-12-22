@@ -505,10 +505,10 @@ impl<'gc> Interp<'gc> {
         let time_stamp = self.dom_event_next_time_stamp()?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = flags;
-            type_name.clone_into(&mut object.text);
-            object.number = time_stamp;
+            object.set_proto(token.field(proto));
+            object.set_primitive_id(flags);
+            object.assign_text(type_name);
+            object.set_number(time_stamp);
             object
         })?;
         let event = Val::from_cell(cell);
@@ -548,10 +548,10 @@ impl<'gc> Interp<'gc> {
         let time_stamp = self.dom_event_next_time_stamp()?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = flags;
-            type_name.clone_into(&mut object.text);
-            object.number = time_stamp;
+            object.set_proto(token.field(proto));
+            object.set_primitive_id(flags);
+            object.assign_text(type_name);
+            object.set_number(time_stamp);
             object
         })?;
         let event = Val::from_cell(cell);
@@ -728,7 +728,7 @@ impl<'gc> Interp<'gc> {
             self.scope
                 .get(target_cell)
                 .map_err(|_| super::host("GC failure"))?
-                .name
+                .name()
                 == "DragEvent"
         } else {
             false
@@ -1464,10 +1464,10 @@ impl<'gc> Interp<'gc> {
         let time_stamp = self.dom_event_next_time_stamp()?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES;
-            type_name.clone_into(&mut object.text);
-            object.number = time_stamp;
+            object.set_proto(token.field(proto));
+            object.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES);
+            object.assign_text(type_name);
+            object.set_number(time_stamp);
             object
         })?;
         let event = Val::from_cell(cell);
@@ -1512,10 +1512,10 @@ impl<'gc> Interp<'gc> {
             let time_stamp = self.dom_event_next_time_stamp()?;
             let cell = self.alloc_with(|token| {
                 let mut object = JsCell::blank(KIND_DOM_EVENT);
-                object.proto = token.field(proto);
-                object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
-                "toggle".clone_into(&mut object.text);
-                object.number = time_stamp;
+                object.set_proto(token.field(proto));
+                object.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED);
+                object.assign_text("toggle");
+                object.set_number(time_stamp);
                 object
             })?;
             let event = Val::from_cell(cell);
@@ -1563,10 +1563,10 @@ impl<'gc> Interp<'gc> {
         let ts_rs1 = self.dom_event_next_time_stamp()?;
         let rs1_cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
-            "readystatechange".clone_into(&mut object.text);
-            object.number = ts_rs1;
+            object.set_proto(token.field(proto));
+            object.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED);
+            object.assign_text("readystatechange");
+            object.set_number(ts_rs1);
             object
         })?;
         let rs1 = Val::from_cell(rs1_cell);
@@ -1582,10 +1582,10 @@ impl<'gc> Interp<'gc> {
         let ts1 = self.dom_event_next_time_stamp()?;
         let dcl_cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES;
-            "DOMContentLoaded".clone_into(&mut object.text);
-            object.number = ts1;
+            object.set_proto(token.field(proto));
+            object.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES);
+            object.assign_text("DOMContentLoaded");
+            object.set_number(ts1);
             object
         })?;
         let dcl = Val::from_cell(dcl_cell);
@@ -1604,10 +1604,10 @@ impl<'gc> Interp<'gc> {
         let ts_rs2 = self.dom_event_next_time_stamp()?;
         let rs2_cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
-            "readystatechange".clone_into(&mut object.text);
-            object.number = ts_rs2;
+            object.set_proto(token.field(proto));
+            object.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED);
+            object.assign_text("readystatechange");
+            object.set_number(ts_rs2);
             object
         })?;
         let rs2 = Val::from_cell(rs2_cell);
@@ -1623,10 +1623,10 @@ impl<'gc> Interp<'gc> {
         let ts2 = self.dom_event_next_time_stamp()?;
         let load_cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
-            "load".clone_into(&mut object.text);
-            object.number = ts2;
+            object.set_proto(token.field(proto));
+            object.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED);
+            object.assign_text("load");
+            object.set_number(ts2);
             object
         })?;
         let load_ev = Val::from_cell(load_cell);
@@ -2046,10 +2046,10 @@ impl<'gc> Interp<'gc> {
             let time_stamp = vm.dom_event_next_time_stamp()?;
             let cell = vm.alloc_with(|token| {
                 let mut object = JsCell::blank(KIND_DOM_EVENT);
-                object.proto = token.field(proto);
-                object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
-                type_name.clone_into(&mut object.text);
-                object.number = time_stamp;
+                object.set_proto(token.field(proto));
+                object.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED);
+                object.assign_text(type_name);
+                object.set_number(time_stamp);
                 object
             })?;
             let event_root = vm.root_native(Val::from_cell(cell));
@@ -2131,10 +2131,10 @@ impl<'gc> Interp<'gc> {
         let time_stamp = self.dom_event_next_time_stamp()?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES | FLAG_COMPOSED;
-            type_name.clone_into(&mut object.text);
-            object.number = time_stamp;
+            object.set_proto(token.field(proto));
+            object.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES | FLAG_COMPOSED);
+            object.assign_text(type_name);
+            object.set_number(time_stamp);
             object
         })?;
         let event = Val::from_cell(cell);

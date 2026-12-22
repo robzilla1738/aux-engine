@@ -344,8 +344,8 @@ fn date_new<'gc>(
     let proto_val = vm.date_proto;
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_DATE);
-        cell.proto = token.field(proto_val);
-        cell.number = time;
+        cell.set_proto(token.field(proto_val));
+        cell.set_number(time);
         cell
     })?;
     let date = Val::from_cell(cell);

@@ -339,9 +339,9 @@ pub(crate) fn install<'gc>(
         )?;
         let tag = scope.alloc_with(|token| {
             let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-            cell.extensible = false;
-            "HTMLImageElement".clone_into(&mut cell.text);
-            cell.proto = token.field(string_proto);
+            cell.set_extensible(false);
+            cell.assign_text("HTMLImageElement");
+            cell.set_proto(token.field(string_proto));
             cell
         })?;
         def_gc_key(

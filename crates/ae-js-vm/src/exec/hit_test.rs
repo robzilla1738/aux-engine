@@ -432,8 +432,8 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_RECT_LIST);
-            cell.proto = token.field(proto);
-            cell.length = f64::from(length);
+            cell.set_proto(token.field(proto));
+            cell.set_length(f64::from(length));
             cell
         })?;
         self.with_native_roots(|vm| {
@@ -455,8 +455,8 @@ impl<'gc> Interp<'gc> {
     fn rect_list_length(&mut self, this: Val<'gc>) -> Result<f64, Fail<'gc>> {
         if let Some(cell) = this.cell {
             let list = self.scope.get(cell).map_err(fail_gc)?;
-            if list.kind == KIND_DOM_RECT_LIST {
-                return Ok(list.length);
+            if list.kind() == KIND_DOM_RECT_LIST {
+                return Ok(list.length());
             }
         }
         Err(self.type_error("Expected a DOMRectList"))

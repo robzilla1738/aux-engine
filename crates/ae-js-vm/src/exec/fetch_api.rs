@@ -467,14 +467,14 @@ fn proto_with_tag<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let proto = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(parent_proto);
+        cell.set_proto(token.field(parent_proto));
         cell
     })?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        tag_name.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(tag_name);
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -1200,9 +1200,9 @@ impl<'gc> Interp<'gc> {
         let fn_proto = self.function_proto;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_FUNCTION);
-            c.proto = token.field(fn_proto);
-            c.native_id = native_id;
-            c.target = token.field(target);
+            c.set_proto(token.field(fn_proto));
+            c.set_native_id(native_id);
+            c.set_target(token.field(target));
             c
         })?;
         Ok(Val::from_cell(cell))
@@ -1214,7 +1214,7 @@ impl<'gc> Interp<'gc> {
         };
         let target = self
             .scope
-            .read_field(fn_cell, |c| &c.target)
+            .read_field(fn_cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("fetch callback target missing"))?;
         Ok(Val::from_cell(target))
@@ -1228,7 +1228,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != brand {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != brand {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -1249,7 +1249,12 @@ impl<'gc> Interp<'gc> {
             .scope
             .handle_from_named_root::<JsCell>(URL_BASE_ROOT)
             .map_err(fail_gc)?;
-        let base_text = self.scope.get(base_cell).map_err(fail_gc)?.text.clone();
+        let base_text = self
+            .scope
+            .get(base_cell)
+            .map_err(fail_gc)?
+            .text()
+            .to_owned();
         if base_text.is_empty() {
             Ok(None)
         } else {
@@ -1283,9 +1288,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.fetch_proto(KEY_HEADERS_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_HEADERS;
-            guard.clone_into(&mut c.text);
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_HEADERS);
+            c.assign_text(guard);
             c
         })?;
         let val = Val::from_cell(cell);
@@ -1294,7 +1299,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn headers_guard(&mut self, cell: Gc<'gc, JsCell>) -> Result<String, Fail<'gc>> {
-        let g = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let g = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         Ok(if g.is_empty() { "none".to_owned() } else { g })
     }
 
@@ -1320,7 +1325,7 @@ impl<'gc> Interp<'gc> {
             flat.push(v.clone());
         }
         self.scope
-            .mutate_cell(cell, |c, _| c.extra_mut().keys = flat)
+            .mutate_cell(cell, |c, _| c.extra_mut().set_keys(flat))
             .map_err(fail_gc)
     }
 
@@ -1645,8 +1650,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.fetch_proto(KEY_HEADERS_ITER_PROTO)?;
         let iter_cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_HEADERS_ITER;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_HEADERS_ITER);
             c
         })?;
         self.def_val(
@@ -1738,7 +1743,7 @@ impl<'gc> Interp<'gc> {
                 return Ok((self.text_codec_buffer_source(body)?, None));
             }
             if kind == KIND_URL_SEARCH_PARAMS {
-                let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+                let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
                 return Ok((
                     text.into_bytes(),
                     Some("application/x-www-form-urlencoded;charset=UTF-8".to_owned()),
@@ -1867,7 +1872,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        let brand = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let brand = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if brand != BRAND_REQUEST && brand != BRAND_RESPONSE {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -2019,7 +2024,7 @@ impl<'gc> Interp<'gc> {
             self.async_reject_result(promise, err)?;
             return Ok(Val::from_cell(promise));
         };
-        let brand = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let brand = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if brand != BRAND_REQUEST && brand != BRAND_RESPONSE {
             let err = self.make_type_error_val("Illegal invocation")?;
             self.async_reject_result(promise, err)?;
@@ -2110,9 +2115,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.array_buffer_proto;
         let buffer = match self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
-            cell.proto = token.field(proto);
-            cell.primitive_id = handle.raw();
-            cell.length = len as f64;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(handle.raw());
+            cell.set_length(len as f64);
             cell
         }) {
             Ok(cell) => cell,
@@ -2193,7 +2198,7 @@ impl<'gc> Interp<'gc> {
         let mut body_from_input = false;
 
         if let Some(in_cell) = input.cell
-            && self.scope.get(in_cell).map_err(fail_gc)?.primitive_id == BRAND_REQUEST
+            && self.scope.get(in_cell).map_err(fail_gc)?.primitive_id() == BRAND_REQUEST
         {
             let req_obj = Val::from_cell(in_cell);
             url = self.string_property(req_obj, "\0url")?;
@@ -2478,8 +2483,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.fetch_proto(KEY_REQUEST_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_REQUEST;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_REQUEST);
             c
         })?;
         for (k, s) in [
@@ -2549,8 +2554,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.fetch_proto(KEY_REQUEST_PROTO)?;
         let cloned = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_REQUEST;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_REQUEST);
             c
         })?;
         for k in [
@@ -2619,8 +2624,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.fetch_proto(KEY_RESPONSE_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_RESPONSE;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_RESPONSE);
             c
         })?;
         let type_v = self.new_string(resp_type)?;

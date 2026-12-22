@@ -241,9 +241,9 @@ pub(super) fn install_reflect_specs<'gc>(
             false,
         )?;
         mutate(scope, getter, |cell, _| {
-            cell.primitive_id = kind;
-            cell.number = default;
-            attr.clone_into(&mut cell.text);
+            cell.set_primitive_id(kind);
+            cell.set_number(default);
+            cell.assign_text(attr);
         })?;
         let setter = if writable {
             let setter = make_fn(
@@ -255,9 +255,9 @@ pub(super) fn install_reflect_specs<'gc>(
                 false,
             )?;
             mutate(scope, setter, |cell, _| {
-                cell.primitive_id = kind;
-                cell.number = default;
-                attr.clone_into(&mut cell.text);
+                cell.set_primitive_id(kind);
+                cell.set_number(default);
+                cell.assign_text(attr);
             })?;
             Some(setter)
         } else {
@@ -307,9 +307,9 @@ pub(super) fn def_token_list_reflection<'gc>(
         false,
     )?;
     mutate(scope, setter, |cell, _| {
-        cell.primitive_id = REFLECT_STRING;
-        cell.number = 0.0;
-        attr_name.clone_into(&mut cell.text);
+        cell.set_primitive_id(REFLECT_STRING);
+        cell.set_number(0.0);
+        cell.assign_text(attr_name);
     })?;
     def_enumerable_accessor_pair(scope, proto, name, Some(getter), Some(setter))
 }
@@ -322,9 +322,9 @@ pub(crate) fn def_brand<'gc>(
 ) -> Result<(), GcError> {
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        name.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(name);
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -875,7 +875,7 @@ pub(super) fn install_performance<'gc>(
 
     let last_error = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     Ok(InstalledPerformance {
@@ -1078,10 +1078,10 @@ pub(crate) fn install_web_storage(scope: &mut GcScope<'_>) -> Result<InstalledWe
 
     let local = blank(scope, KIND_WEB_STORAGE)?;
     set_proto(scope, local, storage_proto)?;
-    mutate(scope, local, |cell, _| cell.primitive_id = 1)?;
+    mutate(scope, local, |cell, _| cell.set_primitive_id(1))?;
     let session = blank(scope, KIND_WEB_STORAGE)?;
     set_proto(scope, session, storage_proto)?;
-    mutate(scope, session, |cell, _| cell.primitive_id = 2)?;
+    mutate(scope, session, |cell, _| cell.set_primitive_id(2))?;
     def_window_storage_getter(scope, global, "localStorage", 1, function_proto)?;
     def_window_storage_getter(scope, global, "sessionStorage", 2, function_proto)?;
     Ok(InstalledWebStorage {
@@ -1573,7 +1573,7 @@ pub(super) fn install_abort<'gc>(
     )?;
     def_brand(scope, signal_proto, string_proto, "AbortSignal")?;
     mutate(scope, signal_proto, |cell, token| {
-        cell.home = token.field(event_proto);
+        cell.set_home(token.field(event_proto));
     })?;
 
     let signal_ctor = make_fn(
@@ -1604,7 +1604,7 @@ pub(super) fn install_abort<'gc>(
         true,
     )?;
     mutate(scope, signal_ctor, |cell, token| {
-        cell.target = token.field(signal_proto);
+        cell.set_target(token.field(signal_proto));
     })?;
     // Static members carry the signal prototype on their own hidden `target`
     // edge: a static runs with the interface object as `this`, but the spec
@@ -1617,7 +1617,7 @@ pub(super) fn install_abort<'gc>(
     ] {
         let function = make_fn(scope, name, length, id, function_proto, false)?;
         mutate(scope, function, |cell, token| {
-            cell.target = token.field(signal_proto);
+            cell.set_target(token.field(signal_proto));
         })?;
         // Spec: WHATWG Web IDL §3.7.5: static operations are enumerable.
         def_gc(scope, signal_ctor, name, function, true, true, true)?;
@@ -1646,7 +1646,7 @@ pub(super) fn install_abort<'gc>(
     )?;
     def_brand(scope, controller_proto, string_proto, "AbortController")?;
     mutate(scope, controller_proto, |cell, token| {
-        cell.target = token.field(signal_proto);
+        cell.set_target(token.field(signal_proto));
     })?;
     let controller_ctor = make_fn(
         scope,
@@ -1675,7 +1675,7 @@ pub(super) fn install_abort<'gc>(
         true,
     )?;
     mutate(scope, controller_ctor, |cell, token| {
-        cell.target = token.field(controller_proto);
+        cell.set_target(token.field(controller_proto));
     })?;
 
     def_gc(scope, global, "AbortSignal", signal_ctor, true, false, true)?;
@@ -1706,7 +1706,7 @@ fn def_window_storage_getter<'gc>(
         function_proto,
         false,
     )?;
-    mutate(scope, getter, |cell, _| cell.primitive_id = area)?;
+    mutate(scope, getter, |cell, _| cell.set_primitive_id(area))?;
     // Spec: WHATWG Web IDL §3.7.3: a Window attribute is an enumerable own
     // accessor on the global object.
     def_accessor_pair(scope, global, key, Some(getter), None)

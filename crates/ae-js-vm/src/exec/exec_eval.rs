@@ -302,13 +302,13 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let err = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ERROR);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             // The `iter_done` bit doubles as the error-data brand: only
             // constructed error instances carry it, which is exactly the
             // population whose inherited `stack` accessor answers a string.
-            cell.iter_done = true;
-            name.clone_into(&mut cell.name);
-            message.clone_into(&mut cell.text);
+            cell.set_iter_done(true);
+            cell.assign_name(name);
+            cell.assign_text(message);
             cell
         })?;
         // ECMA-262 §20.5.1.1: only `message` is an own property of a fresh
@@ -390,8 +390,8 @@ impl<'gc> Interp<'gc> {
         }
         if let Some(cell) = val.cell {
             let cell = self.scope.get(cell).map_err(fail_gc)?;
-            if cell.kind == KIND_SYMBOL {
-                return Ok(Val::symbol(cell.primitive_id));
+            if cell.kind() == KIND_SYMBOL {
+                return Ok(Val::symbol(cell.primitive_id()));
             }
         }
         Err(self.type_error("Symbol method called on an incompatible receiver"))
@@ -410,8 +410,8 @@ impl<'gc> Interp<'gc> {
         }
         if let Some(cell) = val.cell {
             let cell = self.scope.get(cell).map_err(fail_gc)?;
-            if cell.kind == KIND_BIGINT {
-                return Ok(Val::bigint(cell.primitive_id));
+            if cell.kind() == KIND_BIGINT {
+                return Ok(Val::bigint(cell.primitive_id()));
             }
         }
         Err(self.type_error("BigInt method called on an incompatible receiver"))
@@ -494,7 +494,7 @@ impl<'gc> Interp<'gc> {
             // internal methods — a revoked function proxy is still typeof
             // function even though every invocation of it throws.
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            return Ok(object.strict);
+            return Ok(object.strict());
         }
         // test262 host contract: the [[IsHTMLDDA]] object is callable and
         // returns null. `typeof` still reports `undefined` because that check
@@ -534,7 +534,7 @@ impl<'gc> Interp<'gc> {
         };
         let (kind, derived) = {
             let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-            (cell_ref.kind, cell_ref.derived)
+            (cell_ref.kind(), cell_ref.derived())
         };
         Ok(kind == KIND_STRING && !derived)
     }
@@ -554,8 +554,8 @@ impl<'gc> Interp<'gc> {
         };
         let snap = {
             let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-            if cell_ref.kind == KIND_STRING && !cell_ref.derived && !cell_ref.extensible {
-                Some(cell_ref.text.clone())
+            if cell_ref.kind() == KIND_STRING && !cell_ref.derived() && !cell_ref.extensible() {
+                Some(cell_ref.text().to_owned())
             } else {
                 None
             }
@@ -575,7 +575,7 @@ impl<'gc> Interp<'gc> {
         };
         let primitive = {
             let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-            cell_ref.kind == KIND_STRING && !cell_ref.derived && !cell_ref.extensible
+            cell_ref.kind() == KIND_STRING && !cell_ref.derived() && !cell_ref.extensible()
         };
         if !primitive {
             return Ok(None);
@@ -588,8 +588,8 @@ impl<'gc> Interp<'gc> {
             return Err(host("not a string"));
         };
         let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-        if cell_ref.kind == KIND_STRING {
-            Ok(cell_ref.text.clone())
+        if cell_ref.kind() == KIND_STRING {
+            Ok(cell_ref.text().to_owned())
         } else {
             Err(host("not a string"))
         }
@@ -612,7 +612,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = val.cell {
             let snap = {
                 let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-                (cell_ref.kind == KIND_NUMBER).then_some(cell_ref.number)
+                (cell_ref.kind() == KIND_NUMBER).then_some(cell_ref.number())
             };
             if let Some(number) = snap {
                 return Ok(number);
@@ -628,7 +628,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = val.cell {
             let snap = {
                 let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-                (cell_ref.kind == KIND_BOOL).then_some(cell_ref.number != 0.0)
+                (cell_ref.kind() == KIND_BOOL).then_some(cell_ref.number() != 0.0)
             };
             if let Some(bit) = snap {
                 return Ok(bit);
@@ -849,8 +849,8 @@ impl<'gc> Interp<'gc> {
             let proto = self.symbol_proto;
             let cell = self.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_SYMBOL);
-                cell.proto = token.field(proto);
-                cell.primitive_id = id;
+                cell.set_proto(token.field(proto));
+                cell.set_primitive_id(id);
                 cell
             })?;
             return Ok(Val::from_cell(cell));
@@ -865,8 +865,8 @@ impl<'gc> Interp<'gc> {
                 .unwrap_or(self.bigint_proto);
             let cell = self.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_BIGINT);
-                cell.proto = token.field(proto);
-                cell.primitive_id = id;
+                cell.set_proto(token.field(proto));
+                cell.set_primitive_id(id);
                 cell
             })?;
             return Ok(Val::from_cell(cell));
@@ -883,7 +883,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = val.cell {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             if object.is_primitive_string() {
-                return Ok(super::exec_run::parse_key(&object.text));
+                return Ok(super::exec_run::parse_key(object.text()));
             }
         }
         let prim = if self.is_object(val)? {
@@ -969,11 +969,11 @@ impl<'gc> Interp<'gc> {
             // strings; `new String(...)` wrapper objects compare by identity
             // (ECMA-262 §7.2.15).
             let a_prim_str = matches!(
-                (a_obj.kind, a_obj.derived, a_obj.extensible),
+                (a_obj.kind(), a_obj.derived(), a_obj.extensible()),
                 (KIND_STRING, false, false)
             );
             let b_prim_str = matches!(
-                (b_obj.kind, b_obj.derived, b_obj.extensible),
+                (b_obj.kind(), b_obj.derived(), b_obj.extensible()),
                 (KIND_STRING, false, false)
             );
             if a_prim_str && b_prim_str {
@@ -985,10 +985,10 @@ impl<'gc> Interp<'gc> {
                 let a_units = a_obj.code_units_slice();
                 let b_units = b_obj.code_units_slice();
                 return Ok(match (a_units.is_empty(), b_units.is_empty()) {
-                    (true, true) => a_obj.text == b_obj.text,
+                    (true, true) => a_obj.text() == b_obj.text(),
                     (false, false) => a_units == b_units,
-                    (false, true) => a_units.iter().copied().eq(b_obj.text.encode_utf16()),
-                    (true, false) => b_units.iter().copied().eq(a_obj.text.encode_utf16()),
+                    (false, true) => a_units.iter().copied().eq(b_obj.text().encode_utf16()),
+                    (true, false) => b_units.iter().copied().eq(a_obj.text().encode_utf16()),
                 });
             }
             if !a_prim_str && !b_prim_str {
@@ -1161,7 +1161,7 @@ impl<'gc> Interp<'gc> {
         let proto = self.array_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ARRAY);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1195,7 +1195,7 @@ impl<'gc> Interp<'gc> {
         {
             let ctor_global = self
                 .scope
-                .read_field(ctor_cell, |c| &c.realm)
+                .read_field(ctor_cell, |c| c.realm())
                 .ok()
                 .flatten();
             if let Some(ctor_global) = ctor_global
@@ -1244,7 +1244,7 @@ impl<'gc> Interp<'gc> {
         let proto = self.map_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_MAP);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1255,7 +1255,7 @@ impl<'gc> Interp<'gc> {
         let proto = self.set_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_SET);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1268,8 +1268,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.weak_map_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_WEAKMAP);
-            cell.proto = token.field(proto);
-            cell.primitive_id = id;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(id);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1282,8 +1282,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.weak_set_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_WEAKSET);
-            cell.proto = token.field(proto);
-            cell.primitive_id = id;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(id);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1328,9 +1328,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.weak_ref_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_WEAKREF);
-            cell.proto = token.field(proto);
-            cell.primitive_id = handle_raw;
-            cell.length = symbol_bits;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(handle_raw);
+            cell.set_length(symbol_bits);
             cell
         })?;
         crate::native::apply_new_target(self, Val::from_cell(cell), new_target)
@@ -1343,12 +1343,12 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("WeakRef deref receiver must be a WeakRef"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.kind != KIND_WEAKREF {
+        if self.scope.get(cell).map_err(fail_gc)?.kind() != KIND_WEAKREF {
             return Err(self.type_error("WeakRef deref receiver must be a WeakRef"));
         }
         let (handle_raw, symbol_bits) = {
             let state = self.scope.get(cell).map_err(fail_gc)?;
-            (state.primitive_id, state.length)
+            (state.primitive_id(), state.length())
         };
         if handle_raw == 0 {
             return Ok(Val::symbol(symbol_bits as u32));
@@ -1390,8 +1390,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.final_reg_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FINALREG);
-            cell.proto = token.field(proto);
-            cell.primitive_id = id;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(id);
             cell
         })?;
         let created = Val::from_cell(cell);
@@ -1445,7 +1445,7 @@ impl<'gc> Interp<'gc> {
                 };
                 crate::exec::exec_run::write_slot(barrier, &mut entry.key, entry_token);
                 crate::exec::exec_run::write_slot(barrier, &mut entry.value, stored_target);
-                object.extra_mut().entries.push(entry);
+                object.extra_mut().entries_mut().push(entry);
             })
             .map_err(fail_gc)?;
         Ok(Val::undef())
@@ -1476,7 +1476,7 @@ impl<'gc> Interp<'gc> {
         if removed {
             self.scope
                 .mutate_cell(cell, |object, _barrier| {
-                    let entries = &mut object.extra_mut().entries;
+                    let entries = object.extra_mut().entries_mut();
                     let mut remaining = Vec::with_capacity(entries.len());
                     for (index, entry) in std::mem::take(entries).into_iter().enumerate() {
                         if !drop_indices.contains(&index) {
@@ -1504,7 +1504,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn disp_stack_is_disposed(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_done)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_done())
     }
 
     /// Push one resource entry. `kind` selects the disposal calling
@@ -1531,7 +1531,7 @@ impl<'gc> Interp<'gc> {
                     empty: false,
                 };
                 crate::exec::exec_run::write_slot(barrier, &mut entry.key, entry_obj);
-                object.extra_mut().entries.push(entry);
+                object.extra_mut().entries_mut().push(entry);
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -1552,7 +1552,7 @@ impl<'gc> Interp<'gc> {
         let proto = self.disposable_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(crate::cell::KIND_DISPOSABLE);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         crate::native::apply_new_target(self, Val::from_cell(cell), new_target)
@@ -1629,18 +1629,18 @@ impl<'gc> Interp<'gc> {
         let proto = self.disposable_proto;
         let fresh = self.alloc_with(|token| {
             let mut cell = JsCell::blank(crate::cell::KIND_DISPOSABLE);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         let taken: Vec<crate::cell::MapEntry> = self
             .scope
             .mutate_cell(cell, |object, _| {
-                object.iter_done = true;
-                core::mem::take(&mut object.extra_mut().entries)
+                object.set_iter_done(true);
+                core::mem::take(object.extra_mut().entries_mut())
             })
             .map_err(fail_gc)?;
         self.scope
-            .mutate_cell(fresh, |object, _| object.extra_mut().entries = taken)
+            .mutate_cell(fresh, |object, _| object.extra_mut().set_entries(taken))
             .map_err(fail_gc)?;
         Ok(Val::from_cell(fresh))
     }
@@ -1654,7 +1654,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         self.scope
-            .mutate_cell_payload(cell, |object| object.iter_done = true)
+            .mutate_cell_payload(cell, |object| object.set_iter_done(true))
             .map_err(fail_gc)?;
         let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         let mut entries: Vec<Val<'gc>> = Vec::new();
@@ -1666,8 +1666,8 @@ impl<'gc> Interp<'gc> {
         }
         self.scope
             .mutate_cell(cell, |object, _| {
-                if let Some(extra) = &mut object.extra {
-                    extra.entries.clear();
+                if let Some(extra) = object.allocated_extra_mut() {
+                    extra.entries_mut().clear();
                 }
             })
             .map_err(fail_gc)?;
@@ -1735,7 +1735,7 @@ impl<'gc> Interp<'gc> {
         let proto = self.async_disposable_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(crate::cell::KIND_ASYNC_DISPOSABLE);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         crate::native::apply_new_target(self, Val::from_cell(cell), new_target)
@@ -1750,7 +1750,7 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.adisp_stack_cell(this)?;
-        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done() {
             return Err(self.reference_error("AsyncDisposableStack is already disposed"));
         }
         if self.is_undefined(value) || self.is_null(value) {
@@ -1781,7 +1781,7 @@ impl<'gc> Interp<'gc> {
         on_dispose: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.adisp_stack_cell(this)?;
-        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done() {
             return Err(self.reference_error("AsyncDisposableStack is already disposed"));
         }
         if !self.is_callable(on_dispose)? {
@@ -1798,7 +1798,7 @@ impl<'gc> Interp<'gc> {
         on_dispose: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.adisp_stack_cell(this)?;
-        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done() {
             return Err(self.reference_error("AsyncDisposableStack is already disposed"));
         }
         if !self.is_callable(on_dispose)? {
@@ -1812,24 +1812,24 @@ impl<'gc> Interp<'gc> {
     /// the resource list into a fresh stack and seals the source as disposed.
     pub(crate) fn adisp_stack_move(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.adisp_stack_cell(this)?;
-        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done() {
             return Err(self.reference_error("AsyncDisposableStack is already disposed"));
         }
         let proto = self.async_disposable_proto;
         let fresh = self.alloc_with(|token| {
             let mut cell = JsCell::blank(crate::cell::KIND_ASYNC_DISPOSABLE);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         let taken: Vec<crate::cell::MapEntry> = self
             .scope
             .mutate_cell(cell, |object, _| {
-                object.iter_done = true;
-                core::mem::take(&mut object.extra_mut().entries)
+                object.set_iter_done(true);
+                core::mem::take(object.extra_mut().entries_mut())
             })
             .map_err(fail_gc)?;
         self.scope
-            .mutate_cell(fresh, |object, _| object.extra_mut().entries = taken)
+            .mutate_cell(fresh, |object, _| object.extra_mut().set_entries(taken))
             .map_err(fail_gc)?;
         Ok(Val::from_cell(fresh))
     }
@@ -1860,12 +1860,12 @@ impl<'gc> Interp<'gc> {
         };
         let promise_cell = self.new_async_promise()?;
         let promise = Val::from_cell(promise_cell);
-        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done() {
             self.resolve_promise(promise_cell, Val::undef())?;
             return Ok(promise);
         }
         self.scope
-            .mutate_cell_payload(cell, |object| object.iter_done = true)
+            .mutate_cell_payload(cell, |object| object.set_iter_done(true))
             .map_err(fail_gc)?;
         let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         let mut entries: Vec<Val<'gc>> = Vec::new();
@@ -1877,8 +1877,8 @@ impl<'gc> Interp<'gc> {
         }
         self.scope
             .mutate_cell(cell, |object, _| {
-                if let Some(extra) = &mut object.extra {
-                    extra.entries.clear();
+                if let Some(extra) = object.allocated_extra_mut() {
+                    extra.entries_mut().clear();
                 }
             })
             .map_err(fail_gc)?;
@@ -1889,7 +1889,9 @@ impl<'gc> Interp<'gc> {
     /// `get AsyncDisposableStack.prototype.disposed` (ECMA-262 §27.4.3.6).
     pub(crate) fn adisp_stack_disposed(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.adisp_stack_cell(this)?;
-        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.iter_done))
+        Ok(Val::bool(
+            self.scope.get(cell).map_err(fail_gc)?.iter_done(),
+        ))
     }
 
     /// Brand validation shared by the FinalizationRegistry methods.
@@ -1899,7 +1901,7 @@ impl<'gc> Interp<'gc> {
                 self.type_error("FinalizationRegistry receiver must be a FinalizationRegistry")
             );
         };
-        if self.scope.get(cell).map_err(fail_gc)?.kind != KIND_FINALREG {
+        if self.scope.get(cell).map_err(fail_gc)?.kind() != KIND_FINALREG {
             return Err(
                 self.type_error("FinalizationRegistry receiver must be a FinalizationRegistry")
             );
@@ -1940,13 +1942,12 @@ impl<'gc> Interp<'gc> {
         {
             let needs_cache = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
-                let uncached = object.code_units_slice().is_empty() && !object.text.is_empty();
+                let uncached = object.code_units_slice().is_empty() && !object.text().is_empty();
                 let mut widened = [0_u16; SHORT_TEXT_UNITS];
-                if uncached
-                    && object.text.is_ascii()
-                    && let Some(units) = widened.get_mut(..object.text.len())
+                if uncached & object.text().is_ascii()
+                    && let Some(units) = widened.get_mut(..object.text().len())
                 {
-                    for (unit, byte) in units.iter_mut().zip(object.text.bytes()) {
+                    for (unit, byte) in units.iter_mut().zip(object.text().bytes()) {
                         *unit = u16::from(byte);
                     }
                     return Ok(f(units));
@@ -1958,11 +1959,11 @@ impl<'gc> Interp<'gc> {
                     .scope
                     .get(cell)
                     .map_err(fail_gc)?
-                    .text
+                    .text()
                     .encode_utf16()
                     .collect();
                 self.scope
-                    .mutate_cell_payload(cell, |object| object.extra_mut().code_units = encoded)
+                    .mutate_cell_payload(cell, |object| object.extra_mut().set_code_units(encoded))
                     .map_err(fail_gc)?;
             }
             let object = self.scope.get(cell).map_err(fail_gc)?;
@@ -2013,9 +2014,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.string_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_STRING);
-            cell.extensible = false;
-            cell.text = owned;
-            cell.proto = token.field(proto);
+            cell.set_extensible(false);
+            cell.set_text(owned);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2044,10 +2045,10 @@ impl<'gc> Interp<'gc> {
             let text = String::from_utf16_lossy(&units);
             let cell = self.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_STRING);
-                cell.extensible = false;
-                cell.text = text;
-                cell.extra_mut().code_units = units;
-                cell.proto = token.field(proto);
+                cell.set_extensible(false);
+                cell.set_text(text);
+                cell.extra_mut().set_code_units(units);
+                cell.set_proto(token.field(proto));
                 cell
             })?;
             return Ok(Val::from_cell(cell));
@@ -2060,9 +2061,9 @@ impl<'gc> Interp<'gc> {
         let owned = text.to_owned();
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_STRING);
-            cell.derived = true;
-            cell.text = owned;
-            cell.proto = token.field(proto);
+            cell.set_derived(true);
+            cell.set_text(owned);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2077,10 +2078,10 @@ impl<'gc> Interp<'gc> {
             let owned = units.to_vec();
             let cell = self.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_STRING);
-                cell.derived = true;
-                cell.text = text;
-                cell.extra_mut().code_units = owned;
-                cell.proto = token.field(proto);
+                cell.set_derived(true);
+                cell.set_text(text);
+                cell.extra_mut().set_code_units(owned);
+                cell.set_proto(token.field(proto));
                 cell
             })?;
             return Ok(Val::from_cell(cell));
@@ -2092,9 +2093,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.number_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_NUMBER);
-            cell.derived = true;
-            cell.number = number;
-            cell.proto = token.field(proto);
+            cell.set_derived(true);
+            cell.set_number(number);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2104,9 +2105,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.boolean_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_BOOL);
-            cell.derived = true;
-            cell.number = if bit { 1.0 } else { 0.0 };
-            cell.proto = token.field(proto);
+            cell.set_derived(true);
+            cell.set_number(if bit { 1.0 } else { 0.0 });
+            cell.set_proto(token.field(proto));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2124,10 +2125,10 @@ impl<'gc> Interp<'gc> {
         let realm = self.active_realm_global()?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_REGEXP);
-            cell.proto = token.field(proto);
-            cell.text = pattern;
-            cell.extra_mut().flags = flags;
-            cell.realm = token.field(realm);
+            cell.set_proto(token.field(proto));
+            cell.set_text(pattern);
+            cell.extra_mut().set_flags(flags);
+            cell.set_realm(token.field(realm));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2153,14 +2154,14 @@ impl<'gc> Interp<'gc> {
         let realm = self.active_realm_global()?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_REGEXP);
-            cell.proto = token.field(proto);
-            cell.text = pattern;
+            cell.set_proto(token.field(proto));
+            cell.set_text(pattern);
             {
                 let extra = cell.extra_mut();
-                extra.code_units = units;
-                extra.flags = flags;
+                extra.set_code_units(units);
+                extra.set_flags(flags);
             }
-            cell.realm = token.field(realm);
+            cell.set_realm(token.field(realm));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2171,7 +2172,7 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         };
         self.scope
-            .mutate_cell_payload(cell, |object| object.derived = true)
+            .mutate_cell_payload(cell, |object| object.set_derived(true))
             .map_err(fail_gc)
     }
 
@@ -2217,7 +2218,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
         if let Some(realm) = self
             .scope
-            .read_field(cell, |object| &object.realm)
+            .read_field(cell, |object| object.realm())
             .map_err(fail_gc)?
             && self.is_realm_global(realm)?
         {
@@ -2230,7 +2231,7 @@ impl<'gc> Interp<'gc> {
             };
             if let Some(marker) = self
                 .scope
-                .read_field(at, |object| &object.target)
+                .read_field(at, |object| object.target())
                 .map_err(fail_gc)?
                 && self.is_realm_global(marker)?
             {
@@ -2244,7 +2245,7 @@ impl<'gc> Interp<'gc> {
     fn is_realm_global(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
         Ok(self
             .scope
-            .read_field(cell, |object| &object.realm)
+            .read_field(cell, |object| object.realm())
             .map_err(fail_gc)?
             == Some(cell))
     }
@@ -2258,7 +2259,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
         let Some(table) = self
             .scope
-            .read_field(global, |cell| &cell.target)
+            .read_field(global, |cell| cell.target())
             .map_err(fail_gc)?
         else {
             return Ok(None);
@@ -2291,7 +2292,7 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         }
         self.scope
-            .read_field(global, |object| &object.target)
+            .read_field(global, |object| object.target())
             .map_err(fail_gc)
     }
 
@@ -2322,7 +2323,7 @@ impl<'gc> Interp<'gc> {
     fn alloc_ordinary(&mut self, proto: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2341,10 +2342,7 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
     ) -> Result<Option<crate::temporal::TemporalSlot>, Fail<'gc>> {
         let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-        Ok(cell_ref
-            .extra()
-            .and_then(|extra| extra.temporal.as_deref())
-            .cloned())
+        Ok(cell_ref.extra().and_then(|extra| extra.temporal()).cloned())
     }
 
     /// The `%Temporal.X.prototype%` intrinsic of the realm `function` belongs
@@ -2357,13 +2355,16 @@ impl<'gc> Interp<'gc> {
         class_name: &str,
     ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let realm = match function.cell {
-            Some(cell) => self.scope.read_field(cell, |c| &c.realm).map_err(fail_gc)?,
+            Some(cell) => self
+                .scope
+                .read_field(cell, |c| c.realm())
+                .map_err(fail_gc)?,
             None => None,
         };
         let global = realm.unwrap_or(self.global);
         let holder = self
             .scope
-            .read_field(global, |c| &c.home)
+            .read_field(global, |c| c.home())
             .map_err(fail_gc)?
             .ok_or_else(|| host("realm has no Temporal intrinsics"))?;
         let holder = Val::from_cell(holder);
@@ -2374,12 +2375,12 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(in crate::exec) fn kind(&self, cell: Gc<'gc, JsCell>) -> Result<u8, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.kind)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.kind())
     }
 
     pub(in crate::exec) fn flags(&self, cell: Gc<'gc, JsCell>) -> Result<(bool, bool), Fail<'gc>> {
         let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-        Ok((cell_ref.derived, cell_ref.extensible))
+        Ok((cell_ref.derived(), cell_ref.extensible()))
     }
 
     pub(in crate::exec) fn proto_of(
@@ -2387,7 +2388,7 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
     ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
         self.scope
-            .read_field(cell, |object| &object.proto)
+            .read_field(cell, |object| object.proto())
             .map_err(fail_gc)
     }
 
@@ -2519,12 +2520,12 @@ impl<'gc> Interp<'gc> {
             let (kind, strict, arrow, class_ctor, native_id, func_id) = {
                 let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
                 (
-                    cell_ref.kind,
-                    cell_ref.strict,
-                    cell_ref.arrow,
-                    cell_ref.class_ctor,
-                    cell_ref.native_id,
-                    cell_ref.func_id,
+                    cell_ref.kind(),
+                    cell_ref.strict(),
+                    cell_ref.arrow(),
+                    cell_ref.class_ctor(),
+                    cell_ref.native_id(),
+                    cell_ref.func_id(),
                 )
             };
             if kind != KIND_FUNCTION || strict || arrow || class_ctor || native_id != 0 {
@@ -2549,7 +2550,7 @@ impl<'gc> Interp<'gc> {
                     if let Some(invoker_cell) = invoker_callee.cell {
                         let (invoker_kind, invoker_strict, invoker_native) = {
                             let cell_ref = self.scope.get(invoker_cell).map_err(fail_gc)?;
-                            (cell_ref.kind, cell_ref.strict, cell_ref.native_id)
+                            (cell_ref.kind(), cell_ref.strict(), cell_ref.native_id())
                         };
                         if invoker_kind == KIND_FUNCTION {
                             if invoker_strict_frame && invoker_strict {

@@ -3,7 +3,7 @@ use crate::cell::{DENSE_MAX_LEN, Element, ElementTable};
 use crate::exec::{fail_gc, write_slot};
 
 fn own_has_numeric_prop(object: &JsCell) -> bool {
-    object.props.iter().any(|prop| {
+    object.props().iter().any(|prop| {
         matches!(&prop.key, Key::Str(text) if text.as_bytes().first().is_some_and(u8::is_ascii_digit))
     })
 }
@@ -21,12 +21,12 @@ fn dense_plain_array<'gc>(
     };
     let (is_eligible, len) = {
         let object = vm.scope.get(cell).map_err(fail_gc)?;
-        if object.kind != KIND_ARRAY
-            || (need_writable_len && (!object.length_writable || !object.extensible))
+        if object.kind() != KIND_ARRAY
+            || (need_writable_len && (!object.length_writable() || !object.extensible()))
         {
             return Ok(None);
         }
-        let len_f = object.length;
+        let len_f = object.length();
         if !len_f.is_finite() || len_f < 0.0 || len_f > 4_294_967_294.0 || len_f.fract() != 0.0 {
             return Ok(None);
         }
@@ -88,7 +88,7 @@ fn write_dense_slice<'gc>(
                 })
             });
             elements.splice_dense(dst_start, dst_start, items);
-            object.length = final_len as f64;
+            object.set_length(final_len as f64);
         })
         .map_err(fail_gc)
 }
@@ -104,10 +104,10 @@ fn is_fresh_plain_array<'gc>(
     };
     let ok = {
         let object = vm.scope.get(cell).map_err(fail_gc)?;
-        object.kind == KIND_ARRAY
-            && object.extensible
-            && object.length_writable
-            && object.length == expected_len as f64
+        object.kind() == KIND_ARRAY
+            && object.extensible()
+            && object.length_writable()
+            && object.length() == expected_len as f64
             && !own_has_numeric_prop(object)
             && object
                 .elements_map()
@@ -276,7 +276,7 @@ pub(super) fn array_shift<'gc>(
                     if let Some(elements) = object.elements_map_mut_opt() {
                         let _ = elements.pop_front_dense();
                     }
-                    object.length = (len - 1) as f64;
+                    object.set_length((len - 1) as f64);
                 })
                 .map_err(fail_gc)?;
             return Ok(first);
@@ -322,7 +322,7 @@ pub(super) fn array_unshift<'gc>(
                         write_slot(token, &mut element.slot, *value);
                         element
                     }));
-                    object.length = new_len as f64;
+                    object.set_length(new_len as f64);
                 })
                 .map_err(fail_gc)?;
             return Ok(Val::number(new_len as f64));
@@ -1375,7 +1375,7 @@ pub(super) fn array_splice<'gc>(
                         Some(element)
                     });
                     elements.splice_dense(start_usize, del_end_usize, items);
-                    object.length = new_len as f64;
+                    object.set_length(new_len as f64);
                 })
                 .map_err(fail_gc)?;
             return Ok(removed.get(vm));

@@ -155,10 +155,10 @@ impl<'gc> Interp<'gc> {
         };
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_ORIGIN);
-            cell.proto = token.field(proto);
-            cell.primitive_id = opaque;
-            cell.number = id;
-            cell.text = text;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(opaque);
+            cell.set_number(id);
+            cell.set_text(text);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -172,15 +172,15 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("parameter 1 is not of type 'Origin'"));
         }
         let object = self.scope.get(cell).map_err(crate::exec::fail_gc)?;
-        if object.primitive_id == 1 {
-            let id = object.number;
+        if object.primitive_id() == 1 {
+            let id = object.number();
             if !id.is_finite() || id < 0.0 {
                 return Err(host("Origin holds a corrupt opaque id"));
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             Ok(StoredOrigin::Opaque(id as u64))
         } else {
-            Ok(StoredOrigin::Tuple(object.text.clone()))
+            Ok(StoredOrigin::Tuple(object.text().to_owned()))
         }
     }
 
@@ -247,8 +247,8 @@ impl<'gc> Interp<'gc> {
                     .scope
                     .get(cell)
                     .map_err(crate::exec::fail_gc)?
-                    .text
-                    .clone();
+                    .text()
+                    .to_owned();
                 let url = Url::parse(&href)
                     .map_err(|_| self.type_error("URL object holds no valid URL"))?;
                 self.origin_value_from_url(&url)

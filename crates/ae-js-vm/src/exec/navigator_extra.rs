@@ -211,9 +211,9 @@ fn alloc_str<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        text.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(text);
+        cell.set_proto(token.field(string_proto));
         cell
     })
 }
@@ -387,13 +387,13 @@ fn install_plugins<'gc>(
 
     let plugins = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(plugin_array_proto);
+        cell.set_proto(token.field(plugin_array_proto));
         cell
     })?;
     mark_brand(scope, plugins, BRAND_PLUGIN_ARRAY)?;
     let plugin_items = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     def_gc(
@@ -408,13 +408,13 @@ fn install_plugins<'gc>(
 
     let mime_types = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(mime_array_proto);
+        cell.set_proto(token.field(mime_array_proto));
         cell
     })?;
     mark_brand(scope, mime_types, BRAND_MIME_TYPE_ARRAY)?;
     let mime_items = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     def_gc(
@@ -446,8 +446,8 @@ pub(crate) fn install<'gc>(
     let _ = nav_obj;
     let languages = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
-        cell.length = 2.0;
+        cell.set_proto(token.field(array_proto));
+        cell.set_length(2.0);
         cell
     })?;
     let lang_us = alloc_str(scope, string_proto, "en-US")?;
@@ -481,7 +481,7 @@ pub(crate) fn install<'gc>(
     def_gc(scope, global, "UserActivation", ua_ctor, true, false, true)?;
     let user_activation = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(ua_proto);
+        cell.set_proto(token.field(ua_proto));
         cell
     })?;
     mark_brand(scope, user_activation, BRAND_USER_ACTIVATION)?;
@@ -516,7 +516,7 @@ pub(crate) fn install<'gc>(
 
     let handlers = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(object_proto);
+        cell.set_proto(token.field(object_proto));
         cell
     })?;
     def_gc(
@@ -611,7 +611,7 @@ pub(crate) fn install<'gc>(
     def_gc(scope, global, "External", external_ctor, true, false, true)?;
     let external_obj = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(external_proto);
+        cell.set_proto(token.field(external_proto));
         cell
     })?;
     mark_brand(scope, external_obj, BRAND_EXTERNAL)?;

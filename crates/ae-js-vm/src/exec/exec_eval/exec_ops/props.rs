@@ -148,7 +148,7 @@ impl<'gc> Interp<'gc> {
         // receiver's active invocation instead, unless an own property
         // shadows the lookup (test262 `features: caller` consensus).
         if matches!(key, PKey::Str(text) if text.as_str() == "caller")
-            && self.scope.get(cell).map_err(fail_gc)?.kind == KIND_FUNCTION
+            && self.scope.get(cell).map_err(fail_gc)?.kind() == KIND_FUNCTION
             && self.prop_at(cell, key)?.is_none()
         {
             return self.function_caller_get(obj);
@@ -295,7 +295,7 @@ impl<'gc> Interp<'gc> {
                         obj,
                         |cell| prop_value_edge(cell, idx),
                         |cell, token| {
-                            let Some(prop) = cell.props.get_mut(idx) else {
+                            let Some(prop) = cell.props_mut().get_mut(idx) else {
                                 return;
                             };
                             prop.writable = writable;
@@ -309,7 +309,7 @@ impl<'gc> Interp<'gc> {
             }
             self.scope
                 .mutate_cell(obj, |cell, token| {
-                    let Some(prop) = cell.props.get_mut(view.index) else {
+                    let Some(prop) = cell.props_mut().get_mut(view.index) else {
                         return;
                     };
                     prop.accessor = false;
@@ -355,7 +355,7 @@ impl<'gc> Interp<'gc> {
             if view.accessor {
                 self.scope
                     .mutate_cell(cell, |object, token| {
-                        let Some(prop) = object.props.get_mut(view.index) else {
+                        let Some(prop) = object.props_mut().get_mut(view.index) else {
                             return;
                         };
                         prop.enumerable = enumerable;
@@ -392,7 +392,7 @@ impl<'gc> Interp<'gc> {
                 // `name` in particular — keeps its key order slot; only
                 // genuinely new properties append.
                 if let Some(pos) = existing {
-                    object.props[pos] = prop;
+                    object.props_mut()[pos] = prop;
                 } else {
                     object.push_prop(prop);
                 }
@@ -429,7 +429,7 @@ impl<'gc> Interp<'gc> {
         }
         let Some(env) = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?
         else {
             return Ok(None);
@@ -457,8 +457,8 @@ impl<'gc> Interp<'gc> {
             return;
         };
         let _ = self.scope.mutate_cell_payload(cell, |object| {
-            if let Some(extra) = &mut object.extra
-                && let Some(slot) = extra.keys.get_mut(index as usize)
+            if let Some(extra) = object.allocated_extra_mut()
+                && let Some(slot) = extra.keys_mut().get_mut(index as usize)
             {
                 slot.clear();
             }
@@ -567,7 +567,7 @@ impl<'gc> Interp<'gc> {
             self.remove_prop(cell, view.index)?;
             if kind == KIND_FUNCTION && is_named(&key, "name") {
                 self.scope
-                    .mutate_cell_payload(cell, |object| object.fn_name_deleted = true)
+                    .mutate_cell_payload(cell, |object| object.set_fn_name_deleted(true))
                     .map_err(fail_gc)?;
             }
             return Ok(true);
@@ -575,12 +575,13 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_FUNCTION && is_named(&key, "name") && !self.fn_name_deleted(cell)? {
             // ECMA-262 §10.2.4: %ThrowTypeError%'s virtualized `name` is the
             // one non-configurable function name, so delete is rejected.
-            if self.scope.get(cell).map_err(fail_gc)?.native_id == crate::native::N_THROW_TYPE_ERROR
+            if self.scope.get(cell).map_err(fail_gc)?.native_id()
+                == crate::native::N_THROW_TYPE_ERROR
             {
                 return self.reject_delete(strict);
             }
             self.scope
-                .mutate_cell_payload(cell, |object| object.fn_name_deleted = true)
+                .mutate_cell_payload(cell, |object| object.set_fn_name_deleted(true))
                 .map_err(fail_gc)?;
             return Ok(true);
         }
@@ -751,7 +752,7 @@ impl<'gc> Interp<'gc> {
             let chain_has_indexed = {
                 let guard = self.scope.get(proto).map_err(fail_gc)?;
                 !guard.elements_is_empty()
-                    || guard.props.iter().any(|prop| {
+                    || guard.props().iter().any(|prop| {
                         matches!(&prop.key, Key::Str(text) if text.as_bytes().first().is_some_and(u8::is_ascii_digit))
                     })
             };
@@ -784,7 +785,7 @@ impl<'gc> Interp<'gc> {
                 .elements_map()
                 .and_then(|map| map.next_in_range(index, len))
                 .unwrap_or(len);
-            for prop in &guard.props {
+            for prop in guard.props() {
                 if let Key::Str(text) = &prop.key {
                     if let Some(value) = canonical_scan_key(text) {
                         if value < u64::from(len) && value >= u64::from(index) {
@@ -853,7 +854,7 @@ impl<'gc> Interp<'gc> {
                     record(u64::from(key));
                 }
             }
-            for prop in &guard.props {
+            for prop in guard.props() {
                 if let Key::Str(text) = &prop.key
                     && let Some(key) = canonical_scan_key(text)
                 {
@@ -898,7 +899,7 @@ impl<'gc> Interp<'gc> {
                     best = u64::from(key);
                 }
             }
-            for prop in &guard.props {
+            for prop in guard.props() {
                 if let Key::Str(text) = &prop.key {
                     if let Some(value) = canonical_scan_key(text) {
                         if value <= index && (best == u64::MAX || value > best) {
@@ -933,7 +934,7 @@ impl<'gc> Interp<'gc> {
             {
                 best = u64::from(key);
             }
-            for prop in &guard.props {
+            for prop in guard.props() {
                 if let Key::Str(text) = &prop.key {
                     if let Some(value) = canonical_scan_key(text) {
                         if value >= index && value < best {
@@ -964,7 +965,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = val.cell else {
             return Err(self.type_error("not an object"));
         };
-        Ok(self.scope.get(cell).map_err(fail_gc)?.number)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.number())
     }
 
     /// Write the `number` slot of an object cell.
@@ -974,7 +975,7 @@ impl<'gc> Interp<'gc> {
         };
         self.scope
             .mutate_cell(cell, |c, _| {
-                c.number = n;
+                c.set_number(n);
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -1032,7 +1033,7 @@ impl<'gc> Interp<'gc> {
                 return self.typed_array_length_value(cell);
             }
             if kind == KIND_ARRAY {
-                return Ok(self.scope.get(cell).map_err(fail_gc)?.length);
+                return Ok(self.scope.get(cell).map_err(fail_gc)?.length());
             }
         }
         let length = self.get_str(obj, "length")?;
@@ -1048,7 +1049,7 @@ impl<'gc> Interp<'gc> {
                 // before the define-path validation that would accept a
                 // same-value write as a no-op.
                 if kind == KIND_ARRAY {
-                    let writable = self.scope.get(cell).map_err(fail_gc)?.length_writable;
+                    let writable = self.scope.get(cell).map_err(fail_gc)?.length_writable();
                     if !writable {
                         return Err(self.type_error("Cannot assign to read-only array length"));
                     }
@@ -1280,7 +1281,7 @@ impl<'gc> Interp<'gc> {
                 let object = self
                     .scope
                     .get(left.cell.ok_or_else(|| host("missing string"))?);
-                let text = object.map_err(fail_gc)?.text.as_str();
+                let text = object.map_err(fail_gc)?.text();
                 let mut joined = String::with_capacity(text.len().saturating_add(suffix.len()));
                 joined.push_str(text);
                 joined.push_str(&suffix);
@@ -1291,7 +1292,7 @@ impl<'gc> Interp<'gc> {
                 let object = self
                     .scope
                     .get(right.cell.ok_or_else(|| host("missing string"))?);
-                joined.push_str(&object.map_err(fail_gc)?.text);
+                joined.push_str(object.map_err(fail_gc)?.text());
                 joined
             }
             _ => return Ok(None),

@@ -184,7 +184,7 @@ impl<'gc> Interp<'gc> {
             }
             keys.extend(named.into_iter().map(PKey::Str));
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            for prop in &object.props {
+            for prop in object.props() {
                 if let Key::Sym(id) = prop.key {
                     keys.push(PKey::Sym(id));
                 }
@@ -225,7 +225,7 @@ impl<'gc> Interp<'gc> {
             keys.push(PKey::Str(text));
         }
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        for prop in &object.props {
+        for prop in object.props() {
             if let Key::Sym(id) = prop.key {
                 keys.push(PKey::Sym(id));
             }
@@ -343,10 +343,10 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_ARRAY && is_length(key) {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             return Ok(Some(OwnProperty {
-                value: Val::number(object.length),
+                value: Val::number(object.length()),
                 getter: None,
                 setter: None,
-                writable: object.length_writable,
+                writable: object.length_writable(),
                 enumerable: false,
                 configurable: kind == KIND_ARGUMENTS,
                 accessor: false,
@@ -359,7 +359,7 @@ impl<'gc> Interp<'gc> {
                     (
                         object.regexp_last_imm(),
                         object.regexp_last_field().raw().raw(),
-                        object.regexp_li_writable,
+                        object.regexp_li_writable(),
                     )
                 };
                 let value = self.read_edge(cell, imm, raw, JsCell::regexp_last_field)?;
@@ -414,10 +414,10 @@ impl<'gc> Interp<'gc> {
                     Some(
                         self.read_edge(cell, value::undef(), view.getter, move |object| {
                             object
-                                .props
+                                .props()
                                 .get(view.index)
                                 .map(|prop| &prop.getter)
-                                .unwrap_or(&object.proto)
+                                .unwrap_or(object.proto())
                         })?,
                     )
                 };
@@ -427,10 +427,10 @@ impl<'gc> Interp<'gc> {
                     Some(
                         self.read_edge(cell, value::undef(), view.setter, move |object| {
                             object
-                                .props
+                                .props()
                                 .get(view.index)
                                 .map(|prop| &prop.setter)
-                                .unwrap_or(&object.proto)
+                                .unwrap_or(object.proto())
                         })?,
                     )
                 };
@@ -446,10 +446,10 @@ impl<'gc> Interp<'gc> {
             }
             let value = self.read_edge(cell, view.imm, view.edge, move |object| {
                 object
-                    .props
+                    .props()
                     .get(view.index)
                     .map(|prop| &prop.value.edge)
-                    .unwrap_or(&object.proto)
+                    .unwrap_or(object.proto())
             })?;
             return Ok(Some(OwnProperty {
                 value,
@@ -463,10 +463,10 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_FUNCTION && is_named(key, "name") && !self.fn_name_deleted(cell)? {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            let name = object.name.clone();
+            let name = object.name().to_owned();
             // ECMA-262 §10.2.4: %ThrowTypeError% alone carries a
             // non-configurable name among virtualized function names.
-            let configurable = object.native_id != crate::native::N_THROW_TYPE_ERROR;
+            let configurable = object.native_id() != crate::native::N_THROW_TYPE_ERROR;
             return Ok(Some(OwnProperty {
                 value: self.new_string(&name)?,
                 getter: None,
@@ -486,7 +486,7 @@ impl<'gc> Interp<'gc> {
                     .elements_map()
                     .and_then(|map| map.get(*index))
                     .map(|element| &element.slot.edge)
-                    .unwrap_or(&object.proto)
+                    .unwrap_or(object.proto())
             })?;
             return Ok(Some(OwnProperty {
                 value,
@@ -633,7 +633,7 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         }
         self.scope
-            .write_field(cell, |object| &object.proto, next)
+            .write_field(cell, |object| object.proto(), next)
             .map_err(fail_gc)?;
         Ok(true)
     }
@@ -969,8 +969,8 @@ impl<'gc> Interp<'gc> {
             };
             self.scope
                 .mutate_cell_payload(cell, |object| {
-                    object.length = number;
-                    object.length_writable = writable;
+                    object.set_length(number);
+                    object.set_length_writable(writable);
                 })
                 .map_err(fail_gc)?;
             return Ok(());
@@ -989,8 +989,8 @@ impl<'gc> Interp<'gc> {
             // `ToLength` happens where a matcher reads it.
             self.scope
                 .mutate_cell(cell, |object, token| {
-                    object.regexp_li_writable = writable;
-                    write_slot(token, &mut object.extra_mut().regexp_last, value);
+                    object.set_regexp_li_writable(writable);
+                    write_slot(token, object.extra_mut().regexp_last_mut(), value);
                 })
                 .map_err(fail_gc)?;
             return Ok(());
@@ -1013,7 +1013,7 @@ impl<'gc> Interp<'gc> {
                         prop.getter = token.field_option(getter.cell);
                         prop.setter = token.field_option(setter.cell);
                         if let Some(pos) = prop_pos_pkey(object, key) {
-                            object.props[pos] = prop;
+                            object.props_mut()[pos] = prop;
                         } else {
                             object.push_prop(prop);
                         }
@@ -1025,7 +1025,10 @@ impl<'gc> Interp<'gc> {
                 // transaction.
                 let shadowed = {
                     let object = self.scope.get(cell).map_err(fail_gc)?;
-                    object.props.iter().any(|prop| prop_matches(&prop.key, key))
+                    object
+                        .props()
+                        .iter()
+                        .any(|prop| prop_matches(&prop.key, key))
                 };
                 if shadowed {
                     self.scope
@@ -1068,7 +1071,7 @@ impl<'gc> Interp<'gc> {
         if !accessor {
             let existing = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
-                prop_pos_pkey(object, key).map(|pos| (pos, object.props[pos].accessor))
+                prop_pos_pkey(object, key).map(|pos| (pos, object.props()[pos].accessor))
             };
             match existing {
                 None => {
@@ -1080,7 +1083,7 @@ impl<'gc> Interp<'gc> {
                             cell,
                             |object| prop_value_edge(object, pos),
                             |object, token| {
-                                if let Some(prop) = object.props.get_mut(pos) {
+                                if let Some(prop) = object.props_mut().get_mut(pos) {
                                     prop.writable = writable;
                                     prop.enumerable = enumerable;
                                     prop.configurable = configurable;
@@ -1109,7 +1112,7 @@ impl<'gc> Interp<'gc> {
                     write_slot(token, &mut prop.value, value);
                 }
                 if let Some(pos) = prop_pos_pkey(object, key) {
-                    object.props[pos] = prop;
+                    object.props_mut()[pos] = prop;
                 } else {
                     object.push_prop(prop);
                 }
@@ -1130,7 +1133,7 @@ impl<'gc> Interp<'gc> {
         if let PKey::Index(index) = key {
             let (length, length_writable) = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
-                (object.length, object.length_writable)
+                (object.length(), object.length_writable())
             };
             if f64::from(*index) >= length && !length_writable {
                 return Ok(false);
@@ -1167,7 +1170,7 @@ impl<'gc> Interp<'gc> {
         new_desc.value = Some(Val::number(canonical));
         let (old_length, old_writable) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.length, object.length_writable)
+            (object.length(), object.length_writable())
         };
         if canonical >= old_length {
             return self.ordinary_define_property(cell, &key, new_desc);
@@ -1197,7 +1200,7 @@ impl<'gc> Interp<'gc> {
                     continue;
                 }
                 let blocked = object
-                    .props
+                    .props()
                     .iter()
                     .find(|prop| prop_matches(&prop.key, &PKey::Index(index)))
                     .is_some_and(|prop| !prop.configurable)
@@ -1219,9 +1222,7 @@ impl<'gc> Interp<'gc> {
                         if let Some(elements) = object.elements_map_mut_opt() {
                             elements.remove(*index);
                         }
-                        object
-                            .props
-                            .retain(|prop| !prop_matches(&prop.key, &PKey::Index(*index)));
+                        object.retain_props(|prop| !prop_matches(&prop.key, &PKey::Index(*index)));
                     }
                 })
                 .map_err(fail_gc)?;
@@ -1229,9 +1230,9 @@ impl<'gc> Interp<'gc> {
         if let Some(index) = pinned {
             self.scope
                 .mutate_cell(cell, |object, _| {
-                    object.length = f64::from(index) + 1.0;
+                    object.set_length(f64::from(index) + 1.0);
                     if !new_writable {
-                        object.length_writable = false;
+                        object.set_length_writable(false);
                     }
                 })
                 .map_err(fail_gc)?;
@@ -1251,7 +1252,7 @@ impl<'gc> Interp<'gc> {
         if let Some(elements) = object.elements_map() {
             keys.extend(elements.keys_vec());
         }
-        for prop in &object.props {
+        for prop in object.props() {
             if let Key::Str(text) = &prop.key
                 && let PKey::Index(index) = parse_key(text)
             {
@@ -1406,7 +1407,7 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         }
         self.scope
-            .mutate_cell_payload(cell, |object| object.extensible = false)
+            .mutate_cell_payload(cell, |object| object.set_extensible(false))
             .map_err(fail_gc)?;
         Ok(true)
     }
@@ -1456,7 +1457,7 @@ impl<'gc> Interp<'gc> {
             // objects carrying the [[ErrorData]] slot — error *prototype*
             // objects lack it and fall through to plain "Object", and every
             // error instance tags uniformly as "Error" regardless of subtype.
-            if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+            if self.scope.get(cell).map_err(fail_gc)?.iter_done() {
                 return Ok("Error".to_owned());
             }
         }
@@ -1821,7 +1822,7 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_ARRAY && is_length(key) {
             return Ok(Some(Val::number(
-                self.scope.get(cell).map_err(fail_gc)?.length,
+                self.scope.get(cell).map_err(fail_gc)?.length(),
             )));
         }
         if kind == KIND_REGEXP {
@@ -1860,10 +1861,10 @@ impl<'gc> Interp<'gc> {
             if view.accessor {
                 let getter = self.read_edge(cell, value::undef(), view.getter, move |object| {
                     object
-                        .props
+                        .props()
                         .get(view.index)
                         .map(|prop| &prop.getter)
-                        .unwrap_or(&object.proto)
+                        .unwrap_or(object.proto())
                 })?;
                 if !self.is_callable(getter)? {
                     return Ok(Some(Val::undef()));
@@ -1884,7 +1885,7 @@ impl<'gc> Interp<'gc> {
                             .elements_map()
                             .and_then(|map| map.get(*index))
                             .map(|element| &element.slot.edge)
-                            .unwrap_or(&object.proto)
+                            .unwrap_or(object.proto())
                     })?;
                     return Ok(Some(value));
                 }
@@ -1893,15 +1894,15 @@ impl<'gc> Interp<'gc> {
         if let Some(view) = self.prop_at(cell, key)? {
             let value = self.read_edge(cell, view.imm, view.edge, move |object| {
                 object
-                    .props
+                    .props()
                     .get(view.index)
                     .map(|prop| &prop.value.edge)
-                    .unwrap_or(&object.proto)
+                    .unwrap_or(object.proto())
             })?;
             return Ok(Some(value));
         }
         if kind == KIND_FUNCTION && is_named(key, "name") && !self.fn_name_deleted(cell)? {
-            let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+            let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
             return Ok(Some(self.new_string(&name)?));
         }
         Ok(None)
@@ -2198,7 +2199,7 @@ impl<'gc> Interp<'gc> {
         let Some(index) = prop_pos_pkey(object, key) else {
             return Ok(None);
         };
-        let Some(prop) = object.props.get(index) else {
+        let Some(prop) = object.props().get(index) else {
             return Ok(None);
         };
         Ok(Some(PropView {
@@ -2259,7 +2260,7 @@ impl<'gc> Interp<'gc> {
         configurable: bool,
     ) -> Result<(), Fail<'gc>> {
         let stored = stored_key(key);
-        let slot_index = self.scope.get(obj).map_err(fail_gc)?.props.len();
+        let slot_index = self.scope.get(obj).map_err(fail_gc)?.props().len();
         self.scope
             .mutate_cell_field(
                 obj,
@@ -2284,7 +2285,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(obj, |cell, _| {
-                if index < cell.props.len() {
+                if index < cell.props().len() {
                     let _ = cell.remove_prop(index);
                 }
             })
@@ -2299,8 +2300,8 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell_payload(cell, |object| {
-                if object.length < f64::from(min) {
-                    object.length = f64::from(min);
+                if object.length() < f64::from(min) {
+                    object.set_length(f64::from(min));
                 }
             })
             .map_err(fail_gc)?;
@@ -2327,7 +2328,7 @@ impl<'gc> Interp<'gc> {
             }
         }
         if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
             let units = utf16_units(&text);
             for index in 0..units.len() {
                 let Ok(index) = u32::try_from(index) else {
@@ -2364,7 +2365,7 @@ impl<'gc> Interp<'gc> {
         let props: Vec<(Name, bool)> = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             let mut found = Vec::new();
-            for prop in &object.props {
+            for prop in object.props() {
                 if let Key::Str(text) = &prop.key {
                     found.push((text.clone(), prop.enumerable));
                 }
@@ -2381,7 +2382,7 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(super) fn fn_name_deleted(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.fn_name_deleted)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.fn_name_deleted())
     }
 
     pub(super) fn reject_delete(&mut self, strict: bool) -> Result<bool, Fail<'gc>> {

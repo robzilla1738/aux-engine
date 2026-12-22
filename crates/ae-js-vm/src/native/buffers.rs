@@ -596,7 +596,7 @@ fn install_typed_kinds<'gc>(
         let proto = ordinary(scope)?;
         set_proto(scope, proto, typed_proto)?;
         let ctor = ctor(scope, element.name, 3, N_TYPED_ARRAY, abstract_ctor, proto)?;
-        mutate(scope, ctor, |cell, _| cell.primitive_id = element.kind)?;
+        mutate(scope, ctor, |cell, _| cell.set_primitive_id(element.kind))?;
         let bits = value::float_bits(f64::from(element.size));
         def_num(scope, ctor, "BYTES_PER_ELEMENT", bits, false, false, false)?;
         def_num(scope, proto, "BYTES_PER_ELEMENT", bits, false, false, false)?;
@@ -691,10 +691,10 @@ fn install_data_view_ops<'gc>(
         let get_name = format!("get{name}");
         let set_name = format!("set{name}");
         let getter = make_fn(scope, &get_name, 1, N_DV_GET, function_proto, false)?;
-        mutate(scope, getter, |cell, _| cell.primitive_id = *kind)?;
+        mutate(scope, getter, |cell, _| cell.set_primitive_id(*kind))?;
         def_gc(scope, proto, &get_name, getter, true, false, true)?;
         let setter = make_fn(scope, &set_name, 2, N_DV_SET, function_proto, false)?;
-        mutate(scope, setter, |cell, _| cell.primitive_id = *kind)?;
+        mutate(scope, setter, |cell, _| cell.set_primitive_id(*kind))?;
         def_gc(scope, proto, &set_name, setter, true, false, true)?;
     }
     Ok(())

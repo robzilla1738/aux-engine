@@ -208,10 +208,10 @@ impl RegexpStatics {
             && let Ok(cell) = heap.read_cell::<JsCell>(ptr)
         {
             let encoded;
-            let units: &[u16] = if !cell.code_units_slice().is_empty() || cell.text.is_empty() {
+            let units: &[u16] = if !cell.code_units_slice().is_empty() || cell.text().is_empty() {
                 cell.code_units_slice()
             } else {
-                encoded = cell.text.encode_utf16().collect::<Vec<u16>>();
+                encoded = cell.text().encode_utf16().collect::<Vec<u16>>();
                 &encoded
             };
             for (slot, dst) in out.iter_mut().enumerate() {
@@ -687,7 +687,7 @@ impl Realm {
         self.heap
             .mutate(|mut scope| {
                 let cell = scope.handle_from_named_root::<JsCell>(native::URL_BASE_ROOT)?;
-                scope.mutate_cell(cell, |cell, _| href.clone_into(&mut cell.text))
+                scope.mutate_cell(cell, |cell, _| cell.assign_text(&href))
             })
             .map_err(host_gc)
     }
@@ -2116,7 +2116,7 @@ fn array_buffer_entries(heap: &GcHeap) -> Result<Vec<(u32, Vec<u8>)>, VmError> {
     for ptr in heap.cells_of::<JsCell>() {
         let (kind, handle_raw) = {
             let cell = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?;
-            (cell.kind, cell.primitive_id)
+            (cell.kind(), cell.primitive_id())
         };
         if kind != KIND_ARRAY_BUFFER || handle_raw == 0 {
             continue;
@@ -2138,15 +2138,15 @@ fn rehydrate_buffers(
     entries: Vec<(u32, Vec<u8>)>,
 ) -> Result<FinalizationRegistryId, VmError> {
     for ptr in heap.cells_of::<JsCell>() {
-        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind;
+        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind();
         if kind == KIND_ARRAY_BUFFER {
-            heap.write_cell(ptr, |cell: &mut JsCell| cell.primitive_id = 0)
+            heap.write_cell(ptr, |cell: &mut JsCell| cell.set_primitive_id(0))
                 .map_err(host_gc)?;
         }
     }
     for (raw, bytes) in entries {
         let ptr = CompressedPtr::from_raw(raw);
-        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind;
+        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind();
         if kind != KIND_ARRAY_BUFFER {
             return Err(VmError::Host(
                 "snapshot buffer is not an ArrayBuffer".to_owned(),
@@ -2156,7 +2156,7 @@ fn rehydrate_buffers(
             .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
             .map_err(host_gc)?;
         heap.write_cell(ptr, |cell: &mut JsCell| {
-            cell.primitive_id = handle.raw();
+            cell.set_primitive_id(handle.raw());
         })
         .map_err(host_gc)?;
     }
@@ -2164,7 +2164,7 @@ fn rehydrate_buffers(
     for ptr in heap.cells_of::<JsCell>() {
         let (kind, handle) = {
             let cell = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?;
-            (cell.kind, cell.primitive_id)
+            (cell.kind(), cell.primitive_id())
         };
         if kind == KIND_ARRAY_BUFFER && handle != 0 {
             attached.push((ptr, handle));

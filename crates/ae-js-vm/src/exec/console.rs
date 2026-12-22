@@ -392,21 +392,21 @@ impl<'gc> Interp<'gc> {
             KIND_TYPED_ARRAY | KIND_ARRAY => "[…]".to_owned(),
             KIND_DATA_VIEW => "[DataView]".to_owned(),
             KIND_DATE => {
-                let time = self.scope.get(cell).map_err(fail_gc)?.number;
+                let time = self.scope.get(cell).map_err(fail_gc)?.number();
                 // The internal time value, so the preview is independent of the
                 // host time zone.
                 format!("Date({})", value::display_number(time))
             }
             KIND_REGEXP => {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
-                format!("/{}/{}", object.text, object.flags_str())
+                format!("/{}/{}", object.text(), object.flags_str())
             }
             KIND_ERROR => {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
-                if object.text.is_empty() {
-                    object.name.clone()
+                if object.text().is_empty() {
+                    object.name().to_owned()
                 } else {
-                    format!("{}: {}", object.name, object.text)
+                    format!("{}: {}", object.name(), object.text())
                 }
             }
             KIND_DOM_NODE => self.console_preview_dom_node(val)?,
@@ -429,7 +429,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn console_preview_function(&mut self, cell: Gc<'gc, JsCell>) -> Result<String, Fail<'gc>> {
-        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         Ok(if name.is_empty() {
             "[Function (anonymous)]".to_owned()
         } else {
@@ -446,7 +446,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<String, Fail<'gc>> {
         let (length, empty) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            let length = object.length;
+            let length = object.length();
             let length = if length.is_finite() && length > 0.0 {
                 value::to_uint32(length) as usize
             } else {
@@ -502,7 +502,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<String, Fail<'gc>> {
         let (kind, length) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.primitive_id, object.length)
+            (object.primitive_id(), object.length())
         };
         let name = crate::buffer::ELEMENTS
             .iter()
@@ -615,7 +615,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<String, Fail<'gc>> {
         let target = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?;
         let Some(target) = target else {
             return Ok("Proxy(revoked)".to_owned());

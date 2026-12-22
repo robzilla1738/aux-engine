@@ -575,8 +575,8 @@ pub(crate) fn create<'gc>(
     let proto = vm.temporal_intrinsic(call.callee, slot.class().name())?;
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_TEMPORAL);
-        cell.proto = token.field(proto);
-        cell.extra_mut().temporal = Some(Box::new(slot));
+        cell.set_proto(token.field(proto));
+        cell.extra_mut().set_temporal(Some(Box::new(slot)));
         cell
     })?;
     Ok(Val::from_cell(cell))
@@ -606,8 +606,8 @@ pub(crate) fn create_from_ctor<'gc>(
     };
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_TEMPORAL);
-        cell.proto = token.field(proto_cell);
-        cell.extra_mut().temporal = Some(Box::new(slot));
+        cell.set_proto(token.field(proto_cell));
+        cell.extra_mut().set_temporal(Some(Box::new(slot)));
         cell
     })?;
     Ok(Val::from_cell(cell))

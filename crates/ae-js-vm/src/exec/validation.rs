@@ -222,7 +222,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_VALIDITY_STATE {
             return Err(self.type_error("Illegal invocation"));
         }
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("ValidityState holds a corrupt control handle"))
     }
@@ -273,8 +273,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.validity_proto()?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_VALIDITY_STATE);
-            cell.proto = token.field(proto);
-            cell.text = handle.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(handle.to_string());
             cell
         })?;
         let value = Val::from_cell(cell);

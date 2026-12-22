@@ -28,7 +28,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = self.frames.get(owner).and_then(|frame| frame.callee.cell) else {
             return Err(self.type_error("super() called outside a class constructor"));
         };
-        if !self.scope.get(cell).map_err(fail_gc)?.arrow {
+        if !self.scope.get(cell).map_err(fail_gc)?.arrow() {
             return Ok(cell);
         }
         self.scope
@@ -209,7 +209,7 @@ impl<'gc> Interp<'gc> {
         };
         let Some(cur_proto) = self
             .scope
-            .read_field(obj_cell, |c| &c.proto)
+            .read_field(obj_cell, |c| c.proto())
             .map_err(fail_gc)?
         else {
             return Ok(None);
@@ -242,9 +242,9 @@ impl<'gc> Interp<'gc> {
             self.charge_step()?;
             let target = match self.kind(cell)? {
                 KIND_PROXY => self.proxy_parts(cell)?.0.cell,
-                KIND_FUNCTION if self.scope.get(cell).map_err(fail_gc)?.native_id == N_BOUND => {
+                KIND_FUNCTION if self.scope.get(cell).map_err(fail_gc)?.native_id() == N_BOUND => {
                     self.scope
-                        .read_field(cell, |object| &object.target)
+                        .read_field(cell, |object| object.target())
                         .map_err(fail_gc)?
                 }
                 _ => return self.realm_global_of(cell),
@@ -379,7 +379,7 @@ impl<'gc> Interp<'gc> {
         };
         let home = self
             .scope
-            .read_field(cell, |object| &object.home)
+            .read_field(cell, |object| object.home())
             .map_err(fail_gc)?;
         let Some(home) = home else {
             return Err(self.type_error("super is not available"));
@@ -438,11 +438,11 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         }
         if let Some(cell) = ctor.cell
-            && self.scope.get(cell).map_err(fail_gc)?.native_id == crate::native::N_BOUND
+            && self.scope.get(cell).map_err(fail_gc)?.native_id() == crate::native::N_BOUND
         {
             let target = self
                 .scope
-                .read_field(cell, |object| &object.target)
+                .read_field(cell, |object| object.target())
                 .map_err(fail_gc)?;
             if let Some(target) = target {
                 return self.instance_of(value, Val::from_cell(target));

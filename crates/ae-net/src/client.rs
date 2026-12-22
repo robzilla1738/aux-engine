@@ -25,8 +25,9 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use ae_base::SiteKey;
 use ae_base::phase_trace::{self, Phase};
-use ae_url::Url;
+use ae_url::{Origin, Url};
 use rustls::{ClientConnection, StreamOwned};
 
 use crate::cache::{
@@ -685,8 +686,16 @@ pub struct FetchRequest {
     pub include_credentials: bool,
     /// Top-level-navigation flag for SameSite=Lax.
     pub is_top_level_navigation: bool,
-    /// Same-site-for-cookies relationship computed by the caller.
-    pub same_site_for_cookies: bool,
+    /// Initiating client origin used to compute cookie same-site state.
+    /// Defaults to `None` (treated as cross-site).
+    ///
+    /// Spec: RFC 6265bis §5.2.
+    pub client_origin: Option<Origin>,
+    /// Schemeful sites of ancestor frames between the top-level document and
+    /// the requesting frame.
+    ///
+    /// Spec: RFC 6265bis §5.2.1.
+    pub ancestor_frame_sites: Vec<SiteKey>,
     /// Redirect mode (`Follow`, `Error`, `Manual`).
     pub redirect_mode: RedirectMode,
 }
@@ -703,10 +712,30 @@ impl FetchRequest {
             partition,
             include_credentials: true,
             is_top_level_navigation: false,
-            same_site_for_cookies: true,
+            client_origin: None,
+            ancestor_frame_sites: Vec::new(),
             redirect_mode: RedirectMode::Follow,
         }
     }
+}
+
+/// Computes RFC 6265bis §5.2 same-site state from the request's client origin,
+/// top-level site, frame site, and ancestor frame chain. Missing or opaque
+/// context defaults to cross-site.
+fn is_same_site_for_cookies(request: &FetchRequest, target: &Url) -> bool {
+    let Some(target_site) = target.as_site_key() else {
+        return false;
+    };
+    let Some(client_site) = request.client_origin.as_ref().and_then(Origin::to_site_key) else {
+        return false;
+    };
+    target_site == request.partition.top_level_site
+        && target_site == request.partition.frame_site
+        && target_site == client_site
+        && request
+            .ancestor_frame_sites
+            .iter()
+            .all(|site| *site == target_site)
 }
 
 /// A client response.
@@ -967,9 +996,11 @@ impl HttpClient {
         let mut current = request.clone();
         let mut redirects = 0u8;
         let mut redirect_chain = Vec::new();
+        let mut redirect_chain_same_site = true;
         let deadline = self.timeouts.total.map(|total| Instant::now() + total);
         loop {
-            let mut response = self.fetch_once(&current, deadline, document)?;
+            let mut response =
+                self.fetch_once(&current, deadline, document, redirect_chain_same_site)?;
             response.redirected = redirects > 0;
             response.redirect_chain.clone_from(&redirect_chain);
             if is_redirect(response.status) {
@@ -1001,7 +1032,7 @@ impl HttpClient {
                     return Err(ClientError::UnsupportedScheme(next.scheme().to_owned()));
                 }
                 // Fetch §4.5: cross-origin redirects must strip sensitive
-                // credential headers and update same-site-for-cookies.
+                // credential headers.
                 if base.origin() != next.origin() {
                     if let Ok(name) = crate::headers::HeaderName::new("authorization") {
                         current.headers.remove(&name);
@@ -1012,13 +1043,10 @@ impl HttpClient {
                     if let Ok(name) = crate::headers::HeaderName::new("cookie") {
                         current.headers.remove(&name);
                     }
-                    let next_same_site = next.scheme() == current.partition.top_level_site.scheme()
-                        && ae_url::registrable_domain_str(&next.hostname())
-                            == ae_url::registrable_domain_str(
-                                current.partition.top_level_site.host(),
-                            );
-                    current.same_site_for_cookies = current.same_site_for_cookies && next_same_site;
                 }
+                redirect_chain_same_site = redirect_chain_same_site
+                    && is_same_site_for_cookies(&current, &base)
+                    && is_same_site_for_cookies(&current, &next);
                 redirects += 1;
                 let next_url = next.serialize(true);
                 redirect_chain.push(next_url.clone());
@@ -1060,6 +1088,7 @@ impl HttpClient {
         request: &FetchRequest,
         deadline: Option<Instant>,
         document: Option<&Url>,
+        redirect_chain_same_site: bool,
     ) -> Result<FetchResponse, ClientError> {
         // 0. Total budget: checked before every hop so a redirect chain cannot
         // stretch a fetch past its overall deadline. Completed background
@@ -1183,7 +1212,10 @@ impl HttpClient {
         // 4. Attach cookies + UA. RFC 9111 §4.3.1: add stored validators to
         // the conditional request (preserving caller-supplied conditionals).
         let secure = scheme == "https";
-        let cookie_headers = self.attach_cookies(request, &host, &target, secure);
+        let same_site_for_cookies =
+            redirect_chain_same_site && is_same_site_for_cookies(request, &url);
+        let cookie_headers =
+            self.attach_cookies(request, &host, &target, secure, same_site_for_cookies);
         let mut network_request = request.clone();
         let mut suppressed_range_for_revalidation = false;
         if let Some(entry) = &cached_for_revalidation {
@@ -1729,6 +1761,7 @@ impl HttpClient {
         host: &str,
         target: &str,
         secure: bool,
+        same_site_for_cookies: bool,
     ) -> Option<String> {
         if !request.include_credentials {
             return None;
@@ -1742,7 +1775,7 @@ impl HttpClient {
             host,
             path: target.split('?').next().unwrap_or("/"),
             secure_scheme: secure,
-            same_site_for_cookies: request.same_site_for_cookies,
+            same_site_for_cookies,
             is_top_level_navigation: request.is_top_level_navigation,
             safe_method: matches!(
                 request.method.as_str(),
@@ -4149,6 +4182,144 @@ mod fetch_client_tests {
         assert_eq!(third.body, b"new");
         assert!(third.from_cache);
         assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn same_site_for_cookies_requires_matching_context() -> TestResult<()> {
+        use ae_url::Url;
+        let site_a = SiteKey::new("https", "a.co.uk")?;
+        let site_b = SiteKey::new("https", "b.co.uk")?;
+        let origin_a = Origin::new_tuple("https", ae_url::Host::parse("a.co.uk", false)?, None);
+        let origin_a_sub =
+            Origin::new_tuple("https", ae_url::Host::parse("sub.a.co.uk", false)?, None);
+        let target_a = Url::parse("https://a.co.uk/resource")?;
+        let target_b = Url::parse("https://b.co.uk/resource")?;
+
+        let part_a = NetworkPartitionKey::new(
+            StoragePartitionId::new(1),
+            site_a.clone(),
+            site_a.clone(),
+            origin_a.clone(),
+        );
+        // Missing client origin defaults to cross-site.
+        let missing_client = FetchRequest::get(target_a.href().as_str(), part_a.clone());
+        assert!(!super::is_same_site_for_cookies(&missing_client, &target_a));
+
+        // Matching top-level, frame, client, and empty ancestors is same-site.
+        let mut same_site = FetchRequest::get(target_a.href().as_str(), part_a.clone());
+        same_site.client_origin = Some(origin_a_sub);
+        assert!(super::is_same_site_for_cookies(&same_site, &target_a));
+        assert!(!super::is_same_site_for_cookies(&same_site, &target_b));
+
+        // Cross-site ancestor frame (A -> B -> A) is cross-site.
+        let mut nested = same_site.clone();
+        nested.ancestor_frame_sites = vec![site_b.clone()];
+        assert!(!super::is_same_site_for_cookies(&nested, &target_a));
+
+        // Embedded frame under a different top-level site is cross-site.
+        let part_cross =
+            NetworkPartitionKey::new(StoragePartitionId::new(1), site_b, site_a, origin_a.clone());
+        let mut embedded = FetchRequest::get(target_a.href().as_str(), part_cross);
+        embedded.client_origin = Some(origin_a);
+        assert!(!super::is_same_site_for_cookies(&embedded, &target_a));
+
+        // Distinct public-suffix subdomains on github.io remain cross-site.
+        let gh_a = SiteKey::new("https", "a.github.io")?;
+        let gh_origin_a =
+            Origin::new_tuple("https", ae_url::Host::parse("a.github.io", false)?, None);
+        let gh_target_b = Url::parse("https://b.github.io/x")?;
+        let gh_part = NetworkPartitionKey::new(
+            StoragePartitionId::new(1),
+            gh_a.clone(),
+            gh_a,
+            gh_origin_a.clone(),
+        );
+        let mut gh_req = FetchRequest::get(gh_target_b.href().as_str(), gh_part);
+        gh_req.client_origin = Some(gh_origin_a);
+        assert!(!super::is_same_site_for_cookies(&gh_req, &gh_target_b));
+        Ok(())
+    }
+
+    #[test]
+    fn cross_site_redirect_bounce_withholds_same_site_cookies() -> TestResult<()> {
+        use crate::cache::now_unix;
+        use crate::cookies::parse_set_cookie;
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::thread;
+        let bounce_listener = TcpListener::bind("127.0.0.1:0")?;
+        let bounce_port = bounce_listener.local_addr()?.port();
+        let origin_listener = TcpListener::bind("localhost:0")?;
+        let origin_port = origin_listener.local_addr()?.port();
+        let origin_url = format!("http://localhost:{origin_port}");
+        let bounce_url = format!("http://127.0.0.1:{bounce_port}");
+
+        let s_origin = thread::spawn(move || -> TestResult<Option<String>> {
+            let (mut s1, _) = origin_listener.accept()?;
+            let mut r1 = crate::http1::Http1Reader::new(s1.try_clone()?);
+            let _ = r1.read_request_head()?;
+            let redir = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {bounce_url}/mid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s1.write_all(redir.as_bytes())?;
+            s1.flush()?;
+
+            let (mut s2, _) = origin_listener.accept()?;
+            let mut r2 = crate::http1::Http1Reader::new(s2.try_clone()?);
+            let head = r2.read_request_head()?;
+            let cookie = head
+                .headers
+                .get("cookie")
+                .and_then(crate::headers::HeaderValue::as_str)
+                .map(str::to_owned);
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?;
+            s2.flush()?;
+            Ok(cookie)
+        });
+        let s_bounce = thread::spawn(move || -> TestResult<()> {
+            let (mut sock, _) = bounce_listener.accept()?;
+            let mut reader = crate::http1::Http1Reader::new(sock.try_clone()?);
+            let _ = reader.read_request_head()?;
+            let redir = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{origin_port}/end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(redir.as_bytes())?;
+            sock.flush()?;
+            Ok(())
+        });
+
+        let mut http = client()?;
+        let now = now_unix();
+        for header in [
+            "s=strict; Path=/; SameSite=Strict",
+            "l=lax; Path=/; SameSite=Lax",
+        ] {
+            let c = parse_set_cookie(header, "localhost", "/", false, now)?;
+            http.cookies.store(c, None, now, false);
+        }
+        let site_a = SiteKey::new("http", "localhost")?;
+        let origin_a = Origin::new_tuple("http", ae_url::Host::parse("localhost", false)?, None);
+        let part_a = NetworkPartitionKey::new(
+            StoragePartitionId::new(1),
+            site_a.clone(),
+            site_a,
+            origin_a.clone(),
+        );
+        let mut req = FetchRequest::get(&format!("{origin_url}/start"), part_a);
+        req.client_origin = Some(origin_a);
+        let resp = http.fetch(&req)?;
+        assert_eq!(resp.status, 200);
+        s_bounce
+            .join()
+            .map_err(|_| std::io::Error::other("bounce panicked"))??;
+        let final_cookie = s_origin
+            .join()
+            .map_err(|_| std::io::Error::other("origin panicked"))??;
+        assert!(
+            final_cookie.is_none(),
+            "cross-site redirect bounce must withhold SameSite cookies, got {final_cookie:?}"
+        );
         Ok(())
     }
 }

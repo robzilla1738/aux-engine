@@ -606,6 +606,7 @@ impl NetLoader {
         input: &ae_runtime::HostFetchRequest,
     ) -> Result<ae_runtime::HostFetchResponse, String> {
         let mut request = FetchRequest::get(&input.url, self.partition.clone());
+        request.client_origin = Some(self.base.origin());
         request.method.clone_from(&input.method);
         request.body.clone_from(&input.body);
         request.include_credentials = input.credentials != "omit";
@@ -1289,8 +1290,10 @@ pub(crate) fn fetch_document_with_client(
 ) -> Result<(FetchedDocument, HttpClient), NetworkError> {
     let parsed = parse_http_url(url)?;
     let (mut client, partition) = session_for(&parsed, budget)?;
+    let mut nav_request = FetchRequest::get(&parsed.serialize(true), partition);
+    nav_request.is_top_level_navigation = true;
     let response = client
-        .fetch(&FetchRequest::get(&parsed.serialize(true), partition))
+        .fetch(&nav_request)
         .map_err(|error| map_client(&parsed.href(), error))?;
     if !(200..300).contains(&response.status) {
         return Err(NetworkError::Status {
@@ -1326,14 +1329,14 @@ pub fn fetch_document_navigation(
     let parsed = parse_http_url(url).map_err(|err| with_url(err.to_navigation_failure(), url))?;
     let (mut client, partition) =
         session_for(&parsed, budget).map_err(|err| with_url(err.to_navigation_failure(), url))?;
-    let response = client
-        .fetch(&FetchRequest::get(&parsed.serialize(true), partition))
-        .map_err(|error| {
-            with_url(
-                map_client(&parsed.href(), error).to_navigation_failure(),
-                url,
-            )
-        })?;
+    let mut nav_request = FetchRequest::get(&parsed.serialize(true), partition);
+    nav_request.is_top_level_navigation = true;
+    let response = client.fetch(&nav_request).map_err(|error| {
+        with_url(
+            map_client(&parsed.href(), error).to_navigation_failure(),
+            url,
+        )
+    })?;
     if !(200..300).contains(&response.status) {
         let content_type = content_type_of(&response);
         let error_body_html = content_type
@@ -1380,6 +1383,7 @@ pub fn fetch_document_post_navigation(
     let (mut client, partition) =
         session_for(&parsed, budget).map_err(|err| with_url(err.to_navigation_failure(), url))?;
     let mut request = FetchRequest::get(&parsed.serialize(true), partition);
+    request.is_top_level_navigation = true;
     "POST".clone_into(&mut request.method);
     request.body = body.to_vec();
     let name = HeaderName::new("content-type").map_err(|error| {
@@ -1468,6 +1472,7 @@ pub fn fetch_document_post(
     let parsed = parse_http_url(url)?;
     let (mut client, partition) = session_for(&parsed, NetworkPolicy::default().document_timeout)?;
     let mut request = FetchRequest::get(&parsed.serialize(true), partition);
+    request.is_top_level_navigation = true;
     "POST".clone_into(&mut request.method);
     request.body = body.to_vec();
     let name = HeaderName::new("content-type")
@@ -1578,6 +1583,7 @@ pub fn fetch_for_script_url(
     let partition = NetworkPartitionKey::from_urls(StoragePartitionId::new(0), &base, &base)
         .ok_or_else(|| NetworkError::Partition(base.href()).to_string())?;
     let mut request = FetchRequest::get(&input.url, partition);
+    request.client_origin = Some(base.origin());
     request.method.clone_from(&input.method);
     request.body.clone_from(&input.body);
     request.include_credentials = input.credentials != "omit";
@@ -1716,8 +1722,10 @@ pub(crate) fn fetch_body(
     budget: Duration,
 ) -> Result<ReadyBody, ResourceFailure> {
     client.timeouts.total = Some(budget);
+    let mut request = FetchRequest::get(url, partition.clone());
+    request.client_origin = Some(partition.origin.clone());
     let response = client
-        .fetch(&FetchRequest::get(url, partition.clone()))
+        .fetch(&request)
         .map_err(|error| transport_failure(reference, error))?;
     if !(200..300).contains(&response.status) {
         return Err(ResourceFailure::new(

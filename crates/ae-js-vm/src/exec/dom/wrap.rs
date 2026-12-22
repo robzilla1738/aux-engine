@@ -100,8 +100,8 @@ impl<'gc> Interp<'gc> {
         }
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_NODE);
-            cell.proto = token.field(proto);
-            cell.text = handle.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(handle.to_string());
             cell
         })?;
         let value = Val::from_cell(cell);
@@ -150,7 +150,7 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn dom_cell_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("DOM wrapper holds a corrupt handle"))
     }
@@ -551,10 +551,10 @@ impl<'gc> Interp<'gc> {
         let length = u32::try_from(handles.len()).unwrap_or(u32::MAX);
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_COLLECTION);
-            cell.proto = token.field(proto);
-            cell.target = token.field(items_cell);
-            cell.length = f64::from(length);
-            cell.primitive_id = collection_kind;
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(items_cell));
+            cell.set_length(f64::from(length));
+            cell.set_primitive_id(collection_kind);
             cell
         })?;
         for (index, wrapper) in wrappers.into_iter().enumerate() {
@@ -585,11 +585,11 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_COLLECTION);
-            cell.proto = token.field(proto);
-            cell.text = scope.to_string();
-            argument.clone_into(&mut cell.name);
-            cell.iter_index = source;
-            cell.primitive_id = collection_kind;
+            cell.set_proto(token.field(proto));
+            cell.set_text(scope.to_string());
+            cell.assign_name(argument);
+            cell.set_iter_index(source);
+            cell.set_primitive_id(collection_kind);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -643,7 +643,7 @@ impl<'gc> Interp<'gc> {
         }
         match self
             .scope
-            .read_field(cell, |collection| &collection.target)
+            .read_field(cell, |collection| collection.target())
             .map_err(fail_gc)?
         {
             Some(items) => Ok(Val::from_cell(items)),
@@ -673,16 +673,16 @@ impl<'gc> Interp<'gc> {
         let (source, scope_text, argument, local_name) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             (
-                object.iter_index,
-                object.text.clone(),
-                object.name.clone(),
+                object.iter_index(),
+                object.text().to_owned(),
+                object.name().to_owned(),
                 object.keys_slice().first().cloned().unwrap_or_default(),
             )
         };
         if source == COLLECTION_SNAPSHOT {
             let items = match self
                 .scope
-                .read_field(cell, |collection| &collection.target)
+                .read_field(cell, |collection| collection.target())
                 .map_err(fail_gc)?
             {
                 Some(items) => Val::from_cell(items),
@@ -767,13 +767,13 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Option<&[u64]>, Fail<'gc>> {
         let (source, scope_text, argument, local_name) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            if object.iter_index == COLLECTION_SNAPSHOT {
+            if object.iter_index() == COLLECTION_SNAPSHOT {
                 return Ok(None);
             }
             (
-                object.iter_index,
-                object.text.clone(),
-                object.name.clone(),
+                object.iter_index(),
+                object.text().to_owned(),
+                object.name().to_owned(),
                 object.keys_slice().first().cloned().unwrap_or_default(),
             )
         };
@@ -841,7 +841,7 @@ impl<'gc> Interp<'gc> {
     /// Whether a collection cell is host-backed (live) rather than a fixed
     /// `querySelectorAll` snapshot.
     pub(crate) fn dom_collection_is_live(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_index != COLLECTION_SNAPSHOT)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_index() != COLLECTION_SNAPSHOT)
     }
 
     /// The number of members the collection currently has.
@@ -1097,12 +1097,12 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_COLLECTION);
-            cell.proto = token.field(proto);
-            cell.text = scope.to_string();
-            namespace.clone_into(&mut cell.name);
-            cell.extra_mut().keys = vec![local_name];
-            cell.iter_index = COLLECTION_TAG_NAME_NS;
-            cell.primitive_id = 1;
+            cell.set_proto(token.field(proto));
+            cell.set_text(scope.to_string());
+            cell.assign_name(&namespace);
+            cell.extra_mut().set_keys(vec![local_name]);
+            cell.set_iter_index(COLLECTION_TAG_NAME_NS);
+            cell.set_primitive_id(1);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1195,7 +1195,7 @@ impl<'gc> Interp<'gc> {
                     let cell_root = vm.root_cell(cell);
                     let new_text = new_handle.to_string();
                     vm.scope
-                        .mutate_cell(cell_root.get(vm), |object, _| object.text = new_text)
+                        .mutate_cell(cell_root.get(vm), |object, _| object.set_text(new_text))
                         .map_err(fail_gc)?;
                     let new_key = format!("n{new_handle}");
                     vm.def_val(

@@ -129,7 +129,7 @@ fn ordinary<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(proto);
+        cell.set_proto(token.field(proto));
         cell
     })
 }
@@ -142,9 +142,9 @@ fn brand<'gc>(
 ) -> Result<(), GcError> {
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        name.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(name);
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -264,11 +264,11 @@ pub(crate) fn install<'gc>(
     }
     let rect_ctor = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_FUNCTION);
-        cell.constructable = true;
-        cell.native_id = N_DOM_RECT_CTOR;
-        cell.length = 0.0;
-        "DOMRect".clone_into(&mut cell.name);
-        cell.proto = token.field(rect_ro_ctor);
+        cell.set_constructable(true);
+        cell.set_native_id(N_DOM_RECT_CTOR);
+        cell.set_length(0.0);
+        cell.assign_name("DOMRect");
+        cell.set_proto(token.field(rect_ro_ctor));
         cell
     })?;
     def_gc(
@@ -481,12 +481,12 @@ pub(crate) fn install<'gc>(
 
     let resize_list = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     let intersect_list = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     def_gc(
@@ -604,8 +604,8 @@ impl<'gc> Interp<'gc> {
         };
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = brand_id;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(brand_id);
             c
         })?;
         self.def_val(
@@ -714,7 +714,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        let brand_id = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let brand_id = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         let ok = if require_mutable {
             brand_id == BRAND_RECT_MUT
         } else {
@@ -806,7 +806,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RESIZE_OBSERVER {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_RESIZE_OBSERVER {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -832,8 +832,8 @@ impl<'gc> Interp<'gc> {
         let targets = self.new_array()?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_RESIZE_OBSERVER;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_RESIZE_OBSERVER);
             c
         })?;
         self.def_val(cell, &PKey::Str("\0cb".into()), callback, true, false, true)?;
@@ -961,7 +961,7 @@ impl<'gc> Interp<'gc> {
         let proto = self.obs_proto(KEY_RESIZE_SIZE_PROTO)?;
         let size_cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
+            c.set_proto(token.field(proto));
             c
         })?;
         self.def_val(
@@ -991,7 +991,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_INTERSECTION_OBSERVER {
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_INTERSECTION_OBSERVER {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -1122,9 +1122,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.obs_proto(KEY_INTERSECT_OBS_PROTO)?;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(proto);
-            c.primitive_id = BRAND_INTERSECTION_OBSERVER;
-            c.text = canonical_margin;
+            c.set_proto(token.field(proto));
+            c.set_primitive_id(BRAND_INTERSECTION_OBSERVER);
+            c.set_text(canonical_margin);
             c
         })?;
         self.def_val(cell, &PKey::Str("\0cb".into()), callback, true, false, true)?;
@@ -1321,7 +1321,7 @@ impl<'gc> Interp<'gc> {
         let entry_proto = self.obs_proto(KEY_INTERSECT_ENTRY_PROTO)?;
         let entry_cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(entry_proto);
+            c.set_proto(token.field(entry_proto));
             c
         })?;
         for (k, v) in [
@@ -1644,7 +1644,7 @@ impl<'gc> Interp<'gc> {
             let proto_now = entry_proto_root.get(vm);
             let entry_cell = vm.alloc_with(|token| {
                 let mut c = JsCell::blank(KIND_ORDINARY);
-                c.proto = token.field(proto_now);
+                c.set_proto(token.field(proto_now));
                 c
             })?;
             let entry_root = vm.root_cell(entry_cell);
@@ -1771,7 +1771,7 @@ impl<'gc> Interp<'gc> {
         let Some(obs_cell) = obs.cell else {
             return Ok(0);
         };
-        let margin_text = self.scope.get(obs_cell).map_err(fail_gc)?.text.clone();
+        let margin_text = self.scope.get(obs_cell).map_err(fail_gc)?.text().to_owned();
         let margins = parse_root_margin(&margin_text).unwrap_or([MarginValue::Px(0.0); 4]);
         self.with_native_roots(|vm| {
             let obs_root = vm.root_native(obs);
@@ -1927,7 +1927,7 @@ impl<'gc> Interp<'gc> {
                         let proto_now = entry_proto_root.get(vm);
                         let entry_cell = vm.alloc_with(|token| {
                             let mut c = JsCell::blank(KIND_ORDINARY);
-                            c.proto = token.field(proto_now);
+                            c.set_proto(token.field(proto_now));
                             c
                         })?;
                         let entry_root = vm.root_cell(entry_cell);

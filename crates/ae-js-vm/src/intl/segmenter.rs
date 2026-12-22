@@ -194,7 +194,7 @@ fn home_of_target<'gc>(
     };
     Ok(vm
         .scope
-        .read_field(cell, |c| &c.target)
+        .read_field(cell, |c| c.target())
         .map_err(fail_gc)?
         .map(Val::from_cell))
 }
@@ -249,8 +249,8 @@ fn branded<'gc>(
     };
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_INTL);
-        cell.proto = token.field(proto_cell);
-        cell.primitive_id = service;
+        cell.set_proto(token.field(proto_cell));
+        cell.set_primitive_id(service);
         cell
     })?;
     Ok(Val::from_cell(cell))
@@ -312,8 +312,8 @@ pub(super) fn call<'gc>(
             };
             vm.scope
                 .mutate_cell(cell, |cell, token| {
-                    cell.target = token.field(string_cell);
-                    cell.extra_mut().flags = table;
+                    cell.set_target(token.field(string_cell));
+                    cell.extra_mut().set_flags(table);
                 })
                 .map_err(fail_gc)?;
             let mut state = Slots::new();
@@ -378,7 +378,7 @@ pub(super) fn call<'gc>(
                 vm.scope
                     .get(string_cell)
                     .map_err(fail_gc)?
-                    .text
+                    .text()
                     .encode_utf16()
                     .count()
             };
@@ -414,11 +414,13 @@ pub(super) fn call<'gc>(
                 ));
             };
             let segments = segments_of(vm, owner, "%SegmentIteratorPrototype%.next")?;
-            let ordinal = vm.scope.get(cell).map_err(fail_gc)?.iter_index;
+            let ordinal = vm.scope.get(cell).map_err(fail_gc)?.iter_index();
             match segment_data(vm, &segments, ordinal as usize)? {
                 Some(data) => {
                     vm.scope
-                        .mutate_cell(cell, |cell, _| cell.iter_index = ordinal.saturating_add(1))
+                        .mutate_cell(cell, |cell, _| {
+                            cell.set_iter_index(ordinal.saturating_add(1))
+                        })
                         .map_err(fail_gc)?;
                     vm.iter_result(data, false)
                 }

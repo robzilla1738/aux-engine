@@ -120,7 +120,7 @@ impl<'gc> Boot<'_, 'gc> {
     pub(crate) fn object(&mut self, proto: Gc<'gc, JsCell>) -> Result<Gc<'gc, JsCell>, GcError> {
         self.scope.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             cell
         })
     }
@@ -153,7 +153,7 @@ impl<'gc> Boot<'_, 'gc> {
         )?;
         let holder = self.holder;
         self.scope.mutate_cell(func, |cell, token| {
-            cell.target = token.field(holder);
+            cell.set_target(token.field(holder));
         })?;
         Ok(func)
     }
@@ -186,9 +186,9 @@ impl<'gc> Boot<'_, 'gc> {
         let string_proto = self.string_proto;
         let value = self.scope.alloc_with(|token| {
             let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-            cell.extensible = false;
-            text.clone_into(&mut cell.text);
-            cell.proto = token.field(string_proto);
+            cell.set_extensible(false);
+            cell.assign_text(text);
+            cell.set_proto(token.field(string_proto));
             cell
         })?;
         native::def_gc_key(
@@ -460,11 +460,11 @@ pub(crate) fn bound_function<'gc>(
     };
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_FUNCTION);
-        cell.proto = token.field(proto_cell);
-        cell.native_id = id;
-        cell.length = f64::from(length);
-        cell.target = token.field(holder_cell);
-        cell.home = token.field(captured_cell);
+        cell.set_proto(token.field(proto_cell));
+        cell.set_native_id(id);
+        cell.set_length(f64::from(length));
+        cell.set_target(token.field(holder_cell));
+        cell.set_home(token.field(captured_cell));
         cell
     })?;
     let function = Val::from_cell(cell);
@@ -499,7 +499,7 @@ pub(crate) fn home_of<'gc>(
     };
     Ok(vm
         .scope
-        .read_field(cell, |c| &c.home)
+        .read_field(cell, |c| c.home())
         .map_err(fail_gc)?
         .map(Val::from_cell))
 }
@@ -515,7 +515,7 @@ pub(crate) fn set_home<'gc>(
     };
     vm.scope
         .mutate_cell(cell, |c, token| {
-            c.home = token.field(target_cell);
+            c.set_home(token.field(target_cell));
         })
         .map_err(fail_gc)
 }
@@ -599,7 +599,7 @@ pub(crate) fn holder<'gc>(vm: &mut Interp<'gc>, callee: Val<'gc>) -> Result<Val<
         return Err(crate::exec::host("Intl native without a callee"));
     };
     vm.scope
-        .read_field(cell, |c| &c.target)
+        .read_field(cell, |c| c.target())
         .map_err(fail_gc)?
         .map(Val::from_cell)
         .ok_or_else(|| crate::exec::host("Intl native without a realm holder"))
@@ -634,7 +634,7 @@ pub(crate) fn create_instance<'gc>(
             if let Some(target) = c.new_target.cell()
                 && let Some(global) = vm
                     .scope
-                    .read_field(target, |cell| &cell.realm)
+                    .read_field(target, |cell| cell.realm())
                     .map_err(fail_gc)?
                 && global != vm.global
             {
@@ -659,8 +659,8 @@ pub(crate) fn create_instance<'gc>(
     };
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_INTL);
-        cell.proto = token.field(proto_cell);
-        cell.primitive_id = service;
+        cell.set_proto(token.field(proto_cell));
+        cell.set_primitive_id(service);
         cell
     })?;
     Ok(Val::from_cell(cell))
@@ -681,8 +681,8 @@ pub(crate) fn set_slots<'gc>(
         .collect();
     vm.scope
         .mutate_cell(cell, |cell, _| {
-            cell.extra_mut().keys = flat;
-            cell.iter_done = true;
+            cell.extra_mut().set_keys(flat);
+            cell.set_iter_done(true);
         })
         .map_err(fail_gc)
 }
@@ -698,7 +698,7 @@ pub(crate) fn slots_of<'gc>(
         return Ok(None);
     };
     let cell_ref = vm.scope.get(cell).map_err(fail_gc)?;
-    if cell_ref.kind != KIND_INTL || cell_ref.primitive_id != service || !cell_ref.iter_done {
+    if cell_ref.kind() != KIND_INTL || cell_ref.primitive_id() != service || !cell_ref.iter_done() {
         return Ok(None);
     }
     let mut slots = Slots::new();

@@ -58,7 +58,7 @@ pub(crate) fn element_edge(object: &JsCell, index: u32) -> &GcField<JsCell> {
 pub(crate) fn prop_value_edge(object: &JsCell, index: usize) -> &GcField<JsCell> {
     static ABSENT_PROP: GcField<JsCell> = GcField::null();
     object
-        .props
+        .props()
         .get(index)
         .map_or(&ABSENT_PROP, |prop| &prop.value.edge)
 }
@@ -103,7 +103,7 @@ pub(crate) fn prop_pos_pkey(object: &JsCell, want: &PKey) -> Option<usize> {
         PKey::Str(name) => object.prop_pos_name(name),
         PKey::Sym(sym) => object.prop_pos_sym(*sym),
         PKey::Index(index) => {
-            if object.prop_index.is_some() {
+            if object.has_prop_index() {
                 let mut buf = [0u8; 10];
                 let mut n = *index;
                 let mut pos = buf.len();
@@ -120,7 +120,7 @@ pub(crate) fn prop_pos_pkey(object: &JsCell, want: &PKey) -> Option<usize> {
                     .and_then(|text| object.prop_pos_str(text))
             } else {
                 object
-                    .props
+                    .props()
                     .iter()
                     .position(|prop| prop_matches(&prop.key, want))
             }
@@ -1433,7 +1433,8 @@ impl<'gc> Interp<'gc> {
                 let key_val = self.read_reg(key)?;
                 if let Some(cell) = obj.cell
                     && let Some(idx) = fast_u32_index(key_val.bits)
-                    && self.scope.get(cell).map_err(fail_gc)?.kind == crate::cell::KIND_TYPED_ARRAY
+                    && self.scope.get(cell).map_err(fail_gc)?.kind()
+                        == crate::cell::KIND_TYPED_ARRAY
                 {
                     let value = self.typed_array_get_u32(cell, idx)?;
                     return self.write_reg(dst, value);
@@ -1515,7 +1516,8 @@ impl<'gc> Interp<'gc> {
                 // code throws from `set` (ECMA-262 §10.4.5.5, §13.15.1).
                 if let Some(cell) = obj.cell
                     && let Some(idx) = fast_u32_index(key_val.bits)
-                    && self.scope.get(cell).map_err(fail_gc)?.kind == crate::cell::KIND_TYPED_ARRAY
+                    && self.scope.get(cell).map_err(fail_gc)?.kind()
+                        == crate::cell::KIND_TYPED_ARRAY
                     && !self.typed_array_immutable(cell)?
                 {
                     return self.typed_array_set_u32(cell, idx, value);

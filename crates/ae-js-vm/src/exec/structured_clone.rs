@@ -157,7 +157,7 @@ impl<'gc> Interp<'gc> {
         match self.kind(cell)? {
             KIND_ORDINARY | KIND_ARGUMENTS => self.clone_object(cell, raw, None, state),
             KIND_ARRAY => {
-                let len = self.scope.get(cell).map_err(fail_gc)?.length;
+                let len = self.scope.get(cell).map_err(fail_gc)?.length();
                 self.clone_object(cell, raw, Some(len), state)
             }
             KIND_DATE => self.clone_date(cell, raw, state),
@@ -173,7 +173,7 @@ impl<'gc> Interp<'gc> {
             KIND_STRING => {
                 let (units, text) = {
                     let object = self.scope.get(cell).map_err(fail_gc)?;
-                    (object.code_units_slice().to_vec(), object.text.clone())
+                    (object.code_units_slice().to_vec(), object.text().to_owned())
                 };
                 let out = if units.is_empty() {
                     self.new_string_box(&text)?
@@ -184,24 +184,24 @@ impl<'gc> Interp<'gc> {
                 Ok(out)
             }
             KIND_NUMBER => {
-                let number = self.scope.get(cell).map_err(fail_gc)?.number;
+                let number = self.scope.get(cell).map_err(fail_gc)?.number();
                 let out = self.new_number_box(number)?;
                 state.memory.insert(raw, out);
                 Ok(out)
             }
             KIND_BOOL => {
-                let bit = self.scope.get(cell).map_err(fail_gc)?.number != 0.0;
+                let bit = self.scope.get(cell).map_err(fail_gc)?.number() != 0.0;
                 let out = self.new_bool_box(bit)?;
                 state.memory.insert(raw, out);
                 Ok(out)
             }
             KIND_BIGINT => {
-                let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+                let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
                 let proto = self.bigint_proto;
                 let out = self.alloc_with(|token| {
                     let mut fresh = JsCell::blank(KIND_BIGINT);
-                    fresh.proto = token.field(proto);
-                    fresh.primitive_id = id;
+                    fresh.set_proto(token.field(proto));
+                    fresh.set_primitive_id(id);
                     fresh
                 })?;
                 let out = Val::from_cell(out);
@@ -269,12 +269,12 @@ impl<'gc> Interp<'gc> {
         raw: u32,
         state: &mut CloneState<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let time = self.scope.get(cell).map_err(fail_gc)?.number;
+        let time = self.scope.get(cell).map_err(fail_gc)?.number();
         let proto = self.date_proto;
         let out = self.alloc_with(|token| {
             let mut fresh = JsCell::blank(KIND_DATE);
-            fresh.proto = token.field(proto);
-            fresh.number = time;
+            fresh.set_proto(token.field(proto));
+            fresh.set_number(time);
             fresh
         })?;
         let out = Val::from_cell(out);
@@ -291,7 +291,7 @@ impl<'gc> Interp<'gc> {
         let (pattern, units, flags, last_imm, last_raw) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             (
-                object.text.clone(),
+                object.text().to_owned(),
                 object.code_units_slice().to_vec(),
                 object.flags_str().to_owned(),
                 object.regexp_last_imm(),
@@ -316,7 +316,7 @@ impl<'gc> Interp<'gc> {
         if let Some(out_cell) = out.cell {
             self.scope
                 .mutate_cell(out_cell, |object, token| {
-                    write_slot(token, &mut object.extra_mut().regexp_last, last);
+                    write_slot(token, object.extra_mut().regexp_last_mut(), last);
                 })
                 .map_err(fail_gc)?;
         }
@@ -355,7 +355,7 @@ impl<'gc> Interp<'gc> {
                     };
                     write_slot(token, &mut entry.key, key);
                     write_slot(token, &mut entry.value, value);
-                    object.extra_mut().entries.push(entry);
+                    object.extra_mut().entries_mut().push(entry);
                 })
                 .map_err(fail_gc)?;
         }
@@ -388,7 +388,7 @@ impl<'gc> Interp<'gc> {
                         empty: false,
                     };
                     write_slot(token, &mut entry.key, member);
-                    object.extra_mut().entries.push(entry);
+                    object.extra_mut().entries_mut().push(entry);
                 })
                 .map_err(fail_gc)?;
         }
@@ -421,10 +421,10 @@ impl<'gc> Interp<'gc> {
         };
         let out_cell = self.alloc_with(|token| {
             let mut fresh = JsCell::blank(KIND_ERROR);
-            fresh.proto = token.field(proto);
+            fresh.set_proto(token.field(proto));
             // Only constructed errors carry the error-data brand.
-            fresh.iter_done = true;
-            name.clone_into(&mut fresh.name);
+            fresh.set_iter_done(true);
+            fresh.assign_name(name);
             fresh
         })?;
         let out = Val::from_cell(out_cell);
@@ -481,11 +481,11 @@ impl<'gc> Interp<'gc> {
         let kind = self.kind(cell)?;
         let (view_kind, offset, stored) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.primitive_id, object.number, object.length)
+            (object.primitive_id(), object.number(), object.length())
         };
         let buffer = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?;
         let Some(buffer) = buffer else {
             return Err(self.data_clone_error("ArrayBufferView has no buffer"));
@@ -522,10 +522,10 @@ impl<'gc> Interp<'gc> {
             let proto = self.data_view_proto;
             let out = self.alloc_with(|token| {
                 let mut fresh = JsCell::blank(KIND_DATA_VIEW);
-                fresh.proto = token.field(proto);
-                fresh.number = offset as f64;
-                fresh.length = stored;
-                fresh.target = token.field(cloned_buffer);
+                fresh.set_proto(token.field(proto));
+                fresh.set_number(offset as f64);
+                fresh.set_length(stored);
+                fresh.set_target(token.field(cloned_buffer));
                 fresh
             })?;
             Val::from_cell(out)
@@ -542,7 +542,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(u32, u64, bool, u64), Fail<'gc>> {
         let (handle, resizable, max) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.primitive_id, object.strict, object.number)
+            (object.primitive_id(), object.strict(), object.number())
         };
         if handle == 0 {
             return Err(self.type_error("ArrayBuffer is detached"));
@@ -578,7 +578,7 @@ impl<'gc> Interp<'gc> {
     /// `DetachArrayBuffer` for a transferred source: the backing store is freed
     /// and the cell keeps only the detached brand.
     fn detach_transferred(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
-        let handle = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let handle = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if handle == 0 {
             return Ok(());
         }
@@ -590,8 +590,8 @@ impl<'gc> Interp<'gc> {
             .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.primitive_id = 0;
-                object.length = 0.0;
+                object.set_primitive_id(0);
+                object.set_length(0.0);
             })
             .map_err(fail_gc)
     }

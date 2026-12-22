@@ -8,7 +8,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // (`derived = true`), never a primitive string, even if frozen by script.
     let string_proto = scope.alloc_with(|_| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.derived = true;
+        cell.set_derived(true);
         cell
     })?;
     let number_proto = blank(scope, KIND_NUMBER)?;
@@ -53,9 +53,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         set_proto(scope, proto, error_proto)?;
     }
     mutate(scope, function_proto, |cell, _| {
-        cell.native_id = N_NOP;
-        cell.name = String::new();
-        cell.length = 0.0;
+        cell.set_native_id(N_NOP);
+        cell.set_name(String::new());
+        cell.set_length(0.0);
     })?;
     // Spec: ECMA-262 §20.2.3. `%Function.prototype%` is itself a built-in
     // function object, so it carries the ordinary function `length` and `name`
@@ -75,8 +75,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         // Cell-backed primitive strings brand as non-extensible — without
         // the bit the value reads as a String wrapper object instead of the
         // empty primitive the specification installs here.
-        cell.extensible = false;
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.set_proto(token.field(string_proto));
     })?;
     def_gc(
         scope,
@@ -229,8 +229,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     mutate(scope, throw_type_error, |cell, _| {
         // ECMA-262 §10.2.4: %ThrowTypeError% is frozen at the intrinsic
         // level — non-extensible with non-configurable length and name.
-        cell.extensible = false;
-        for prop in &mut cell.props {
+        cell.set_extensible(false);
+        for prop in cell.props_mut() {
             if let Key::Str(text) = &prop.key {
                 if text == "length" || text == "name" {
                     prop.configurable = false;
@@ -1384,9 +1384,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     def_sym(scope, iter_proto, SYM_ITERATOR, iter_self)?;
     let arr_iter_tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        "Array Iterator".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("Array Iterator");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -1657,9 +1657,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let math = ordinary(scope)?;
     let math_tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        "Math".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("Math");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -1980,9 +1980,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let reflect_tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "Reflect".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("Reflect");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -1999,9 +1999,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     set_proto(scope, json, object_proto)?;
     let json_tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        "JSON".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("JSON");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -2150,16 +2150,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // mark because every callable inherits through it — the GetFunctionRealm
     // fallback for a builtin that has no explicit realm capture.
     mutate(scope, regexp_proto, |cell, token| {
-        cell.target = token.field(global);
+        cell.set_target(token.field(global));
     })?;
     mutate(scope, function_proto, |cell, token| {
-        cell.target = token.field(global);
+        cell.set_target(token.field(global));
     })?;
     // %ThrowTypeError% belongs to this realm: the TypeError it raises binds
     // this realm's %TypeError.prototype%, and arguments objects created by
     // this realm's functions share this one accessor pair (ECMA-262 §10.2.4).
     mutate(scope, throw_type_error, |cell, token| {
-        cell.realm = token.field(global);
+        cell.set_realm(token.field(global));
     })?;
     // Spec: ECMA-402 §8 — the `Intl` namespace and its service constructors.
     let intl = crate::intl::install(
@@ -2417,7 +2417,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // snapshot (the root travels with the heap image).
     let timers = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     def_num(
@@ -2442,7 +2442,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // `requestIdleCallback`, `cancelIdleCallback`, and `IdleDeadline`.
     let idle_queue = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     def_num(
@@ -2566,7 +2566,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // (ECMA-262 §7.3.24, §10.1.10).
     let ctor_indices: Vec<usize> = scope
         .get(global)?
-        .props
+        .props()
         .iter()
         .enumerate()
         .filter(|(_, prop)| !prop.accessor)
@@ -2577,18 +2577,18 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         target: Gc<'gc, JsCell>,
         global: Gc<'gc, JsCell>,
     ) -> Result<(), GcError> {
-        if scope.get(target)?.kind == KIND_FUNCTION {
+        if scope.get(target)?.kind() == KIND_FUNCTION {
             scope.mutate_cell(target, |cell, token| {
-                cell.realm = token.field(global);
+                cell.set_realm(token.field(global));
             })?;
         }
         Ok(())
     }
     for index in ctor_indices {
-        let Some(target) = scope.read_field(global, |cell| &cell.props[index].value.edge)? else {
+        let Some(target) = scope.read_field(global, |cell| &cell.props()[index].value.edge)? else {
             continue;
         };
-        if scope.get(target)?.kind != KIND_FUNCTION {
+        if scope.get(target)?.kind() != KIND_FUNCTION {
             continue;
         }
         stamp_realm(scope, target, global)?;
@@ -2597,12 +2597,12 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         // other realm's intrinsic. One property level covers the builtin
         // surface without walking user-installable structure.
         let mut nested: Vec<Gc<'_, JsCell>> = Vec::new();
-        let proto_slot = scope.get(target)?.props.iter().position(|prop| {
+        let proto_slot = scope.get(target)?.props().iter().position(|prop| {
             matches!(&prop.key, Key::Str(name) if name == "prototype") && !prop.accessor
         });
         if let Some(proto_index) = proto_slot {
             if let Some(proto_obj) =
-                scope.read_field(target, |cell| &cell.props[proto_index].value.edge)?
+                scope.read_field(target, |cell| &cell.props()[proto_index].value.edge)?
             {
                 nested.push(proto_obj);
             }
@@ -2611,7 +2611,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         for owner in nested {
             let member_indices: Vec<usize> = scope
                 .get(owner)?
-                .props
+                .props()
                 .iter()
                 .enumerate()
                 .filter(|(_, prop)| !prop.accessor)
@@ -2619,7 +2619,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 .collect();
             for member_index in member_indices {
                 if let Some(member) =
-                    scope.read_field(owner, |cell| &cell.props[member_index].value.edge)?
+                    scope.read_field(owner, |cell| &cell.props()[member_index].value.edge)?
                 {
                     stamp_realm(scope, member, global)?;
                 }
@@ -2630,14 +2630,14 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // `eval`'s captured environment is this realm's lexical env, so a
     // cross-realm call can restore both the global and the lexical root.
     let eval_slot =
-        scope.get(global)?.props.iter().position(|prop| {
+        scope.get(global)?.props().iter().position(|prop| {
             matches!(&prop.key, Key::Str(name) if name == "eval") && !prop.accessor
         });
     if let Some(slot) = eval_slot
-        && let Some(eval_fn) = scope.read_field(global, |cell| &cell.props[slot].value.edge)?
+        && let Some(eval_fn) = scope.read_field(global, |cell| &cell.props()[slot].value.edge)?
     {
         scope.mutate_cell(eval_fn, |cell, token| {
-            cell.env = token.field(lexical);
+            cell.set_env(token.field(lexical));
         })?;
     }
 
@@ -2647,11 +2647,13 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // to (ECMA-262 §23.2.3.31, §23.1.3.30).
     let to_string_slot = scope
         .get(array_proto)?
-        .props
+        .props()
         .iter()
         .position(|prop| matches!(&prop.key, Key::Str(name) if name == "toString"));
     if let Some(slot) = to_string_slot {
-        if let Some(shared) = scope.read_field(array_proto, |cell| &cell.props[slot].value.edge)? {
+        if let Some(shared) =
+            scope.read_field(array_proto, |cell| &cell.props()[slot].value.edge)?
+        {
             def_gc(
                 scope,
                 buffers.typed_array_proto,
@@ -2766,8 +2768,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
     )?;
     mutate(scope, global, |cell, token| {
-        cell.target = token.field(slots);
-        cell.realm = token.field(global);
+        cell.set_target(token.field(slots));
+        cell.set_realm(token.field(global));
     })?;
     Ok(boot)
 }

@@ -62,13 +62,13 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_OBSERVER);
-            cell.proto = token.field(proto);
-            cell.text = handle.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(handle.to_string());
             cell
         })?;
         self.scope
             .mutate_cell(cell, |object, token| {
-                object.target = token.field(callback_cell);
+                object.set_target(token.field(callback_cell));
             })
             .map_err(fail_gc)?;
         let observer = apply_new_target(self, Val::from_cell(cell), new_target)?;
@@ -90,7 +90,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_OBSERVER {
             return Err(self.type_error("Illegal invocation"));
         }
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("MutationObserver holds a corrupt handle"))
     }
@@ -264,8 +264,8 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            cell.primitive_id = MUTATION_RECORD_BRAND;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(MUTATION_RECORD_BRAND);
             cell
         })?;
         let kind = match record.kind {
@@ -320,7 +320,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         };
         if self.kind(cell)? != KIND_ORDINARY
-            || self.scope.get(cell).map_err(fail_gc)?.primitive_id != MUTATION_RECORD_BRAND
+            || self.scope.get(cell).map_err(fail_gc)?.primitive_id() != MUTATION_RECORD_BRAND
         {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -363,7 +363,7 @@ impl<'gc> Interp<'gc> {
                 if vm.kind(cell)? != KIND_DOM_OBSERVER {
                     continue;
                 }
-                let text = vm.scope.get(cell).map_err(fail_gc)?.text.clone();
+                let text = vm.scope.get(cell).map_err(fail_gc)?.text().to_owned();
                 let Ok(handle) = text.parse::<u64>() else {
                     continue;
                 };
@@ -373,7 +373,7 @@ impl<'gc> Interp<'gc> {
                 }
                 let callback = vm
                     .scope
-                    .read_field(cell, |object| &object.target)
+                    .read_field(cell, |object| object.target())
                     .map_err(fail_gc)?;
                 let Some(callback) = callback else {
                     continue;

@@ -33,7 +33,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        if object.kind != KIND_ERROR || object.primitive_id != DOM_EXCEPTION_BRAND {
+        if object.kind() != KIND_ERROR || object.primitive_id() != DOM_EXCEPTION_BRAND {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(cell)
@@ -70,13 +70,13 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let instance = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ERROR);
-            cell.proto = token.field(proto);
+            cell.set_proto(token.field(proto));
             // The `iter_done` bit is the error-data brand the inherited stack
             // accessor reads; `primitive_id` is the DOMException brand.
-            cell.iter_done = true;
-            cell.primitive_id = DOM_EXCEPTION_BRAND;
-            name.clone_into(&mut cell.name);
-            message.clone_into(&mut cell.text);
+            cell.set_iter_done(true);
+            cell.set_primitive_id(DOM_EXCEPTION_BRAND);
+            cell.assign_name(&name);
+            cell.assign_text(&message);
             cell
         })?;
         apply_new_target(self, Val::from_cell(instance), new_target)
@@ -85,14 +85,14 @@ impl<'gc> Interp<'gc> {
     /// `DOMException.prototype.name`.
     pub(crate) fn dom_exception_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_exception_cell(this)?;
-        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         self.new_string(&name)
     }
 
     /// `DOMException.prototype.message`.
     pub(crate) fn dom_exception_message(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_exception_cell(this)?;
-        let message = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let message = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         self.new_string(&message)
     }
 
@@ -100,7 +100,7 @@ impl<'gc> Interp<'gc> {
     /// `0` when the name is not in the table (WHATWG Web IDL §4.4).
     pub(crate) fn dom_exception_code(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_exception_cell(this)?;
-        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         let code = DOM_EXCEPTION_LEGACY_CODES
             .iter()
             .find_map(|(known, code)| (*known == name).then_some(f64::from(*code)))
@@ -145,11 +145,11 @@ impl<'gc> Interp<'gc> {
         };
         let instance = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ERROR);
-            cell.proto = token.field(proto);
-            cell.iter_done = true;
-            cell.primitive_id = DOM_EXCEPTION_BRAND;
-            name.clone_into(&mut cell.name);
-            message.clone_into(&mut cell.text);
+            cell.set_proto(token.field(proto));
+            cell.set_iter_done(true);
+            cell.set_primitive_id(DOM_EXCEPTION_BRAND);
+            cell.assign_name(name);
+            cell.assign_text(message);
             cell
         })?;
         Ok(Val::from_cell(instance))

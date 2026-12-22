@@ -299,7 +299,7 @@ impl<'gc> Interp<'gc> {
     fn xslt_parameter_map(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         match self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?
         {
             Some(map) => Ok(Val::from_cell(map)),
@@ -336,8 +336,8 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("XSLTProcessor parameter Map has no cell"))?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_XSLT_PROCESSOR);
-            cell.proto = token.field(proto);
-            cell.target = token.field(parameter_map);
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(parameter_map));
             cell
         })?;
         apply_new_target(self, Val::from_cell(cell), new_target)
@@ -358,8 +358,8 @@ impl<'gc> Interp<'gc> {
         let handle_text = handle.to_string();
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.text = handle_text;
-                object.iter_done = true;
+                object.set_text(handle_text);
+                object.set_iter_done(true);
             })
             .map_err(fail_gc)?;
         Ok(Val::undef())
@@ -406,12 +406,12 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Option<String>, Fail<'gc>> {
         let (has_stylesheet, style_handle) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            let handle = if object.iter_done {
-                object.text.parse::<u64>().ok()
+            let handle = if object.iter_done() {
+                object.text().parse::<u64>().ok()
             } else {
                 None
             };
-            (object.iter_done, handle)
+            (object.iter_done(), handle)
         };
         if !has_stylesheet {
             return Ok(None);
@@ -498,7 +498,7 @@ impl<'gc> Interp<'gc> {
             let local_name = local_name.clone();
             self.scope
                 .mutate_cell(cell, |object, _| {
-                    let keys = &mut object.extra_mut().keys;
+                    let keys = object.extra_mut().keys_mut();
                     keys.push(namespace);
                     keys.push(local_name);
                 })
@@ -549,7 +549,7 @@ impl<'gc> Interp<'gc> {
         self.map_delete(map, key_value)?;
         self.scope
             .mutate_cell(cell, |object, _| {
-                if let Some(keys) = object.extra.as_mut().map(|extra| &mut extra.keys) {
+                if let Some(keys) = object.allocated_extra_mut().map(|extra| extra.keys_mut()) {
                     if let Some(position) = keys
                         .as_chunks::<2>()
                         .0
@@ -571,8 +571,8 @@ impl<'gc> Interp<'gc> {
         self.map_clear(map)?;
         self.scope
             .mutate_cell(cell, |object, _| {
-                if let Some(extra) = &mut object.extra {
-                    extra.keys.clear();
+                if let Some(extra) = object.allocated_extra_mut() {
+                    extra.keys_mut().clear();
                 }
             })
             .map_err(fail_gc)?;
@@ -587,10 +587,10 @@ impl<'gc> Interp<'gc> {
         self.map_clear(map)?;
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.iter_done = false;
-                object.text.clear();
-                if let Some(extra) = &mut object.extra {
-                    extra.keys.clear();
+                object.set_iter_done(false);
+                object.assign_text("");
+                if let Some(extra) = object.allocated_extra_mut() {
+                    extra.keys_mut().clear();
                 }
             })
             .map_err(fail_gc)?;

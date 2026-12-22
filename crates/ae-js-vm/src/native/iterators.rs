@@ -15,15 +15,15 @@ pub(crate) fn restore_async_function_intrinsics(
     let global = scope.handle_from_named_root::<JsCell>("global")?;
     let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
     let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
-    let slot = scope.get(global)?.props.iter().position(|prop| {
+    let slot = scope.get(global)?.props().iter().position(|prop| {
         matches!(&prop.key, Key::Str(name) if name == "Function") && !prop.accessor
     });
     let existing = slot
-        .map(|index| scope.read_field(global, |cell| &cell.props[index].value.edge))
+        .map(|index| scope.read_field(global, |cell| &cell.props()[index].value.edge))
         .transpose()?
         .flatten();
     let function_ctor = match existing {
-        Some(ctor) if scope.get(ctor)?.native_id == N_FUNCTION => ctor,
+        Some(ctor) if scope.get(ctor)?.native_id() == N_FUNCTION => ctor,
         _ => function_proto,
     };
     let (proto, ctor) =
@@ -70,7 +70,7 @@ pub(crate) fn restore_aggregate_error_intrinsics(
     )?;
     mutate(scope, global, |cell, token| {
         if let Some(prop) = cell
-            .props
+            .props_mut()
             .iter_mut()
             .find(|prop| matches!(&prop.key, Key::Str(name) if name == "AggregateError"))
         {
@@ -225,9 +225,9 @@ pub(super) fn install_iterator_intrinsics<'gc>(
     def_gc(scope, helper_proto, "return", hret, true, false, true)?;
     let htag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "Iterator Helper".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("Iterator Helper");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -317,9 +317,9 @@ pub(super) fn install_generator_intrinsics<'gc>(
     def_sym(scope, proto, SYM_ITERATOR, iter)?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "Generator".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("Generator");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -339,9 +339,9 @@ pub(super) fn install_generator_intrinsics<'gc>(
     def_gc(scope, fn_proto, "prototype", proto, false, false, true)?;
     let fn_tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "GeneratorFunction".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("GeneratorFunction");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -435,9 +435,9 @@ pub(super) fn install_async_generator_intrinsics<'gc>(
     def_gc(scope, proto, "throw", throw, true, false, true)?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "AsyncGenerator".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("AsyncGenerator");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -455,9 +455,9 @@ pub(super) fn install_async_generator_intrinsics<'gc>(
     def_gc(scope, fn_proto, "prototype", proto, false, false, true)?;
     let fn_tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "AsyncGeneratorFunction".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("AsyncGeneratorFunction");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -517,9 +517,9 @@ pub(super) fn install_async_function_intrinsics<'gc>(
     )?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "AsyncFunction".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("AsyncFunction");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(

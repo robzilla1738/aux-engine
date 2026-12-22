@@ -215,7 +215,7 @@ pub(super) fn install_dom_events<'gc>(
     let observer_array_proto = scope.handle_from_named_root::<JsCell>("array.proto")?;
     let observers = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(observer_array_proto);
+        cell.set_proto(token.field(observer_array_proto));
         cell
     })?;
 
@@ -260,12 +260,12 @@ pub(super) fn install_dom_events<'gc>(
     for name in ["keys", "values", "entries", "forEach"] {
         let slot = scope
             .get(array_proto)?
-            .props
+            .props()
             .iter()
             .position(|prop| matches!(&prop.key, Key::Str(key) if key.as_str() == name));
         if let Some(slot) = slot
             && let Some(shared) =
-                scope.read_field(array_proto, |cell| &cell.props[slot].value.edge)?
+                scope.read_field(array_proto, |cell| &cell.props()[slot].value.edge)?
         {
             if name == "values" {
                 node_list_values = Some(shared);
@@ -1807,12 +1807,12 @@ pub(super) fn install_dom_events<'gc>(
     let array_proto = scope.handle_from_named_root::<JsCell>("array.proto")?;
     let listeners = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     let last_error = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
 

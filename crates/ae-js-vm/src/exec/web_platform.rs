@@ -430,8 +430,8 @@ fn def_tag<'gc>(
 ) -> Result<(), GcError> {
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.proto = token.field(string_proto);
-        tag_name.clone_into(&mut cell.text);
+        cell.set_proto(token.field(string_proto));
+        cell.assign_text(tag_name);
         cell
     })?;
     def_gc_key(
@@ -455,11 +455,11 @@ fn alloc_ctor<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_FUNCTION);
-        cell.constructable = true;
-        cell.native_id = id;
-        cell.length = length;
-        name.clone_into(&mut cell.name);
-        cell.proto = token.field(ctor_proto);
+        cell.set_constructable(true);
+        cell.set_native_id(id);
+        cell.set_length(length);
+        cell.assign_name(name);
+        cell.set_proto(token.field(ctor_proto));
         cell
     })?;
     // Spec: WHATWG Web IDL §3.7.1: a function object has an own `length`
@@ -490,7 +490,7 @@ fn install_screen<'gc>(
 ) -> Result<(), GcError> {
     let orient_proto = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
-        c.proto = token.field(event_target_proto);
+        c.set_proto(token.field(event_target_proto));
         c
     })?;
     def_tag(scope, orient_proto, string_proto, "ScreenOrientation")?;
@@ -525,8 +525,8 @@ fn install_screen<'gc>(
     // Spec: W3C Screen Orientation API §4 (`ScreenOrientation : EventTarget`).
     let orient_inst = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_DOM_EVENT_TARGET);
-        c.proto = token.field(orient_proto);
-        KEY_SCREEN_ORIENTATION.clone_into(&mut c.text);
+        c.set_proto(token.field(orient_proto));
+        c.assign_text(KEY_SCREEN_ORIENTATION);
         c
     })?;
     def_gc(
@@ -541,7 +541,7 @@ fn install_screen<'gc>(
 
     let screen_proto = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
-        c.proto = token.field(object_proto);
+        c.set_proto(token.field(object_proto));
         c
     })?;
     def_tag(scope, screen_proto, string_proto, "Screen")?;
@@ -570,7 +570,7 @@ fn install_screen<'gc>(
     def_gc(scope, global, "Screen", screen_ctor, true, false, true)?;
     let screen_inst = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
-        c.proto = token.field(screen_proto);
+        c.set_proto(token.field(screen_proto));
         c
     })?;
     def_gc(
@@ -606,7 +606,7 @@ fn install_font_face<'gc>(
 ) -> Result<(), GcError> {
     let ff_proto = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
-        c.proto = token.field(object_proto);
+        c.set_proto(token.field(object_proto));
         c
     })?;
     def_tag(scope, ff_proto, string_proto, "FontFace")?;
@@ -652,7 +652,7 @@ fn install_perf_observer<'gc>(
 ) -> Result<(), GcError> {
     let po_proto = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
-        c.proto = token.field(object_proto);
+        c.set_proto(token.field(object_proto));
         c
     })?;
     def_tag(scope, po_proto, string_proto, "PerformanceObserver")?;
@@ -718,14 +718,14 @@ fn install_dom_matrix<'gc>(
 ) -> Result<(), GcError> {
     let ro_proto = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
-        c.proto = token.field(object_proto);
+        c.set_proto(token.field(object_proto));
         c
     })?;
     def_tag(scope, ro_proto, string_proto, "DOMMatrixReadOnly")?;
 
     let rw_proto = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
-        c.proto = token.field(ro_proto);
+        c.set_proto(token.field(ro_proto));
         c
     })?;
     def_tag(scope, rw_proto, string_proto, "DOMMatrix")?;
@@ -879,7 +879,7 @@ fn install_text_streams<'gc>(
 ) -> Result<(), GcError> {
     let enc_proto = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
-        c.proto = token.field(object_proto);
+        c.set_proto(token.field(object_proto));
         c
     })?;
     def_tag(scope, enc_proto, string_proto, "TextEncoderStream")?;
@@ -904,7 +904,7 @@ fn install_text_streams<'gc>(
 
     let dec_proto = scope.alloc_with(|token| {
         let mut c = JsCell::blank(KIND_ORDINARY);
-        c.proto = token.field(object_proto);
+        c.set_proto(token.field(object_proto));
         c
     })?;
     def_tag(scope, dec_proto, string_proto, "TextDecoderStream")?;
@@ -970,7 +970,7 @@ fn require_brand<'gc>(
     let Some(cell) = this.cell else {
         return Err(vm.type_error("Illegal invocation"));
     };
-    if vm.scope.get(cell).map_err(fail_gc)?.primitive_id != brand {
+    if vm.scope.get(cell).map_err(fail_gc)?.primitive_id() != brand {
         return Err(vm.type_error("Illegal invocation"));
     }
     Ok(cell)
@@ -1048,10 +1048,10 @@ fn window_post_message_deliver<'gc>(
         let time_stamp = vm.dom_event_next_time_stamp()?;
         let event_cell = vm.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_EVENT);
-            cell.proto = token.field(event_proto);
-            cell.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
-            cell.number = time_stamp;
-            "message".clone_into(&mut cell.text);
+            cell.set_proto(token.field(event_proto));
+            cell.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED);
+            cell.set_number(time_stamp);
+            cell.assign_text("message");
             cell
         })?;
         let event = vm.root_native(Val::from_cell(event_cell));
@@ -1119,9 +1119,9 @@ fn font_face_ctor<'gc>(
         let promise_cell = promise_root.get(vm);
         let cell = vm.alloc_with(|token| {
             let mut obj = JsCell::blank(KIND_ORDINARY);
-            obj.proto = token.field(proto);
-            obj.primitive_id = BRAND_FONT_FACE;
-            obj.target = token.field(promise_cell);
+            obj.set_proto(token.field(proto));
+            obj.set_primitive_id(BRAND_FONT_FACE);
+            obj.set_target(token.field(promise_cell));
             obj
         })?;
         let inst = apply_new_target(vm, Val::from_cell(cell), new_target)?;
@@ -1157,7 +1157,7 @@ fn font_face_load<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>,
         let this_root = vm.root_native(this);
         let promise = vm
             .scope
-            .read_field(cell, |c| &c.target)
+            .read_field(cell, |c| c.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("FontFace missing loaded promise"))?;
         let promise_root = vm.root_cell(promise);
@@ -1194,8 +1194,8 @@ fn perf_obs_ctor<'gc>(
         .ok_or_else(|| host("missing PerformanceObserver.prototype"))?;
     let cell = vm.alloc_with(|token| {
         let mut obj = JsCell::blank(KIND_ORDINARY);
-        obj.proto = token.field(proto);
-        obj.primitive_id = BRAND_PERF_OBS;
+        obj.set_proto(token.field(proto));
+        obj.set_primitive_id(BRAND_PERF_OBS);
         obj
     })?;
     apply_new_target(vm, Val::from_cell(cell), new_target)
@@ -1572,12 +1572,12 @@ fn dm_alloc<'gc>(
             .ok_or_else(|| host("missing DOMMatrix prototype"))?;
         let cell = vm.alloc_with(|token| {
             let mut obj = JsCell::blank(KIND_ORDINARY);
-            obj.proto = token.field(proto);
-            obj.primitive_id = if mutable {
+            obj.set_proto(token.field(proto));
+            obj.set_primitive_id(if mutable {
                 BRAND_DOM_MATRIX_MUT
             } else {
                 BRAND_DOM_MATRIX
-            };
+            });
             obj
         })?;
         let inst = apply_new_target(vm, Val::from_cell(cell), new_target)?;
@@ -1597,7 +1597,7 @@ fn dm_read<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<([f64; 16], bool
     let Some(cell) = this.cell else {
         return Err(vm.type_error("Illegal invocation"));
     };
-    let brand = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
+    let brand = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
     if brand != BRAND_DOM_MATRIX && brand != BRAND_DOM_MATRIX_MUT {
         return Err(vm.type_error("Illegal invocation"));
     }
@@ -1621,7 +1621,7 @@ fn dm_write<'gc>(
     let Some(cell) = this.cell else {
         return Err(vm.type_error("Illegal invocation"));
     };
-    if vm.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_DOM_MATRIX_MUT {
+    if vm.scope.get(cell).map_err(fail_gc)?.primitive_id() != BRAND_DOM_MATRIX_MUT {
         return Err(vm.type_error("Illegal invocation"));
     }
     let arr = vm.get_str(this, SLOT_DM_ELEMS)?;
@@ -2236,7 +2236,7 @@ fn text_stream_ctor<'gc>(
             .ok_or_else(|| host("missing Text*Stream prototype"))?;
         let cell = vm.alloc_with(|token| {
             let mut obj = JsCell::blank(KIND_ORDINARY);
-            obj.proto = token.field(proto);
+            obj.set_proto(token.field(proto));
             obj
         })?;
         let inst = apply_new_target(vm, Val::from_cell(cell), new_target)?;

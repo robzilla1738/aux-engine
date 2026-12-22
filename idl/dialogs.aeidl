@@ -1,0 +1,138 @@
+import types;
+
+/// Asynchronous browser-owned dialogs, file pickers, and print prompts IPC interface.
+interface Dialogs @id(6) @version(1) {
+    /// Maximum UTF-8 bytes in dialog prompt/message text.
+    const MAX_MESSAGE_BYTES = 16384;
+    /// Maximum UTF-8 bytes in a file filter or display name.
+    const MAX_NAME_BYTES = 1024;
+    /// Maximum MIME/extension filter entries.
+    const MAX_FILTERS = 64;
+    /// Maximum files returned by one file chooser invocation.
+    const MAX_FILES = 256;
+
+    /// Non-zero dialog request identifier.
+    id DialogId @nonzero;
+
+    /// Move-only OS file capability granted explicitly by the user via a picker.
+    handle FileHandle;
+
+    /// Dialog style.
+    enum DialogKind {
+        /// `window.alert`.
+        Alert = 0,
+        /// `window.confirm`.
+        Confirm = 1,
+        /// `window.prompt`.
+        Prompt = 2,
+        /// `beforeunload` confirmation.
+        BeforeUnload = 3,
+    }
+
+    /// File chooser selection mode.
+    enum FileChooserMode {
+        /// Pick one existing file.
+        OpenSingle = 0,
+        /// Pick multiple existing files.
+        OpenMultiple = 1,
+        /// Pick one directory.
+        OpenDirectory = 2,
+        /// Pick a save destination.
+        Save = 3,
+    }
+
+    /// Metadata paired with a granted move-only [`FileHandle`].
+    struct SelectedFile {
+        /// Display basename (never exposes ambient directory paths beyond selection).
+        name: string[MAX_NAME_BYTES],
+        /// File byte size.
+        size_bytes: u64,
+        /// Move-only OS file handle.
+        handle: owned FileHandle,
+    }
+
+    /// Messages sent from a renderer to request user-facing dialogs from the host UI.
+    messages RendererToHost {
+        /// Requests a JavaScript or unload modal dialog.
+        OpenDialog = 1 {
+            /// Dialog id.
+            dialog_id: DialogId,
+            /// Owning view.
+            view: ViewId,
+            /// Dialog kind.
+            kind: DialogKind,
+            /// Message text.
+            message: string[MAX_MESSAGE_BYTES],
+            /// Default input text for `Prompt`.
+            default_value: string[MAX_MESSAGE_BYTES],
+        }
+        /// Requests a native file picker dialog.
+        OpenFileChooser = 2 {
+            /// Dialog id.
+            dialog_id: DialogId,
+            /// Owning view.
+            view: ViewId,
+            /// Selection mode.
+            mode: FileChooserMode,
+            /// Accepted MIME/extension filters.
+            accept: vec<string[MAX_NAME_BYTES]>[MAX_FILTERS],
+        }
+        /// Requests a native color picker dialog.
+        OpenColorPicker = 3 {
+            /// Dialog id.
+            dialog_id: DialogId,
+            /// Owning view.
+            view: ViewId,
+            /// Initial sRGB color packed as `0xRRGGBB`.
+            initial_rgb: u32,
+        }
+        /// Requests the host print dialog for `view`.
+        OpenPrint = 4 {
+            /// Dialog id.
+            dialog_id: DialogId,
+            /// Owning view.
+            view: ViewId,
+        }
+        /// Cancels an active dialog request.
+        CancelDialog = 5 {
+            /// Dialog id.
+            dialog_id: DialogId,
+        }
+    }
+
+    /// Asynchronous dialog outcomes returned by the host UI.
+    messages HostToRenderer {
+        /// Completes an alert/confirm/prompt/beforeunload dialog.
+        DialogResult = 1 {
+            /// Dialog id.
+            dialog_id: DialogId,
+            /// `true` when accepted, `false` when dismissed/cancelled.
+            accepted: bool,
+            /// User-entered text for `Prompt`.
+            input_text: string[MAX_MESSAGE_BYTES],
+        }
+        /// Returns user-selected files as move-only capabilities.
+        FilesSelected = 2 {
+            /// Dialog id.
+            dialog_id: DialogId,
+            /// Selected files (empty if cancelled).
+            files: vec<SelectedFile>[MAX_FILES],
+        }
+        /// Completes a color picker dialog.
+        ColorSelected = 3 {
+            /// Dialog id.
+            dialog_id: DialogId,
+            /// Whether a color was chosen.
+            accepted: bool,
+            /// Chosen sRGB color packed as `0xRRGGBB`.
+            rgb: u32,
+        }
+        /// Reports print dialog completion.
+        PrintDone = 4 {
+            /// Dialog id.
+            dialog_id: DialogId,
+            /// Whether the print job was accepted.
+            accepted: bool,
+        }
+    }
+}

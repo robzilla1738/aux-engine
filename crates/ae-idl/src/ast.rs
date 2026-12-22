@@ -13,6 +13,8 @@ pub struct File {
     pub id: u16,
     /// Interface wire version (`>= 1`).
     pub version: u16,
+    /// Uses legacy 3-byte `[version: u16][tag: u8]` frame header instead of 5-byte header.
+    pub legacy_header: bool,
     /// Declarations contained in the interface body.
     pub items: Vec<Item>,
 }
@@ -131,8 +133,30 @@ pub struct MessageDecl {
     pub name: String,
     /// Explicit wire tag (`0..=255`).
     pub tag: u8,
+    /// Whether this tag decodes regardless of header protocol version (version negotiation).
+    pub handshake: bool,
     /// Ordered message fields.
     pub fields: Vec<Field>,
+}
+
+/// Wire width of length prefixes on variable-length fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LenWidth {
+    /// 16-bit little-endian count (legacy v1/v5 vectors and strings).
+    U16,
+    /// 32-bit little-endian count (default `.aeidl` framing).
+    U32,
+}
+
+impl LenWidth {
+    /// Vest integer combinator name for this length prefix.
+    #[must_use]
+    pub const fn vest_len(self) -> &'static str {
+        match self {
+            Self::U16 => "u16le",
+            Self::U32 => "u32le",
+        }
+    }
 }
 
 /// Bound expression on `string`, `bytes`, or `vec`.
@@ -172,12 +196,12 @@ pub enum Primitive {
 pub enum TypeExpr {
     /// Fixed-width scalar primitive.
     Prim(Primitive),
-    /// Bounded UTF-8 string (`string[N]`).
-    String(Bound),
-    /// Bounded byte buffer (`bytes[N]`).
-    Bytes(Bound),
-    /// Bounded vector (`vec<T>[N]`).
-    Vec(Box<Self>, Bound),
+    /// Bounded UTF-8 string (`string[N]` or `string16[N]`).
+    String(Bound, LenWidth),
+    /// Bounded byte buffer (`bytes[N]` or `bytes16[N]`).
+    Bytes(Bound, LenWidth),
+    /// Bounded vector (`vec<T>[N]` or `vec16<T>[N]`).
+    Vec(Box<Self>, Bound, LenWidth),
     /// Optional value (`option<T>`).
     Option(Box<Self>),
     /// Ownership-transferring handle (`owned Handle`).

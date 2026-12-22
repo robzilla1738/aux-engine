@@ -111,145 +111,164 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let mut cur = Cursor::new(data);
-    let mut_op = cur.byte();
-    let mut_arg = cur.byte();
-    let msg = match usize::from(cur.byte()) % 5 {
-        0 => loader::ClientToNetwork::Start { load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) { Some(v) => v, None => return }, request: ae_ipc_schema::generated::loader::RequestDescriptor { url: cur.string(65536), method: match usize::from(cur.byte()) % 7 { 0 => ae_ipc_schema::generated::loader::HttpMethod::Get, 1 => ae_ipc_schema::generated::loader::HttpMethod::Head, 2 => ae_ipc_schema::generated::loader::HttpMethod::Post, 3 => ae_ipc_schema::generated::loader::HttpMethod::Put, 4 => ae_ipc_schema::generated::loader::HttpMethod::Delete, 5 => ae_ipc_schema::generated::loader::HttpMethod::Options, _ => ae_ipc_schema::generated::loader::HttpMethod::Patch }, headers: { let n = usize::from(cur.byte()) % (4 + 1); (0..n).map(|_| ae_ipc_schema::generated::loader::Header { name: cur.string(256), value: cur.string(16384) }).collect() }, destination: match usize::from(cur.byte()) % 17 { 0 => ae_ipc_schema::generated::loader::RequestDestination::Empty, 1 => ae_ipc_schema::generated::loader::RequestDestination::Document, 2 => ae_ipc_schema::generated::loader::RequestDestination::Iframe, 3 => ae_ipc_schema::generated::loader::RequestDestination::Script, 4 => ae_ipc_schema::generated::loader::RequestDestination::Style, 5 => ae_ipc_schema::generated::loader::RequestDestination::Image, 6 => ae_ipc_schema::generated::loader::RequestDestination::Font, 7 => ae_ipc_schema::generated::loader::RequestDestination::Fetch, 8 => ae_ipc_schema::generated::loader::RequestDestination::Worker, 9 => ae_ipc_schema::generated::loader::RequestDestination::SharedWorker, 10 => ae_ipc_schema::generated::loader::RequestDestination::ServiceWorker, 11 => ae_ipc_schema::generated::loader::RequestDestination::Audio, 12 => ae_ipc_schema::generated::loader::RequestDestination::Video, 13 => ae_ipc_schema::generated::loader::RequestDestination::Manifest, 14 => ae_ipc_schema::generated::loader::RequestDestination::Object, 15 => ae_ipc_schema::generated::loader::RequestDestination::Track, _ => ae_ipc_schema::generated::loader::RequestDestination::Xslt }, mode: match usize::from(cur.byte()) % 4 { 0 => ae_ipc_schema::generated::loader::RequestMode::Cors, 1 => ae_ipc_schema::generated::loader::RequestMode::NoCors, 2 => ae_ipc_schema::generated::loader::RequestMode::SameOrigin, _ => ae_ipc_schema::generated::loader::RequestMode::Navigate }, credentials: match usize::from(cur.byte()) % 3 { 0 => ae_ipc_schema::generated::loader::CredentialsMode::Omit, 1 => ae_ipc_schema::generated::loader::CredentialsMode::SameOrigin, _ => ae_ipc_schema::generated::loader::CredentialsMode::Include }, redirect: match usize::from(cur.byte()) % 3 { 0 => ae_ipc_schema::generated::loader::RedirectMode::Follow, 1 => ae_ipc_schema::generated::loader::RedirectMode::Error, _ => ae_ipc_schema::generated::loader::RedirectMode::Manual }, referrer: cur.string(8192), referrer_policy: match usize::from(cur.byte()) % 9 { 0 => ae_ipc_schema::generated::loader::ReferrerPolicy::Default, 1 => ae_ipc_schema::generated::loader::ReferrerPolicy::NoReferrer, 2 => ae_ipc_schema::generated::loader::ReferrerPolicy::NoReferrerWhenDowngrade, 3 => ae_ipc_schema::generated::loader::ReferrerPolicy::SameOrigin, 4 => ae_ipc_schema::generated::loader::ReferrerPolicy::Origin, 5 => ae_ipc_schema::generated::loader::ReferrerPolicy::StrictOrigin, 6 => ae_ipc_schema::generated::loader::ReferrerPolicy::OriginWhenCrossOrigin, 7 => ae_ipc_schema::generated::loader::ReferrerPolicy::StrictOriginWhenCrossOrigin, _ => ae_ipc_schema::generated::loader::ReferrerPolicy::UnsafeUrl }, integrity: cur.string(1024), cache: match usize::from(cur.byte()) % 6 { 0 => ae_ipc_schema::generated::loader::CacheMode::Default, 1 => ae_ipc_schema::generated::loader::CacheMode::NoStore, 2 => ae_ipc_schema::generated::loader::CacheMode::Reload, 3 => ae_ipc_schema::generated::loader::CacheMode::NoCache, 4 => ae_ipc_schema::generated::loader::CacheMode::ForceCache, _ => ae_ipc_schema::generated::loader::CacheMode::OnlyIfCached }, priority: match usize::from(cur.byte()) % 5 { 0 => ae_ipc_schema::generated::loader::RequestPriority::Lowest, 1 => ae_ipc_schema::generated::loader::RequestPriority::Low, 2 => ae_ipc_schema::generated::loader::RequestPriority::Medium, 3 => ae_ipc_schema::generated::loader::RequestPriority::High, _ => ae_ipc_schema::generated::loader::RequestPriority::Highest }, keepalive: (cur.byte() & 1) != 0, policy_container: if (cur.byte() & 1) == 0 { None } else { Some(match ae_ipc_schema::generated::types::PolicyContainerId::new(cur.u64().max(1)) { Some(v) => v, None => return }) } }, request_body: if (cur.byte() & 1) == 0 { None } else { Some(match loader::BodyPipeHandle::new(cur.handle()) { Some(h) => h, None => return }) }, initial_credit: cur.u64() },
+    let steps = 1 + usize::from(cur.byte() % 16);
+    let mut seen_handles = std::collections::BTreeSet::<RawHandle>::new();
+    let mut credit_balance: u64 = 0;
+    for _step in 0..steps {
+        let mut_op = cur.byte();
+        let mut_arg = cur.byte();
+        credit_balance = credit_balance.saturating_add(u64::from(mut_arg));
+        let msg = match usize::from(cur.byte()) % 5 {
+        0 => loader::ClientToNetwork::Start { load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) { Some(v) => v, None => return }, request: ae_ipc_schema::generated::loader::RequestDescriptor { url: cur.string(65536), method: match usize::from(cur.byte()) % 7 { 0 => ae_ipc_schema::generated::loader::HttpMethod::Get, 1 => ae_ipc_schema::generated::loader::HttpMethod::Head, 2 => ae_ipc_schema::generated::loader::HttpMethod::Post, 3 => ae_ipc_schema::generated::loader::HttpMethod::Put, 4 => ae_ipc_schema::generated::loader::HttpMethod::Delete, 5 => ae_ipc_schema::generated::loader::HttpMethod::Options, _ => ae_ipc_schema::generated::loader::HttpMethod::Patch }, headers: { let n = usize::from(cur.byte()) % (4 + 1); let mut v = Vec::with_capacity(n); for _ in 0..n { v.push(ae_ipc_schema::generated::loader::Header { name: cur.string(256), value: cur.string(16384) }); } v }, destination: match usize::from(cur.byte()) % 17 { 0 => ae_ipc_schema::generated::loader::RequestDestination::Empty, 1 => ae_ipc_schema::generated::loader::RequestDestination::Document, 2 => ae_ipc_schema::generated::loader::RequestDestination::Iframe, 3 => ae_ipc_schema::generated::loader::RequestDestination::Script, 4 => ae_ipc_schema::generated::loader::RequestDestination::Style, 5 => ae_ipc_schema::generated::loader::RequestDestination::Image, 6 => ae_ipc_schema::generated::loader::RequestDestination::Font, 7 => ae_ipc_schema::generated::loader::RequestDestination::Fetch, 8 => ae_ipc_schema::generated::loader::RequestDestination::Worker, 9 => ae_ipc_schema::generated::loader::RequestDestination::SharedWorker, 10 => ae_ipc_schema::generated::loader::RequestDestination::ServiceWorker, 11 => ae_ipc_schema::generated::loader::RequestDestination::Audio, 12 => ae_ipc_schema::generated::loader::RequestDestination::Video, 13 => ae_ipc_schema::generated::loader::RequestDestination::Manifest, 14 => ae_ipc_schema::generated::loader::RequestDestination::Object, 15 => ae_ipc_schema::generated::loader::RequestDestination::Track, _ => ae_ipc_schema::generated::loader::RequestDestination::Xslt }, mode: match usize::from(cur.byte()) % 4 { 0 => ae_ipc_schema::generated::loader::RequestMode::Cors, 1 => ae_ipc_schema::generated::loader::RequestMode::NoCors, 2 => ae_ipc_schema::generated::loader::RequestMode::SameOrigin, _ => ae_ipc_schema::generated::loader::RequestMode::Navigate }, credentials: match usize::from(cur.byte()) % 3 { 0 => ae_ipc_schema::generated::loader::CredentialsMode::Omit, 1 => ae_ipc_schema::generated::loader::CredentialsMode::SameOrigin, _ => ae_ipc_schema::generated::loader::CredentialsMode::Include }, redirect: match usize::from(cur.byte()) % 3 { 0 => ae_ipc_schema::generated::loader::RedirectMode::Follow, 1 => ae_ipc_schema::generated::loader::RedirectMode::Error, _ => ae_ipc_schema::generated::loader::RedirectMode::Manual }, referrer: cur.string(8192), referrer_policy: match usize::from(cur.byte()) % 9 { 0 => ae_ipc_schema::generated::loader::ReferrerPolicy::Default, 1 => ae_ipc_schema::generated::loader::ReferrerPolicy::NoReferrer, 2 => ae_ipc_schema::generated::loader::ReferrerPolicy::NoReferrerWhenDowngrade, 3 => ae_ipc_schema::generated::loader::ReferrerPolicy::SameOrigin, 4 => ae_ipc_schema::generated::loader::ReferrerPolicy::Origin, 5 => ae_ipc_schema::generated::loader::ReferrerPolicy::StrictOrigin, 6 => ae_ipc_schema::generated::loader::ReferrerPolicy::OriginWhenCrossOrigin, 7 => ae_ipc_schema::generated::loader::ReferrerPolicy::StrictOriginWhenCrossOrigin, _ => ae_ipc_schema::generated::loader::ReferrerPolicy::UnsafeUrl }, integrity: cur.string(1024), cache: match usize::from(cur.byte()) % 6 { 0 => ae_ipc_schema::generated::loader::CacheMode::Default, 1 => ae_ipc_schema::generated::loader::CacheMode::NoStore, 2 => ae_ipc_schema::generated::loader::CacheMode::Reload, 3 => ae_ipc_schema::generated::loader::CacheMode::NoCache, 4 => ae_ipc_schema::generated::loader::CacheMode::ForceCache, _ => ae_ipc_schema::generated::loader::CacheMode::OnlyIfCached }, priority: match usize::from(cur.byte()) % 5 { 0 => ae_ipc_schema::generated::loader::RequestPriority::Lowest, 1 => ae_ipc_schema::generated::loader::RequestPriority::Low, 2 => ae_ipc_schema::generated::loader::RequestPriority::Medium, 3 => ae_ipc_schema::generated::loader::RequestPriority::High, _ => ae_ipc_schema::generated::loader::RequestPriority::Highest }, keepalive: (cur.byte() & 1) != 0, policy_container: if (cur.byte() & 1) == 0 { None } else { Some(match ae_ipc_schema::generated::types::PolicyContainerId::new(cur.u64().max(1)) { Some(v) => v, None => return }) } }, request_body: if (cur.byte() & 1) == 0 { None } else { Some(match loader::BodyPipeHandle::new(cur.handle()) { Some(h) => h, None => return }) }, initial_credit: cur.u64() },
         1 => loader::ClientToNetwork::Cancel { load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) { Some(v) => v, None => return } },
         2 => loader::ClientToNetwork::SetPriority { load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) { Some(v) => v, None => return }, priority: match usize::from(cur.byte()) % 5 { 0 => ae_ipc_schema::generated::loader::RequestPriority::Lowest, 1 => ae_ipc_schema::generated::loader::RequestPriority::Low, 2 => ae_ipc_schema::generated::loader::RequestPriority::Medium, 3 => ae_ipc_schema::generated::loader::RequestPriority::High, _ => ae_ipc_schema::generated::loader::RequestPriority::Highest } },
         3 => loader::ClientToNetwork::Credit { load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) { Some(v) => v, None => return }, bytes: cur.u64() },
         _ => loader::ClientToNetwork::Pause { load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) { Some(v) => v, None => return }, paused: (cur.byte() & 1) != 0 },
     };
-    if let Ok(mut enc) = loader::encode_client_to_network(msg) {
-        if let Ok(round) = loader::decode_client_to_network(&enc.bytes, &enc.handles) {
-            let _ = loader::trace_client_to_network(&enc.bytes, &enc.handles);
-            if let Ok(re) = loader::encode_client_to_network(round) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
+        if let Ok(mut enc) = loader::encode_client_to_network(msg) {
+            for h in &enc.handles {
+                assert!(*h != 0);
+                assert!(seen_handles.insert(*h));
+            }
+            if let Ok(round) = loader::decode_client_to_network(&enc.bytes, &enc.handles) {
+                let _ = loader::trace_client_to_network(&enc.bytes, &enc.handles);
+                if let Ok(re) = loader::encode_client_to_network(round) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
+            }
+            mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
+            if let Ok(m) = loader::decode_client_to_network(&enc.bytes, &enc.handles) {
+                let _ = loader::trace_client_to_network(&enc.bytes, &enc.handles);
+                if let Ok(re) = loader::encode_client_to_network(m) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
             }
         }
-        mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
-        if let Ok(m) = loader::decode_client_to_network(&enc.bytes, &enc.handles) {
-            let _ = loader::trace_client_to_network(&enc.bytes, &enc.handles);
-            if let Ok(re) = loader::encode_client_to_network(m) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
-            }
-        }
-    }
-    let msg = match usize::from(cur.byte()) % 5 {
-        0 => loader::NetworkToClient::Redirect {
-            load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            status: cur.u16(),
-            location: cur.string(65536),
-            headers: {
-                let n = usize::from(cur.byte()) % (4 + 1);
-                (0..n)
-                    .map(|_| ae_ipc_schema::generated::loader::Header {
-                        name: cur.string(256),
-                        value: cur.string(16384),
-                    })
-                    .collect()
-            },
-        },
-        1 => loader::NetworkToClient::Head {
-            load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            head: ae_ipc_schema::generated::loader::ResponseHead {
-                status: cur.u16(),
-                status_text: cur.string(256),
-                response_type: match usize::from(cur.byte()) % 6 {
-                    0 => ae_ipc_schema::generated::loader::ResponseType::Basic,
-                    1 => ae_ipc_schema::generated::loader::ResponseType::Cors,
-                    2 => ae_ipc_schema::generated::loader::ResponseType::Default,
-                    3 => ae_ipc_schema::generated::loader::ResponseType::Error,
-                    4 => ae_ipc_schema::generated::loader::ResponseType::Opaque,
-                    _ => ae_ipc_schema::generated::loader::ResponseType::OpaqueRedirect,
+        let msg = match usize::from(cur.byte()) % 5 {
+            0 => loader::NetworkToClient::Redirect {
+                load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
                 },
+                status: cur.u16(),
+                location: cur.string(65536),
                 headers: {
                     let n = usize::from(cur.byte()) % (4 + 1);
-                    (0..n)
-                        .map(|_| ae_ipc_schema::generated::loader::Header {
+                    let mut v = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        v.push(ae_ipc_schema::generated::loader::Header {
                             name: cur.string(256),
                             value: cur.string(16384),
-                        })
-                        .collect()
+                        });
+                    }
+                    v
                 },
-                final_url: cur.string(65536),
-                mime_type: cur.string(256),
-                content_length: if (cur.byte() & 1) == 0 {
+            },
+            1 => loader::NetworkToClient::Head {
+                load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                head: ae_ipc_schema::generated::loader::ResponseHead {
+                    status: cur.u16(),
+                    status_text: cur.string(256),
+                    response_type: match usize::from(cur.byte()) % 6 {
+                        0 => ae_ipc_schema::generated::loader::ResponseType::Basic,
+                        1 => ae_ipc_schema::generated::loader::ResponseType::Cors,
+                        2 => ae_ipc_schema::generated::loader::ResponseType::Default,
+                        3 => ae_ipc_schema::generated::loader::ResponseType::Error,
+                        4 => ae_ipc_schema::generated::loader::ResponseType::Opaque,
+                        _ => ae_ipc_schema::generated::loader::ResponseType::OpaqueRedirect,
+                    },
+                    headers: {
+                        let n = usize::from(cur.byte()) % (4 + 1);
+                        let mut v = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            v.push(ae_ipc_schema::generated::loader::Header {
+                                name: cur.string(256),
+                                value: cur.string(16384),
+                            });
+                        }
+                        v
+                    },
+                    final_url: cur.string(65536),
+                    mime_type: cur.string(256),
+                    content_length: if (cur.byte() & 1) == 0 {
+                        None
+                    } else {
+                        Some(cur.u64())
+                    },
+                    from_cache: (cur.byte() & 1) != 0,
+                    cors_exposed: (cur.byte() & 1) != 0,
+                },
+                body_pipe: if (cur.byte() & 1) == 0 {
                     None
                 } else {
-                    Some(cur.u64())
+                    Some(match loader::BodyPipeHandle::new(cur.handle()) {
+                        Some(h) => h,
+                        None => return,
+                    })
                 },
-                from_cache: (cur.byte() & 1) != 0,
-                cors_exposed: (cur.byte() & 1) != 0,
             },
-            body_pipe: if (cur.byte() & 1) == 0 {
-                None
-            } else {
-                Some(match loader::BodyPipeHandle::new(cur.handle()) {
-                    Some(h) => h,
+            2 => loader::NetworkToClient::Data {
+                load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
+                    Some(v) => v,
                     None => return,
-                })
+                },
+                bytes: cur.bytes(65536),
             },
-        },
-        2 => loader::NetworkToClient::Data {
-            load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
+            3 => loader::NetworkToClient::End {
+                load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                total_bytes: cur.u64(),
             },
-            bytes: cur.bytes(65536),
-        },
-        3 => loader::NetworkToClient::End {
-            load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
+            _ => loader::NetworkToClient::Failed {
+                load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                code: match usize::from(cur.byte()) % 12 {
+                    0 => ae_ipc_schema::generated::loader::LoadErrorCode::InvalidUrl,
+                    1 => ae_ipc_schema::generated::loader::LoadErrorCode::BlockedByPolicy,
+                    2 => ae_ipc_schema::generated::loader::LoadErrorCode::BlockedByCors,
+                    3 => ae_ipc_schema::generated::loader::LoadErrorCode::BlockedByOrb,
+                    4 => ae_ipc_schema::generated::loader::LoadErrorCode::TlsError,
+                    5 => ae_ipc_schema::generated::loader::LoadErrorCode::DnsError,
+                    6 => ae_ipc_schema::generated::loader::LoadErrorCode::ConnectError,
+                    7 => ae_ipc_schema::generated::loader::LoadErrorCode::Timeout,
+                    8 => ae_ipc_schema::generated::loader::LoadErrorCode::Cancelled,
+                    9 => ae_ipc_schema::generated::loader::LoadErrorCode::RedirectLimit,
+                    10 => ae_ipc_schema::generated::loader::LoadErrorCode::IntegrityMismatch,
+                    _ => ae_ipc_schema::generated::loader::LoadErrorCode::ProtocolError,
+                },
+                detail: cur.string(1024),
             },
-            total_bytes: cur.u64(),
-        },
-        _ => loader::NetworkToClient::Failed {
-            load_id: match ae_ipc_schema::generated::types::LoadId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            code: match usize::from(cur.byte()) % 12 {
-                0 => ae_ipc_schema::generated::loader::LoadErrorCode::InvalidUrl,
-                1 => ae_ipc_schema::generated::loader::LoadErrorCode::BlockedByPolicy,
-                2 => ae_ipc_schema::generated::loader::LoadErrorCode::BlockedByCors,
-                3 => ae_ipc_schema::generated::loader::LoadErrorCode::BlockedByOrb,
-                4 => ae_ipc_schema::generated::loader::LoadErrorCode::TlsError,
-                5 => ae_ipc_schema::generated::loader::LoadErrorCode::DnsError,
-                6 => ae_ipc_schema::generated::loader::LoadErrorCode::ConnectError,
-                7 => ae_ipc_schema::generated::loader::LoadErrorCode::Timeout,
-                8 => ae_ipc_schema::generated::loader::LoadErrorCode::Cancelled,
-                9 => ae_ipc_schema::generated::loader::LoadErrorCode::RedirectLimit,
-                10 => ae_ipc_schema::generated::loader::LoadErrorCode::IntegrityMismatch,
-                _ => ae_ipc_schema::generated::loader::LoadErrorCode::ProtocolError,
-            },
-            detail: cur.string(1024),
-        },
-    };
-    if let Ok(mut enc) = loader::encode_network_to_client(msg) {
-        if let Ok(round) = loader::decode_network_to_client(&enc.bytes, &enc.handles) {
-            let _ = loader::trace_network_to_client(&enc.bytes, &enc.handles);
-            if let Ok(re) = loader::encode_network_to_client(round) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
+        };
+        if let Ok(mut enc) = loader::encode_network_to_client(msg) {
+            for h in &enc.handles {
+                assert!(*h != 0);
+                assert!(seen_handles.insert(*h));
             }
-        }
-        mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
-        if let Ok(m) = loader::decode_network_to_client(&enc.bytes, &enc.handles) {
-            let _ = loader::trace_network_to_client(&enc.bytes, &enc.handles);
-            if let Ok(re) = loader::encode_network_to_client(m) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
+            if let Ok(round) = loader::decode_network_to_client(&enc.bytes, &enc.handles) {
+                let _ = loader::trace_network_to_client(&enc.bytes, &enc.handles);
+                if let Ok(re) = loader::encode_network_to_client(round) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
+            }
+            mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
+            if let Ok(m) = loader::decode_network_to_client(&enc.bytes, &enc.handles) {
+                let _ = loader::trace_network_to_client(&enc.bytes, &enc.handles);
+                if let Ok(re) = loader::encode_network_to_client(m) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
             }
         }
     }
+    let _ = (seen_handles.len(), credit_balance);
 });

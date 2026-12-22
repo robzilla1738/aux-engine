@@ -1,0 +1,161 @@
+import types;
+
+/// Sandboxed GPU process command-buffer, shader, resource, and timeline-fence IPC interface.
+interface Gpu @id(9) @version(1) {
+    /// Maximum inline command bytes before streaming over `CommandRingHandle`.
+    const MAX_INLINE_CMD_BYTES = 65536;
+    /// Maximum UTF-8 bytes in a GPU error detail string.
+    const MAX_ERROR_BYTES = 1024;
+    /// Maximum timeline fence signals in one batch.
+    const MAX_FENCE_OPS = 64;
+
+    /// Non-zero GPU context identifier.
+    id GpuContextId @nonzero;
+    /// Non-zero GPU resource identifier.
+    id GpuResourceId @nonzero;
+    /// Non-zero command submission sequence number.
+    id SubmissionSeq @nonzero;
+
+    /// Move-only shared-memory command ring handle.
+    handle CommandRingHandle;
+    /// Move-only exportable GPU buffer or texture backing handle.
+    handle SharedSurfaceHandle;
+    /// Move-only GPU timeline fence handle.
+    handle GpuFenceHandle;
+
+    /// Graphics API requested for a sandboxed GPU context.
+    enum GpuApi {
+        /// Internal compositor and 2D/strip rasterizer.
+        Raster = 0,
+        /// WebGPU device.
+        WebGpu = 1,
+        /// WebGL 1/2 context.
+        WebGl = 2,
+        /// WebNN accelerator backend.
+        WebNn = 3,
+    }
+
+    /// GPU error classification.
+    enum GpuErrorCode {
+        /// Command buffer validation failed.
+        InvalidCommand = 0,
+        /// Shader failed validation or compilation.
+        ShaderInvalid = 1,
+        /// GPU resource allocation failed (out of memory).
+        OutOfMemory = 2,
+        /// Underlying GPU device was lost or reset.
+        DeviceLost = 3,
+        /// Unknown context or resource identifier.
+        UnknownHandle = 4,
+    }
+
+    /// Timeline fence wait/signal pair.
+    struct FenceSignal {
+        /// Target fence resource id.
+        fence_id: GpuResourceId,
+        /// Monotonic fence value.
+        value: u64,
+    }
+
+    /// Messages sent from a renderer or compositor client to the GPU process.
+    messages ClientToGpu {
+        /// Opens a sandboxed GPU context backed by a move-only command ring.
+        CreateContext = 1 {
+            /// Context id.
+            context_id: GpuContextId,
+            /// Owning view.
+            view: ViewId,
+            /// Requested API.
+            api: GpuApi,
+            /// Move-only shared-memory command ring.
+            command_ring: owned CommandRingHandle,
+            /// Ring capacity in bytes.
+            ring_bytes: u32,
+        }
+        /// Destroys a GPU context and releases its resources.
+        DestroyContext = 2 {
+            /// Context id.
+            context_id: GpuContextId,
+        }
+        /// Submits validated commands (either inline or referencing the ring).
+        SubmitCommands = 3 {
+            /// Context id.
+            context_id: GpuContextId,
+            /// Monotonic submission sequence.
+            seq: SubmissionSeq,
+            /// Byte offset advanced in the command ring.
+            ring_end_offset: u64,
+            /// Optional inline command bytes for small submissions.
+            inline_cmds: bytes[MAX_INLINE_CMD_BYTES],
+            /// Timeline fences to wait on before executing.
+            waits: vec<FenceSignal>[MAX_FENCE_OPS],
+            /// Timeline fences to signal upon completion.
+            signals: vec<FenceSignal>[MAX_FENCE_OPS],
+        }
+        /// Imports a move-only shared GPU surface handle into `context_id`.
+        ImportSurface = 4 {
+            /// Context id.
+            context_id: GpuContextId,
+            /// Resource id assigned by the client.
+            resource_id: GpuResourceId,
+            /// Move-only surface handle.
+            surface: owned SharedSurfaceHandle,
+            /// Pixel width.
+            width: u32,
+            /// Pixel height.
+            height: u32,
+            /// Pixel format.
+            format: PixelFormat,
+        }
+        /// Imports a move-only timeline fence handle into `context_id`.
+        ImportFence = 5 {
+            /// Context id.
+            context_id: GpuContextId,
+            /// Resource id assigned by the client.
+            fence_id: GpuResourceId,
+            /// Move-only fence handle.
+            fence: owned GpuFenceHandle,
+        }
+        /// Drops a previously imported resource.
+        ReleaseResource = 6 {
+            /// Context id.
+            context_id: GpuContextId,
+            /// Resource id to release.
+            resource_id: GpuResourceId,
+        }
+    }
+
+    /// Completion events and error notifications from the GPU process.
+    messages GpuToClient {
+        /// Confirms context initialization.
+        ContextReady = 1 {
+            /// Context id.
+            context_id: GpuContextId,
+        }
+        /// Reports command submission completion.
+        SubmissionCompleted = 2 {
+            /// Context id.
+            context_id: GpuContextId,
+            /// Completed submission sequence.
+            seq: SubmissionSeq,
+            /// GPU execution duration in microseconds.
+            gpu_time_us: u64,
+        }
+        /// Signals that a GPU context was lost and must be recreated.
+        DeviceLost = 3 {
+            /// Context id.
+            context_id: GpuContextId,
+            /// Redaction-safe reason.
+            detail: string[MAX_ERROR_BYTES],
+        }
+        /// Reports a GPU validation or execution error.
+        Error = 4 {
+            /// Context id.
+            context_id: GpuContextId,
+            /// Error classification.
+            code: GpuErrorCode,
+            /// Redaction-safe detail.
+            detail: string[MAX_ERROR_BYTES],
+        }
+    }
+}

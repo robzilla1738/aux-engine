@@ -30,10 +30,21 @@
       "html_parse"
     ],
     "ae-ipc-schema": [
+      "ipc_a11y",
+      "ipc_clipboard",
+      "ipc_control",
+      "ipc_dev_tools",
+      "ipc_dialogs",
+      "ipc_extensions",
       "ipc_frame",
+      "ipc_gpu",
       "ipc_input",
+      "ipc_legacy_v1",
+      "ipc_legacy_v5",
       "ipc_loader",
-      "ipc_schema_decode"
+      "ipc_permissions",
+      "ipc_schema_decode",
+      "ipc_storage"
     ],
     "ae-js-bytecode": [
       "js_bytecode_decode"

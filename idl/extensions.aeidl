@@ -1,0 +1,149 @@
+import types;
+
+/// Isolated WebExtensions host IPC interface (MV2 blocking `webRequest`, MV3, Native Messaging).
+interface Extensions @id(11) @version(1) {
+    /// Maximum UTF-8 bytes in an extension id or permission string.
+    const MAX_ID_BYTES = 256;
+    /// Maximum permissions listed in a capability grant.
+    const MAX_PERMISSIONS = 256;
+    /// Maximum UTF-8 bytes in a URL or header value.
+    const MAX_URL_BYTES = 65536;
+    /// Maximum UTF-8 bytes in an inline message or script payload chunk.
+    const MAX_INLINE_PAYLOAD_BYTES = 65536;
+    /// Maximum header pairs carried in one `webRequest` hook.
+    const MAX_HEADERS = 256;
+
+    /// Non-zero extension request correlation identifier.
+    id ExtReqId @nonzero;
+    /// Non-zero intercepted network request identifier.
+    id InterceptId @nonzero;
+
+    /// Move-only bidirectional message port handle for extension runtime messaging.
+    handle MessagePortHandle;
+    /// Move-only native-messaging host pipe handle.
+    handle NativePortHandle;
+    /// Move-only capability-scoped extension endpoint handle.
+    handle ExtensionEndpointHandle;
+
+    /// Header name/value pair for `webRequest` inspection and modification.
+    struct ExtHeader {
+        /// Header name.
+        name: string[MAX_ID_BYTES],
+        /// Header value.
+        value: string[MAX_URL_BYTES],
+    }
+
+    /// Decision returned by a blocking MV2/MV3 `webRequest` interceptor.
+    enum InterceptAction {
+        /// Allow the request unchanged.
+        Allow = 0,
+        /// Cancel the request immediately.
+        Cancel = 1,
+        /// Redirect to a replacement URL.
+        Redirect = 2,
+        /// Replace request or response headers.
+        ModifyHeaders = 3,
+    }
+
+    /// Extension host error codes.
+    enum ExtErrorCode {
+        /// Manifest did not grant the requested permission.
+        PermissionDenied = 0,
+        /// Target tab or extension is not live.
+        NotFound = 1,
+        /// Native messaging host failed or is unavailable.
+        NativeHostError = 2,
+        /// Payload violated bounds.
+        InvalidMessage = 3,
+    }
+
+    /// Messages sent from the trusted kernel to an isolated extension host process.
+    messages KernelToExtension {
+        /// Grants the manifest-derived capability set for one extension instance.
+        InitExtension = 1 {
+            /// Stable extension identifier.
+            extension_id: string[MAX_ID_BYTES],
+            /// Granted manifest permissions.
+            permissions: vec<string[MAX_ID_BYTES]>[MAX_PERMISSIONS],
+            /// Move-only extension endpoint capability.
+            endpoint: owned ExtensionEndpointHandle,
+        }
+        /// Dispatches a blocking `webRequest` hook for decision.
+        WebRequestHook = 2 {
+            /// Intercept id.
+            intercept_id: InterceptId,
+            /// Request URL.
+            url: string[MAX_URL_BYTES],
+            /// Headers observed at this stage.
+            headers: vec<ExtHeader>[MAX_HEADERS],
+        }
+        /// Delivers a runtime message port connecting a content script or tab.
+        ConnectPort = 3 {
+            /// Port name.
+            name: string[MAX_ID_BYTES],
+            /// Move-only message port handle.
+            port: owned MessagePortHandle,
+        }
+        /// Delivers an inline runtime message.
+        RuntimeMessage = 4 {
+            /// Correlation id.
+            req_id: ExtReqId,
+            /// Inline JSON payload (empty when streamed via `pipe`).
+            payload_json: string[MAX_INLINE_PAYLOAD_BYTES],
+            /// Optional move-only pipe for arbitrary-size payloads.
+            pipe: option<owned MessagePortHandle>,
+        }
+        /// Terminates the extension host cleanly.
+        Shutdown = 5 {
+            /// Non-zero shutdown reason code.
+            reason: u8,
+        }
+    }
+
+    /// Messages sent from an isolated extension host process back to the trusted kernel.
+    messages ExtensionToKernel {
+        /// Confirms extension host initialization.
+        Ready = 1 {
+            /// Extension id.
+            extension_id: string[MAX_ID_BYTES],
+        }
+        /// Answers a blocking `webRequest` hook.
+        WebRequestDecision = 2 {
+            /// Intercept id.
+            intercept_id: InterceptId,
+            /// Action chosen by the extension.
+            action: InterceptAction,
+            /// Redirect URL when `action == Redirect`.
+            redirect_url: string[MAX_URL_BYTES],
+            /// Modified headers when `action == ModifyHeaders`.
+            headers: vec<ExtHeader>[MAX_HEADERS],
+        }
+        /// Requests opening a sandboxed native-messaging host pipe.
+        ConnectNative = 3 {
+            /// Correlation id.
+            req_id: ExtReqId,
+            /// Registered native host name.
+            host_name: string[MAX_ID_BYTES],
+            /// Move-only native-messaging pipe handle.
+            native_port: owned NativePortHandle,
+        }
+        /// Replies to a runtime message or reports completion.
+        RuntimeReply = 4 {
+            /// Correlation id.
+            req_id: ExtReqId,
+            /// Inline JSON payload.
+            payload_json: string[MAX_INLINE_PAYLOAD_BYTES],
+            /// Optional move-only pipe.
+            pipe: option<owned MessagePortHandle>,
+        }
+        /// Reports a typed extension-host error.
+        Error = 5 {
+            /// Correlation id (`0` if unsolicited).
+            req_id: u64,
+            /// Error code.
+            code: ExtErrorCode,
+            /// Short detail.
+            detail: string[MAX_ID_BYTES],
+        }
+    }
+}

@@ -111,140 +111,58 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let mut cur = Cursor::new(data);
-    let mut_op = cur.byte();
-    let mut_arg = cur.byte();
-    let msg = match usize::from(cur.byte()) % 5 {
-        0 => frame::CompositorToProducer::SurfaceRegistered {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-        },
-        1 => frame::CompositorToProducer::FramePresented {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
-            frame: match ae_ipc_schema::generated::types::FrameSeq::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            present_time_us: cur.u64(),
-            target_interval_us: cur.u64(),
-        },
-        2 => frame::CompositorToProducer::ReleaseBuffer {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            frame: match ae_ipc_schema::generated::types::FrameSeq::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            release_fence: if (cur.byte() & 1) == 0 {
-                None
-            } else {
-                Some(match frame::FenceHandle::new(cur.handle()) {
-                    Some(h) => h,
-                    None => return,
-                })
-            },
-            reason: match usize::from(cur.byte()) % 4 {
-                0 => ae_ipc_schema::generated::frame::BufferReleaseReason::Presented,
-                1 => ae_ipc_schema::generated::frame::BufferReleaseReason::Superseded,
-                2 => ae_ipc_schema::generated::frame::BufferReleaseReason::ViewDestroyed,
-                _ => ae_ipc_schema::generated::frame::BufferReleaseReason::GpuReset,
-            },
-        },
-        3 => frame::CompositorToProducer::BeginFrame {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            frame_time_us: cur.u64(),
-            deadline_us: cur.u64(),
-            target_interval_us: cur.u64(),
-        },
-        _ => frame::CompositorToProducer::Error {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            code: match usize::from(cur.byte()) % 6 {
-                0 => ae_ipc_schema::generated::frame::FrameErrorCode::InvalidSurface,
-                1 => ae_ipc_schema::generated::frame::FrameErrorCode::InvalidDimensions,
-                2 => ae_ipc_schema::generated::frame::FrameErrorCode::StaleGeneration,
-                3 => ae_ipc_schema::generated::frame::FrameErrorCode::UnknownView,
-                4 => ae_ipc_schema::generated::frame::FrameErrorCode::FenceFailed,
-                _ => ae_ipc_schema::generated::frame::FrameErrorCode::TooManyBuffers,
-            },
-            detail: cur.string(1024),
-        },
-    };
-    if let Ok(mut enc) = frame::encode_compositor_to_producer(msg) {
-        if let Ok(round) = frame::decode_compositor_to_producer(&enc.bytes, &enc.handles) {
-            let _ = frame::trace_compositor_to_producer(&enc.bytes, &enc.handles);
-            if let Ok(re) = frame::encode_compositor_to_producer(round) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
-            }
-        }
-        mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
-        if let Ok(m) = frame::decode_compositor_to_producer(&enc.bytes, &enc.handles) {
-            let _ = frame::trace_compositor_to_producer(&enc.bytes, &enc.handles);
-            if let Ok(re) = frame::encode_compositor_to_producer(m) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
-            }
-        }
-    }
-    let msg = match usize::from(cur.byte()) % 7 {
-        0 => frame::ProducerToCompositor::RegisterSurface {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            import: ae_ipc_schema::generated::frame::BufferImport {
-                descriptor: ae_ipc_schema::generated::frame::SurfaceDescriptor {
-                    surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(
-                        cur.u64().max(1),
-                    ) {
-                        Some(v) => v,
-                        None => return,
-                    },
-                    width: cur.u32(),
-                    height: cur.u32(),
-                    stride: cur.u32(),
-                    format: match usize::from(cur.byte()) % 3 {
-                        0 => ae_ipc_schema::generated::types::PixelFormat::Rgba8,
-                        1 => ae_ipc_schema::generated::types::PixelFormat::Bgra8,
-                        _ => ae_ipc_schema::generated::types::PixelFormat::Rgba16F,
-                    },
-                    scale_milli: cur.u32(),
-                    mode: match usize::from(cur.byte()) % 2 {
-                        0 => ae_ipc_schema::generated::frame::PresentationMode::SharedSurface,
-                        _ => ae_ipc_schema::generated::frame::PresentationMode::SharedMemory,
-                    },
-                    color_space_srgb: (cur.byte() & 1) != 0,
-                },
-                surface: match frame::SurfaceHandle::new(cur.handle()) {
-                    Some(h) => h,
+    let steps = 1 + usize::from(cur.byte() % 16);
+    let mut seen_handles = std::collections::BTreeSet::<RawHandle>::new();
+    let mut credit_balance: u64 = 0;
+    for _step in 0..steps {
+        let mut_op = cur.byte();
+        let mut_arg = cur.byte();
+        credit_balance = credit_balance.saturating_add(u64::from(mut_arg));
+        let msg = match usize::from(cur.byte()) % 5 {
+            0 => frame::CompositorToProducer::SurfaceRegistered {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
                     None => return,
                 },
-                fence: if (cur.byte() & 1) == 0 {
+                surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1))
+                {
+                    Some(v) => v,
+                    None => return,
+                },
+            },
+            1 => frame::CompositorToProducer::FramePresented {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
+                frame: match ae_ipc_schema::generated::types::FrameSeq::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1))
+                {
+                    Some(v) => v,
+                    None => return,
+                },
+                present_time_us: cur.u64(),
+                target_interval_us: cur.u64(),
+            },
+            2 => frame::CompositorToProducer::ReleaseBuffer {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1))
+                {
+                    Some(v) => v,
+                    None => return,
+                },
+                frame: match ae_ipc_schema::generated::types::FrameSeq::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                release_fence: if (cur.byte() & 1) == 0 {
                     None
                 } else {
                     Some(match frame::FenceHandle::new(cur.handle()) {
@@ -252,134 +170,238 @@ fuzz_target!(|data: &[u8]| {
                         None => return,
                     })
                 },
+                reason: match usize::from(cur.byte()) % 4 {
+                    0 => ae_ipc_schema::generated::frame::BufferReleaseReason::Presented,
+                    1 => ae_ipc_schema::generated::frame::BufferReleaseReason::Superseded,
+                    2 => ae_ipc_schema::generated::frame::BufferReleaseReason::ViewDestroyed,
+                    _ => ae_ipc_schema::generated::frame::BufferReleaseReason::GpuReset,
+                },
             },
-        },
-        1 => frame::ProducerToCompositor::RegisterShm {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
+            3 => frame::CompositorToProducer::BeginFrame {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                frame_time_us: cur.u64(),
+                deadline_us: cur.u64(),
+                target_interval_us: cur.u64(),
             },
-            import: ae_ipc_schema::generated::frame::ShmImport {
-                descriptor: ae_ipc_schema::generated::frame::SurfaceDescriptor {
-                    surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(
-                        cur.u64().max(1),
-                    ) {
-                        Some(v) => v,
+            _ => frame::CompositorToProducer::Error {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                code: match usize::from(cur.byte()) % 6 {
+                    0 => ae_ipc_schema::generated::frame::FrameErrorCode::InvalidSurface,
+                    1 => ae_ipc_schema::generated::frame::FrameErrorCode::InvalidDimensions,
+                    2 => ae_ipc_schema::generated::frame::FrameErrorCode::StaleGeneration,
+                    3 => ae_ipc_schema::generated::frame::FrameErrorCode::UnknownView,
+                    4 => ae_ipc_schema::generated::frame::FrameErrorCode::FenceFailed,
+                    _ => ae_ipc_schema::generated::frame::FrameErrorCode::TooManyBuffers,
+                },
+                detail: cur.string(1024),
+            },
+        };
+        if let Ok(mut enc) = frame::encode_compositor_to_producer(msg) {
+            for h in &enc.handles {
+                assert!(*h != 0);
+                assert!(seen_handles.insert(*h));
+            }
+            if let Ok(round) = frame::decode_compositor_to_producer(&enc.bytes, &enc.handles) {
+                let _ = frame::trace_compositor_to_producer(&enc.bytes, &enc.handles);
+                if let Ok(re) = frame::encode_compositor_to_producer(round) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
+            }
+            mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
+            if let Ok(m) = frame::decode_compositor_to_producer(&enc.bytes, &enc.handles) {
+                let _ = frame::trace_compositor_to_producer(&enc.bytes, &enc.handles);
+                if let Ok(re) = frame::encode_compositor_to_producer(m) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
+            }
+        }
+        let msg = match usize::from(cur.byte()) % 7 {
+            0 => frame::ProducerToCompositor::RegisterSurface {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                import: ae_ipc_schema::generated::frame::BufferImport {
+                    descriptor: ae_ipc_schema::generated::frame::SurfaceDescriptor {
+                        surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(
+                            cur.u64().max(1),
+                        ) {
+                            Some(v) => v,
+                            None => return,
+                        },
+                        width: cur.u32(),
+                        height: cur.u32(),
+                        stride: cur.u32(),
+                        format: match usize::from(cur.byte()) % 3 {
+                            0 => ae_ipc_schema::generated::types::PixelFormat::Rgba8,
+                            1 => ae_ipc_schema::generated::types::PixelFormat::Bgra8,
+                            _ => ae_ipc_schema::generated::types::PixelFormat::Rgba16F,
+                        },
+                        scale_milli: cur.u32(),
+                        mode: match usize::from(cur.byte()) % 2 {
+                            0 => ae_ipc_schema::generated::frame::PresentationMode::SharedSurface,
+                            _ => ae_ipc_schema::generated::frame::PresentationMode::SharedMemory,
+                        },
+                        color_space_srgb: (cur.byte() & 1) != 0,
+                    },
+                    surface: match frame::SurfaceHandle::new(cur.handle()) {
+                        Some(h) => h,
                         None => return,
                     },
-                    width: cur.u32(),
-                    height: cur.u32(),
-                    stride: cur.u32(),
-                    format: match usize::from(cur.byte()) % 3 {
-                        0 => ae_ipc_schema::generated::types::PixelFormat::Rgba8,
-                        1 => ae_ipc_schema::generated::types::PixelFormat::Bgra8,
-                        _ => ae_ipc_schema::generated::types::PixelFormat::Rgba16F,
+                    fence: if (cur.byte() & 1) == 0 {
+                        None
+                    } else {
+                        Some(match frame::FenceHandle::new(cur.handle()) {
+                            Some(h) => h,
+                            None => return,
+                        })
                     },
-                    scale_milli: cur.u32(),
-                    mode: match usize::from(cur.byte()) % 2 {
-                        0 => ae_ipc_schema::generated::frame::PresentationMode::SharedSurface,
-                        _ => ae_ipc_schema::generated::frame::PresentationMode::SharedMemory,
-                    },
-                    color_space_srgb: (cur.byte() & 1) != 0,
                 },
-                region: match frame::ShmRegionHandle::new(cur.handle()) {
+            },
+            1 => frame::ProducerToCompositor::RegisterShm {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                import: ae_ipc_schema::generated::frame::ShmImport {
+                    descriptor: ae_ipc_schema::generated::frame::SurfaceDescriptor {
+                        surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(
+                            cur.u64().max(1),
+                        ) {
+                            Some(v) => v,
+                            None => return,
+                        },
+                        width: cur.u32(),
+                        height: cur.u32(),
+                        stride: cur.u32(),
+                        format: match usize::from(cur.byte()) % 3 {
+                            0 => ae_ipc_schema::generated::types::PixelFormat::Rgba8,
+                            1 => ae_ipc_schema::generated::types::PixelFormat::Bgra8,
+                            _ => ae_ipc_schema::generated::types::PixelFormat::Rgba16F,
+                        },
+                        scale_milli: cur.u32(),
+                        mode: match usize::from(cur.byte()) % 2 {
+                            0 => ae_ipc_schema::generated::frame::PresentationMode::SharedSurface,
+                            _ => ae_ipc_schema::generated::frame::PresentationMode::SharedMemory,
+                        },
+                        color_space_srgb: (cur.byte() & 1) != 0,
+                    },
+                    region: match frame::ShmRegionHandle::new(cur.handle()) {
+                        Some(h) => h,
+                        None => return,
+                    },
+                },
+            },
+            2 => frame::ProducerToCompositor::UnregisterSurface {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1))
+                {
+                    Some(v) => v,
+                    None => return,
+                },
+            },
+            3 => frame::ProducerToCompositor::CommitFrame {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
+                frame: match ae_ipc_schema::generated::types::FrameSeq::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1))
+                {
+                    Some(v) => v,
+                    None => return,
+                },
+                acquire_fence_value: cur.u64(),
+                damage: ae_ipc_schema::generated::frame::FrameDamage {
+                    rects: {
+                        let n = usize::from(cur.byte()) % (4 + 1);
+                        let mut v = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            v.push(ae_ipc_schema::generated::types::DamageRect {
+                                x: cur.u32(),
+                                y: cur.u32(),
+                                width: cur.u32(),
+                                height: cur.u32(),
+                            });
+                        }
+                        v
+                    },
+                    full_frame: (cur.byte() & 1) != 0,
+                },
+                stats: ae_ipc_schema::generated::frame::FrameStats {
+                    begin_us: cur.u64(),
+                    submit_us: cur.u64(),
+                    paint_us: cur.u64(),
+                    raster_us: cur.u64(),
+                    dom_mutations: cur.u32(),
+                },
+            },
+            4 => frame::ProducerToCompositor::AttachChildFrame {
+                parent_view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                child_view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
+                channel: match frame::ChannelHandle::new(cur.handle()) {
                     Some(h) => h,
                     None => return,
                 },
             },
-        },
-        2 => frame::ProducerToCompositor::UnregisterSurface {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-        },
-        3 => frame::ProducerToCompositor::CommitFrame {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()),
-            frame: match ae_ipc_schema::generated::types::FrameSeq::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            surface_id: match ae_ipc_schema::generated::types::SurfaceId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            acquire_fence_value: cur.u64(),
-            damage: ae_ipc_schema::generated::frame::FrameDamage {
-                rects: {
-                    let n = usize::from(cur.byte()) % (4 + 1);
-                    (0..n)
-                        .map(|_| ae_ipc_schema::generated::types::DamageRect {
-                            x: cur.u32(),
-                            y: cur.u32(),
-                            width: cur.u32(),
-                            height: cur.u32(),
-                        })
-                        .collect()
+            5 => frame::ProducerToCompositor::Resize {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
                 },
-                full_frame: (cur.byte() & 1) != 0,
+                width: cur.u32(),
+                height: cur.u32(),
+                scale_milli: cur.u32(),
             },
-            stats: ae_ipc_schema::generated::frame::FrameStats {
-                begin_us: cur.u64(),
-                submit_us: cur.u64(),
-                paint_us: cur.u64(),
-                raster_us: cur.u64(),
-                dom_mutations: cur.u32(),
+            _ => frame::ProducerToCompositor::DestroyView {
+                view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
+                    Some(v) => v,
+                    None => return,
+                },
             },
-        },
-        4 => frame::ProducerToCompositor::AttachChildFrame {
-            parent_view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            child_view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            channel: match frame::ChannelHandle::new(cur.handle()) {
-                Some(h) => h,
-                None => return,
-            },
-        },
-        5 => frame::ProducerToCompositor::Resize {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-            width: cur.u32(),
-            height: cur.u32(),
-            scale_milli: cur.u32(),
-        },
-        _ => frame::ProducerToCompositor::DestroyView {
-            view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) {
-                Some(v) => v,
-                None => return,
-            },
-        },
-    };
-    if let Ok(mut enc) = frame::encode_producer_to_compositor(msg) {
-        if let Ok(round) = frame::decode_producer_to_compositor(&enc.bytes, &enc.handles) {
-            let _ = frame::trace_producer_to_compositor(&enc.bytes, &enc.handles);
-            if let Ok(re) = frame::encode_producer_to_compositor(round) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
+        };
+        if let Ok(mut enc) = frame::encode_producer_to_compositor(msg) {
+            for h in &enc.handles {
+                assert!(*h != 0);
+                assert!(seen_handles.insert(*h));
             }
-        }
-        mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
-        if let Ok(m) = frame::decode_producer_to_compositor(&enc.bytes, &enc.handles) {
-            let _ = frame::trace_producer_to_compositor(&enc.bytes, &enc.handles);
-            if let Ok(re) = frame::encode_producer_to_compositor(m) {
-                assert_eq!(re.bytes, enc.bytes);
-                assert_eq!(re.handles, enc.handles);
+            if let Ok(round) = frame::decode_producer_to_compositor(&enc.bytes, &enc.handles) {
+                let _ = frame::trace_producer_to_compositor(&enc.bytes, &enc.handles);
+                if let Ok(re) = frame::encode_producer_to_compositor(round) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
+            }
+            mutate_encoded(&mut enc.bytes, &mut enc.handles, mut_op, mut_arg);
+            if let Ok(m) = frame::decode_producer_to_compositor(&enc.bytes, &enc.handles) {
+                let _ = frame::trace_producer_to_compositor(&enc.bytes, &enc.handles);
+                if let Ok(re) = frame::encode_producer_to_compositor(m) {
+                    assert_eq!(re.bytes, enc.bytes);
+                    assert_eq!(re.handles, enc.handles);
+                }
             }
         }
     }
+    let _ = (seen_handles.len(), credit_balance);
 });

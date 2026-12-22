@@ -1,0 +1,115 @@
+import types;
+
+/// Asynchronous clipboard IPC interface with streaming `PayloadPipeHandle` transfers.
+interface Clipboard @id(8) @version(1) {
+    /// Maximum UTF-8 bytes in a MIME format identifier.
+    const MAX_MIME_BYTES = 256;
+    /// Maximum formats listed per clipboard snapshot.
+    const MAX_FORMATS = 64;
+    /// Maximum bytes carried inline before streaming over `PayloadPipeHandle`.
+    const MAX_INLINE_BYTES = 65536;
+    /// Maximum items written in one multi-item clipboard write.
+    const MAX_ITEMS = 64;
+
+    /// Non-zero clipboard request identifier.
+    id ClipReqId @nonzero;
+
+    /// Move-only credit-controlled pipe for large images, HTML, or custom MIME payloads.
+    handle PayloadPipeHandle;
+
+    /// One clipboard item representation.
+    struct ClipItem {
+        /// MIME type (for example `text/plain`, `text/html`, `image/png`).
+        mime: string[MAX_MIME_BYTES],
+        /// Inline payload bytes (empty when `pipe` is provided).
+        inline_bytes: bytes[MAX_INLINE_BYTES],
+        /// Optional move-only pipe for arbitrary-size payloads.
+        pipe: option<owned PayloadPipeHandle>,
+    }
+
+    /// Clipboard error classification.
+    enum ClipErrorCode {
+        /// Permission denied by broker or missing user activation.
+        PermissionDenied = 0,
+        /// Requested MIME type not present on the clipboard.
+        FormatUnavailable = 1,
+        /// Platform pasteboard I/O failure.
+        IoError = 2,
+    }
+
+    /// Requests sent from a renderer to the host clipboard broker.
+    messages RendererToHost {
+        /// Lists MIME formats currently on the clipboard.
+        ReadFormats = 1 {
+            /// Request id.
+            req_id: ClipReqId,
+            /// Owning view.
+            view: ViewId,
+        }
+        /// Reads one MIME format payload.
+        ReadFormat = 2 {
+            /// Request id.
+            req_id: ClipReqId,
+            /// Owning view.
+            view: ViewId,
+            /// Requested MIME type.
+            mime: string[MAX_MIME_BYTES],
+        }
+        /// Replaces clipboard contents with `items`.
+        WriteItems = 3 {
+            /// Request id.
+            req_id: ClipReqId,
+            /// Owning view.
+            view: ViewId,
+            /// Items to place on the clipboard.
+            items: vec<ClipItem>[MAX_ITEMS],
+        }
+        /// Clears clipboard contents.
+        Clear = 4 {
+            /// Request id.
+            req_id: ClipReqId,
+            /// Owning view.
+            view: ViewId,
+        }
+    }
+
+    /// Responses and change events from the host clipboard broker.
+    messages HostToRenderer {
+        /// Reports available clipboard MIME formats and OS change sequence number.
+        Formats = 1 {
+            /// Request id.
+            req_id: ClipReqId,
+            /// Monotonic OS pasteboard sequence number.
+            sequence: u64,
+            /// Available MIME formats.
+            formats: vec<string[MAX_MIME_BYTES]>[MAX_FORMATS],
+        }
+        /// Delivers clipboard payload data (inline or streamed via `pipe`).
+        Data = 2 {
+            /// Request id.
+            req_id: ClipReqId,
+            /// Payload MIME type.
+            mime: string[MAX_MIME_BYTES],
+            /// Inline bytes (empty when `pipe` is set).
+            inline_bytes: bytes[MAX_INLINE_BYTES],
+            /// Total byte length.
+            total_len: u64,
+            /// Optional move-only pipe for arbitrary-size payloads.
+            pipe: option<owned PayloadPipeHandle>,
+        }
+        /// Acknowledges a clipboard write or clear.
+        Ack = 3 {
+            /// Request id.
+            req_id: ClipReqId,
+            /// Updated pasteboard sequence number.
+            sequence: u64,
+        }
+        /// Reports a clipboard failure.
+        Failed = 4 {
+            /// Request id.
+            req_id: ClipReqId,
+            /// Failure code.
+            code: ClipErrorCode,
+        }
+    }
+}

@@ -79,6 +79,7 @@ impl Cond {
         }
     }
 
+    #[cfg(test)]
     const fn from_opcode_byte(byte: u8) -> Option<Self> {
         match byte {
             0x42 => Some(Self::Below),
@@ -1126,6 +1127,7 @@ pub(crate) fn encode(insts: &[XInst]) -> Result<Vec<u8>, CodegenError> {
 
 /// Decodes a byte slice emitted by [`encode`] back into [`XInst`] values.
 #[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn decode_all(bytes: &[u8]) -> Result<Vec<XInst>, CodegenError> {
     if bytes.is_empty() {
         return Err(CodegenError::TruncatedCode);
@@ -1182,6 +1184,7 @@ fn decode_reg_modrm(rex: u8, modrm: u8) -> Result<(u8, u8), CodegenError> {
     Ok((reg, rm))
 }
 
+#[cfg(test)]
 fn decode_66(slice: &[u8]) -> Result<(XInst, usize), CodegenError> {
     if slice.len() >= 6
         && slice[1] == 0x0F
@@ -1227,6 +1230,7 @@ fn decode_66(slice: &[u8]) -> Result<(XInst, usize), CodegenError> {
     Err(CodegenError::TruncatedCode)
 }
 
+#[cfg(test)]
 fn decode_f2(slice: &[u8]) -> Result<(XInst, usize), CodegenError> {
     if slice.len() >= 5 && (slice[1] & 0xF8 == 0x48) && slice[2] == 0x0F && slice[3] == 0x2C {
         let (dst_gpr, src_xmm) = decode_reg_modrm(slice[1], slice[4])?;
@@ -1247,6 +1251,7 @@ fn decode_f2(slice: &[u8]) -> Result<(XInst, usize), CodegenError> {
     Err(CodegenError::TruncatedCode)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_lines)]
 fn decode_rex(slice: &[u8]) -> Result<(XInst, usize), CodegenError> {
     let rex = slice[0];
@@ -1378,6 +1383,1494 @@ fn decode_rex(slice: &[u8]) -> Result<(XInst, usize), CodegenError> {
         _ => Err(CodegenError::UnknownInstruction {
             word: u32::from(op),
         }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full x86-64 assembler core: labels, branches, calls, ModRM/SIB addressing,
+// and full 16-register XMM/SIMD register class.
+// ---------------------------------------------------------------------------
+
+use crate::wx::{UnwindData, UnwindInfo};
+use crate::{AssembledCode, Label, TargetArch};
+
+/// `x86-64` floating-point / 128-bit SIMD register (`xmm0..=xmm15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct XmmReg(pub u8);
+
+impl XmmReg {
+    fn encode(self) -> Result<u8, CodegenError> {
+        if self.0 < 16 {
+            Ok(self.0)
+        } else {
+            Err(CodegenError::InvalidRegister { reg: self.0 })
+        }
+    }
+}
+
+/// Complete `x86-64` condition-code set (`0F 80..8F` / `0F 40..4F`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum XCond {
+    /// `OF == 1`.
+    Overflow,
+    /// `OF == 0`.
+    NotOverflow,
+    /// Unsigned `<` (`CF == 1`).
+    Below,
+    /// Unsigned `>=` (`CF == 0`).
+    AboveEqual,
+    /// `==` (`ZF == 1`).
+    Equal,
+    /// `!=` (`ZF == 0`).
+    NotEqual,
+    /// Unsigned `<=` (`CF == 1 || ZF == 1`).
+    BelowEqual,
+    /// Unsigned `>` (`CF == 0 && ZF == 0`).
+    Above,
+    /// Negative (`SF == 1`).
+    Sign,
+    /// Non-negative (`SF == 0`).
+    NotSign,
+    /// Even parity / unordered NaN (`PF == 1`).
+    Parity,
+    /// Odd parity / ordered (`PF == 0`).
+    NotParity,
+    /// Signed `<` (`SF != OF`).
+    Less,
+    /// Signed `>=` (`SF == OF`).
+    GreaterEqual,
+    /// Signed `<=` (`ZF == 1 || SF != OF`).
+    LessEqual,
+    /// Signed `>` (`ZF == 0 && SF == OF`).
+    Greater,
+}
+
+impl XCond {
+    const fn nibble(self) -> u8 {
+        match self {
+            Self::Overflow => 0x0,
+            Self::NotOverflow => 0x1,
+            Self::Below => 0x2,
+            Self::AboveEqual => 0x3,
+            Self::Equal => 0x4,
+            Self::NotEqual => 0x5,
+            Self::BelowEqual => 0x6,
+            Self::Above => 0x7,
+            Self::Sign => 0x8,
+            Self::NotSign => 0x9,
+            Self::Parity => 0xA,
+            Self::NotParity => 0xB,
+            Self::Less => 0xC,
+            Self::GreaterEqual => 0xD,
+            Self::LessEqual => 0xE,
+            Self::Greater => 0xF,
+        }
+    }
+
+    const fn from_nibble(n: u8) -> Option<Self> {
+        match n & 0xF {
+            0x0 => Some(Self::Overflow),
+            0x1 => Some(Self::NotOverflow),
+            0x2 => Some(Self::Below),
+            0x3 => Some(Self::AboveEqual),
+            0x4 => Some(Self::Equal),
+            0x5 => Some(Self::NotEqual),
+            0x6 => Some(Self::BelowEqual),
+            0x7 => Some(Self::Above),
+            0x8 => Some(Self::Sign),
+            0x9 => Some(Self::NotSign),
+            0xA => Some(Self::Parity),
+            0xB => Some(Self::NotParity),
+            0xC => Some(Self::Less),
+            0xD => Some(Self::GreaterEqual),
+            0xE => Some(Self::LessEqual),
+            0xF => Some(Self::Greater),
+            _ => None,
+        }
+    }
+}
+
+/// SIB index scale factor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scale {
+    /// Multiply index by 1.
+    X1,
+    /// Multiply index by 2.
+    X2,
+    /// Multiply index by 4.
+    X4,
+    /// Multiply index by 8.
+    X8,
+}
+
+impl Scale {
+    pub(crate) const fn shift(self) -> u32 {
+        match self {
+            Self::X1 => 0,
+            Self::X2 => 1,
+            Self::X4 => 2,
+            Self::X8 => 3,
+        }
+    }
+
+    const fn bits(self) -> u8 {
+        match self {
+            Self::X1 => 0,
+            Self::X2 => 1,
+            Self::X4 => 2,
+            Self::X8 => 3,
+        }
+    }
+
+    const fn from_bits(b: u8) -> Self {
+        match b & 3 {
+            0 => Self::X1,
+            1 => Self::X2,
+            2 => Self::X4,
+            _ => Self::X8,
+        }
+    }
+}
+
+/// General `x86-64` ModRM/SIB memory operand (`[base + index*scale + disp]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct XMem {
+    /// Optional base GPR (`0..=15`).
+    pub base: Option<u8>,
+    /// Optional `(index_gpr, scale)` pair (`index_gpr != 4` / `RSP`).
+    pub index: Option<(u8, Scale)>,
+    /// Signed 32-bit byte displacement.
+    pub disp: i32,
+}
+
+impl XMem {
+    /// `[base + disp]`.
+    #[must_use]
+    pub const fn base_disp(base: u8, disp: i32) -> Self {
+        Self {
+            base: Some(base),
+            index: None,
+            disp,
+        }
+    }
+}
+
+/// Scalar integer memory width for `x86-64` loads and stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum XWidth {
+    /// 8-bit (`MOV r/m8` / `MOVZX` / `MOVSX`).
+    Byte,
+    /// 16-bit (`MOV r/m16` / `MOVZX` / `MOVSX`).
+    Half,
+    /// 32-bit (`MOV r/m32` zero-ext / `MOVSXD`).
+    Word,
+    /// 64-bit (`MOV r/m64`).
+    Dword,
+}
+
+impl XWidth {
+    pub(crate) const fn byte_len(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::Half => 2,
+            Self::Word => 4,
+            Self::Dword => 8,
+        }
+    }
+}
+
+/// Full `x86-64` assembler instruction (superset of [`XInst`]).
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XAsmInst {
+    Nop,
+    Lfence,
+    Ret,
+    MovImm64 {
+        dst: u8,
+        imm: u64,
+    },
+    MovRR {
+        dst: u8,
+        src: u8,
+    },
+    AddRR {
+        dst: u8,
+        right: u8,
+    },
+    AddRI {
+        dst: u8,
+        imm: i32,
+    },
+    SubRR {
+        dst: u8,
+        right: u8,
+    },
+    SubRI {
+        dst: u8,
+        imm: i32,
+    },
+    AndRR {
+        dst: u8,
+        right: u8,
+    },
+    OrRR {
+        dst: u8,
+        right: u8,
+    },
+    XorRR {
+        dst: u8,
+        right: u8,
+    },
+    ImulRR {
+        dst: u8,
+        right: u8,
+    },
+    ShlCl {
+        dst: u8,
+    },
+    ShrCl {
+        dst: u8,
+    },
+    CmpRR {
+        left: u8,
+        right: u8,
+    },
+    CmpRI {
+        left: u8,
+        imm: i32,
+    },
+    CmovCC {
+        cond: XCond,
+        dst: u8,
+        src: u8,
+    },
+    Push {
+        reg: u8,
+    },
+    Pop {
+        reg: u8,
+    },
+    Lea {
+        dst: u8,
+        mem: XMem,
+    },
+    /// `LEA dst, [rip + rel32]` (`rel32` relative to end of instruction).
+    LeaRip {
+        dst: u8,
+        rel32: i32,
+    },
+    Jmp {
+        rel32: i32,
+    },
+    Jcc {
+        cond: XCond,
+        rel32: i32,
+    },
+    Call {
+        rel32: i32,
+    },
+    CallReg {
+        target: u8,
+    },
+    JmpReg {
+        target: u8,
+    },
+    Load {
+        width: XWidth,
+        signed: bool,
+        dst: u8,
+        mem: XMem,
+    },
+    Store {
+        width: XWidth,
+        src: u8,
+        mem: XMem,
+    },
+    MovqToXmm {
+        dst_xmm: XmmReg,
+        src_gpr: u8,
+    },
+    MovqToGpr {
+        dst_gpr: u8,
+        src_xmm: XmmReg,
+    },
+    MovDqaRR {
+        dst_xmm: XmmReg,
+        src_xmm: XmmReg,
+    },
+    MovSdRR {
+        dst_xmm: XmmReg,
+        src_xmm: XmmReg,
+    },
+    LoadSd {
+        dst_xmm: XmmReg,
+        mem: XMem,
+    },
+    StoreSd {
+        src_xmm: XmmReg,
+        mem: XMem,
+    },
+    LoadDqu {
+        dst_xmm: XmmReg,
+        mem: XMem,
+    },
+    StoreDqu {
+        src_xmm: XmmReg,
+        mem: XMem,
+    },
+    AddSd {
+        dst_xmm: XmmReg,
+        right_xmm: XmmReg,
+    },
+    SubSd {
+        dst_xmm: XmmReg,
+        right_xmm: XmmReg,
+    },
+    MulSd {
+        dst_xmm: XmmReg,
+        right_xmm: XmmReg,
+    },
+    DivSd {
+        dst_xmm: XmmReg,
+        right_xmm: XmmReg,
+    },
+    SqrtSd {
+        dst_xmm: XmmReg,
+        src_xmm: XmmReg,
+    },
+    RoundSdZero {
+        dst_xmm: XmmReg,
+        src_xmm: XmmReg,
+    },
+    UcomiSd {
+        left_xmm: XmmReg,
+        right_xmm: XmmReg,
+    },
+    Cvtsi2Sd {
+        dst_xmm: XmmReg,
+        src_gpr: u8,
+    },
+    CvttSd2Si {
+        dst_gpr: u8,
+        src_xmm: XmmReg,
+    },
+    PaddqRR {
+        dst_xmm: XmmReg,
+        right_xmm: XmmReg,
+    },
+    AddpdRR {
+        dst_xmm: XmmReg,
+        right_xmm: XmmReg,
+    },
+    PxorRR {
+        dst_xmm: XmmReg,
+        right_xmm: XmmReg,
+    },
+}
+
+const fn rex_opt(w: bool, r: u8, x: u8, b: u8, force: bool) -> Option<u8> {
+    let bits =
+        (if w { 8 } else { 0 }) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+    if bits != 0 || force {
+        Some(0x40 | bits)
+    } else {
+        None
+    }
+}
+
+fn push_rex(out: &mut Vec<u8>, w: bool, r: u8, x: u8, b: u8, force: bool) {
+    if let Some(byte) = rex_opt(w, r, x, b, force) {
+        out.push(byte);
+    }
+}
+
+fn validate_mem(mem: XMem) -> Result<(), CodegenError> {
+    if let Some(b) = mem.base {
+        check_gpr(b)?;
+    }
+    if let Some((idx, _)) = mem.index {
+        check_gpr(idx)?;
+        if idx == RSP {
+            return Err(CodegenError::Encode);
+        }
+    }
+    Ok(())
+}
+
+fn emit_mem_operand(out: &mut Vec<u8>, reg_field: u8, mem: XMem) {
+    let r3 = (reg_field & 7) << 3;
+    match (mem.base, mem.index) {
+        (None, None) => {
+            out.push(r3 | 4);
+            out.push(0x25);
+            out.extend_from_slice(&mem.disp.to_le_bytes());
+        }
+        (None, Some((idx, scale))) => {
+            out.push(r3 | 4);
+            out.push((scale.bits() << 6) | ((idx & 7) << 3) | 5);
+            out.extend_from_slice(&mem.disp.to_le_bytes());
+        }
+        (Some(base), idx_opt) => {
+            let needs_disp8_for_rbp = base & 7 == 5 && mem.disp == 0;
+            let (mod_bits, disp_len) = if mem.disp == 0 && !needs_disp8_for_rbp {
+                (0x00_u8, 0_usize)
+            } else if i8::try_from(mem.disp).is_ok() {
+                (0x40_u8, 1_usize)
+            } else {
+                (0x80_u8, 4_usize)
+            };
+            if let Some((idx, scale)) = idx_opt {
+                out.push(mod_bits | r3 | 4);
+                out.push((scale.bits() << 6) | ((idx & 7) << 3) | (base & 7));
+            } else if base & 7 == 4 {
+                out.push(mod_bits | r3 | 4);
+                out.push(0x24);
+            } else {
+                out.push(mod_bits | r3 | (base & 7));
+            }
+            match disp_len {
+                1 => {
+                    let b = i8::try_from(mem.disp).unwrap_or(0).cast_unsigned();
+                    out.push(b);
+                }
+                4 => out.extend_from_slice(&mem.disp.to_le_bytes()),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn mem_x(mem: XMem) -> u8 {
+    mem.index.map_or(0, |(idx, _)| idx)
+}
+
+fn mem_b(mem: XMem) -> u8 {
+    mem.base.unwrap_or(0)
+}
+
+/// Encodes `insts` into `x86-64` machine bytes.
+///
+/// # Errors
+/// Returns [`CodegenError`] if any register or memory operand is invalid.
+pub fn encode_x64(insts: &[XAsmInst]) -> Result<Vec<u8>, CodegenError> {
+    let mut out = Vec::with_capacity(insts.len() * 6);
+    for &inst in insts {
+        encode_x64_one(inst, &mut out)?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_lines)]
+fn encode_x64_one(inst: XAsmInst, out: &mut Vec<u8>) -> Result<(), CodegenError> {
+    match inst {
+        XAsmInst::Nop => out.push(0x90),
+        XAsmInst::Lfence => out.extend_from_slice(&[0x0F, 0xAE, 0xE8]),
+        XAsmInst::Ret => out.push(0xC3),
+        XAsmInst::MovImm64 { dst, imm } => {
+            check_gpr(dst)?;
+            out.push(rex_w(0, dst));
+            out.push(0xB8 + (dst & 7));
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
+        XAsmInst::MovRR { dst, src } => emit_alu_rr(out, 0x89, src, dst)?,
+        XAsmInst::AddRR { dst, right } => emit_alu_rr(out, 0x01, right, dst)?,
+        XAsmInst::SubRR { dst, right } => emit_alu_rr(out, 0x29, right, dst)?,
+        XAsmInst::AndRR { dst, right } => emit_alu_rr(out, 0x21, right, dst)?,
+        XAsmInst::OrRR { dst, right } => emit_alu_rr(out, 0x09, right, dst)?,
+        XAsmInst::XorRR { dst, right } => emit_alu_rr(out, 0x31, right, dst)?,
+        XAsmInst::CmpRR { left, right } => emit_alu_rr(out, 0x39, right, left)?,
+        XAsmInst::AddRI { dst, imm } => emit_alu_ri(out, 0, dst, imm)?,
+        XAsmInst::SubRI { dst, imm } => emit_alu_ri(out, 5, dst, imm)?,
+        XAsmInst::CmpRI { left, imm } => emit_alu_ri(out, 7, left, imm)?,
+        XAsmInst::ImulRR { dst, right } => {
+            check_gpr(dst)?;
+            check_gpr(right)?;
+            out.extend_from_slice(&[rex_w(dst, right), 0x0F, 0xAF, modrm_reg(dst, right)]);
+        }
+        XAsmInst::ShlCl { dst } => {
+            check_gpr(dst)?;
+            out.extend_from_slice(&[rex_w(0, dst), 0xD3, modrm_reg(4, dst)]);
+        }
+        XAsmInst::ShrCl { dst } => {
+            check_gpr(dst)?;
+            out.extend_from_slice(&[rex_w(0, dst), 0xD3, modrm_reg(5, dst)]);
+        }
+        XAsmInst::CmovCC { cond, dst, src } => {
+            check_gpr(dst)?;
+            check_gpr(src)?;
+            out.extend_from_slice(&[
+                rex_w(dst, src),
+                0x0F,
+                0x40 | cond.nibble(),
+                modrm_reg(dst, src),
+            ]);
+        }
+        XAsmInst::Push { reg } => {
+            check_gpr(reg)?;
+            push_rex(out, false, 0, 0, reg, false);
+            out.push(0x50 + (reg & 7));
+        }
+        XAsmInst::Pop { reg } => {
+            check_gpr(reg)?;
+            push_rex(out, false, 0, 0, reg, false);
+            out.push(0x58 + (reg & 7));
+        }
+        XAsmInst::Lea { dst, mem } => {
+            check_gpr(dst)?;
+            validate_mem(mem)?;
+            push_rex(out, true, dst, mem_x(mem), mem_b(mem), false);
+            out.push(0x8D);
+            emit_mem_operand(out, dst, mem);
+        }
+        XAsmInst::LeaRip { dst, rel32 } => {
+            check_gpr(dst)?;
+            out.push(rex_w(dst, 0));
+            out.push(0x8D);
+            out.push(((dst & 7) << 3) | 5);
+            out.extend_from_slice(&rel32.to_le_bytes());
+        }
+        XAsmInst::Jmp { rel32 } => {
+            out.push(0xE9);
+            out.extend_from_slice(&rel32.to_le_bytes());
+        }
+        XAsmInst::Call { rel32 } => {
+            out.push(0xE8);
+            out.extend_from_slice(&rel32.to_le_bytes());
+        }
+        XAsmInst::Jcc { cond, rel32 } => {
+            out.push(0x0F);
+            out.push(0x80 | cond.nibble());
+            out.extend_from_slice(&rel32.to_le_bytes());
+        }
+        XAsmInst::CallReg { target } => {
+            check_gpr(target)?;
+            push_rex(out, false, 0, 0, target, false);
+            out.extend_from_slice(&[0xFF, modrm_reg(2, target)]);
+        }
+        XAsmInst::JmpReg { target } => {
+            check_gpr(target)?;
+            push_rex(out, false, 0, 0, target, false);
+            out.extend_from_slice(&[0xFF, modrm_reg(4, target)]);
+        }
+        XAsmInst::Load {
+            width,
+            signed,
+            dst,
+            mem,
+        } => emit_load(out, width, signed, dst, mem)?,
+        XAsmInst::Store { width, src, mem } => emit_store(out, width, src, mem)?,
+        XAsmInst::MovqToXmm { dst_xmm, src_gpr } => {
+            let d = dst_xmm.encode()?;
+            check_gpr(src_gpr)?;
+            out.extend_from_slice(&[0x66, rex_w(d, src_gpr), 0x0F, 0x6E, modrm_reg(d, src_gpr)]);
+        }
+        XAsmInst::MovqToGpr { dst_gpr, src_xmm } => {
+            check_gpr(dst_gpr)?;
+            let s = src_xmm.encode()?;
+            out.extend_from_slice(&[0x66, rex_w(s, dst_gpr), 0x0F, 0x7E, modrm_reg(s, dst_gpr)]);
+        }
+        XAsmInst::MovDqaRR { dst_xmm, src_xmm } => {
+            emit_sse_rr(out, 0x66, &[0x0F, 0x6F], dst_xmm, src_xmm)?;
+        }
+        XAsmInst::MovSdRR { dst_xmm, src_xmm } => {
+            emit_sse_rr(out, 0xF2, &[0x0F, 0x10], dst_xmm, src_xmm)?;
+        }
+        XAsmInst::LoadSd { dst_xmm, mem } => emit_sse_mem(out, 0xF2, 0x10, dst_xmm, mem)?,
+        XAsmInst::StoreSd { src_xmm, mem } => emit_sse_mem(out, 0xF2, 0x11, src_xmm, mem)?,
+        XAsmInst::LoadDqu { dst_xmm, mem } => emit_sse_mem(out, 0xF3, 0x6F, dst_xmm, mem)?,
+        XAsmInst::StoreDqu { src_xmm, mem } => emit_sse_mem(out, 0xF3, 0x7F, src_xmm, mem)?,
+        XAsmInst::AddSd { dst_xmm, right_xmm } => {
+            emit_sse_rr(out, 0xF2, &[0x0F, 0x58], dst_xmm, right_xmm)?;
+        }
+        XAsmInst::SubSd { dst_xmm, right_xmm } => {
+            emit_sse_rr(out, 0xF2, &[0x0F, 0x5C], dst_xmm, right_xmm)?;
+        }
+        XAsmInst::MulSd { dst_xmm, right_xmm } => {
+            emit_sse_rr(out, 0xF2, &[0x0F, 0x59], dst_xmm, right_xmm)?;
+        }
+        XAsmInst::DivSd { dst_xmm, right_xmm } => {
+            emit_sse_rr(out, 0xF2, &[0x0F, 0x5E], dst_xmm, right_xmm)?;
+        }
+        XAsmInst::SqrtSd { dst_xmm, src_xmm } => {
+            emit_sse_rr(out, 0xF2, &[0x0F, 0x51], dst_xmm, src_xmm)?;
+        }
+        XAsmInst::RoundSdZero { dst_xmm, src_xmm } => {
+            let d = dst_xmm.encode()?;
+            let s = src_xmm.encode()?;
+            out.push(0x66);
+            push_rex(out, false, d, 0, s, false);
+            out.extend_from_slice(&[0x0F, 0x3A, 0x0B, modrm_reg(d, s), 0x03]);
+        }
+        XAsmInst::UcomiSd {
+            left_xmm,
+            right_xmm,
+        } => emit_sse_rr(out, 0x66, &[0x0F, 0x2E], left_xmm, right_xmm)?,
+        XAsmInst::Cvtsi2Sd { dst_xmm, src_gpr } => {
+            let d = dst_xmm.encode()?;
+            check_gpr(src_gpr)?;
+            out.extend_from_slice(&[0xF2, rex_w(d, src_gpr), 0x0F, 0x2A, modrm_reg(d, src_gpr)]);
+        }
+        XAsmInst::CvttSd2Si { dst_gpr, src_xmm } => {
+            check_gpr(dst_gpr)?;
+            let s = src_xmm.encode()?;
+            out.extend_from_slice(&[0xF2, rex_w(dst_gpr, s), 0x0F, 0x2C, modrm_reg(dst_gpr, s)]);
+        }
+        XAsmInst::PaddqRR { dst_xmm, right_xmm } => {
+            emit_sse_rr(out, 0x66, &[0x0F, 0xD4], dst_xmm, right_xmm)?;
+        }
+        XAsmInst::AddpdRR { dst_xmm, right_xmm } => {
+            emit_sse_rr(out, 0x66, &[0x0F, 0x58], dst_xmm, right_xmm)?;
+        }
+        XAsmInst::PxorRR { dst_xmm, right_xmm } => {
+            emit_sse_rr(out, 0x66, &[0x0F, 0xEF], dst_xmm, right_xmm)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_alu_rr(out: &mut Vec<u8>, op: u8, reg: u8, rm: u8) -> Result<(), CodegenError> {
+    check_gpr(reg)?;
+    check_gpr(rm)?;
+    out.extend_from_slice(&[rex_w(reg, rm), op, modrm_reg(reg, rm)]);
+    Ok(())
+}
+
+fn emit_alu_ri(out: &mut Vec<u8>, ext: u8, dst: u8, imm: i32) -> Result<(), CodegenError> {
+    check_gpr(dst)?;
+    if let Ok(short) = i8::try_from(imm) {
+        out.extend_from_slice(&[
+            rex_w(0, dst),
+            0x83,
+            modrm_reg(ext, dst),
+            short.cast_unsigned(),
+        ]);
+    } else {
+        out.extend_from_slice(&[rex_w(0, dst), 0x81, modrm_reg(ext, dst)]);
+        out.extend_from_slice(&imm.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn emit_load(
+    out: &mut Vec<u8>,
+    width: XWidth,
+    signed: bool,
+    dst: u8,
+    mem: XMem,
+) -> Result<(), CodegenError> {
+    check_gpr(dst)?;
+    validate_mem(mem)?;
+    let (x, b) = (mem_x(mem), mem_b(mem));
+    match (width, signed) {
+        (XWidth::Byte, false) => {
+            push_rex(out, true, dst, x, b, false);
+            out.extend_from_slice(&[0x0F, 0xB6]);
+        }
+        (XWidth::Byte, true) => {
+            push_rex(out, true, dst, x, b, false);
+            out.extend_from_slice(&[0x0F, 0xBE]);
+        }
+        (XWidth::Half, false) => {
+            push_rex(out, true, dst, x, b, false);
+            out.extend_from_slice(&[0x0F, 0xB7]);
+        }
+        (XWidth::Half, true) => {
+            push_rex(out, true, dst, x, b, false);
+            out.extend_from_slice(&[0x0F, 0xBF]);
+        }
+        (XWidth::Word, false) => {
+            push_rex(out, false, dst, x, b, false);
+            out.push(0x8B);
+        }
+        (XWidth::Word, true) => {
+            push_rex(out, true, dst, x, b, false);
+            out.push(0x63);
+        }
+        (XWidth::Dword, _) => {
+            push_rex(out, true, dst, x, b, false);
+            out.push(0x8B);
+        }
+    }
+    emit_mem_operand(out, dst, mem);
+    Ok(())
+}
+
+fn emit_store(out: &mut Vec<u8>, width: XWidth, src: u8, mem: XMem) -> Result<(), CodegenError> {
+    check_gpr(src)?;
+    validate_mem(mem)?;
+    let (x, b) = (mem_x(mem), mem_b(mem));
+    match width {
+        XWidth::Byte => {
+            // `spl`, `bpl`, `sil`, `dil` (4..=7) require an explicit REX byte.
+            push_rex(out, false, src, x, b, src >= 4);
+            out.push(0x88);
+        }
+        XWidth::Half => {
+            out.push(0x66);
+            push_rex(out, false, src, x, b, false);
+            out.push(0x89);
+        }
+        XWidth::Word => {
+            push_rex(out, false, src, x, b, false);
+            out.push(0x89);
+        }
+        XWidth::Dword => {
+            push_rex(out, true, src, x, b, false);
+            out.push(0x89);
+        }
+    }
+    emit_mem_operand(out, src, mem);
+    Ok(())
+}
+
+fn emit_sse_rr(
+    out: &mut Vec<u8>,
+    prefix: u8,
+    opcodes: &[u8],
+    reg: XmmReg,
+    rm: XmmReg,
+) -> Result<(), CodegenError> {
+    let r = reg.encode()?;
+    let m = rm.encode()?;
+    out.push(prefix);
+    push_rex(out, false, r, 0, m, false);
+    out.extend_from_slice(opcodes);
+    out.push(modrm_reg(r, m));
+    Ok(())
+}
+
+fn emit_sse_mem(
+    out: &mut Vec<u8>,
+    prefix: u8,
+    op2: u8,
+    reg: XmmReg,
+    mem: XMem,
+) -> Result<(), CodegenError> {
+    let r = reg.encode()?;
+    validate_mem(mem)?;
+    out.push(prefix);
+    push_rex(out, false, r, mem_x(mem), mem_b(mem), false);
+    out.extend_from_slice(&[0x0F, op2]);
+    emit_mem_operand(out, r, mem);
+    Ok(())
+}
+
+/// Decodes `x86-64` machine bytes into [`XAsmInst`] values.
+///
+/// # Errors
+/// Returns [`CodegenError::TruncatedCode`] or [`CodegenError::UnknownInstruction`].
+pub fn decode_x64(bytes: &[u8]) -> Result<Vec<XAsmInst>, CodegenError> {
+    Ok(decode_x64_with_offsets(bytes)?
+        .into_iter()
+        .map(|(_, _, inst)| inst)
+        .collect())
+}
+
+pub(crate) fn decode_x64_with_offsets(
+    bytes: &[u8],
+) -> Result<Vec<(usize, usize, XAsmInst)>, CodegenError> {
+    if bytes.is_empty() {
+        return Err(CodegenError::TruncatedCode);
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let (inst, consumed) = decode_x64_one(&bytes[cursor..])?;
+        out.push((cursor, consumed, inst));
+        cursor += consumed;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_x64_one(slice: &[u8]) -> Result<(XAsmInst, usize), CodegenError> {
+    let mut p = 0_usize;
+    let first = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+    if first == 0x90 {
+        return Ok((XAsmInst::Nop, 1));
+    }
+    if first == 0xC3 {
+        return Ok((XAsmInst::Ret, 1));
+    }
+    if first == 0xE9 {
+        return Ok((
+            XAsmInst::Jmp {
+                rel32: read_i32(slice, 1)?,
+            },
+            5,
+        ));
+    }
+    if first == 0xE8 {
+        return Ok((
+            XAsmInst::Call {
+                rel32: read_i32(slice, 1)?,
+            },
+            5,
+        ));
+    }
+    let (prefix, has_prefix) = if matches!(first, 0x66 | 0xF2 | 0xF3) {
+        p += 1;
+        (first, true)
+    } else {
+        (0, false)
+    };
+    let next = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+    let (rex, has_rex) = if next & 0xF0 == 0x40 {
+        p += 1;
+        (next, true)
+    } else {
+        (0, false)
+    };
+    let rex_w_on = has_rex && (rex & 0x08 != 0);
+    let op = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+    p += 1;
+
+    if !has_prefix && (0x50..=0x57).contains(&op) {
+        let r = ((rex & 1) << 3) | (op - 0x50);
+        return Ok((XAsmInst::Push { reg: r }, p));
+    }
+    if !has_prefix && (0x58..=0x5F).contains(&op) {
+        let r = ((rex & 1) << 3) | (op - 0x58);
+        return Ok((XAsmInst::Pop { reg: r }, p));
+    }
+    if !has_prefix && op == 0xFF {
+        let modrm = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+        let (ext, rm) = decode_reg_modrm(rex, modrm)?;
+        return match ext & 7 {
+            2 => Ok((XAsmInst::CallReg { target: rm }, p + 1)),
+            4 => Ok((XAsmInst::JmpReg { target: rm }, p + 1)),
+            _ => Err(CodegenError::UnknownInstruction {
+                word: u32::from(modrm),
+            }),
+        };
+    }
+    if !has_prefix && rex_w_on && (0xB8..=0xBF).contains(&op) {
+        let imm_bytes: [u8; 8] = slice
+            .get(p..p + 8)
+            .ok_or(CodegenError::TruncatedCode)?
+            .try_into()
+            .map_err(|_| CodegenError::TruncatedCode)?;
+        let dst = ((rex & 1) << 3) | (op - 0xB8);
+        return Ok((
+            XAsmInst::MovImm64 {
+                dst,
+                imm: u64::from_le_bytes(imm_bytes),
+            },
+            p + 8,
+        ));
+    }
+    if op == 0x0F {
+        return decode_x64_0f(slice, p, prefix, has_prefix, rex, has_rex);
+    }
+    if prefix == 0x66 && op == 0x89 {
+        let (src, mem, used) = decode_mem_operand(&slice[p..], rex)?;
+        return Ok((
+            XAsmInst::Store {
+                width: XWidth::Half,
+                src,
+                mem,
+            },
+            p + used,
+        ));
+    }
+    if has_prefix {
+        return Err(CodegenError::UnknownInstruction {
+            word: u32::from(op),
+        });
+    }
+    match op {
+        0x88 => {
+            let (src, mem, used) = decode_mem_operand(&slice[p..], rex)?;
+            Ok((
+                XAsmInst::Store {
+                    width: XWidth::Byte,
+                    src,
+                    mem,
+                },
+                p + used,
+            ))
+        }
+        0x89 => {
+            let modrm = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+            if modrm & 0xC0 == 0xC0 {
+                let (src, dst) = decode_reg_modrm(rex, modrm)?;
+                Ok((XAsmInst::MovRR { dst, src }, p + 1))
+            } else {
+                let (src, mem, used) = decode_mem_operand(&slice[p..], rex)?;
+                let width = if rex_w_on {
+                    XWidth::Dword
+                } else {
+                    XWidth::Word
+                };
+                Ok((XAsmInst::Store { width, src, mem }, p + used))
+            }
+        }
+        0x8B => {
+            let (dst, mem, used) = decode_mem_operand(&slice[p..], rex)?;
+            let width = if rex_w_on {
+                XWidth::Dword
+            } else {
+                XWidth::Word
+            };
+            Ok((
+                XAsmInst::Load {
+                    width,
+                    signed: false,
+                    dst,
+                    mem,
+                },
+                p + used,
+            ))
+        }
+        0x63 if rex_w_on => {
+            let (dst, mem, used) = decode_mem_operand(&slice[p..], rex)?;
+            Ok((
+                XAsmInst::Load {
+                    width: XWidth::Word,
+                    signed: true,
+                    dst,
+                    mem,
+                },
+                p + used,
+            ))
+        }
+        0x8D if rex_w_on => {
+            let modrm = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+            if modrm & 0xC7 == 0x05 {
+                let dst = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
+                let rel32 = read_i32(slice, p + 1)?;
+                return Ok((XAsmInst::LeaRip { dst, rel32 }, p + 5));
+            }
+            let (dst, mem, used) = decode_mem_operand(&slice[p..], rex)?;
+            Ok((XAsmInst::Lea { dst, mem }, p + used))
+        }
+        0x81 | 0x83 => {
+            let modrm = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+            let (ext, dst) = decode_reg_modrm(rex, modrm)?;
+            let (imm, imm_len) = if op == 0x83 {
+                let b = *slice.get(p + 1).ok_or(CodegenError::TruncatedCode)?;
+                (i32::from(b.cast_signed()), 1)
+            } else {
+                (read_i32(slice, p + 1)?, 4)
+            };
+            let inst = match ext & 7 {
+                0 => XAsmInst::AddRI { dst, imm },
+                5 => XAsmInst::SubRI { dst, imm },
+                7 => XAsmInst::CmpRI { left: dst, imm },
+                _ => {
+                    return Err(CodegenError::UnknownInstruction {
+                        word: u32::from(modrm),
+                    });
+                }
+            };
+            Ok((inst, p + 1 + imm_len))
+        }
+        0x01 | 0x29 | 0x21 | 0x09 | 0x31 | 0x39 | 0xD3 => {
+            let modrm = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+            let (reg, rm) = decode_reg_modrm(rex, modrm)?;
+            let inst = match op {
+                0x01 => XAsmInst::AddRR {
+                    dst: rm,
+                    right: reg,
+                },
+                0x29 => XAsmInst::SubRR {
+                    dst: rm,
+                    right: reg,
+                },
+                0x21 => XAsmInst::AndRR {
+                    dst: rm,
+                    right: reg,
+                },
+                0x09 => XAsmInst::OrRR {
+                    dst: rm,
+                    right: reg,
+                },
+                0x31 => XAsmInst::XorRR {
+                    dst: rm,
+                    right: reg,
+                },
+                0x39 => XAsmInst::CmpRR {
+                    left: rm,
+                    right: reg,
+                },
+                0xD3 if reg & 7 == 4 => XAsmInst::ShlCl { dst: rm },
+                0xD3 if reg & 7 == 5 => XAsmInst::ShrCl { dst: rm },
+                _ => {
+                    return Err(CodegenError::UnknownInstruction {
+                        word: u32::from(op),
+                    });
+                }
+            };
+            Ok((inst, p + 1))
+        }
+        _ => Err(CodegenError::UnknownInstruction {
+            word: u32::from(op),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_x64_0f(
+    slice: &[u8],
+    p: usize,
+    prefix: u8,
+    has_prefix: bool,
+    rex: u8,
+    _has_rex: bool,
+) -> Result<(XAsmInst, usize), CodegenError> {
+    let op2 = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+    let p = p + 1;
+    if !has_prefix {
+        if op2 == 0xAE && slice.get(p) == Some(&0xE8) {
+            return Ok((XAsmInst::Lfence, p + 1));
+        }
+        if (0x80..=0x8F).contains(&op2) {
+            let cond = XCond::from_nibble(op2).ok_or(CodegenError::UnknownInstruction {
+                word: u32::from(op2),
+            })?;
+            return Ok((
+                XAsmInst::Jcc {
+                    cond,
+                    rel32: read_i32(slice, p)?,
+                },
+                p + 4,
+            ));
+        }
+        if (0x40..=0x4F).contains(&op2) {
+            let modrm = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+            let (dst, src) = decode_reg_modrm(rex, modrm)?;
+            let cond = XCond::from_nibble(op2).ok_or(CodegenError::UnknownInstruction {
+                word: u32::from(op2),
+            })?;
+            return Ok((XAsmInst::CmovCC { cond, dst, src }, p + 1));
+        }
+        if op2 == 0xAF {
+            let modrm = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+            let (dst, right) = decode_reg_modrm(rex, modrm)?;
+            return Ok((XAsmInst::ImulRR { dst, right }, p + 1));
+        }
+        if matches!(op2, 0xB6 | 0xB7 | 0xBE | 0xBF) {
+            let (dst, mem, used) = decode_mem_operand(&slice[p..], rex)?;
+            let (width, signed) = match op2 {
+                0xB6 => (XWidth::Byte, false),
+                0xB7 => (XWidth::Half, false),
+                0xBE => (XWidth::Byte, true),
+                _ => (XWidth::Half, true),
+            };
+            return Ok((
+                XAsmInst::Load {
+                    width,
+                    signed,
+                    dst,
+                    mem,
+                },
+                p + used,
+            ));
+        }
+        return Err(CodegenError::UnknownInstruction {
+            word: u32::from(op2),
+        });
+    }
+    if prefix == 0xF3 {
+        let (xmm, mem, used) = decode_mem_operand(&slice[p..], rex)?;
+        return match op2 {
+            0x6F => Ok((
+                XAsmInst::LoadDqu {
+                    dst_xmm: XmmReg(xmm),
+                    mem,
+                },
+                p + used,
+            )),
+            0x7F => Ok((
+                XAsmInst::StoreDqu {
+                    src_xmm: XmmReg(xmm),
+                    mem,
+                },
+                p + used,
+            )),
+            _ => Err(CodegenError::UnknownInstruction {
+                word: u32::from(op2),
+            }),
+        };
+    }
+    if prefix == 0x66 {
+        if op2 == 0x3A && slice.get(p) == Some(&0x0B) {
+            let modrm = *slice.get(p + 1).ok_or(CodegenError::TruncatedCode)?;
+            if slice.get(p + 2) != Some(&0x03) {
+                return Err(CodegenError::UnknownInstruction { word: 0x3A0B });
+            }
+            let (dst, src) = decode_reg_modrm(rex, modrm)?;
+            return Ok((
+                XAsmInst::RoundSdZero {
+                    dst_xmm: XmmReg(dst),
+                    src_xmm: XmmReg(src),
+                },
+                p + 3,
+            ));
+        }
+        let modrm = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+        let (reg, rm) = decode_reg_modrm(rex, modrm)?;
+        return match op2 {
+            0x6E => Ok((
+                XAsmInst::MovqToXmm {
+                    dst_xmm: XmmReg(reg),
+                    src_gpr: rm,
+                },
+                p + 1,
+            )),
+            0x7E => Ok((
+                XAsmInst::MovqToGpr {
+                    dst_gpr: rm,
+                    src_xmm: XmmReg(reg),
+                },
+                p + 1,
+            )),
+            0x6F => Ok((
+                XAsmInst::MovDqaRR {
+                    dst_xmm: XmmReg(reg),
+                    src_xmm: XmmReg(rm),
+                },
+                p + 1,
+            )),
+            0x2E => Ok((
+                XAsmInst::UcomiSd {
+                    left_xmm: XmmReg(reg),
+                    right_xmm: XmmReg(rm),
+                },
+                p + 1,
+            )),
+            0xD4 => Ok((
+                XAsmInst::PaddqRR {
+                    dst_xmm: XmmReg(reg),
+                    right_xmm: XmmReg(rm),
+                },
+                p + 1,
+            )),
+            0x58 => Ok((
+                XAsmInst::AddpdRR {
+                    dst_xmm: XmmReg(reg),
+                    right_xmm: XmmReg(rm),
+                },
+                p + 1,
+            )),
+            0xEF => Ok((
+                XAsmInst::PxorRR {
+                    dst_xmm: XmmReg(reg),
+                    right_xmm: XmmReg(rm),
+                },
+                p + 1,
+            )),
+            _ => Err(CodegenError::UnknownInstruction {
+                word: u32::from(op2),
+            }),
+        };
+    }
+    // `prefix == 0xF2`.
+    let modrm = *slice.get(p).ok_or(CodegenError::TruncatedCode)?;
+    if matches!(op2, 0x10 | 0x11) && modrm & 0xC0 != 0xC0 {
+        let (xmm, mem, used) = decode_mem_operand(&slice[p..], rex)?;
+        return if op2 == 0x10 {
+            Ok((
+                XAsmInst::LoadSd {
+                    dst_xmm: XmmReg(xmm),
+                    mem,
+                },
+                p + used,
+            ))
+        } else {
+            Ok((
+                XAsmInst::StoreSd {
+                    src_xmm: XmmReg(xmm),
+                    mem,
+                },
+                p + used,
+            ))
+        };
+    }
+    let (reg, rm) = decode_reg_modrm(rex, modrm)?;
+    match op2 {
+        0x10 => Ok((
+            XAsmInst::MovSdRR {
+                dst_xmm: XmmReg(reg),
+                src_xmm: XmmReg(rm),
+            },
+            p + 1,
+        )),
+        0x58 => Ok((
+            XAsmInst::AddSd {
+                dst_xmm: XmmReg(reg),
+                right_xmm: XmmReg(rm),
+            },
+            p + 1,
+        )),
+        0x5C => Ok((
+            XAsmInst::SubSd {
+                dst_xmm: XmmReg(reg),
+                right_xmm: XmmReg(rm),
+            },
+            p + 1,
+        )),
+        0x59 => Ok((
+            XAsmInst::MulSd {
+                dst_xmm: XmmReg(reg),
+                right_xmm: XmmReg(rm),
+            },
+            p + 1,
+        )),
+        0x5E => Ok((
+            XAsmInst::DivSd {
+                dst_xmm: XmmReg(reg),
+                right_xmm: XmmReg(rm),
+            },
+            p + 1,
+        )),
+        0x51 => Ok((
+            XAsmInst::SqrtSd {
+                dst_xmm: XmmReg(reg),
+                src_xmm: XmmReg(rm),
+            },
+            p + 1,
+        )),
+        0x2A => Ok((
+            XAsmInst::Cvtsi2Sd {
+                dst_xmm: XmmReg(reg),
+                src_gpr: rm,
+            },
+            p + 1,
+        )),
+        0x2C => Ok((
+            XAsmInst::CvttSd2Si {
+                dst_gpr: reg,
+                src_xmm: XmmReg(rm),
+            },
+            p + 1,
+        )),
+        _ => Err(CodegenError::UnknownInstruction {
+            word: u32::from(op2),
+        }),
+    }
+}
+
+fn decode_mem_operand(slice: &[u8], rex: u8) -> Result<(u8, XMem, usize), CodegenError> {
+    let modrm = *slice.first().ok_or(CodegenError::TruncatedCode)?;
+    let mod_bits = modrm >> 6;
+    if mod_bits == 3 {
+        return Err(CodegenError::UnknownInstruction {
+            word: u32::from(modrm),
+        });
+    }
+    let reg = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
+    let rm = modrm & 7;
+    let b_ext = (rex & 1) << 3;
+    let x_ext = ((rex >> 1) & 1) << 3;
+    let mut used = 1_usize;
+    let (base, index, disp_len) = if rm == 4 {
+        let sib = *slice.get(1).ok_or(CodegenError::TruncatedCode)?;
+        used += 1;
+        let scale = Scale::from_bits(sib >> 6);
+        let idx_raw = (sib >> 3) & 7;
+        let base_raw = sib & 7;
+        let index = if idx_raw == 4 && x_ext == 0 {
+            None
+        } else {
+            Some((x_ext | idx_raw, scale))
+        };
+        if mod_bits == 0 && base_raw == 5 {
+            (None, index, 4)
+        } else {
+            let dl = match mod_bits {
+                1 => 1,
+                2 => 4,
+                _ => 0,
+            };
+            (Some(b_ext | base_raw), index, dl)
+        }
+    } else if mod_bits == 0 && rm == 5 {
+        return Err(CodegenError::UnknownInstruction {
+            word: u32::from(modrm),
+        });
+    } else {
+        let dl = match mod_bits {
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+        (Some(b_ext | rm), None, dl)
+    };
+    let disp = match disp_len {
+        1 => i32::from(
+            slice
+                .get(used)
+                .ok_or(CodegenError::TruncatedCode)?
+                .cast_signed(),
+        ),
+        4 => read_i32(slice, used)?,
+        _ => 0,
+    };
+    used += disp_len;
+    Ok((reg, XMem { base, index, disp }, used))
+}
+
+fn read_i32(slice: &[u8], offset: usize) -> Result<i32, CodegenError> {
+    let raw: [u8; 4] = slice
+        .get(offset..offset + 4)
+        .ok_or(CodegenError::TruncatedCode)?
+        .try_into()
+        .map_err(|_| CodegenError::TruncatedCode)?;
+    Ok(i32::from_le_bytes(raw))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct X64Fixup {
+    patch_offset: usize,
+    next_ip: usize,
+    label: Label,
+}
+
+/// Stateful `x86-64` assembler with label binding, `rel32` patching, and unwind data.
+#[derive(Clone, Debug, Default)]
+pub struct X86_64Assembler {
+    bytes: Vec<u8>,
+    labels: Vec<Option<usize>>,
+    fixups: Vec<X64Fixup>,
+    unwind: Option<UnwindInfo>,
+}
+
+impl X86_64Assembler {
+    /// Creates an empty `x86-64` assembler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current byte offset from the start of the emitted buffer.
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Allocates a new unbound [`Label`].
+    ///
+    /// # Errors
+    /// Returns [`CodegenError::TooManyValues`] if label identifiers overflow `u32`.
+    pub fn create_label(&mut self) -> Result<Label, CodegenError> {
+        let id = u32::try_from(self.labels.len()).map_err(|_| CodegenError::TooManyValues)?;
+        self.labels.push(None);
+        Ok(Label(id))
+    }
+
+    /// Binds `label` at the current byte offset.
+    ///
+    /// # Errors
+    /// Returns [`CodegenError::UnboundLabel`] or [`CodegenError::DuplicateLabel`].
+    pub fn bind_label(&mut self, label: Label) -> Result<(), CodegenError> {
+        let pos = self.bytes.len();
+        let slot = self
+            .labels
+            .get_mut(label.0 as usize)
+            .ok_or(CodegenError::UnboundLabel { id: label.0 })?;
+        if slot.is_some() {
+            return Err(CodegenError::DuplicateLabel { id: label.0 });
+        }
+        *slot = Some(pos);
+        Ok(())
+    }
+
+    /// Emits one instruction without label fixups.
+    ///
+    /// # Errors
+    /// Returns [`CodegenError`] if any operand cannot be encoded.
+    pub fn emit(&mut self, inst: XAsmInst) -> Result<(), CodegenError> {
+        encode_x64_one(inst, &mut self.bytes)
+    }
+
+    /// Emits `JMP label` (`E9 rel32`).
+    pub fn jmp(&mut self, label: Label) {
+        self.bytes.push(0xE9);
+        self.push_rel32(label);
+    }
+
+    /// Emits `CALL label` (`E8 rel32`).
+    pub fn call(&mut self, label: Label) {
+        self.bytes.push(0xE8);
+        self.push_rel32(label);
+    }
+
+    /// Emits `Jcc label` (`0F 80+cc rel32`).
+    pub fn jcc(&mut self, cond: XCond, label: Label) {
+        self.bytes.push(0x0F);
+        self.bytes.push(0x80 | cond.nibble());
+        self.push_rel32(label);
+    }
+
+    /// Emits `LEA dst, [rip + label]`.
+    ///
+    /// # Errors
+    /// Returns [`CodegenError::Encode`] if `dst >= 16`.
+    pub fn lea_rip(&mut self, dst: u8, label: Label) -> Result<(), CodegenError> {
+        check_gpr(dst)?;
+        self.bytes.push(rex_w(dst, 0));
+        self.bytes.push(0x8D);
+        self.bytes.push(((dst & 7) << 3) | 5);
+        self.push_rel32(label);
+        Ok(())
+    }
+
+    /// Attaches frame unwind metadata encoded during [`Self::finish`].
+    pub fn set_unwind(&mut self, info: UnwindInfo) {
+        self.unwind = Some(info);
+    }
+
+    /// Patches every `rel32` reference, encodes unwind tables, and returns
+    /// [`AssembledCode`].
+    ///
+    /// # Errors
+    /// Returns [`CodegenError::UnboundLabel`], [`CodegenError::BranchOutOfRange`],
+    /// or [`CodegenError::Encode`].
+    pub fn finish(mut self) -> Result<AssembledCode, CodegenError> {
+        let mut label_offsets = Vec::with_capacity(self.labels.len());
+        for (idx, pos) in self.labels.iter().enumerate() {
+            let off = pos.ok_or(CodegenError::UnboundLabel {
+                id: u32::try_from(idx).unwrap_or(u32::MAX),
+            })?;
+            label_offsets.push(off);
+        }
+        for fixup in self.fixups {
+            let target = self
+                .labels
+                .get(fixup.label.0 as usize)
+                .copied()
+                .flatten()
+                .ok_or(CodegenError::UnboundLabel { id: fixup.label.0 })?;
+            let delta = i64::try_from(target)
+                .map_err(|_| CodegenError::BranchOutOfRange { offset: i64::MAX })?
+                - i64::try_from(fixup.next_ip)
+                    .map_err(|_| CodegenError::BranchOutOfRange { offset: i64::MAX })?;
+            let rel32 = i32::try_from(delta)
+                .map_err(|_| CodegenError::BranchOutOfRange { offset: delta })?;
+            let patch = fixup.patch_offset;
+            self.bytes[patch..patch + 4].copy_from_slice(&rel32.to_le_bytes());
+        }
+        let code_size = u32::try_from(self.bytes.len()).map_err(|_| CodegenError::FrameTooLarge)?;
+        let info = self.unwind.unwrap_or_else(|| UnwindInfo::leaf(code_size));
+        let unwind = UnwindData::build(TargetArch::X86_64, &info, code_size)?;
+        Ok(AssembledCode::new(
+            TargetArch::X86_64,
+            self.bytes,
+            label_offsets,
+            unwind,
+        ))
+    }
+
+    fn push_rel32(&mut self, label: Label) {
+        let patch_offset = self.bytes.len();
+        self.bytes.extend_from_slice(&0_i32.to_le_bytes());
+        self.fixups.push(X64Fixup {
+            patch_offset,
+            next_ip: self.bytes.len(),
+            label,
+        });
     }
 }
 

@@ -36,9 +36,9 @@ evidence = ["Kani compressed-pointer harnesses", "Verus SATB/cage invariant mode
 [[crate]]
 name = "ae-codegen"
 tier = 2
-max_unsafe_blocks = 9
-justification = "Apple Silicon strict W^X publication of ae-codegen machine code: page-size query, MAP_JIT allocation, pthread_jit_write_protect_np write/execute transitions, instruction-cache invalidation, the leaf call, and munmap. Constant blinding and Spectre masking are safe transforms."
-evidence = ["CPU execution of an emitted add leaf", "CPU execution of a spilled xor chain", "emulator agreement with IR interpretation", "SAFETY review"]
+max_unsafe_blocks = 16
+justification = "Strict W^X publication of ae-codegen machine code across macOS (MAP_JIT, pthread_jit_write_protect_np, sys_icache_invalidate), Linux (mmap, mprotect, __clear_cache on aarch64), and Windows (VirtualAlloc, VirtualProtect, VirtualFree, FlushInstructionCache), plus the shared copy, leaf call transmute, and `pub unsafe fn PublishedCode::{call,call_at}` contracts ensuring arbitrary assembled code cannot be invoked from safe Rust (D13). sysconf(SC_PAGESIZE) is declared safe inside the POSIX extern block because it accepts only a scalar constant and never touches pointers. Constant blinding, Spectre masking, assemblers, emulators, and unwind encoders are safe Rust. Scoped architectural exception approved by coordinator (swarm board #25 and #52)."
+evidence = ["CPU execution of emitted leaves and randomized ARM64 assembler programs (branches, labels, loads, stores, calls, FP/SIMD regs)", "emulator agreement with IR interpretation and randomized ARM64/x86-64 differential suites", "unwind table round-trip validation (DWARF .eh_frame, macOS compact unwind, Windows .pdata/.xdata)", "SAFETY review and sec-verifier audit"]
 
 [[crate]]
 name = "ae-text"

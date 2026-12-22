@@ -33,11 +33,76 @@ mod wx;
 mod x86_64;
 mod x86_64_emu;
 
+pub use arm64::{
+    AInst, Arm64Assembler, Arm64Cond, Arm64Mem, FpReg, MemWidth, PairAddr, decode_a64,
+    decode_a64_word, encode_a64, encode_a64_word,
+};
 pub use blind::random_blinding_key;
+pub use emu::{EmuCallback, EmuEnv, EmuOutput, emulate_arm64};
 pub use error::CodegenError;
 pub use ir::{Function, Opcode, Value, interpret, number_remainder};
 pub use peak::{PeakStats, SmtProof, optimize_peak, verify_smt};
-pub use wx::PublishedLeaves;
+pub use wx::{
+    CompactUnwindEntry, PublishedCode, PublishedLeaves, RuntimeFunction, SavedReg, UnwindData,
+    UnwindInfo,
+};
+pub use x86_64::{
+    Scale, X86_64Assembler, XAsmInst, XCond, XMem, XWidth, XmmReg, decode_x64, encode_x64,
+};
+pub use x86_64_emu::emulate_x86_64;
+
+/// Position-independent label emitted by [`Arm64Assembler`] or [`X86_64Assembler`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Label(pub u32);
+
+/// Finished machine-code buffer with resolved labels and encoded unwind data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssembledCode {
+    target: TargetArch,
+    bytes: Vec<u8>,
+    label_offsets: Vec<usize>,
+    unwind: UnwindData,
+}
+
+impl AssembledCode {
+    pub(crate) fn new(
+        target: TargetArch,
+        bytes: Vec<u8>,
+        label_offsets: Vec<usize>,
+        unwind: UnwindData,
+    ) -> Self {
+        Self {
+            target,
+            bytes,
+            label_offsets,
+            unwind,
+        }
+    }
+
+    /// Target ISA of [`Self::bytes`].
+    #[must_use]
+    pub const fn target(&self) -> TargetArch {
+        self.target
+    }
+
+    /// Encoded machine instructions.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Byte offset where `label` was bound, if present in this buffer.
+    #[must_use]
+    pub fn label_offset(&self, label: Label) -> Option<usize> {
+        self.label_offsets.get(label.0 as usize).copied()
+    }
+
+    /// Encoded DWARF `.eh_frame`, macOS compact unwind, and Windows `.pdata`/`.xdata`.
+    #[must_use]
+    pub const fn unwind(&self) -> &UnwindData {
+        &self.unwind
+    }
+}
 
 /// Native instruction set architecture targeted by [`compile_for`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,7 +133,12 @@ impl TargetArch {
         }
     }
 
-    /// Whether strict W^X native execution is supported on the running OS + CPU.
+    /// Whether strict W^X native execution of compiler-emitted [`CompiledCode`]
+    /// leaves is supported on the running OS + CPU.
+    ///
+    /// Note: Windows `x86_64` is excluded for `CompiledCode` until the compiler
+    /// lowers to the Win64 ABI (the current `x86_64` backend emits System V AMD64).
+    /// [`PublishedCode`] still supports Windows `x86_64` for caller-supplied Win64 code.
     #[must_use]
     pub const fn host_can_publish_wx() -> bool {
         cfg!(any(
@@ -76,7 +146,8 @@ impl TargetArch {
             all(
                 target_os = "linux",
                 any(target_arch = "aarch64", target_arch = "x86_64")
-            )
+            ),
+            all(target_os = "windows", target_arch = "aarch64")
         ))
     }
 }

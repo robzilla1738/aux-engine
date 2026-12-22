@@ -58,84 +58,102 @@ fn raw_text_parent(document: &HtmlDocument, slot: NodeSlot) -> bool {
     })
 }
 
-fn serialize_node(document: &HtmlDocument, slot: NodeSlot, out: &mut String) {
-    let Some(node) = document.node(slot) else {
-        return;
-    };
-    match &node.kind {
-        NodeKind::Document | NodeKind::DocumentFragment => {
-            serialize_children_into(document, slot, out);
-        }
-        NodeKind::Doctype(doctype) => {
-            out.push_str("<!DOCTYPE ");
-            if let Some(name) = &doctype.name {
-                out.push_str(name);
+fn serialize_node(document: &HtmlDocument, root: NodeSlot, out: &mut String) {
+    enum Task<'a> {
+        Enter(NodeSlot),
+        Close(&'a str),
+    }
+
+    let mut stack = vec![Task::Enter(root)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Close(tag) => {
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
             }
-            if let Some(public_id) = &doctype.public_id {
-                out.push_str(" PUBLIC \"");
-                out.push_str(public_id);
-                out.push('"');
-            }
-            if let Some(system_id) = &doctype.system_id {
-                if doctype.public_id.is_none() {
-                    out.push_str(" SYSTEM");
+            Task::Enter(slot) => {
+                let Some(node) = document.node(slot) else {
+                    continue;
+                };
+                match &node.kind {
+                    NodeKind::Document | NodeKind::DocumentFragment => {
+                        for child in document.children(slot).into_iter().rev() {
+                            stack.push(Task::Enter(child));
+                        }
+                    }
+                    NodeKind::Doctype(doctype) => {
+                        out.push_str("<!DOCTYPE ");
+                        if let Some(name) = &doctype.name {
+                            out.push_str(name);
+                        }
+                        if let Some(public_id) = &doctype.public_id {
+                            out.push_str(" PUBLIC \"");
+                            out.push_str(public_id);
+                            out.push('"');
+                        }
+                        if let Some(system_id) = &doctype.system_id {
+                            if doctype.public_id.is_none() {
+                                out.push_str(" SYSTEM");
+                            }
+                            out.push_str(" \"");
+                            out.push_str(system_id);
+                            out.push('"');
+                        }
+                        out.push('>');
+                    }
+                    NodeKind::Comment(data) => {
+                        out.push_str("<!--");
+                        out.push_str(data);
+                        out.push_str("-->");
+                    }
+                    NodeKind::ProcessingInstruction { target, data } => {
+                        out.push_str("<?");
+                        out.push_str(target);
+                        out.push(' ');
+                        out.push_str(data);
+                        out.push_str("?>");
+                    }
+                    NodeKind::Text(text) => {
+                        if node
+                            .parent
+                            .is_some_and(|parent| raw_text_parent(document, parent))
+                        {
+                            out.push_str(text);
+                        } else {
+                            escape_text(text, out);
+                        }
+                    }
+                    NodeKind::Element(element) => {
+                        let tag = document.resolve_atom(element.tag).unwrap_or("");
+                        out.push('<');
+                        out.push_str(tag);
+                        for attr in &element.attributes {
+                            out.push(' ');
+                            if let Some(prefix) =
+                                attr.prefix.and_then(|atom| document.resolve_atom(atom))
+                            {
+                                out.push_str(prefix);
+                                out.push(':');
+                            }
+                            let local = document.resolve_atom(attr.local_name).unwrap_or("");
+                            out.push_str(local);
+                            out.push_str("=\"");
+                            escape_attribute(&attr.value, out);
+                            out.push('"');
+                        }
+                        out.push('>');
+                        if is_void(document, slot) {
+                            continue;
+                        }
+                        stack.push(Task::Close(tag));
+                        let children_root = element.template_contents.unwrap_or(slot);
+                        for child in document.children(children_root).into_iter().rev() {
+                            stack.push(Task::Enter(child));
+                        }
+                    }
                 }
-                out.push_str(" \"");
-                out.push_str(system_id);
-                out.push('"');
             }
-            out.push('>');
-        }
-        NodeKind::Comment(data) => {
-            out.push_str("<!--");
-            out.push_str(data);
-            out.push_str("-->");
-        }
-        NodeKind::ProcessingInstruction { target, data } => {
-            out.push_str("<?");
-            out.push_str(target);
-            out.push(' ');
-            out.push_str(data);
-            out.push_str("?>");
-        }
-        NodeKind::Text(text) => {
-            if node
-                .parent
-                .is_some_and(|parent| raw_text_parent(document, parent))
-            {
-                out.push_str(text);
-            } else {
-                escape_text(text, out);
-            }
-        }
-        NodeKind::Element(element) => {
-            let tag = document.resolve_atom(element.tag).unwrap_or("");
-            out.push('<');
-            out.push_str(tag);
-            for attr in &element.attributes {
-                out.push(' ');
-                if let Some(prefix) = attr.prefix.and_then(|atom| document.resolve_atom(atom)) {
-                    out.push_str(prefix);
-                    out.push(':');
-                }
-                let local = document.resolve_atom(attr.local_name).unwrap_or("");
-                out.push_str(local);
-                out.push_str("=\"");
-                escape_attribute(&attr.value, out);
-                out.push('"');
-            }
-            out.push('>');
-            if is_void(document, slot) {
-                return;
-            }
-            if let Some(contents) = element.template_contents {
-                serialize_children_into(document, contents, out);
-            } else {
-                serialize_children_into(document, slot, out);
-            }
-            out.push_str("</");
-            out.push_str(tag);
-            out.push('>');
         }
     }
 }

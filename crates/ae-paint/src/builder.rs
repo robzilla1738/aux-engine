@@ -383,7 +383,6 @@ impl<'a> DisplayListBuilder<'a> {
             false,
             false,
             None,
-            None,
         );
         let (ordered_items, ordered_hits) = recorder.flatten_stacking_contexts();
         self.properties = recorder.properties;
@@ -612,369 +611,429 @@ impl Recorder<'_> {
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn walk(
         &mut self,
-        fragment: &Fragment,
-        mut context: effects::PropertyContext,
-        suppressed: bool,
-        in_math: bool,
-        is_flex_or_grid_item: bool,
-        grid: Option<&box_decoration::SharedGridLines>,
-        active_scroll_container: Option<NodeSlot>,
+        root: &Fragment,
+        root_context: effects::PropertyContext,
+        root_suppressed: bool,
+        root_in_math: bool,
+        root_is_flex_or_grid_item: bool,
+        root_scroll_container: Option<NodeSlot>,
     ) {
-        // The box was parented under an opacity or filter ancestor. Its
-        // containing block's clip replaces the clips of the elements in between.
-        if let Some(cb) = fragment.clip_from
-            && let Some(clip) = self.clips_at.get(&cb).copied()
-        {
-            context.clip = clip;
-        }
-        let slot = fragment_slot(self.index);
-        self.index = self.index.saturating_add(1);
-        self.diagnostics.fragments += 1;
-
-        let styles = self.styles;
-        let style = styles.get(&slot);
-        if style.is_some() {
-            self.diagnostics.styled_fragments += 1;
-        } else {
-            self.diagnostics.unstyled_fragments += 1;
-        }
-
-        let saved_sc = self.active_sc;
-        let saved_target = self.active_target;
-        let saved_phase = self.paint_phase;
-        if let Some(group) = fragment.paint_group()
-            && let Some(&(sc_id, layer_id)) = self.paint_groups.get(&group)
-        {
-            self.active_sc = sc_id;
-            self.active_target = PaintTarget::PositionedLayer(layer_id);
-        }
-        let saved_text_clip = self.text_clip_layers.clone();
-        let saved_box_origin = self.current_box_origin;
-        let saved_line = self.current_line;
-        self.paint_phase = match self.paint_phase {
-            // A float and an inline-block paint their subtrees atomically in
-            // their own phase.
-            phase @ (NormalPaintPhase::Float | NormalPaintPhase::Inline) => phase,
-            NormalPaintPhase::Block => match fragment.kind {
-                FragmentKind::Float { .. } => NormalPaintPhase::Float,
-                FragmentKind::Line
-                | FragmentKind::Text
-                | FragmentKind::InlineBlock
-                | FragmentKind::Effect => NormalPaintPhase::Inline,
-                _ => NormalPaintPhase::Block,
+        enum WalkTask<'f> {
+            Enter {
+                fragment: &'f Fragment,
+                context: effects::PropertyContext,
+                suppressed: bool,
+                in_math: bool,
+                is_flex_or_grid_item: bool,
+                grid_idx: Option<usize>,
+                active_scroll_container: Option<NodeSlot>,
             },
-        };
-        if matches!(fragment.kind, FragmentKind::Line) {
-            let line_id = self.next_line;
-            self.next_line = self.next_line.saturating_add(1);
-            self.current_line = Some(line_id);
+            Exit {
+                saved_sc: usize,
+                saved_target: PaintTarget,
+                saved_phase: NormalPaintPhase,
+                saved_text_clip: Option<std::sync::Arc<Vec<DisplayItemKind>>>,
+                saved_box_origin: Option<(NodeSlot, Option<ae_style::computed::BoxPseudo>)>,
+                saved_line: Option<u32>,
+                popped_grid: bool,
+            },
         }
-        let mut children_context = context;
-        let mut children_suppressed = suppressed;
-        let mut child_scroll_container = active_scroll_container;
 
-        // An effect fragment wraps an inline element's opacity or filter group
-        // around its split text, atomic, and float fragments. Reuse the same
-        // EffectNodeId and child StackingContext per `(active_sc, parent_effect,
-        // dom_slot)` so all boxes of that inline composite into one offscreen
-        // layer and emit contiguously (CSS Color 3 §3.2).
-        if matches!(fragment.kind, FragmentKind::Effect)
-            && let Some(style) = style
-        {
-            let cache_key = fragment
-                .node
-                .map(|node| (self.active_sc, context.effect, node));
-            if let Some(entry) = cache_key.and_then(|key| self.inline_effects.get(&key).copied()) {
-                children_context = entry.children_context;
-                children_suppressed = suppressed || entry.suppress_children;
-                self.active_sc = entry.sc_id;
-                self.active_target = PaintTarget::Normal;
-            } else {
-                let plan = effects::resolve(
-                    style,
-                    fragment.rect,
-                    [
-                        fragment.border.top,
-                        fragment.border.right,
-                        fragment.border.bottom,
-                        fragment.border.left,
-                    ],
-                    &mut self.property_diagnostics,
-                );
-                let force_nodes = fragment
-                    .node
-                    .is_some_and(|node| self.force_property_nodes.contains(&node));
-                let installed = effects::install(
-                    &plan,
-                    context,
+        let mut grids: Vec<box_decoration::SharedGridLines> = Vec::new();
+        let mut stack = vec![WalkTask::Enter {
+            fragment: root,
+            context: root_context,
+            suppressed: root_suppressed,
+            in_math: root_in_math,
+            is_flex_or_grid_item: root_is_flex_or_grid_item,
+            grid_idx: None,
+            active_scroll_container: root_scroll_container,
+        }];
+
+        while let Some(task) = stack.pop() {
+            match task {
+                WalkTask::Exit {
+                    saved_sc,
+                    saved_target,
+                    saved_phase,
+                    saved_text_clip,
+                    saved_box_origin,
+                    saved_line,
+                    popped_grid,
+                } => {
+                    if popped_grid {
+                        let _ = grids.pop();
+                    }
+                    self.active_sc = saved_sc;
+                    self.active_target = saved_target;
+                    self.paint_phase = saved_phase;
+                    self.text_clip_layers = saved_text_clip;
+                    self.current_box_origin = saved_box_origin;
+                    self.current_line = saved_line;
+                }
+                WalkTask::Enter {
+                    fragment,
+                    mut context,
                     suppressed,
-                    force_nodes,
-                    &mut self.properties,
-                    &mut self.property_diagnostics,
-                );
-                if force_nodes
-                    && !installed.suppress_own
-                    && !plan.has_multi_filter()
-                    && let Some(dom_node) = fragment.node
-                    && installed.own.transform != context.transform
-                    && installed.own.effect != context.effect
-                {
-                    self.animated_handles.entry(dom_node).or_default().push(
-                        effects::AnimatedPropertyHandles {
-                            transform: installed.own.transform,
-                            effect: installed.own.effect,
-                            border_box: fragment.rect,
-                        },
-                    );
-                }
-                children_context = installed.children;
-                children_suppressed = suppressed || installed.suppress_children;
-                let created_effect = plan.creates_effect_stacking_context();
-                let (sc_id, _) = self.enter_stacking_for_style(
-                    Some(style.as_ref()),
-                    fragment.node,
-                    slot,
-                    created_effect,
+                    in_math,
                     is_flex_or_grid_item,
-                );
-                if let Some(key) = cache_key
-                    && (created_effect || installed.suppress_children)
-                {
-                    self.inline_effects.insert(
-                        key,
-                        InlineEffectEntry {
-                            sc_id,
-                            children_context,
-                            suppress_children: installed.suppress_children,
+                    grid_idx,
+                    active_scroll_container,
+                } => {
+                    let grid = grid_idx.and_then(|i| grids.get(i));
+                    if let Some(cb) = fragment.clip_from
+                        && let Some(clip) = self.clips_at.get(&cb).copied()
+                    {
+                        context.clip = clip;
+                    }
+                    let slot = fragment_slot(self.index);
+                    self.index = self.index.saturating_add(1);
+                    self.diagnostics.fragments += 1;
+
+                    let styles = self.styles;
+                    let style = styles.get(&slot);
+                    if style.is_some() {
+                        self.diagnostics.styled_fragments += 1;
+                    } else {
+                        self.diagnostics.unstyled_fragments += 1;
+                    }
+
+                    let saved_sc = self.active_sc;
+                    let saved_target = self.active_target;
+                    let saved_phase = self.paint_phase;
+                    if let Some(group) = fragment.paint_group()
+                        && let Some(&(sc_id, layer_id)) = self.paint_groups.get(&group)
+                    {
+                        self.active_sc = sc_id;
+                        self.active_target = PaintTarget::PositionedLayer(layer_id);
+                    }
+                    let saved_text_clip = self.text_clip_layers.clone();
+                    let saved_box_origin = self.current_box_origin;
+                    let saved_line = self.current_line;
+                    self.paint_phase = match self.paint_phase {
+                        phase @ (NormalPaintPhase::Float | NormalPaintPhase::Inline) => phase,
+                        NormalPaintPhase::Block => match fragment.kind {
+                            FragmentKind::Float { .. } => NormalPaintPhase::Float,
+                            FragmentKind::Line
+                            | FragmentKind::Text
+                            | FragmentKind::InlineBlock
+                            | FragmentKind::Effect => NormalPaintPhase::Inline,
+                            _ => NormalPaintPhase::Block,
                         },
-                    );
-                }
-            }
-            // Spec: CSS Backgrounds 3 §3.2 & CSS Pseudo-Elements 4 §2.2 — a
-            // non-replaced inline ancestor's `background-color` paints beneath
-            // nested inline elements and `::before`/`::after` text fragments.
-            let inline_bounds = fragment
-                .inline_content_box
-                .and_then(|(cy, ch)| {
-                    paint_rect(ae_layout::PhysicalRect {
-                        x: fragment.rect.x,
-                        y: cy,
-                        width: fragment.rect.width,
-                        height: ch,
-                    })
-                })
-                .or_else(|| paint_rect(fragment.rect));
-            if !children_suppressed
-                && fragment.box_pseudo.is_none()
-                && let Some(dom_node) = fragment.node
-                && let Some(rect) = inline_bounds
-                && !rect.is_empty()
-            {
-                let idx = self.hit_regions.len();
-                self.hit_regions.push(HitTestRegion {
-                    dom_node,
-                    rect,
-                    transform: children_context.transform,
-                    clip: children_context.clip,
-                    scroll: children_context.scroll,
-                    scroll_container: active_scroll_container,
-                    is_text: false,
-                    pointer_events_none: is_pointer_events_none(style),
-                    visibility_hidden: !paints_visible(style),
-                });
-                self.push_hit_range(idx..idx + 1, NormalHitBucket::Inline);
-            }
-            let already_painted_box = fragment
-                .node
-                .is_some_and(|node| self.current_box_origin == Some((node, fragment.box_pseudo)));
-            if !children_suppressed && !already_painted_box && effect_wraps_nested_text(fragment) {
-                let start = self.items.len();
-                let edges = self.inline_fragment_edges(fragment);
-                if box_decoration::emit_inline_box(
-                    fragment,
-                    slot,
-                    style,
-                    self.images,
-                    edges,
-                    &mut self.items,
-                ) {
-                    for item in &mut self.items[start..] {
-                        item.transform = children_context.transform;
-                        item.clip = children_context.clip;
-                        item.effect = children_context.effect;
-                        item.scroll = children_context.scroll;
+                    };
+                    if matches!(fragment.kind, FragmentKind::Line) {
+                        let line_id = self.next_line;
+                        self.next_line = self.next_line.saturating_add(1);
+                        self.current_line = Some(line_id);
                     }
-                    if start < self.items.len() {
-                        self.push_range(start..self.items.len(), false);
-                    }
-                }
-            }
-        }
-        // Anonymous boxes are generated by layout and are not associated with an
-        // element, so they have no background of their own even if a caller leaves a
-        // style entry at their index (CSS 2.2 §9.2.1.1). The same holds for line
-        // boxes and text runs, which paint glyphs, not rects. Property nodes follow the
-        // same rule: only an element box can introduce a transform, group, or clip.
-        if is_box(&fragment.kind)
-            && let Some(style) = style
-        {
-            self.current_box_origin = fragment.node.map(|node| (node, fragment.box_pseudo));
-            let plan = effects::resolve(
-                style,
-                fragment.rect,
-                [
-                    fragment.border.top,
-                    fragment.border.right,
-                    fragment.border.bottom,
-                    fragment.border.left,
-                ],
-                &mut self.property_diagnostics,
-            );
-            let force_nodes = fragment
-                .node
-                .is_some_and(|node| self.force_property_nodes.contains(&node));
-            let installed = effects::install(
-                &plan,
-                context,
-                suppressed,
-                force_nodes,
-                &mut self.properties,
-                &mut self.property_diagnostics,
-            );
-            if force_nodes
-                && !installed.suppress_own
-                && !plan.has_multi_filter()
-                && let Some(dom_node) = fragment.node
-                && installed.own.transform != context.transform
-                && installed.own.effect != context.effect
-            {
-                self.animated_handles.entry(dom_node).or_default().push(
-                    effects::AnimatedPropertyHandles {
-                        transform: installed.own.transform,
-                        effect: installed.own.effect,
-                        border_box: fragment.rect,
-                    },
-                );
-            }
-            children_context = installed.children;
-            children_suppressed = suppressed || installed.suppress_children;
-            let creates_effect_sc = plan.creates_effect_stacking_context();
-            let (_, is_sc_root) = self.enter_stacking_for_style(
-                Some(style.as_ref()),
-                fragment.node,
-                slot,
-                creates_effect_sc,
-                is_flex_or_grid_item,
-            );
-            let own_suppressed = suppressed || installed.suppress_own;
-            self.record_box(
-                fragment,
-                slot,
-                style,
-                grid,
-                installed.own,
-                own_suppressed,
-                is_sc_root,
-            );
-            let mut own_scroll_container = active_scroll_container;
-            if !own_suppressed
-                && slot != fragment_slot(0)
-                && let Some(dom_node) = fragment.node
-                && fragment.box_pseudo.is_none()
-                && let Some(scroll_kind) = overflow_scroll_kind(style)
-            {
-                let (pad_rect, max_scroll_x, max_scroll_y) =
-                    compute_scroll_container_bounds(fragment, scroll_kind);
-                if let Some(padding_box) = pad_rect {
-                    if scroll_kind.user_scrollable() {
-                        self.scroll_containers.push(ScrollContainerInfo {
-                            dom_node,
-                            padding_box,
-                            max_scroll_x,
-                            max_scroll_y,
-                            transform: installed.own.transform,
-                            clip: installed.own.clip,
-                            scroll: installed.own.scroll,
-                        });
-                        if max_scroll_x > 0.0 || max_scroll_y > 0.0 {
-                            child_scroll_container = Some(dom_node);
-                            own_scroll_container = Some(dom_node);
-                        }
-                    }
-                    if let Some(&raw_offset) = self.element_scroll_offsets.get(&dom_node) {
-                        let clamped_x = raw_offset.x.clamp(0.0, max_scroll_x);
-                        let clamped_y = raw_offset.y.clamp(0.0, max_scroll_y);
-                        if (clamped_x != 0.0 || clamped_y != 0.0)
-                            && let Ok(tx_id) = self.properties.transforms.insert(
-                                children_context.transform,
-                                AffineTransform::translation(-clamped_x, -clamped_y),
-                            )
+                    let mut children_context = context;
+                    let mut children_suppressed = suppressed;
+                    let mut child_scroll_container = active_scroll_container;
+
+                    if matches!(fragment.kind, FragmentKind::Effect)
+                        && let Some(style) = style
+                    {
+                        let cache_key = fragment
+                            .node
+                            .map(|node| (self.active_sc, context.effect, node));
+                        if let Some(entry) =
+                            cache_key.and_then(|key| self.inline_effects.get(&key).copied())
                         {
-                            children_context.transform = tx_id;
+                            children_context = entry.children_context;
+                            children_suppressed = suppressed || entry.suppress_children;
+                            self.active_sc = entry.sc_id;
+                            self.active_target = PaintTarget::Normal;
+                        } else {
+                            let plan = effects::resolve(
+                                style,
+                                fragment.rect,
+                                [
+                                    fragment.border.top,
+                                    fragment.border.right,
+                                    fragment.border.bottom,
+                                    fragment.border.left,
+                                ],
+                                &mut self.property_diagnostics,
+                            );
+                            let force_nodes = fragment
+                                .node
+                                .is_some_and(|node| self.force_property_nodes.contains(&node));
+                            let installed = effects::install(
+                                &plan,
+                                context,
+                                suppressed,
+                                force_nodes,
+                                &mut self.properties,
+                                &mut self.property_diagnostics,
+                            );
+                            if force_nodes
+                                && !installed.suppress_own
+                                && !plan.has_multi_filter()
+                                && let Some(dom_node) = fragment.node
+                                && installed.own.transform != context.transform
+                                && installed.own.effect != context.effect
+                            {
+                                self.animated_handles.entry(dom_node).or_default().push(
+                                    effects::AnimatedPropertyHandles {
+                                        transform: installed.own.transform,
+                                        effect: installed.own.effect,
+                                        border_box: fragment.rect,
+                                    },
+                                );
+                            }
+                            children_context = installed.children;
+                            children_suppressed = suppressed || installed.suppress_children;
+                            let created_effect = plan.creates_effect_stacking_context();
+                            let (sc_id, _) = self.enter_stacking_for_style(
+                                Some(style.as_ref()),
+                                fragment.node,
+                                slot,
+                                created_effect,
+                                is_flex_or_grid_item,
+                            );
+                            if let Some(key) = cache_key
+                                && (created_effect || installed.suppress_children)
+                            {
+                                self.inline_effects.insert(
+                                    key,
+                                    InlineEffectEntry {
+                                        sc_id,
+                                        children_context,
+                                        suppress_children: installed.suppress_children,
+                                    },
+                                );
+                            }
                         }
+                        let inline_bounds = fragment
+                            .inline_content_box
+                            .and_then(|(cy, ch)| {
+                                paint_rect(ae_layout::PhysicalRect {
+                                    x: fragment.rect.x,
+                                    y: cy,
+                                    width: fragment.rect.width,
+                                    height: ch,
+                                })
+                            })
+                            .or_else(|| paint_rect(fragment.rect));
+                        if !children_suppressed
+                            && fragment.box_pseudo.is_none()
+                            && let Some(dom_node) = fragment.node
+                            && let Some(rect) = inline_bounds
+                            && !rect.is_empty()
+                        {
+                            let idx = self.hit_regions.len();
+                            self.hit_regions.push(HitTestRegion {
+                                dom_node,
+                                rect,
+                                transform: children_context.transform,
+                                clip: children_context.clip,
+                                scroll: children_context.scroll,
+                                scroll_container: active_scroll_container,
+                                is_text: false,
+                                pointer_events_none: is_pointer_events_none(style),
+                                visibility_hidden: !paints_visible(style),
+                            });
+                            self.push_hit_range(idx..idx + 1, NormalHitBucket::Inline);
+                        }
+                        let already_painted_box = fragment.node.is_some_and(|node| {
+                            self.current_box_origin == Some((node, fragment.box_pseudo))
+                        });
+                        if !children_suppressed
+                            && !already_painted_box
+                            && effect_wraps_nested_text(fragment)
+                        {
+                            let start = self.items.len();
+                            let edges = self.inline_fragment_edges(fragment);
+                            if box_decoration::emit_inline_box(
+                                fragment,
+                                slot,
+                                style,
+                                self.images,
+                                edges,
+                                &mut self.items,
+                            ) {
+                                for item in &mut self.items[start..] {
+                                    item.transform = children_context.transform;
+                                    item.clip = children_context.clip;
+                                    item.effect = children_context.effect;
+                                    item.scroll = children_context.scroll;
+                                }
+                                if start < self.items.len() {
+                                    self.push_range(start..self.items.len(), false);
+                                }
+                            }
+                        }
+                    }
+
+                    if is_box(&fragment.kind)
+                        && let Some(style) = style
+                    {
+                        self.current_box_origin =
+                            fragment.node.map(|node| (node, fragment.box_pseudo));
+                        let plan = effects::resolve(
+                            style,
+                            fragment.rect,
+                            [
+                                fragment.border.top,
+                                fragment.border.right,
+                                fragment.border.bottom,
+                                fragment.border.left,
+                            ],
+                            &mut self.property_diagnostics,
+                        );
+                        let force_nodes = fragment
+                            .node
+                            .is_some_and(|node| self.force_property_nodes.contains(&node));
+                        let installed = effects::install(
+                            &plan,
+                            context,
+                            suppressed,
+                            force_nodes,
+                            &mut self.properties,
+                            &mut self.property_diagnostics,
+                        );
+                        if force_nodes
+                            && !installed.suppress_own
+                            && !plan.has_multi_filter()
+                            && let Some(dom_node) = fragment.node
+                            && installed.own.transform != context.transform
+                            && installed.own.effect != context.effect
+                        {
+                            self.animated_handles.entry(dom_node).or_default().push(
+                                effects::AnimatedPropertyHandles {
+                                    transform: installed.own.transform,
+                                    effect: installed.own.effect,
+                                    border_box: fragment.rect,
+                                },
+                            );
+                        }
+                        children_context = installed.children;
+                        children_suppressed = suppressed || installed.suppress_children;
+                        let creates_effect_sc = plan.creates_effect_stacking_context();
+                        let (_, is_sc_root) = self.enter_stacking_for_style(
+                            Some(style.as_ref()),
+                            fragment.node,
+                            slot,
+                            creates_effect_sc,
+                            is_flex_or_grid_item,
+                        );
+                        let own_suppressed = suppressed || installed.suppress_own;
+                        self.record_box(
+                            fragment,
+                            slot,
+                            style,
+                            grid,
+                            installed.own,
+                            own_suppressed,
+                            is_sc_root,
+                        );
+                        let mut own_scroll_container = active_scroll_container;
+                        if !own_suppressed
+                            && slot != fragment_slot(0)
+                            && let Some(dom_node) = fragment.node
+                            && fragment.box_pseudo.is_none()
+                            && let Some(scroll_kind) = overflow_scroll_kind(style)
+                        {
+                            let (pad_rect, max_scroll_x, max_scroll_y) =
+                                compute_scroll_container_bounds(fragment, scroll_kind);
+                            if let Some(padding_box) = pad_rect {
+                                if scroll_kind.user_scrollable() {
+                                    self.scroll_containers.push(ScrollContainerInfo {
+                                        dom_node,
+                                        padding_box,
+                                        max_scroll_x,
+                                        max_scroll_y,
+                                        transform: installed.own.transform,
+                                        clip: installed.own.clip,
+                                        scroll: installed.own.scroll,
+                                    });
+                                    if max_scroll_x > 0.0 || max_scroll_y > 0.0 {
+                                        child_scroll_container = Some(dom_node);
+                                        own_scroll_container = Some(dom_node);
+                                    }
+                                }
+                                if let Some(&raw_offset) =
+                                    self.element_scroll_offsets.get(&dom_node)
+                                {
+                                    let clamped_x = raw_offset.x.clamp(0.0, max_scroll_x);
+                                    let clamped_y = raw_offset.y.clamp(0.0, max_scroll_y);
+                                    if (clamped_x != 0.0 || clamped_y != 0.0)
+                                        && let Ok(tx_id) = self.properties.transforms.insert(
+                                            children_context.transform,
+                                            AffineTransform::translation(-clamped_x, -clamped_y),
+                                        )
+                                    {
+                                        children_context.transform = tx_id;
+                                    }
+                                }
+                            }
+                        }
+                        if !own_suppressed {
+                            self.record_box_hit_region(
+                                fragment,
+                                style,
+                                installed.own,
+                                is_sc_root,
+                                own_scroll_container,
+                            );
+                        }
+                        if !(suppressed || installed.suppress_own)
+                            && box_decoration::has_background_clip_text(style)
+                        {
+                            let layers = box_decoration::build_text_clip_background_layers(
+                                fragment,
+                                style,
+                                slot,
+                                self.images,
+                                &mut self.diagnostics,
+                            );
+                            self.text_clip_layers =
+                                (!layers.is_empty()).then(|| std::sync::Arc::new(layers));
+                        }
+                    }
+
+                    self.paint_text_fragment(fragment, slot, style, context, suppressed, in_math);
+                    self.record_text_hit_region(fragment, style, context, active_scroll_container);
+                    self.paint_column_rule(fragment, slot, style, context, suppressed);
+
+                    if let Some(node) = fragment.node {
+                        self.clips_at.entry(node).or_insert(children_context.clip);
+                    }
+
+                    let child_in_math = in_math || matches!(fragment.kind, FragmentKind::Math);
+                    let (child_grid_idx, popped_grid) = match fragment.kind {
+                        FragmentKind::Table => {
+                            grids.push(box_decoration::SharedGridLines::collect(fragment));
+                            (Some(grids.len() - 1), true)
+                        }
+                        FragmentKind::TableRow => (grid_idx, false),
+                        _ => (None, false),
+                    };
+                    let child_is_flex_or_grid_item =
+                        matches!(fragment.kind, FragmentKind::Flex | FragmentKind::Grid);
+                    stack.push(WalkTask::Exit {
+                        saved_sc,
+                        saved_target,
+                        saved_phase,
+                        saved_text_clip,
+                        saved_box_origin,
+                        saved_line,
+                        popped_grid,
+                    });
+                    for child in fragment.children.iter().rev() {
+                        stack.push(WalkTask::Enter {
+                            fragment: child,
+                            context: children_context,
+                            suppressed: children_suppressed,
+                            in_math: child_in_math,
+                            is_flex_or_grid_item: child_is_flex_or_grid_item,
+                            grid_idx: child_grid_idx,
+                            active_scroll_container: child_scroll_container,
+                        });
                     }
                 }
             }
-            if !own_suppressed {
-                self.record_box_hit_region(
-                    fragment,
-                    style,
-                    installed.own,
-                    is_sc_root,
-                    own_scroll_container,
-                );
-            }
-            if !(suppressed || installed.suppress_own)
-                && box_decoration::has_background_clip_text(style)
-            {
-                let layers = box_decoration::build_text_clip_background_layers(
-                    fragment,
-                    style,
-                    slot,
-                    self.images,
-                    &mut self.diagnostics,
-                );
-                self.text_clip_layers = (!layers.is_empty()).then(|| std::sync::Arc::new(layers));
-            }
         }
-
-        self.paint_text_fragment(fragment, slot, style, context, suppressed, in_math);
-        self.record_text_hit_region(fragment, style, context, active_scroll_container);
-        self.paint_column_rule(fragment, slot, style, context, suppressed);
-
-        if let Some(node) = fragment.node {
-            self.clips_at.entry(node).or_insert(children_context.clip);
-        }
-
-        let child_in_math = in_math || matches!(fragment.kind, FragmentKind::Math);
-        let table;
-        let child_grid = match fragment.kind {
-            FragmentKind::Table => {
-                table = box_decoration::SharedGridLines::collect(fragment);
-                Some(&table)
-            }
-            FragmentKind::TableRow => grid,
-            _ => None,
-        };
-        let child_is_flex_or_grid_item =
-            matches!(fragment.kind, FragmentKind::Flex | FragmentKind::Grid);
-        for child in &fragment.children {
-            self.walk(
-                child,
-                children_context,
-                children_suppressed,
-                child_in_math,
-                child_is_flex_or_grid_item,
-                child_grid,
-                child_scroll_container,
-            );
-        }
-        self.active_sc = saved_sc;
-        self.active_target = saved_target;
-        self.paint_phase = saved_phase;
-        self.text_clip_layers = saved_text_clip;
-        self.current_box_origin = saved_box_origin;
-        self.current_line = saved_line;
     }
 
     /// Returns `(is_first_line, is_last_line)` for an inline fragment across
@@ -1449,56 +1508,80 @@ impl Recorder<'_> {
 
     fn emit_stacking_context(
         &mut self,
-        sc_id: usize,
+        root_sc_id: usize,
         pool: &mut [Option<DisplayItem>],
         out: &mut Vec<DisplayItem>,
         hit_pool: &mut [Option<HitTestRegion>],
         hit_out: &mut Vec<HitTestRegion>,
     ) {
-        let mut sc = std::mem::take(&mut self.contexts[sc_id]);
-        for range in sc.canvas_items {
-            drain_range(range, pool, out);
+        enum EmitTask {
+            Enter(usize),
+            Normal(Box<StackingContext>),
+            PositionedLayer(usize),
         }
-        for range in sc.own_items {
-            drain_range(range, pool, out);
-        }
-        for range in sc.own_hits {
-            drain_range(range, hit_pool, hit_out);
-        }
-        sc.neg_z
-            .sort_by_key(|entry| (entry.z_index, entry.tree_order, entry.seq));
-        for entry in sc.neg_z {
-            self.emit_stacking_context(entry.sc_id, pool, out, hit_pool, hit_out);
-        }
-        for range in sc.normal_block_items {
-            drain_range(range, pool, out);
-        }
-        for range in sc.normal_float_items {
-            drain_range(range, pool, out);
-        }
-        for range in sc.normal_inline_items {
-            drain_range(range, pool, out);
-        }
-        for range in sc.normal_block_hits {
-            drain_range(range, hit_pool, hit_out);
-        }
-        for range in sc.normal_float_hits {
-            drain_range(range, hit_pool, hit_out);
-        }
-        for range in sc.normal_inline_hits {
-            drain_range(range, hit_pool, hit_out);
-        }
-        for range in sc.normal_outline_items {
-            drain_range(range, pool, out);
-        }
-        sc.zero_or_auto
-            .sort_by_key(|entry| (entry.tree_order, entry.seq));
-        for entry in sc.zero_or_auto {
-            match entry.kind {
-                Step8Kind::StackingContext(child_sc) => {
-                    self.emit_stacking_context(child_sc, pool, out, hit_pool, hit_out);
+
+        let mut stack = vec![EmitTask::Enter(root_sc_id)];
+        while let Some(task) = stack.pop() {
+            match task {
+                EmitTask::Enter(sc_id) => {
+                    let mut sc = std::mem::take(&mut self.contexts[sc_id]);
+                    for range in std::mem::take(&mut sc.canvas_items) {
+                        drain_range(range, pool, out);
+                    }
+                    for range in std::mem::take(&mut sc.own_items) {
+                        drain_range(range, pool, out);
+                    }
+                    for range in std::mem::take(&mut sc.own_hits) {
+                        drain_range(range, hit_pool, hit_out);
+                    }
+                    let mut neg_z = std::mem::take(&mut sc.neg_z);
+                    neg_z.sort_by_key(|entry| (entry.z_index, entry.tree_order, entry.seq));
+                    stack.push(EmitTask::Normal(Box::new(sc)));
+                    for entry in neg_z.into_iter().rev() {
+                        stack.push(EmitTask::Enter(entry.sc_id));
+                    }
                 }
-                Step8Kind::PositionedLayer(layer_id) => {
+                EmitTask::Normal(mut sc) => {
+                    for range in sc.normal_block_items {
+                        drain_range(range, pool, out);
+                    }
+                    for range in sc.normal_float_items {
+                        drain_range(range, pool, out);
+                    }
+                    for range in sc.normal_inline_items {
+                        drain_range(range, pool, out);
+                    }
+                    for range in sc.normal_block_hits {
+                        drain_range(range, hit_pool, hit_out);
+                    }
+                    for range in sc.normal_float_hits {
+                        drain_range(range, hit_pool, hit_out);
+                    }
+                    for range in sc.normal_inline_hits {
+                        drain_range(range, hit_pool, hit_out);
+                    }
+                    for range in sc.normal_outline_items {
+                        drain_range(range, pool, out);
+                    }
+                    sc.zero_or_auto
+                        .sort_by_key(|entry| (entry.tree_order, entry.seq));
+                    sc.pos_z
+                        .sort_by_key(|entry| (entry.z_index, entry.tree_order, entry.seq));
+                    for entry in sc.pos_z.into_iter().rev() {
+                        stack.push(EmitTask::Enter(entry.sc_id));
+                    }
+                    for entry in sc.zero_or_auto.into_iter().rev() {
+                        match entry.kind {
+                            Step8Kind::StackingContext(child_sc) => {
+                                stack.push(EmitTask::Enter(child_sc));
+                            }
+                            Step8Kind::PositionedLayer(layer_id) => {
+                                stack.push(EmitTask::PositionedLayer(layer_id));
+                            }
+                        }
+                    }
+                }
+                EmitTask::PositionedLayer(layer_id) => {
                     let layer = std::mem::take(&mut self.positioned_layers[layer_id]);
                     for range in layer.block_items {
                         drain_range(range, pool, out);
@@ -1517,11 +1600,6 @@ impl Recorder<'_> {
                     }
                 }
             }
-        }
-        sc.pos_z
-            .sort_by_key(|entry| (entry.z_index, entry.tree_order, entry.seq));
-        for entry in sc.pos_z {
-            self.emit_stacking_context(entry.sc_id, pool, out, hit_pool, hit_out);
         }
     }
 
@@ -1627,12 +1705,13 @@ fn overflow_scroll_kind(style: &ComputedStyle) -> Option<OverflowScrollAxes> {
 }
 
 fn collect_descendant_max_edges(fragment: &Fragment, max_x: &mut f64, max_y: &mut f64) {
-    for child in &fragment.children {
-        if child.rect.width > 0.0 && child.rect.height > 0.0 {
-            *max_x = max_x.max(child.rect.x + child.rect.width);
-            *max_y = max_y.max(child.rect.y + child.rect.height);
+    let mut stack: Vec<&Fragment> = fragment.children.iter().collect();
+    while let Some(node) = stack.pop() {
+        if node.rect.width > 0.0 && node.rect.height > 0.0 {
+            *max_x = max_x.max(node.rect.x + node.rect.width);
+            *max_y = max_y.max(node.rect.y + node.rect.height);
         }
-        collect_descendant_max_edges(child, max_x, max_y);
+        stack.extend(node.children.iter());
     }
 }
 
@@ -1769,32 +1848,35 @@ fn paint_rect(rect: PhysicalRect) -> Option<Rect> {
 /// Records the `(first_line, last_line)` line-box indices spanned by each
 /// inline element origin for `box-decoration-break: slice` (CSS Fragmentation 3 §5).
 fn collect_inline_line_spans(
-    fragment: &Fragment,
-    current_line: Option<u32>,
+    root: &Fragment,
+    initial_line: Option<u32>,
     next_line: &mut u32,
     spans: &mut HashMap<(NodeSlot, Option<ae_style::computed::BoxPseudo>), (u32, u32)>,
 ) {
-    let line = if matches!(fragment.kind, FragmentKind::Line) {
-        let id = *next_line;
-        *next_line = next_line.saturating_add(1);
-        Some(id)
-    } else {
-        current_line
-    };
-    if let Some(line_id) = line
-        && matches!(fragment.kind, FragmentKind::Text | FragmentKind::Effect)
-        && let Some(node) = fragment.node
-    {
-        spans
-            .entry((node, fragment.box_pseudo))
-            .and_modify(|(first, last)| {
-                *first = (*first).min(line_id);
-                *last = (*last).max(line_id);
-            })
-            .or_insert((line_id, line_id));
-    }
-    for child in &fragment.children {
-        collect_inline_line_spans(child, line, next_line, spans);
+    let mut stack = vec![(root, initial_line)];
+    while let Some((fragment, current_line)) = stack.pop() {
+        let line = if matches!(fragment.kind, FragmentKind::Line) {
+            let id = *next_line;
+            *next_line = next_line.saturating_add(1);
+            Some(id)
+        } else {
+            current_line
+        };
+        if let Some(line_id) = line
+            && matches!(fragment.kind, FragmentKind::Text | FragmentKind::Effect)
+            && let Some(node) = fragment.node
+        {
+            spans
+                .entry((node, fragment.box_pseudo))
+                .and_modify(|(first, last)| {
+                    *first = (*first).min(line_id);
+                    *last = (*last).max(line_id);
+                })
+                .or_insert((line_id, line_id));
+        }
+        for child in fragment.children.iter().rev() {
+            stack.push((child, line));
+        }
     }
 }
 

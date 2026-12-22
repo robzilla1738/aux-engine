@@ -68,96 +68,139 @@ fn keyword<'a>(style: &'a ComputedStyle, property: &str) -> Option<&'a str> {
 /// contributing list items. A nested list establishes a separate scope.
 fn count_items(parent: &ElementNode<'_>) -> i32 {
     let mut count = 0_i32;
-    for child in &parent.children {
-        let Node::Element(element) = child else {
-            continue;
-        };
-        match keyword(element.style, "display") {
-            Some("none") => continue,
-            Some("list-item" | "flow-root list-item") => count = count.saturating_add(1),
-            _ => {}
-        }
-        if !is_list(element) {
-            count = count.saturating_add(count_items(element));
+    let mut stack: Vec<&ElementNode<'_>> = vec![parent];
+    while let Some(current) = stack.pop() {
+        for child in &current.children {
+            let Node::Element(element) = child else {
+                continue;
+            };
+            match keyword(element.style, "display") {
+                Some("none") => continue,
+                Some("list-item" | "flow-root list-item") => count = count.saturating_add(1),
+                _ => {}
+            }
+            if !is_list(element) {
+                stack.push(element);
+            }
         }
     }
     count
 }
 
-fn collect<'a>(element: &ElementNode<'a>, counter: &mut Counter, items: &mut Items<'a>) {
-    let style = element.style;
-    match keyword(style, "display") {
-        Some("none") => return,
-        Some("list-item" | "flow-root list-item") => {
-            let ordinal = if element.name == "li" {
-                style.list_ordinal.unwrap_or(counter.next)
-            } else {
-                counter.next
-            };
-            counter.next = ordinal.saturating_add(counter.step);
-            if let Some(slot) = element.node
-                && style.box_pseudo.is_none()
-                && keyword(style, "list-style-position") != Some("inside")
-                && keyword(style, "writing-mode").is_none_or(|mode| mode == "horizontal-tb")
-                && style.solid_list_image().is_none()
-            {
-                items.insert(slot, (style, ordinal));
+fn collect<'a>(root: &'a ElementNode<'a>, root_counter: &mut Counter, items: &mut Items<'a>) {
+    enum Task<'a> {
+        Enter {
+            element: &'a ElementNode<'a>,
+            scope_idx: usize,
+        },
+        PopScope,
+    }
+
+    let mut scopes = vec![Counter {
+        next: root_counter.next,
+        step: root_counter.step,
+    }];
+    let mut stack = vec![Task::Enter {
+        element: root,
+        scope_idx: 0,
+    }];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::PopScope => {
+                let _ = scopes.pop();
+            }
+            Task::Enter { element, scope_idx } => {
+                let style = element.style;
+                match keyword(style, "display") {
+                    Some("none") => continue,
+                    Some("list-item" | "flow-root list-item") => {
+                        let counter = &mut scopes[scope_idx];
+                        let ordinal = if element.name == "li" {
+                            style.list_ordinal.unwrap_or(counter.next)
+                        } else {
+                            counter.next
+                        };
+                        counter.next = ordinal.saturating_add(counter.step);
+                        if let Some(slot) = element.node
+                            && style.box_pseudo.is_none()
+                            && keyword(style, "list-style-position") != Some("inside")
+                            && keyword(style, "writing-mode")
+                                .is_none_or(|mode| mode == "horizontal-tb")
+                            && style.solid_list_image().is_none()
+                        {
+                            items.insert(slot, (style, ordinal));
+                        }
+                    }
+                    _ => {}
+                }
+                let child_scope = if is_list(element) {
+                    let reversed = element.name == "ol" && style.reversed_list;
+                    let next = style
+                        .list_ordinal
+                        .unwrap_or_else(|| if reversed { count_items(element) } else { 1 });
+                    scopes.push(Counter {
+                        next,
+                        step: if reversed { -1 } else { 1 },
+                    });
+                    stack.push(Task::PopScope);
+                    scopes.len() - 1
+                } else {
+                    scope_idx
+                };
+                for child in element.children.iter().rev() {
+                    if let Node::Element(child) = child {
+                        stack.push(Task::Enter {
+                            element: child,
+                            scope_idx: child_scope,
+                        });
+                    }
+                }
             }
         }
-        _ => {}
     }
-    let mut local;
-    let scope = if is_list(element) {
-        let reversed = element.name == "ol" && style.reversed_list;
-        local = Counter {
-            next: style
-                .list_ordinal
-                .unwrap_or_else(|| if reversed { count_items(element) } else { 1 }),
-            step: if reversed { -1 } else { 1 },
-        };
-        &mut local
-    } else {
-        counter
-    };
-    for child in &element.children {
-        if let Node::Element(child) = child {
-            collect(child, scope, items);
-        }
-    }
+    root_counter.next = scopes[0].next;
+    root_counter.step = scopes[0].step;
 }
 
 /// Align to the first in-flow line, even when it begins inside a block
 /// descendant or when its first glyph has a vertical offset.
-fn first_baseline(box_: &Fragment) -> Option<f64> {
-    match box_.kind {
-        FragmentKind::Line => Some(box_.rect.y + box_.line_ascent),
-        FragmentKind::Float { .. } | FragmentKind::Text => None,
-        _ => box_.children.iter().find_map(first_baseline),
+fn first_baseline(root: &Fragment) -> Option<f64> {
+    let mut stack = vec![root];
+    while let Some(box_) = stack.pop() {
+        match box_.kind {
+            FragmentKind::Line => return Some(box_.rect.y + box_.line_ascent),
+            FragmentKind::Float { .. } | FragmentKind::Text => {}
+            _ => {
+                for child in box_.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
     }
+    None
 }
 
-fn attach(
-    fragment: &mut Fragment,
-    items: &mut Items<'_>,
-    fonts: &FontSet,
-) -> Result<(), LayoutError> {
-    if fragment.box_pseudo.is_none()
-        && matches!(
-            fragment.kind,
-            FragmentKind::Block | FragmentKind::Float { .. }
-        )
-        && let Some((style, ordinal)) = fragment.node.and_then(|slot| items.remove(&slot))
-        && let Some(text) = style.marker_text(ordinal)
-    {
-        let used = resolve(style, &Inherited::detached())?;
-        let marker = marker_run(&text, &used, fonts, fragment, first_baseline(fragment))?;
-        fragment.children.insert(0, marker);
-    }
-    for child in &mut fragment.children {
+fn attach(root: &mut Fragment, items: &mut Items<'_>, fonts: &FontSet) -> Result<(), LayoutError> {
+    let mut stack = vec![root];
+    while let Some(fragment) = stack.pop() {
+        if fragment.box_pseudo.is_none()
+            && matches!(
+                fragment.kind,
+                FragmentKind::Block | FragmentKind::Float { .. }
+            )
+            && let Some((style, ordinal)) = fragment.node.and_then(|slot| items.remove(&slot))
+            && let Some(text) = style.marker_text(ordinal)
+        {
+            let used = resolve(style, &Inherited::detached())?;
+            let marker = marker_run(&text, &used, fonts, fragment, first_baseline(fragment))?;
+            fragment.children.insert(0, marker);
+        }
         if items.is_empty() {
             break;
         }
-        attach(child, items, fonts)?;
+        for child in fragment.children.iter_mut().rev() {
+            stack.push(child);
+        }
     }
     Ok(())
 }

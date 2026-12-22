@@ -1,0 +1,278 @@
+{
+  "schema": "aux-engine/render-depth/1",
+  "packet": "R00",
+  "recordedAt": "2026-12-22T16:15:04Z",
+  "engineSha": "158a095e6dd220da4d991e606619cb151269456b",
+  "stackedOn": "3b40898684e4da93b4e8a58e5eb66f45a28caa62",
+  "dirty": false,
+  "host": {
+    "os": "darwin",
+    "arch": "arm64",
+    "stackBytes": 8388608,
+    "declaredThread": true
+  },
+  "binary": {
+    "name": "ae-shell-headless",
+    "profile": "release",
+    "sha256": "bb3dcc17017402f4c9d9eca871e179c44c82fe14b1b9a7ec63c5bac38793c68e"
+  },
+  "baseline": {
+    "engineSha": "1d9dd4378",
+    "div_300": {
+      "status": "pass",
+      "exit_code": 0,
+      "output_bytes": 13967
+    },
+    "div_350": {
+      "status": "fail",
+      "reason": "crash-signal:SIGABRT",
+      "exit_code": -6,
+      "raw_exit_code": 134
+    }
+  },
+  "crateDepthTests8MiB": {
+    "ae-css": {
+      "command": "cargo test -p ae-css --test depth_safety",
+      "passed": 1,
+      "failed": 0,
+      "depths": [
+        1000,
+        10000
+      ],
+      "cases": [
+        "nested-css-rules"
+      ]
+    },
+    "ae-html": {
+      "command": "cargo test -p ae-html --test depth_safety",
+      "passed": 2,
+      "failed": 0,
+      "depths": [
+        1000,
+        10000
+      ],
+      "cases": [
+        "div",
+        "span",
+        "table",
+        "svg-g",
+        "programmatic-dom-serialize-dump"
+      ],
+      "parserOpenElementCap": 512
+    },
+    "ae-layout": {
+      "command": "cargo test -p ae-layout --test depth_safety",
+      "passed": 2,
+      "failed": 0,
+      "depths": [
+        100,
+        1000,
+        10000
+      ],
+      "cases": [
+        "div",
+        "span",
+        "flex",
+        "grid",
+        "table",
+        "svg-g"
+      ],
+      "shallow100Ok": true
+    },
+    "ae-paint": {
+      "command": "cargo test -p ae-paint --test depth_safety",
+      "passed": 1,
+      "failed": 0,
+      "depths": [
+        1000,
+        10000
+      ],
+      "cases": [
+        "display-list-builder"
+      ]
+    },
+    "ae-runtime": {
+      "command": "cargo test -p ae-runtime --test depth_safety",
+      "passed": 4,
+      "failed": 0,
+      "depths": [
+        100,
+        300,
+        350,
+        1000,
+        10000
+      ],
+      "cases": [
+        "div",
+        "span",
+        "flex",
+        "grid",
+        "table",
+        "svg-g",
+        "inside-markers",
+        "first-letter"
+      ],
+      "shallow100Ok": true
+    },
+    "ae-xslt": {
+      "command": "cargo test -p ae-xslt --test depth_safety",
+      "passed": 2,
+      "failed": 0,
+      "depths": [
+        1000,
+        10000
+      ],
+      "cases": [
+        "recursive-call-template",
+        "deep-xml-identity-transform"
+      ]
+    }
+  },
+  "releaseCrashtestRunner": {
+    "runner": "tools/conformance/crashtest_runner.py",
+    "total": 16,
+    "aborted": 0,
+    "exit0": 8,
+    "structuredExit1": 8,
+    "structuredExit1Message": "layout failed: unsupported layout value layout: nesting depth exceeded stack budget",
+    "results": [
+      {
+        "fixture": "css_nested_1000.html",
+        "status": "pass",
+        "reason": null,
+        "exit_code": 0,
+        "aborted": false,
+        "output_bytes": 13967,
+        "output_sha256": "c33778a95bbdb3b1832bf6fd25c8096c432511434d44f433d8669433cfd60516"
+      },
+      {
+        "fixture": "css_nested_10000.html",
+        "status": "pass",
+        "reason": null,
+        "exit_code": 0,
+        "aborted": false,
+        "output_bytes": 13967,
+        "output_sha256": "c33778a95bbdb3b1832bf6fd25c8096c432511434d44f433d8669433cfd60516"
+      },
+      {
+        "fixture": "div_1000.html",
+        "status": "fail",
+        "reason": "engine-exit:1",
+        "exit_code": 1,
+        "aborted": false
+      },
+      {
+        "fixture": "div_10000.html",
+        "status": "fail",
+        "reason": "engine-exit:1",
+        "exit_code": 1,
+        "aborted": false
+      },
+      {
+        "fixture": "div_300.html",
+        "status": "fail",
+        "reason": "engine-exit:1",
+        "exit_code": 1,
+        "aborted": false
+      },
+      {
+        "fixture": "div_350.html",
+        "status": "fail",
+        "reason": "engine-exit:1",
+        "exit_code": 1,
+        "aborted": false
+      },
+      {
+        "fixture": "flex_1000.html",
+        "status": "fail",
+        "reason": "engine-exit:1",
+        "exit_code": 1,
+        "aborted": false
+      },
+      {
+        "fixture": "flex_10000.html",
+        "status": "fail",
+        "reason": "engine-exit:1",
+        "exit_code": 1,
+        "aborted": false
+      },
+      {
+        "fixture": "grid_1000.html",
+        "status": "fail",
+        "reason": "engine-exit:1",
+        "exit_code": 1,
+        "aborted": false
+      },
+      {
+        "fixture": "grid_10000.html",
+        "status": "fail",
+        "reason": "engine-exit:1",
+        "exit_code": 1,
+        "aborted": false
+      },
+      {
+        "fixture": "span_1000.html",
+        "status": "pass",
+        "reason": null,
+        "exit_code": 0,
+        "aborted": false,
+        "output_bytes": 13967,
+        "output_sha256": "c33778a95bbdb3b1832bf6fd25c8096c432511434d44f433d8669433cfd60516"
+      },
+      {
+        "fixture": "span_10000.html",
+        "status": "pass",
+        "reason": null,
+        "exit_code": 0,
+        "aborted": false,
+        "output_bytes": 13967,
+        "output_sha256": "c33778a95bbdb3b1832bf6fd25c8096c432511434d44f433d8669433cfd60516"
+      },
+      {
+        "fixture": "svg_g_1000.html",
+        "status": "pass",
+        "reason": null,
+        "exit_code": 0,
+        "aborted": false,
+        "output_bytes": 13716,
+        "output_sha256": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8"
+      },
+      {
+        "fixture": "svg_g_10000.html",
+        "status": "pass",
+        "reason": null,
+        "exit_code": 0,
+        "aborted": false,
+        "output_bytes": 13716,
+        "output_sha256": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8"
+      },
+      {
+        "fixture": "table_1000.html",
+        "status": "pass",
+        "reason": null,
+        "exit_code": 0,
+        "aborted": false,
+        "output_bytes": 13967,
+        "output_sha256": "c33778a95bbdb3b1832bf6fd25c8096c432511434d44f433d8669433cfd60516"
+      },
+      {
+        "fixture": "table_10000.html",
+        "status": "pass",
+        "reason": null,
+        "exit_code": 0,
+        "aborted": false,
+        "output_bytes": 13967,
+        "output_sha256": "c33778a95bbdb3b1832bf6fd25c8096c432511434d44f433d8669433cfd60516"
+      }
+    ]
+  },
+  "releaseBlockDepthLimit8MiB": {
+    "highestExit0": 250,
+    "lowestStructuredExit1": 260,
+    "note": "Nested <div> block recursion hits the 25% headroom stack guard around depth 250-260 on an 8 MiB declared main thread; making layout passes and host render walks iterative belongs to R01."
+  },
+  "deferredToR01": [
+    "crates/ae-shell-headless/src/render.rs recursive walks and module graph walk",
+    "Replacing remaining guarded recursive layout passes so depth >= 260 block/flex/grid pages render instead of returning structured stack-budget errors"
+  ]
+}

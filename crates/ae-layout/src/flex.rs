@@ -33,6 +33,7 @@ pub(crate) fn layout(
     env: &BoxEnv<'_>,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
+    LayoutError::check_stack()?;
     let mut ctx = FlexCtx::new(element, env)?;
     let mut items = collect(element, &ctx)?;
     items.sort_by_key(|item| (item.order, item.index));
@@ -1212,6 +1213,7 @@ pub(crate) fn inline_intrinsic_cached(
     inherited: &Inherited,
     cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
+    LayoutError::check_stack()?;
     let memo = cache.and_then(|c| {
         c.get_intrinsic(element, 0, inherited)
             .map(Ok)

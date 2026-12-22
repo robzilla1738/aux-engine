@@ -507,6 +507,10 @@ enum Bookmark {
     InsertAfter(NodeSlot),
 }
 
+/// Maximum open-element nesting depth enforced by the HTML parser, matching Chromium's
+/// `kMaximumHTMLParserDOMTreeDepth` (512).
+pub const MAX_OPEN_ELEMENTS_DEPTH: usize = 512;
+
 /// Streaming WHATWG tree builder over the complete input stream.
 #[derive(Debug)]
 pub(super) struct TreeBuilder<'a> {
@@ -1152,6 +1156,18 @@ impl<'a> TreeBuilder<'a> {
             .document
             .create_element(namespace, name, attrs)
             .unwrap_or_else(|| self.capacity_failure());
+        if push && self.open_elements.len() >= MAX_OPEN_ELEMENTS_DEPTH - 1 {
+            // Attach beneath the penultimate open element instead of deepening the stack,
+            // keeping DOM depth <= 512 matching Chromium.
+            self.parse_error("tree-depth-limit-exceeded");
+            if let Some(&parent) = self
+                .open_elements
+                .get(self.open_elements.len().saturating_sub(2))
+            {
+                self.document.append_child(parent, element);
+                return element;
+            }
+        }
         let point = self.appropriate_place_for_insertion(None);
         self.insert_node_at(point, element);
         if push {

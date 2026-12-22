@@ -881,6 +881,7 @@ fn inline_box_emits_padded_rounded_background_and_border() -> Result<(), String>
         &ae_layout::ConstraintSpace::horizontal(200.0),
     )
     .map_err(|err| err.to_string())?;
+    drop(root_el);
     let mut map = crate::StyleMap::default();
     map.insert(root_slot, std::sync::Arc::new(root_style));
     map.insert(code_slot, std::sync::Arc::new(code_style));
@@ -983,6 +984,7 @@ fn inline_box_slices_horizontal_edges_across_line_breaks() -> Result<(), String>
         &ae_layout::ConstraintSpace::horizontal(200.0),
     )
     .map_err(|err| err.to_string())?;
+    drop(root_el);
     let mut by_node = std::collections::HashMap::new();
     by_node.insert(root_slot, std::sync::Arc::new(root_style));
     by_node.insert(span_slot, std::sync::Arc::new(span_style));

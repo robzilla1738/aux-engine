@@ -906,95 +906,130 @@ impl HtmlDocument {
     #[must_use]
     pub fn html5lib_tree_dump(&self) -> String {
         let mut out = String::new();
-        for child in self.children(self.root) {
-            self.dump_node(child, 0, &mut out);
+        let mut stack: Vec<DumpTask> = self
+            .children(self.root)
+            .into_iter()
+            .rev()
+            .map(|slot| DumpTask::Node { slot, depth: 0 })
+            .collect();
+
+        while let Some(task) = stack.pop() {
+            match task {
+                DumpTask::Line(line) => out.push_str(&line),
+                DumpTask::Node { slot, depth } => {
+                    let Some(node) = self.node(slot) else {
+                        continue;
+                    };
+                    let indent = "  ".repeat(depth);
+                    match &node.kind {
+                        NodeKind::Document | NodeKind::DocumentFragment => {
+                            for child in self.children(slot).into_iter().rev() {
+                                stack.push(DumpTask::Node { slot: child, depth });
+                            }
+                        }
+                        NodeKind::Doctype(dt) => {
+                            let _ = write!(out, "| {indent}<!DOCTYPE");
+                            if let Some(name) = &dt.name {
+                                let _ = write!(out, " {name}");
+                            } else {
+                                out.push(' ');
+                            }
+                            if dt.public_id.is_some() || dt.system_id.is_some() {
+                                let pub_id = dt.public_id.as_deref().unwrap_or("");
+                                let sys_id = dt.system_id.as_deref().unwrap_or("");
+                                let _ = write!(out, " \"{pub_id}\" \"{sys_id}\"");
+                            }
+                            out.push_str(">\n");
+                        }
+                        NodeKind::Text(text) => {
+                            let _ = writeln!(out, "| {indent}\"{text}\"");
+                        }
+                        NodeKind::Comment(data) => {
+                            let _ = writeln!(out, "| {indent}<!-- {data} -->");
+                        }
+                        NodeKind::ProcessingInstruction { target, data } => {
+                            let _ = writeln!(out, "| {indent}<?{target} {data}?>");
+                        }
+                        NodeKind::Element(el) => {
+                            self.dump_element(slot, el, depth, &indent, &mut out, &mut stack);
+                        }
+                    }
+                }
+            }
         }
         out
     }
 
-    fn dump_node(&self, slot: NodeSlot, depth: usize, out: &mut String) {
-        let Some(node) = self.node(slot) else {
-            return;
+    fn dump_element(
+        &self,
+        slot: NodeSlot,
+        el: &ElementData,
+        depth: usize,
+        indent: &str,
+        out: &mut String,
+        stack: &mut Vec<DumpTask>,
+    ) {
+        let tag = self.atoms.resolve(el.tag).unwrap_or("");
+        // html5lib has prefixes for the three canonical namespaces only. An
+        // arbitrary-namespace fragment element (WHATWG HTML §13.4) dumps its
+        // exact URI in braces so it is never confused with SVG or MathML.
+        let ns_prefix = match el.namespace_uri {
+            Some(atom) => format!("{{{}}} ", self.atoms.resolve(atom).unwrap_or("")),
+            None => el.namespace.html5lib_prefix().to_owned(),
         };
-        let indent = "  ".repeat(depth);
-        match &node.kind {
-            NodeKind::Document | NodeKind::DocumentFragment => {
-                for child in self.children(slot) {
-                    self.dump_node(child, depth, out);
-                }
-            }
-            NodeKind::Doctype(dt) => {
-                let _ = write!(out, "| {indent}<!DOCTYPE");
-                if let Some(name) = &dt.name {
-                    let _ = write!(out, " {name}");
-                } else {
-                    out.push(' ');
-                }
-                if dt.public_id.is_some() || dt.system_id.is_some() {
-                    let pub_id = dt.public_id.as_deref().unwrap_or("");
-                    let sys_id = dt.system_id.as_deref().unwrap_or("");
-                    let _ = write!(out, " \"{pub_id}\" \"{sys_id}\"");
-                }
-                out.push_str(">\n");
-            }
-            NodeKind::Text(text) => {
-                let _ = writeln!(out, "| {indent}\"{text}\"");
-            }
-            NodeKind::Comment(data) => {
-                let _ = writeln!(out, "| {indent}<!-- {data} -->");
-            }
-            NodeKind::ProcessingInstruction { target, data } => {
-                let _ = writeln!(out, "| {indent}<?{target} {data}?>");
-            }
-            NodeKind::Element(el) => {
-                let tag = self.atoms.resolve(el.tag).unwrap_or("");
-                // html5lib has prefixes for the three canonical namespaces only. An
-                // arbitrary-namespace fragment element (WHATWG HTML §13.4) dumps its
-                // exact URI in braces so it is never confused with SVG or MathML.
-                let ns_prefix = match el.namespace_uri {
-                    Some(atom) => format!("{{{}}} ", self.atoms.resolve(atom).unwrap_or("")),
-                    None => el.namespace.html5lib_prefix().to_owned(),
-                };
-                let _ = writeln!(out, "| {indent}<{ns_prefix}{tag}>");
+        let _ = writeln!(out, "| {indent}<{ns_prefix}{tag}>");
 
-                let mut attrs: Vec<(String, &str)> = el
-                    .attributes
-                    .iter()
-                    .map(|a| {
-                        let local = self.atoms.resolve(a.local_name).unwrap_or("");
-                        let full = format!("{}{}", a.namespace.html5lib_prefix(), local);
-                        (full, a.value.as_str())
-                    })
-                    .collect();
-                attrs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut attrs: Vec<(String, &str)> = el
+            .attributes
+            .iter()
+            .map(|a| {
+                let local = self.atoms.resolve(a.local_name).unwrap_or("");
+                let full = format!("{}{}", a.namespace.html5lib_prefix(), local);
+                (full, a.value.as_str())
+            })
+            .collect();
+        attrs.sort_by(|a, b| a.0.cmp(&b.0));
 
-                let attr_indent = "  ".repeat(depth + 1);
-                for (name, val) in attrs {
-                    let _ = writeln!(out, "| {attr_indent}{name}=\"{val}\"");
-                }
+        let attr_indent = "  ".repeat(depth + 1);
+        for (name, val) in attrs {
+            let _ = writeln!(out, "| {attr_indent}{name}=\"{val}\"");
+        }
 
-                if let Some(sr) = el.shadow_root {
-                    let mode = match sr.mode {
-                        ShadowRootMode::Open => "open",
-                        ShadowRootMode::Closed => "closed",
-                    };
-                    let _ = writeln!(out, "| {attr_indent}#shadow-root({mode})");
-                    for child in self.children(sr.root) {
-                        self.dump_node(child, depth + 2, out);
-                    }
-                }
-
-                if let Some(tpl_root) = el.template_contents {
-                    let _ = writeln!(out, "| {attr_indent}content");
-                    for child in self.children(tpl_root) {
-                        self.dump_node(child, depth + 2, out);
-                    }
-                }
-
-                for child in self.children(slot) {
-                    self.dump_node(child, depth + 1, out);
-                }
+        // Push in reverse emission order: shadow-root, template content, children.
+        for child in self.children(slot).into_iter().rev() {
+            stack.push(DumpTask::Node {
+                slot: child,
+                depth: depth + 1,
+            });
+        }
+        if let Some(tpl_root) = el.template_contents {
+            for child in self.children(tpl_root).into_iter().rev() {
+                stack.push(DumpTask::Node {
+                    slot: child,
+                    depth: depth + 2,
+                });
             }
+            stack.push(DumpTask::Line(format!("| {attr_indent}content\n")));
+        }
+        if let Some(sr) = el.shadow_root {
+            let mode = match sr.mode {
+                ShadowRootMode::Open => "open",
+                ShadowRootMode::Closed => "closed",
+            };
+            for child in self.children(sr.root).into_iter().rev() {
+                stack.push(DumpTask::Node {
+                    slot: child,
+                    depth: depth + 2,
+                });
+            }
+            stack.push(DumpTask::Line(format!(
+                "| {attr_indent}#shadow-root({mode})\n"
+            )));
         }
     }
+}
+
+enum DumpTask {
+    Node { slot: NodeSlot, depth: usize },
+    Line(String),
 }

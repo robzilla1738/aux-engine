@@ -346,6 +346,7 @@ pub(super) fn content_intrinsic_used(
     inherited: &Inherited,
     cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
+    LayoutError::check_stack()?;
     if element.children.is_empty() || used.container.is_some() {
         return Ok((0.0, 0.0));
     }

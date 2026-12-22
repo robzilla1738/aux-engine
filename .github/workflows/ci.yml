@@ -69,6 +69,9 @@ jobs:
       - name: Provision pinned workspace tests
         run: node tools/ci/provision-corpora.ts --workspace-tests --corpora-root .corpora --out target/workspace-pins.json
 
+      - name: Check roadmap packet state and WPT ownership
+        run: python3 -B tools/ci/check_packets.py --require-wpt-css
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

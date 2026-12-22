@@ -1,0 +1,5647 @@
+{
+  "schema": "aux-engine/roadmap/packets/1",
+  "roadmap_sha256": "0f89598d4c973c3a19db5b28e8936440eb4e29346d0fd3a3cc238390d10da2b6",
+  "packet_count": 216,
+  "old_node_mapping": {
+    "JS": [
+      "N08",
+      "N09"
+    ],
+    "R": [
+      "N05",
+      "N06",
+      "N07",
+      "N10",
+      "N11"
+    ],
+    "NET": [
+      "N12"
+    ],
+    "STO": [
+      "N12"
+    ],
+    "WRK": [
+      "N12"
+    ],
+    "HOST": [
+      "N13",
+      "N14",
+      "N15",
+      "N17"
+    ],
+    "DOM": [
+      "N13",
+      "N14",
+      "N15",
+      "N17"
+    ],
+    "API": [
+      "N13",
+      "N14",
+      "N15",
+      "N17"
+    ],
+    "MEDIA": [
+      "N13",
+      "N14",
+      "N15",
+      "N17"
+    ],
+    "GFX": [
+      "N13",
+      "N14",
+      "N15",
+      "N17"
+    ],
+    "A11Y": [
+      "N16",
+      "N18",
+      "N19",
+      "N20",
+      "N21"
+    ],
+    "AGENT": [
+      "N16",
+      "N18",
+      "N19",
+      "N20",
+      "N21"
+    ],
+    "UI": [
+      "N16",
+      "N18",
+      "N19",
+      "N20",
+      "N21"
+    ],
+    "EXT": [
+      "N16",
+      "N18",
+      "N19",
+      "N20",
+      "N21"
+    ],
+    "DEV": [
+      "N16",
+      "N18",
+      "N19",
+      "N20",
+      "N21"
+    ],
+    "SEC": [
+      "N16",
+      "N18",
+      "N19",
+      "N20",
+      "N21"
+    ],
+    "PLAT": [
+      "N16",
+      "N18",
+      "N19",
+      "N20",
+      "N21"
+    ],
+    "TRUTH": [
+      "N16",
+      "N18",
+      "N19",
+      "N20",
+      "N21"
+    ],
+    "PROG": [
+      "N00"
+    ],
+    "CONF-LOOP": [
+      "N01",
+      "N21"
+    ],
+    "PERF-LOOP": [
+      "N20",
+      "N21"
+    ],
+    "LOOP": [
+      "N09"
+    ],
+    "INPUT": [
+      "N10"
+    ],
+    "HTML": [
+      "N03",
+      "N10"
+    ],
+    "IMG": [
+      "N15"
+    ],
+    "PDF": [
+      "N15"
+    ],
+    "RTC": [
+      "N15"
+    ],
+    "ML": [
+      "N15"
+    ],
+    "RUNE": [
+      "N18"
+    ]
+  },
+  "old_ids": {
+    "API-01": "WRK-01, WRK-02, WRK-03",
+    "API-02": "NET-14, NET-11, WRK-03",
+    "API-03": "STO-03, STO-04, WRK-03, NET-06",
+    "API-04": "WRK-04",
+    "R20": "R20a, R20b",
+    "R22": "HOST-01",
+    "R25": "IMG-01",
+    "R26": "GFX-01, GFX-02, GFX-03",
+    "R29": "RUNE-03",
+    "R30": "TRUTH-05, TRUTH-11",
+    "R31": "TRUTH-02, PROG-02",
+    "HOST-09": "HOST-09a, HOST-09b",
+    "JS-12b": "JS-12",
+    "JS-31": "DOM-01, DOM-02",
+    "JS-33": "WRK packets",
+    "JS-34": "TRUTH-11",
+    "JS-35": "TRUTH-24",
+    "JS-37": "proof goals inside JS-16 and TRUTH-22"
+  },
+  "packets": [
+    {
+      "id": "CONF-LOOP",
+      "title": "Standing conformance loop",
+      "needs": [
+        "TRUTH-05",
+        "TRUTH-30"
+      ],
+      "files": [],
+      "wave": 3,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N01",
+        "N21"
+      ]
+    },
+    {
+      "id": "PERF-LOOP",
+      "title": "Standing performance loop",
+      "needs": [
+        "TRUTH-11",
+        "TRUTH-12"
+      ],
+      "files": [],
+      "wave": 4,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "PROG-01",
+      "title": "Program state in the repo",
+      "needs": [],
+      "files": [
+        "docs/roadmap/**",
+        "tools/ci/check_packets.py",
+        ".github/workflows/ci.yml"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "prog-01",
+      "branch": "packet/prog-01",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N00"
+      ]
+    },
+    {
+      "id": "PROG-02",
+      "title": "Correct the binding documents",
+      "needs": [
+        "PROG-01"
+      ],
+      "files": [
+        "SPEC.md",
+        "docs/ROADMAP-EXECUTION-GRAPH.md",
+        "docs/STATUS.template.md",
+        "docs/COMPATIBILITY-MATRIX.md",
+        "tools/ci/check_roadmap.py",
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        "README.md"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N00"
+      ]
+    },
+    {
+      "id": "TRUTH-01",
+      "title": "Receipt v2 library, emitted by every runner",
+      "needs": [],
+      "files": [
+        "crates/ae-testing/src/receipt.rs",
+        "tools/evidence/receipt.py"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "truth-01",
+      "branch": "packet/truth-01",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-02",
+      "title": "Scoreboard v2: computed verdicts, stale/unrun states, reconciliation, gates for all SPEC section 1 rows",
+      "needs": [
+        "TRUTH-01"
+      ],
+      "files": [
+        "tools/scoreboard/**",
+        "docs/STATUS.template.md"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-03",
+      "title": "Full Test262, 4 tiers, sharded release run",
+      "needs": [
+        "TRUTH-01"
+      ],
+      "files": [
+        "tools/conformance/test262_all_tiers.py",
+        "crates/ae-testing/src/bin/test262_runner.rs",
+        "crates/ae-testing/src/test262*.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-04",
+      "title": "WPT harness hardening: timeouts, per-file reftest isolation, crash attribution, sharding, resume",
+      "needs": [
+        "TRUTH-01"
+      ],
+      "files": [
+        "tools/conformance/wpt_harness.py"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-05",
+      "title": "First full WPT receipt and ranked failure list by directory",
+      "needs": [
+        "TRUTH-04"
+      ],
+      "files": [
+        "evidence/**",
+        "tools/conformance/failure_ranking.py"
+      ],
+      "wave": 2,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-06",
+      "title": "WebDriver Classic/BiDi server on the real browser",
+      "needs": [
+        "HOST-11a",
+        "HOST-13"
+      ],
+      "files": [
+        "crates/ae-devtools/**"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-07",
+      "title": "wptrunner product `aux` over wptserve (http, https, h2, ws)",
+      "needs": [
+        "TRUTH-06"
+      ],
+      "files": [
+        "tools/wptrunner-aux/**"
+      ],
+      "wave": 3,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-08",
+      "title": "Compare with Chrome, Firefox and Safari per test",
+      "needs": [
+        "TRUTH-07",
+        "TRUTH-30"
+      ],
+      "files": [
+        "tools/conformance/wpt_compare.*"
+      ],
+      "wave": 4,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-09",
+      "title": "Reftests against Chrome screenshots as second oracle",
+      "needs": [
+        "TRUTH-04"
+      ],
+      "files": [
+        "crates/ae-testing/src/bin/wpt_reftest_runner.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-10",
+      "title": "html5lib, URL, Encoding, MIME, Wasm spec receipts; JSON output for `wast_runner`",
+      "needs": [
+        "TRUTH-01"
+      ],
+      "files": [
+        "crates/ae-testing/src/bin/wast_runner.rs",
+        "crates/ae-testing/src/wasm_suite*",
+        "crates/ae-testing/src/bin/html5lib_runner.rs",
+        "corpus-pins.toml"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-11",
+      "title": "Benchmark pins and runner: real repository URL, commit, digest for all three suites",
+      "needs": [
+        "TRUTH-01"
+      ],
+      "files": [
+        "corpus-pins.toml",
+        "tools/ci/provision-corpora.ts",
+        "tools/perf/browser-bench/**"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-12",
+      "title": "Comparison harness v2 implementing section 9",
+      "needs": [
+        "TRUTH-01",
+        "TRUTH-06"
+      ],
+      "files": [
+        "tools/perf/compare/**"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-13",
+      "title": "Recorded page archives (real sites), throttled replay proxy",
+      "needs": [
+        "TRUTH-12"
+      ],
+      "files": [
+        "tools/perf/archive/**",
+        "tools/perf/gen_replay_corpus.py"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-14",
+      "title": "10,000-site corpus: frozen ranked list, archives, holdout split",
+      "needs": [
+        "TRUTH-13"
+      ],
+      "files": [
+        "tools/compat/**"
+      ],
+      "wave": 5,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-15",
+      "title": "300 journeys on self-hosted pinned open-source apps",
+      "needs": [
+        "TRUTH-06"
+      ],
+      "files": [
+        "tools/compat/journeys/**"
+      ],
+      "wave": 3,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-16",
+      "title": "Real memory lab: N tabs, PSS",
+      "needs": [
+        "TRUTH-06"
+      ],
+      "files": [
+        "crates/ae-testing/src/memory.rs",
+        "crates/ae-testing/src/bin/perf_lab.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-17",
+      "title": "Real frame lab: compositor presentation timestamps in a window",
+      "needs": [
+        "R21",
+        "TRUTH-12"
+      ],
+      "files": [
+        "crates/ae-testing/src/frame.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-18",
+      "title": "Real energy lab",
+      "needs": [
+        "TRUTH-16"
+      ],
+      "files": [
+        "crates/ae-testing/src/energy.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-19",
+      "title": "Real cold start: process launch to presented frame",
+      "needs": [
+        "TRUTH-06"
+      ],
+      "files": [
+        "crates/ae-testing/src/startup.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-20",
+      "title": "Pinned self-hosted perf runners; hosted runners become smoke only",
+      "needs": [
+        "TRUTH-12"
+      ],
+      "files": [
+        ".github/workflows/perf-lab.yml"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-21",
+      "title": "Proofs in CI: strict Verus, Kani, exhaustive Loom, SMT for every ISLE rule",
+      "needs": [],
+      "files": [
+        "proofs/**",
+        "tools/proofs/**",
+        ".github/workflows/proofs.yml"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "truth-21",
+      "branch": "packet/truth-21",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-22",
+      "title": "Lean model of deopt/OSR; verified IPC decoders",
+      "needs": [
+        "HOST-10b",
+        "JS-20b"
+      ],
+      "files": [
+        "proofs/lean/**",
+        "crates/ae-ipc-schema/**"
+      ],
+      "wave": 2,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-23",
+      "title": "Fuzz farm: persistent corpora, triage, minimising, coverage; targets for every decoder and parser",
+      "needs": [],
+      "files": [
+        "fuzz/**"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "truth-23",
+      "branch": "packet/truth-23",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-24",
+      "title": "Fuzzilli profile for ae-js-vm, tiers against each other and V8; DOM/CSS grammar fuzzer",
+      "needs": [
+        "JS-00"
+      ],
+      "files": [
+        "fuzz/fuzzilli/**",
+        "fuzz/grammar/**"
+      ],
+      "wave": 1,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-25",
+      "title": "Broad JS differential oracle in CI",
+      "needs": [],
+      "files": [
+        "tools/oracles/**"
+      ],
+      "wave": 0,
+      "product_gate": "G4",
+      "status": "ready",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-26",
+      "title": "`verify` uses the engine, not doubles; CI calls `cargo xtask verify`; CI artifacts become receipts on all 3 platforms; aux-rune gets a job",
+      "needs": [
+        "TRUTH-01"
+      ],
+      "files": [
+        "xtask/src/**",
+        ".github/workflows/ci.yml"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-27",
+      "title": "Make specgen output the source for engine tables, or remove the claim",
+      "needs": [
+        "DOM-01"
+      ],
+      "files": [
+        "crates/ae-specgen/**"
+      ],
+      "wave": 3,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-28",
+      "title": "Unsafe ledger covers apps, tests and build scripts",
+      "needs": [
+        "TRUTH-21"
+      ],
+      "files": [
+        "xtask/src/ledger.rs",
+        "security/**"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-29",
+      "title": "Navigation benchmark",
+      "needs": [
+        "TRUTH-13"
+      ],
+      "files": [
+        "tools/perf/nav-bench/**"
+      ],
+      "wave": 5,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-30",
+      "title": "Chrome WPT results at the pinned revision",
+      "needs": [],
+      "files": [
+        "corpus-pins.toml",
+        "tools/conformance/wpt_reference.py",
+        "tools/conformance/wpt_harness.py",
+        "evidence/conformance/chrome/**"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "truth-30",
+      "branch": "packet/truth-30",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "TRUTH-31",
+      "title": "Interop and Baseline feed",
+      "needs": [
+        "TRUTH-30"
+      ],
+      "files": [
+        "corpus-pins.toml",
+        "tools/conformance/baseline_feed.py"
+      ],
+      "wave": 1,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "HOST-01",
+      "title": "One page instance",
+      "needs": [
+        "HOST-08",
+        "HOST-11a",
+        "HOST-11b",
+        "NET-19",
+        "R03"
+      ],
+      "files": [
+        "crates/ae-shell/src/interactive/mod.rs",
+        "crates/ae-shell/src/viewport_renderer.rs",
+        "crates/ae-shell/src/window_ui.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-06",
+      "title": "One browser-wide kernel",
+      "needs": [
+        "HOST-08",
+        "HOST-11a"
+      ],
+      "files": [
+        "crates/ae-kernel/src/*",
+        "crates/ae-shell/src/interactive/mod.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-07",
+      "title": "Live iframes, then cross-site processes",
+      "needs": [
+        "HOST-06",
+        "INPUT-01",
+        "JS-32",
+        "NET-19"
+      ],
+      "files": [
+        "crates/ae-kernel/src/frame_tree.rs",
+        "crates/ae-renderer/src/page.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-11a",
+      "title": "Extract `ae-page`",
+      "needs": [],
+      "files": [
+        "crates/ae-shell-headless/src/render.rs",
+        "crates/ae-shell-headless/src/progressive.rs",
+        "crates/ae-shell-headless/src/net_loader.rs",
+        "crates/ae-renderer/src/page.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "host-11a",
+      "branch": "packet/host-11a",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-11b",
+      "title": "Real embedding SDK",
+      "needs": [
+        "HOST-06",
+        "HOST-11a",
+        "STO-02"
+      ],
+      "files": [
+        "crates/ae-embed/**",
+        "crates/ae-browser/**"
+      ],
+      "wave": 4,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-11c",
+      "title": "Generated C ABI and bindings",
+      "needs": [
+        "HOST-11b"
+      ],
+      "files": [
+        "crates/ae-embed-ffi/**",
+        "bindings/**"
+      ],
+      "wave": 5,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "INPUT-01",
+      "title": "Trusted native input",
+      "needs": [
+        "DOM-00",
+        "HOST-10",
+        "HOST-11a",
+        "LOOP-01"
+      ],
+      "files": [
+        "crates/ae-runtime/src/input/**",
+        "crates/ae-renderer/src/page.rs",
+        "crates/ae-ipc-schema/**",
+        "crates/ae-embed/src/host/view.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N10"
+      ]
+    },
+    {
+      "id": "INPUT-02",
+      "title": "One editor",
+      "needs": [
+        "INPUT-01"
+      ],
+      "files": [
+        "crates/ae-dom/src/editing/**",
+        "crates/ae-dom/src/ime/**"
+      ],
+      "wave": 3,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N10"
+      ]
+    },
+    {
+      "id": "INPUT-03",
+      "title": "Clipboard, drag and drop, fullscreen, pointer lock",
+      "needs": [
+        "API-05",
+        "INPUT-01"
+      ],
+      "files": [
+        "crates/ae-dom/src/editing/drag.rs",
+        "crates/ae-dom/src/editing/clipboard.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N10"
+      ]
+    },
+    {
+      "id": "LOOP-01",
+      "title": "One event loop in the standard order",
+      "needs": [
+        "HOST-11a",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-runtime/src/lib.rs",
+        "crates/ae-runtime/src/event_loop/**"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N09"
+      ]
+    },
+    {
+      "id": "NET-00",
+      "title": "HTTP/2 uploads and receive windows",
+      "needs": [],
+      "files": [
+        "crates/ae-shell/src/interactive/**",
+        "crates/ae-net/src/h2.rs",
+        "crates/ae-net/src/client.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "net-00",
+      "branch": "packet/net-00",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-01",
+      "title": "WPT server path in the current harness",
+      "needs": [
+        "TRUTH-04",
+        "TRUTH-30"
+      ],
+      "files": [
+        "tools/conformance/*"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-02",
+      "title": "`NetworkService` core",
+      "needs": [
+        "NET-00"
+      ],
+      "files": [
+        "crates/ae-net/src/service/**",
+        "crates/ae-net/src/client.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-03",
+      "title": "H2 multiplexing",
+      "needs": [
+        "NET-02"
+      ],
+      "files": [
+        "crates/ae-net/src/service/pool.rs",
+        "crates/ae-net/src/h2.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-04",
+      "title": "Move every loader to the service",
+      "needs": [
+        "HOST-11a",
+        "NET-02"
+      ],
+      "files": [
+        "crates/ae-shell-headless/src/net_loader.rs",
+        "crates/ae-shell-headless/src/fetch_pool.rs",
+        "crates/ae-shell-headless/src/progressive.rs",
+        "crates/ae-shell/src/interactive/mod.rs",
+        "crates/ae-shell-headless/src/render.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-05",
+      "title": "Asynchronous fetch and XHR",
+      "needs": [
+        "LOOP-01",
+        "NET-01",
+        "NET-02"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/fetch_api.rs",
+        "crates/ae-js-vm/src/exec/xhr.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-06",
+      "title": "One cookie store",
+      "needs": [
+        "NET-01",
+        "NET-04",
+        "STO-01"
+      ],
+      "files": [
+        "crates/ae-net/src/cookies.rs",
+        "crates/ae-dom/src/document.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-07",
+      "title": "Security policy enforcement",
+      "needs": [
+        "NET-04",
+        "NET-05"
+      ],
+      "files": [
+        "crates/ae-net/src/security.rs",
+        "crates/ae-net/src/policy/**",
+        "crates/ae-runtime/src/policy/**"
+      ],
+      "wave": 4,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-08",
+      "title": "HTTP cache on disk",
+      "needs": [
+        "NET-01",
+        "NET-02"
+      ],
+      "files": [
+        "crates/ae-net/src/cache.rs",
+        "crates/ae-net/src/cache_disk.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-09",
+      "title": "Streaming decode",
+      "needs": [
+        "NET-01",
+        "NET-02"
+      ],
+      "files": [
+        "crates/ae-net/src/decode/**"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-10",
+      "title": "DNS resolver and connection racing",
+      "needs": [
+        "NET-02"
+      ],
+      "files": [
+        "crates/ae-net/src/dns.rs",
+        "crates/ae-net/src/service/resolver.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-11",
+      "title": "HTTP/3 and WebTransport",
+      "needs": [
+        "NET-02",
+        "NET-10"
+      ],
+      "files": [
+        "crates/ae-net/src/quic.rs",
+        "crates/ae-net/src/h3.rs",
+        "crates/ae-net/src/qpack_dyn.rs",
+        "crates/ae-net/src/webtransport.rs",
+        "crates/ae-net/src/service/quic_driver.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-12",
+      "title": "TLS completeness",
+      "needs": [
+        "NET-02",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-net/src/tls.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-13",
+      "title": "Proxies and HTTP authentication",
+      "needs": [
+        "HOST-12",
+        "NET-02"
+      ],
+      "files": [
+        "crates/ae-net/src/proxy.rs",
+        "crates/ae-net/src/auth.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-14",
+      "title": "WebSocket and EventSource",
+      "needs": [
+        "NET-03",
+        "NET-05"
+      ],
+      "files": [
+        "crates/ae-net/src/realtime.rs",
+        "crates/ae-js-vm/src/exec/websocket.rs",
+        "crates/ae-js-vm/src/exec/event_source.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-15",
+      "title": "Honest budgets and diagnostics",
+      "needs": [
+        "HOST-11a",
+        "JS-03",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-shell-headless/src/render.rs",
+        "crates/ae-shell-headless/src/net_loader.rs",
+        "crates/ae-net/src/ua.rs",
+        "crates/ae-net/src/client.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-16",
+      "title": "Preload scheduling",
+      "needs": [
+        "DOM-08",
+        "NET-04"
+      ],
+      "files": [
+        "crates/ae-html/src/preload.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-17",
+      "title": "Speculation Rules",
+      "needs": [
+        "HOST-06",
+        "NET-04",
+        "NET-20"
+      ],
+      "files": [
+        "crates/ae-kernel/src/prerender.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-18",
+      "title": "Other document types and downloads",
+      "needs": [
+        "NET-02",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-shell-headless/src/net_loader.rs",
+        "crates/ae-kernel/**"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-19",
+      "title": "Network process",
+      "needs": [
+        "HOST-04",
+        "HOST-05",
+        "HOST-10",
+        "NET-04",
+        "NET-07"
+      ],
+      "files": [
+        "crates/ae-ipc*/**",
+        "crates/ae-sandbox/**",
+        "crates/ae-renderer/src/page.rs",
+        "crates/ae-shell/src/interactive/broker.rs"
+      ],
+      "wave": 5,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "NET-20",
+      "title": "Real back/forward cache",
+      "needs": [
+        "LOOP-01",
+        "NET-04"
+      ],
+      "files": [
+        "crates/ae-kernel/src/history.rs",
+        "crates/ae-runtime/**",
+        "crates/ae-js-vm/src/exec/navigation.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "STO-01",
+      "title": "Storage engine v2",
+      "needs": [],
+      "files": [
+        "crates/ae-storage-kv/src/*",
+        "crates/ae-storage/src/durable.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G2",
+      "status": "active",
+      "owner": "sto-01",
+      "branch": "packet/sto-01",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "STO-02",
+      "title": "Storage service",
+      "needs": [
+        "STO-01",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-storage/src/lib.rs",
+        "crates/ae-storage/src/quota.rs",
+        "crates/ae-embed/src/sdk.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "STO-03",
+      "title": "IndexedDB",
+      "needs": [
+        "LOOP-01",
+        "NET-01",
+        "STO-02"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/indexeddb.rs",
+        "crates/ae-storage/src/idb*"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "STO-04",
+      "title": "Cache API, OPFS, File System Access",
+      "needs": [
+        "STO-02",
+        "WRK-01"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/cache_api.rs",
+        "crates/ae-js-vm/src/exec/fs.rs",
+        "crates/ae-storage/src/cache.rs",
+        "crates/ae-storage/src/opfs.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "STO-05",
+      "title": "Storage process",
+      "needs": [
+        "HOST-04",
+        "HOST-05",
+        "HOST-10",
+        "STO-02"
+      ],
+      "files": [
+        "crates/ae-storage/src/service/**",
+        "idl/**",
+        "crates/ae-kernel/**"
+      ],
+      "wave": 2,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "WRK-01",
+      "title": "Dedicated workers",
+      "needs": [
+        "JS-11",
+        "JS-13",
+        "NET-05"
+      ],
+      "files": [
+        "crates/ae-runtime/src/worker.rs",
+        "crates/ae-workers/**",
+        "crates/ae-js-vm/src/exec/worker_api.rs"
+      ],
+      "wave": 5,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "WRK-02",
+      "title": "Shared memory and Atomics",
+      "needs": [
+        "JS-02",
+        "NET-07",
+        "WRK-01"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/exec_eval/buffer_ops.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "WRK-03",
+      "title": "SharedWorker, BroadcastChannel, Web Locks",
+      "needs": [
+        "STO-02",
+        "WRK-01"
+      ],
+      "files": [
+        "crates/ae-workers/src/shared.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "WRK-04",
+      "title": "Service workers",
+      "needs": [
+        "NET-04",
+        "STO-04",
+        "WRK-01"
+      ],
+      "files": [
+        "crates/ae-workers/src/service.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "WRK-05",
+      "title": "Worklets",
+      "needs": [
+        "WRK-01"
+      ],
+      "files": [
+        "crates/ae-workers/src/worklet.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N12"
+      ]
+    },
+    {
+      "id": "API-05",
+      "title": "Device and identity APIs",
+      "needs": [
+        "DOM-01",
+        "NET-01"
+      ],
+      "files": [
+        "crates/ae-storage/src/devices.rs",
+        "crates/ae-storage/src/webauthn.rs",
+        "crates/ae-storage/src/fedcm.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "API-06",
+      "title": "Small interfaces",
+      "needs": [
+        "DOM-01"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/**"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "API-07",
+      "title": "Performance timeline",
+      "needs": [
+        "INPUT-01",
+        "LOOP-01"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/perf_api.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "API-08",
+      "title": "Web Animations model",
+      "needs": [
+        "LOOP-01",
+        "R05"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/web_animation.rs",
+        "crates/ae-animation/**"
+      ],
+      "wave": 4,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "API-09",
+      "title": "Data interfaces: encoding, files, crypto, dates",
+      "needs": [
+        "DOM-01"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/**"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "API-10",
+      "title": "Installed apps and background features",
+      "needs": [
+        "UI-02",
+        "WRK-04"
+      ],
+      "files": [
+        "crates/ae-browser/src/apps/**",
+        "crates/ae-js-vm/src/exec/**"
+      ],
+      "wave": 8,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-00",
+      "title": "Split the DOM and binding hot files",
+      "needs": [
+        "JS-09"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/lib.rs",
+        "crates/ae-runtime/src/dom.rs",
+        "crates/ae-dom/src/document.rs",
+        "crates/ae-js-vm/src/exec/dom.rs",
+        "crates/ae-js-vm/src/exec/dom_event.rs",
+        "crates/ae-js-vm/src/exec/canvas2d.rs",
+        "crates/ae-js-vm/src/exec/cssom.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-01",
+      "title": "IDL codegen",
+      "needs": [
+        "DOM-00",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-specgen/**",
+        "crates/ae-webidl/**",
+        "crates/ae-js-vm/src/bindings/**"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-02",
+      "title": "Direct node cells",
+      "needs": [
+        "DOM-00",
+        "DOM-01",
+        "JS-12"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/dom.rs",
+        "crates/ae-js-vm/src/cell.rs",
+        "crates/ae-runtime/src/dom/**"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-03",
+      "title": "Node lifetime",
+      "needs": [
+        "DOM-02",
+        "JS-13"
+      ],
+      "files": [
+        "crates/ae-gc/**",
+        "crates/ae-dom/src/storage.rs"
+      ],
+      "wave": 5,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-04",
+      "title": "Atoms and indexes",
+      "needs": [
+        "DOM-00"
+      ],
+      "files": [
+        "crates/ae-dom/src/storage.rs",
+        "crates/ae-dom/src/attrs.rs",
+        "crates/ae-runtime/src/dom/selectors.rs",
+        "crates/ae-style/**"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-05",
+      "title": "Typed mutation deltas",
+      "needs": [
+        "DOM-00"
+      ],
+      "files": [
+        "crates/ae-runtime/src/dom.rs",
+        "crates/ae-style/**",
+        "crates/ae-layout/**"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-06",
+      "title": "Ranges and collections to parity",
+      "needs": [
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/dom_range*.rs",
+        "crates/ae-dom/src/editing/range.rs",
+        "crates/ae-dom/src/editing/static_range.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-07",
+      "title": "DOM reads inlined in native code",
+      "needs": [
+        "DOM-01",
+        "DOM-02",
+        "JS-22"
+      ],
+      "files": [
+        "crates/ae-jit/src/mid/**",
+        "crates/ae-specgen/**"
+      ],
+      "wave": 8,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-08",
+      "title": "Single-pass streaming parser",
+      "needs": [
+        "DOM-04",
+        "LOOP-01"
+      ],
+      "files": [
+        "crates/ae-html/src/tokenizer*",
+        "crates/ae-html/src/tree_builder*",
+        "crates/ae-dom/src/html.rs",
+        "crates/ae-runtime/src/scripts.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-09",
+      "title": "Parser speed",
+      "needs": [
+        "DOM-08"
+      ],
+      "files": [
+        "crates/ae-html/src/fast_path.rs",
+        "crates/ae-html/src/preload.rs",
+        "crates/ae-html/src/simd.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-10",
+      "title": "Components",
+      "needs": [
+        "DOM-01"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/custom_elements.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-11",
+      "title": "Observers in rendering order",
+      "needs": [
+        "LOOP-01"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/observers.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-12",
+      "title": "SVG and MathML DOM",
+      "needs": [
+        "DOM-01"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/bindings/svg/**",
+        "crates/ae-runtime/src/dom/svg*"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "DOM-13",
+      "title": "Remove test and host internals from pages",
+      "needs": [],
+      "files": [
+        "crates/ae-js-vm/src/native.rs",
+        "crates/ae-js-vm/src/exec/cssom.rs",
+        "crates/ae-js-vm/src/exec/navigator_extra.rs",
+        "crates/ae-js-vm/src/exec/window_extra.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "ready",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HTML-01",
+      "title": "Top layer and dialogs",
+      "needs": [
+        "INPUT-01"
+      ],
+      "files": [
+        "crates/ae-dom/src/popover.rs",
+        "crates/ae-dom/src/dialog.rs",
+        "crates/ae-js-vm/src/exec/window_extra.rs",
+        "crates/ae-embed/**"
+      ],
+      "wave": 3,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N03",
+        "N10"
+      ]
+    },
+    {
+      "id": "HTML-02",
+      "title": "Form controls",
+      "needs": [
+        "DOM-01",
+        "HTML-01"
+      ],
+      "files": [
+        "crates/ae-dom/src/forms/**",
+        "forms_*.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N03",
+        "N10"
+      ]
+    },
+    {
+      "id": "GFX-01",
+      "title": "GPU canvas",
+      "needs": [
+        "HOST-09b",
+        "R20a",
+        "WRK-01"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/canvas2d.rs",
+        "crates/ae-raster/**",
+        "crates/ae-gpu/**"
+      ],
+      "wave": 8,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "GFX-02",
+      "title": "WebGL 1 and 2",
+      "needs": [
+        "HOST-09b"
+      ],
+      "files": [
+        "crates/ae-webgl/**",
+        "crates/ae-shader/**"
+      ],
+      "wave": 8,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "GFX-03",
+      "title": "WebGPU and WGSL",
+      "needs": [
+        "HOST-09b"
+      ],
+      "files": [
+        "crates/ae-webgpu/**",
+        "crates/ae-shader/**"
+      ],
+      "wave": 8,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "IMG-01",
+      "title": "Image formats and decode scheduling",
+      "needs": [
+        "HOST-11a",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-codec/**",
+        "crates/ae-runtime/src/dom/replaced.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N15"
+      ]
+    },
+    {
+      "id": "R00",
+      "title": "Stack safety",
+      "needs": [],
+      "files": [
+        "crates/ae-layout/**",
+        "crates/ae-runtime/src/dom/layout_tree.rs",
+        "crates/ae-paint/src/builder.rs",
+        "crates/ae-html/src/dom.rs",
+        "crates/ae-html/src/serializer.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "ready",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R01",
+      "title": "No document fails on one layout value",
+      "needs": [
+        "HOST-11a",
+        "R00"
+      ],
+      "files": [
+        "crates/ae-layout/src/used.rs",
+        "crates/ae-layout/src/block.rs",
+        "crates/ae-runtime/src/dom/layout_tree.rs",
+        "crates/ae-shell-headless/src/render.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R02",
+      "title": "Split the rendering hot files",
+      "needs": [],
+      "files": [
+        "crates/ae-paint/src/builder/box_decoration.rs",
+        "crates/ae-paint/src/builder/effects.rs",
+        "crates/ae-style/src/resolver.rs",
+        "crates/ae-layout/src/block.rs",
+        "crates/ae-layout/src/grid.rs",
+        "crates/ae-raster/src/cpu.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "r02",
+      "branch": "packet/r02",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R03",
+      "title": "Renderer correctness",
+      "needs": [
+        "HOST-11a",
+        "HOST-13"
+      ],
+      "files": [
+        "crates/ae-renderer/src/page.rs",
+        "crates/ae-shell-headless/src/render.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R04",
+      "title": "Generated property registry",
+      "needs": [
+        "R02",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-style/src/properties.rs",
+        "crates/ae-css/src/**"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R04b",
+      "title": "Typed, interned computed style",
+      "needs": [
+        "R04"
+      ],
+      "files": [
+        "crates/ae-style/src/computed.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R05",
+      "title": "Style invalidation",
+      "needs": [
+        "DOM-05",
+        "R04b"
+      ],
+      "files": [
+        "crates/ae-style/src/invalidation.rs",
+        "crates/ae-style/src/resolver.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R06",
+      "title": "Parallel style",
+      "needs": [
+        "R04b",
+        "R05"
+      ],
+      "files": [
+        "crates/ae-style/**",
+        "crates/ae-base/**"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R07",
+      "title": "Persistent layout",
+      "needs": [
+        "R00",
+        "R05"
+      ],
+      "files": [
+        "crates/ae-runtime/src/dom/layout_tree.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R08",
+      "title": "Parallel layout",
+      "needs": [
+        "R06",
+        "R07"
+      ],
+      "files": [
+        "crates/ae-text/src/shape.rs"
+      ],
+      "wave": 5,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R09",
+      "title": "Style and layout interleaving",
+      "needs": [
+        "R05",
+        "R07"
+      ],
+      "files": [
+        "crates/ae-shell-headless/src/render.rs"
+      ],
+      "wave": 5,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R10",
+      "title": "Layout modes",
+      "needs": [
+        "R01",
+        "R04",
+        "R07"
+      ],
+      "files": [
+        "crates/ae-layout/src/anchor.rs",
+        "crates/ae-layout/src/ruby.rs"
+      ],
+      "wave": 5,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R11",
+      "title": "MathML Core",
+      "needs": [
+        "R04"
+      ],
+      "files": [
+        "crates/ae-layout/src/math.rs",
+        "crates/ae-text/src/face.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R12",
+      "title": "Paged layout and print",
+      "needs": [
+        "R07"
+      ],
+      "files": [
+        "crates/ae-layout/**"
+      ],
+      "wave": 5,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R13",
+      "title": "Fonts",
+      "needs": [
+        "R04"
+      ],
+      "files": [
+        "crates/ae-text/src/face.rs",
+        "crates/ae-raster/src/glyph.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R14",
+      "title": "Text layout",
+      "needs": [
+        "R04"
+      ],
+      "files": [
+        "crates/ae-layout/src/inline.rs",
+        "crates/ae-text/src/linebreak.rs",
+        "crates/ae-paint/src/builder/text.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R15",
+      "title": "Paint completeness",
+      "needs": [
+        "R04"
+      ],
+      "files": [
+        "crates/ae-paint/src/builder/effects.rs",
+        "crates/ae-paint/src/builder/box_decoration.rs",
+        "crates/ae-raster/src/scene.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R16",
+      "title": "3D transforms",
+      "needs": [
+        "R15"
+      ],
+      "files": [
+        "crates/ae-paint/src/properties.rs",
+        "crates/ae-paint/src/builder/effects*"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R17",
+      "title": "One SVG implementation",
+      "needs": [
+        "R15"
+      ],
+      "files": [
+        "crates/ae-runtime/src/dom/svg*",
+        "crates/ae-layout/src/svg*"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R18",
+      "title": "Retained paint",
+      "needs": [
+        "R07"
+      ],
+      "files": [
+        "crates/ae-paint/src/cache.rs",
+        "crates/ae-paint/src/builder.rs"
+      ],
+      "wave": 5,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R19",
+      "title": "Fast CPU raster",
+      "needs": [
+        "R02"
+      ],
+      "files": [
+        "crates/ae-raster/src/cpu/*"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R20a",
+      "title": "GPU raster core",
+      "needs": [
+        "R02"
+      ],
+      "files": [
+        "crates/ae-raster/src/gpu.rs",
+        "crates/ae-gpu/**",
+        "crates/ae-shader/**"
+      ],
+      "wave": 1,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R20b",
+      "title": "GPU raster complete",
+      "needs": [
+        "GFX-01",
+        "HOST-09b",
+        "R15",
+        "R16",
+        "R18",
+        "R20a",
+        "TRUTH-11"
+      ],
+      "files": [
+        "crates/ae-raster/src/gpu.rs",
+        "crates/ae-gpu/src/**"
+      ],
+      "wave": 9,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R21",
+      "title": "Compositor thread",
+      "needs": [
+        "LOOP-01",
+        "R18",
+        "R19"
+      ],
+      "files": [
+        "crates/ae-compositor/**"
+      ],
+      "wave": 6,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R23",
+      "title": "Presentation and frame pacing",
+      "needs": [
+        "HOST-09b"
+      ],
+      "files": [
+        "crates/ae-gpu/src/present/**",
+        "apps/aux-rune/src/page_view.rs"
+      ],
+      "wave": 8,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R24",
+      "title": "Colour and HDR",
+      "needs": [
+        "R20a",
+        "R23"
+      ],
+      "files": [
+        "crates/ae-raster/src/color.rs"
+      ],
+      "wave": 9,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R27",
+      "title": "Motion",
+      "needs": [
+        "API-08",
+        "R04",
+        "R05",
+        "R21"
+      ],
+      "files": [
+        "crates/ae-css/src/timeline.rs",
+        "crates/ae-css/src/view_transition.rs",
+        "crates/ae-css/src/starting_style.rs",
+        "crates/ae-style/src/scroll_timeline.rs",
+        "crates/ae-style/src/starting.rs",
+        "crates/ae-style/src/view_transition.rs",
+        "crates/ae-js-vm/src/exec/web_animation.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R28",
+      "title": "Scrolling and widgets",
+      "needs": [
+        "R03",
+        "R04",
+        "R07"
+      ],
+      "files": [
+        "crates/ae-layout/**",
+        "crates/ae-paint/**"
+      ],
+      "wave": 5,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R32",
+      "title": "Layout modes to Chrome's count",
+      "needs": [
+        "R07"
+      ],
+      "files": [
+        "crates/ae-layout/src/block*",
+        "crates/ae-layout/src/flex*",
+        "crates/ae-layout/src/table*",
+        "crates/ae-layout/src/multicol*"
+      ],
+      "wave": 5,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "R33",
+      "title": "Cascade, values and CSSOM to Chrome's count",
+      "needs": [
+        "R04b",
+        "R05"
+      ],
+      "files": [
+        "crates/ae-css/**",
+        "crates/ae-style/**"
+      ],
+      "wave": 4,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N05",
+        "N06",
+        "N07",
+        "N10",
+        "N11"
+      ]
+    },
+    {
+      "id": "JS-00",
+      "title": "Script micro-benchmarks with scaling checks",
+      "needs": [],
+      "files": [
+        "crates/ae-testing/src/bin/js_micro.rs",
+        "tools/perf/js-micro/**"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "ready",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-01",
+      "title": "Remove quadratic library paths",
+      "needs": [
+        "JS-00",
+        "JS-09"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/native.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-02",
+      "title": "Wasm host calls and shared memory",
+      "needs": [
+        "JS-09",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec/wasm_api.rs",
+        "crates/ae-js-vm/src/buffer.rs",
+        "crates/ae-wasm/src/exec.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-03",
+      "title": "Replace the instruction budget with interrupts",
+      "needs": [
+        "HOST-11a"
+      ],
+      "files": [
+        "crates/ae-runtime/src/scripts.rs",
+        "crates/ae-js-vm/src/exec/exec_run.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-04",
+      "title": "Honest tier accounting",
+      "needs": [
+        "TRUTH-03"
+      ],
+      "files": [
+        "crates/ae-testing/src/test262_vm.rs",
+        "tools/conformance/test262_all_tiers.py"
+      ],
+      "wave": 2,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-05",
+      "title": "Major GC during the page's life; count external bytes",
+      "needs": [],
+      "files": [
+        "crates/ae-runtime/src/lib.rs",
+        "crates/ae-gc/src/heap.rs",
+        "crates/ae-gc/src/satb.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "js-05",
+      "branch": "packet/js-05",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-09",
+      "title": "Split the VM hot files",
+      "needs": [],
+      "files": [
+        "crates/ae-js-vm/src/native.rs",
+        "crates/ae-js-vm/src/exec/exec_eval/exec_ops.rs",
+        "crates/ae-js-bytecode/src/compile.rs",
+        "crates/ae-wasm/src/exec.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "js-09",
+      "branch": "packet/js-09",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-10",
+      "title": "Scope analysis and variable slots",
+      "needs": [
+        "JS-00",
+        "JS-09"
+      ],
+      "files": [
+        "crates/ae-js-bytecode/src/scope.rs",
+        "crates/ae-js-vm/src/exec/**"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-11",
+      "title": "Persistent isolate",
+      "needs": [
+        "JS-10"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/exec.rs",
+        "crates/ae-js-vm/src/exec/exec_run.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-12",
+      "title": "8-byte values and typed cells",
+      "needs": [
+        "JS-11",
+        "JS-12a",
+        "JS-15"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/value.rs",
+        "crates/ae-js-vm/src/cell.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-12a",
+      "title": "Accessor facade over heap cells",
+      "needs": [
+        "JS-09"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/cell.rs",
+        "crates/ae-js-vm/src/**"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-13",
+      "title": "GC allocation and access path",
+      "needs": [
+        "JS-12"
+      ],
+      "files": [
+        "crates/ae-gc/src/*"
+      ],
+      "wave": 4,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-14",
+      "title": "Shapes, element kinds, inline caches, feedback",
+      "needs": [
+        "JS-12",
+        "JS-32",
+        "TRUTH-11"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/shape.rs",
+        "crates/ae-js-vm/src/ic.rs",
+        "crates/ae-js-vm/src/feedback.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-15",
+      "title": "Strings",
+      "needs": [
+        "JS-05",
+        "JS-12a"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/string/**",
+        "crates/ae-js-vm/src/name.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-16",
+      "title": "One operation definition: `ae-opspec`",
+      "needs": [
+        "JS-10",
+        "JS-12",
+        "JS-14",
+        "JS-20a"
+      ],
+      "files": [
+        "crates/ae-opspec/**",
+        "crates/ae-js-bytecode/src/op.rs"
+      ],
+      "wave": 5,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-17",
+      "title": "Generated native interpreter",
+      "needs": [
+        "JS-16"
+      ],
+      "files": [
+        "crates/ae-opspec/**",
+        "crates/ae-jit-masm/**"
+      ],
+      "wave": 6,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-20a",
+      "title": "Assembler core for `ae-codegen`",
+      "needs": [],
+      "files": [
+        "crates/ae-codegen/src/arm64.rs",
+        "crates/ae-codegen/src/x86_64.rs",
+        "crates/ae-codegen/src/wx.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G4",
+      "status": "active",
+      "owner": "js-20a",
+      "branch": "packet/js-20a",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-20b",
+      "title": "Control-flow compiler core",
+      "needs": [
+        "JS-20a"
+      ],
+      "files": [
+        "crates/ae-codegen/src/ir.rs",
+        "crates/ae-codegen/src/lower.rs",
+        "crates/ae-codegen/src/regalloc.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-21",
+      "title": "Baseline compiler for every opcode",
+      "needs": [
+        "JS-13",
+        "JS-16",
+        "JS-20a",
+        "TRUTH-11"
+      ],
+      "files": [
+        "crates/ae-jit/src/baseline/**"
+      ],
+      "wave": 6,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-22",
+      "title": "Optimizing tier, level 1",
+      "needs": [
+        "JS-20b",
+        "JS-21"
+      ],
+      "files": [
+        "crates/ae-jit/src/mid/**"
+      ],
+      "wave": 7,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-23",
+      "title": "Optimizing tier, level 2",
+      "needs": [
+        "DOM-01",
+        "DOM-02",
+        "JS-22",
+        "JS-24",
+        "JS-25",
+        "JS-26",
+        "TRUTH-11"
+      ],
+      "files": [
+        "crates/ae-jit/src/mid/**"
+      ],
+      "wave": 9,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-24",
+      "title": "Native regular expressions",
+      "needs": [
+        "JS-15",
+        "JS-20a"
+      ],
+      "files": [
+        "crates/ae-regex/src/*"
+      ],
+      "wave": 3,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-25",
+      "title": "WebAssembly tiers",
+      "needs": [
+        "JS-02",
+        "JS-13",
+        "JS-20a",
+        "JS-22"
+      ],
+      "files": [
+        "crates/ae-wasm/src/*"
+      ],
+      "wave": 8,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-26",
+      "title": "Hot builtins",
+      "needs": [
+        "JS-14",
+        "JS-22",
+        "TRUTH-11"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/native/**"
+      ],
+      "wave": 8,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-27",
+      "title": "Debugger and profiler hooks",
+      "needs": [
+        "JS-16"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/debug/**"
+      ],
+      "wave": 6,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-30",
+      "title": "Startup snapshot and code cache",
+      "needs": [
+        "JS-13",
+        "JS-16",
+        "NET-08"
+      ],
+      "files": [
+        "crates/ae-gc/src/snapshot.rs",
+        "crates/ae-js-bytecode/**",
+        "crates/ae-net/**"
+      ],
+      "wave": 6,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-32",
+      "title": "Real iframe realms and `WindowProxy`",
+      "needs": [
+        "HOST-11a",
+        "JS-11",
+        "LOOP-01",
+        "TRUTH-11",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-js-vm/src/**",
+        "crates/ae-runtime/**"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-36",
+      "title": "JIT and heap hardening",
+      "needs": [
+        "JS-13",
+        "JS-21"
+      ],
+      "files": [
+        "crates/ae-gc/src/external_table.rs",
+        "crates/ae-jit/**",
+        "crates/ae-sandbox/**"
+      ],
+      "wave": 7,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "JS-38",
+      "title": "Profile-guided shipping build",
+      "needs": [
+        "JS-32",
+        "TRUTH-11"
+      ],
+      "files": [
+        "tools/perf/pgo.sh",
+        "tools/perf/bolt.sh"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N08",
+        "N09"
+      ]
+    },
+    {
+      "id": "HOST-00",
+      "title": "The host says what it does",
+      "needs": [],
+      "files": [
+        "crates/ae-sandbox/**",
+        "crates/ae-renderer/**",
+        "!crates/ae-renderer/src/page.rs",
+        "crates/ae-ipc/**",
+        "crates/ae-kernel/src/inbound.rs",
+        "crates/ae-devtools/**",
+        "crates/ae-shell/src/main.rs",
+        "crates/ae-shell/src/interactive/mod.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "ready",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-04",
+      "title": "macOS sandbox per role",
+      "needs": [
+        "HOST-00"
+      ],
+      "files": [
+        "crates/ae-sandbox/src/macos/*.sb"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-05",
+      "title": "Linux sandbox",
+      "needs": [
+        "HOST-00"
+      ],
+      "files": [
+        "crates/ae-sandbox/src/linux/*"
+      ],
+      "wave": 1,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-08",
+      "title": "Never block the UI thread",
+      "needs": [
+        "HOST-13",
+        "JS-03"
+      ],
+      "files": [
+        "crates/ae-shell/src/interactive/mod.rs",
+        "crates/ae-kernel/src/session.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-09a",
+      "title": "GPU process and shared surfaces",
+      "needs": [
+        "HOST-08",
+        "HOST-10"
+      ],
+      "files": [
+        "crates/ae-gpu/**",
+        "crates/ae-kernel/src/gpu_service.rs",
+        "crates/ae-ipc/**",
+        "crates/ae-embed/src/host/frames.rs",
+        "crates/ae-embed/src/host/surface.rs"
+      ],
+      "wave": 3,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-09b",
+      "title": "Real pages through the GPU process",
+      "needs": [
+        "HOST-09a",
+        "R20a",
+        "R21"
+      ],
+      "files": [
+        "crates/ae-compositor/**",
+        "crates/ae-kernel/src/gpu_service.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-10",
+      "title": "Interface compiler `ae-idl` and the first three interfaces",
+      "needs": [],
+      "files": [
+        "crates/ae-ipc-schema/**",
+        "idl/*.aeidl",
+        "crates/ae-idl/**"
+      ],
+      "wave": 0,
+      "product_gate": "G2",
+      "status": "active",
+      "owner": "host-10",
+      "branch": "packet/host-10",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-10b",
+      "title": "All messages on generated interfaces",
+      "needs": [
+        "HOST-10"
+      ],
+      "files": [
+        "crates/ae-ipc-schema/**",
+        "fuzz/**"
+      ],
+      "wave": 1,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-12",
+      "title": "Decoder and utility processes",
+      "needs": [
+        "HOST-04",
+        "HOST-05",
+        "HOST-10"
+      ],
+      "files": [
+        "crates/ae-kernel/**",
+        "crates/ae-sandbox/**"
+      ],
+      "wave": 2,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "HOST-13",
+      "title": "Split the shell hot files",
+      "needs": [
+        "HOST-00",
+        "NET-00"
+      ],
+      "files": [
+        "crates/ae-shell/src/interactive/mod.rs",
+        "crates/ae-devtools/src/lib.rs"
+      ],
+      "wave": 1,
+      "product_gate": "G1",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "PLAT-01",
+      "title": "Windows",
+      "needs": [
+        "HOST-06",
+        "HOST-09a",
+        "HOST-10",
+        "R20a",
+        "RUNE-02"
+      ],
+      "files": [
+        "crates/ae-ipc/src/windows/*",
+        "crates/ae-sandbox/src/windows/*"
+      ],
+      "wave": 6,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "PLAT-02",
+      "title": "Linux desktop, macOS x86-64",
+      "needs": [
+        "HOST-05",
+        "HOST-09b"
+      ],
+      "files": [
+        "apps/aux-rune/**"
+      ],
+      "wave": 8,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "PLAT-03",
+      "title": "Android, iOS",
+      "needs": [
+        "PLAT-02"
+      ],
+      "files": [],
+      "wave": 9,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "SEC-01",
+      "title": "Response process",
+      "needs": [
+        "UI-10"
+      ],
+      "files": [
+        "SECURITY.md",
+        "docs/security/**",
+        ".github/workflows/**"
+      ],
+      "wave": 2,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "SEC-02",
+      "title": "Exploit resistance",
+      "needs": [
+        "HOST-04",
+        "HOST-05",
+        "JS-36"
+      ],
+      "files": [
+        "crates/ae-sandbox/**",
+        "crates/ae-gc/**",
+        "crates/ae-js-vm/**"
+      ],
+      "wave": 8,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "SEC-03",
+      "title": "Close Annex S items S1 and S5",
+      "needs": [],
+      "files": [
+        "as named in Annex S"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "sec-03",
+      "branch": "packet/sec-03",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "SEC-04",
+      "title": "Close Annex S items S2, S3 and S4",
+      "needs": [],
+      "files": [
+        "as named in Annex S"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "sec-04",
+      "branch": "packet/sec-04",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "DEV-01",
+      "title": "Protocol transport and honesty",
+      "needs": [
+        "HOST-13",
+        "TRUTH-06",
+        "TRUTH-30"
+      ],
+      "files": [
+        "crates/ae-devtools/*"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "DEV-02",
+      "title": "Real domains",
+      "needs": [
+        "DEV-01",
+        "JS-27",
+        "NET-02"
+      ],
+      "files": [
+        "crates/ae-devtools/src/domains/*"
+      ],
+      "wave": 7,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "DEV-03",
+      "title": "BiDi and WebDriver Classic",
+      "needs": [
+        "DEV-01"
+      ],
+      "files": [
+        "crates/ae-devtools/src/bidi/**",
+        "crates/ae-devtools/src/classic/**"
+      ],
+      "wave": 4,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "DEV-04",
+      "title": "DevTools interface and tracing",
+      "needs": [
+        "DEV-02"
+      ],
+      "files": [
+        "devtools-ui/*"
+      ],
+      "wave": 8,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "EXT-01",
+      "title": "Live request filtering",
+      "needs": [
+        "NET-02"
+      ],
+      "files": [
+        "crates/ae-extensions/src/gate.rs"
+      ],
+      "wave": 2,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "EXT-02",
+      "title": "Loader and packages",
+      "needs": [
+        "UI-02"
+      ],
+      "files": [
+        "crates/ae-extensions/src/package/*"
+      ],
+      "wave": 7,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "EXT-03",
+      "title": "`chrome.*` and `browser.*`",
+      "needs": [
+        "EXT-01",
+        "EXT-02",
+        "HOST-06",
+        "JS-32",
+        "WRK-04"
+      ],
+      "files": [
+        "crates/ae-extensions/src/api/*"
+      ],
+      "wave": 8,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "RUNE-X",
+      "title": "Surface route experiment",
+      "needs": [
+        "HOST-09a",
+        "RUNE-01"
+      ],
+      "files": [
+        "apps/aux-rune/src/bin/**"
+      ],
+      "wave": 4,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N18"
+      ]
+    },
+    {
+      "id": "RUNE-01",
+      "title": "Pin roll and CI",
+      "needs": [],
+      "files": [
+        "apps/aux-rune/Cargo.toml",
+        "apps/aux-rune/Cargo.lock",
+        "apps/aux-rune/rust-toolchain.toml",
+        ".github/workflows/aux-rune.yml"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "rune-01",
+      "branch": "packet/rune-01",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N18"
+      ]
+    },
+    {
+      "id": "RUNE-02",
+      "title": "Real pages, CPU frames first",
+      "needs": [
+        "HOST-08",
+        "HOST-11a",
+        "HOST-11b",
+        "RUNE-01"
+      ],
+      "files": [
+        "apps/aux-rune/src/engine.rs",
+        "apps/aux-rune/src/host.rs",
+        "apps/aux-rune/src/page_view.rs",
+        "apps/aux-rune/src/pages.rs",
+        "tools/compat/rune-journeys.ts"
+      ],
+      "wave": 5,
+      "product_gate": "G2",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N18"
+      ]
+    },
+    {
+      "id": "RUNE-03",
+      "title": "Zero-copy pages in Rune",
+      "needs": [
+        "HOST-09b",
+        "RUNE-02"
+      ],
+      "files": [
+        "apps/aux-rune/src/page_view.rs",
+        "apps/aux-rune/src/pane/**"
+      ],
+      "wave": 8,
+      "product_gate": "G4",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N18"
+      ]
+    },
+    {
+      "id": "RUNE-04",
+      "title": "Input, IME, accessibility",
+      "needs": [
+        "A11Y-01",
+        "INPUT-01",
+        "RUNE-02"
+      ],
+      "files": [
+        "apps/aux-rune/src/page_view.rs",
+        "apps/aux-rune/src/field.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N18"
+      ]
+    },
+    {
+      "id": "RUNE-05",
+      "title": "Full browser shell",
+      "needs": [
+        "PLAT-01",
+        "PLAT-02",
+        "RUNE-03",
+        "RUNE-04",
+        "UI-01",
+        "UI-02",
+        "UI-03",
+        "UI-04",
+        "UI-05",
+        "UI-06"
+      ],
+      "files": [
+        "apps/aux-rune/src/ui/*"
+      ],
+      "wave": 9,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N18"
+      ]
+    },
+    {
+      "id": "UI-01",
+      "title": "Dialogs, popups, choosers",
+      "needs": [
+        "HOST-07",
+        "HTML-01",
+        "RUNE-02"
+      ],
+      "files": [
+        "crates/ae-browser/src/dialogs/**",
+        "apps/aux-rune/src/ui/dialogs.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-02",
+      "title": "Permissions and site settings",
+      "needs": [
+        "API-05",
+        "RUNE-02",
+        "STO-02"
+      ],
+      "files": [
+        "crates/ae-browser/src/permissions/**",
+        "apps/aux-rune/src/ui/permissions.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-03",
+      "title": "Profiles, private mode, settings, site data",
+      "needs": [
+        "NET-06",
+        "RUNE-02",
+        "STO-02"
+      ],
+      "files": [
+        "crates/ae-browser/src/profiles/**",
+        "apps/aux-rune/src/ui/profiles.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-04",
+      "title": "History, bookmarks, omnibox",
+      "needs": [
+        "UI-03"
+      ],
+      "files": [
+        "crates/ae-browser/src/history/**",
+        "apps/aux-rune/src/ui/history.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-05",
+      "title": "Session restore, tab model",
+      "needs": [
+        "HOST-06",
+        "UI-03"
+      ],
+      "files": [
+        "crates/ae-browser/src/session/**",
+        "apps/aux-rune/src/ui/session.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-06",
+      "title": "Downloads UI",
+      "needs": [
+        "NET-18",
+        "RUNE-02"
+      ],
+      "files": [
+        "crates/ae-browser/src/downloads/**",
+        "apps/aux-rune/src/ui/downloads.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-07",
+      "title": "Passwords, autofill, passkeys",
+      "needs": [
+        "API-05",
+        "UI-03"
+      ],
+      "files": [
+        "crates/ae-browser/src/credentials/**",
+        "apps/aux-rune/src/ui/credentials.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-08",
+      "title": "PDF and print",
+      "needs": [
+        "HOST-12",
+        "PDF-01",
+        "R12"
+      ],
+      "files": [
+        "crates/ae-browser/src/print/**",
+        "apps/aux-rune/src/ui/print.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-09",
+      "title": "Notifications, media, spell check, translate",
+      "needs": [
+        "MEDIA-01",
+        "WRK-04"
+      ],
+      "files": [
+        "crates/ae-browser/src/notifications/**",
+        "apps/aux-rune/src/ui/notifications.rs"
+      ],
+      "wave": 9,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-10",
+      "title": "Release chain",
+      "needs": [
+        "RUNE-01"
+      ],
+      "files": [
+        "packaging/**",
+        ".github/workflows/**",
+        "crates/ae-browser/src/update/**"
+      ],
+      "wave": 1,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-11",
+      "title": "Crash reporting",
+      "needs": [
+        "HOST-06",
+        "RUNE-02"
+      ],
+      "files": [
+        "crates/ae-browser/src/crash/**",
+        "apps/aux-rune/src/ui/crash.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-12",
+      "title": "Policy, localization, default browser, import, sync",
+      "needs": [
+        "UI-03",
+        "UI-04",
+        "UI-07"
+      ],
+      "files": [
+        "crates/ae-browser/src/policy/**",
+        "apps/aux-rune/src/ui/policy.rs"
+      ],
+      "wave": 8,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "UI-13",
+      "title": "Safe Browsing and phishing",
+      "needs": [
+        "NET-02",
+        "RUNE-02"
+      ],
+      "files": [
+        "crates/ae-browser/src/reputation/**",
+        "apps/aux-rune/src/ui/reputation.rs"
+      ],
+      "wave": 6,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "MEDIA-00",
+      "title": "`play()` stops claiming success",
+      "needs": [],
+      "files": [
+        "crates/ae-js-vm/src/exec/media_extra.rs"
+      ],
+      "wave": 0,
+      "product_gate": "G1",
+      "status": "active",
+      "owner": "media-00",
+      "branch": "packet/media-00",
+      "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "MEDIA-01",
+      "title": "Media engine `ae-media`",
+      "needs": [
+        "HOST-09b",
+        "HOST-12",
+        "MEDIA-00",
+        "MEDIA-03",
+        "R21"
+      ],
+      "files": [
+        "crates/ae-media/**",
+        "crates/ae-js-vm/src/exec/media_extra.rs"
+      ],
+      "wave": 8,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "MEDIA-02",
+      "title": "MSE, WebCodecs, EME",
+      "needs": [
+        "MEDIA-01"
+      ],
+      "files": [
+        "crates/ae-media/**"
+      ],
+      "wave": 9,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "MEDIA-03",
+      "title": "Web Audio",
+      "needs": [
+        "HOST-12",
+        "WRK-05"
+      ],
+      "files": [
+        "crates/ae-audio/**"
+      ],
+      "wave": 7,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N13",
+        "N14",
+        "N15",
+        "N17"
+      ]
+    },
+    {
+      "id": "ML-01",
+      "title": "WebNN",
+      "needs": [
+        "GFX-03"
+      ],
+      "files": [
+        "crates/ae-webnn/**"
+      ],
+      "wave": 9,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N15"
+      ]
+    },
+    {
+      "id": "PDF-01",
+      "title": "PDF viewer and print output",
+      "needs": [
+        "HOST-12",
+        "IMG-01",
+        "R12"
+      ],
+      "files": [
+        "crates/ae-pdf/**",
+        "crates/ae-layout/**"
+      ],
+      "wave": 6,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N15"
+      ]
+    },
+    {
+      "id": "RTC-01",
+      "title": "WebRTC",
+      "needs": [
+        "API-05",
+        "MEDIA-01",
+        "MEDIA-03"
+      ],
+      "files": [
+        "crates/ae-webrtc/**"
+      ],
+      "wave": 9,
+      "product_gate": "G5",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N15"
+      ]
+    },
+    {
+      "id": "A11Y-01",
+      "title": "Live accessibility tree",
+      "needs": [
+        "DOM-05",
+        "INPUT-01"
+      ],
+      "files": [
+        "crates/ae-a11y/**",
+        "crates/ae-renderer/**"
+      ],
+      "wave": 3,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "A11Y-02",
+      "title": "Platform accessibility",
+      "needs": [
+        "A11Y-01"
+      ],
+      "files": [
+        "crates/ae-a11y/src/platform_*.rs"
+      ],
+      "wave": 4,
+      "product_gate": "G3",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "AGENT-01",
+      "title": "Agent API on live pages",
+      "needs": [
+        "A11Y-01",
+        "HOST-11c",
+        "INPUT-01"
+      ],
+      "files": [
+        "crates/ae-agent/**",
+        "crates/ae-embed/src/sdk.rs",
+        "bindings/**"
+      ],
+      "wave": 6,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "AGENT-02",
+      "title": "Fast page forks",
+      "needs": [
+        "DOM-03",
+        "STO-02"
+      ],
+      "files": [
+        "crates/ae-agent/**",
+        "crates/ae-gc/**",
+        "crates/ae-storage/**"
+      ],
+      "wave": 6,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    },
+    {
+      "id": "AGENT-03",
+      "title": "Semantic diff and exact replay",
+      "needs": [
+        "AGENT-01",
+        "NET-19"
+      ],
+      "files": [
+        "crates/ae-agent/**",
+        "crates/ae-embed/src/sdk.rs"
+      ],
+      "wave": 7,
+      "product_gate": "G6",
+      "status": "planned",
+      "owner": null,
+      "branch": null,
+      "base_commit": null,
+      "receipt": null,
+      "blocker": null,
+      "old_nodes": [
+        "N16",
+        "N18",
+        "N19",
+        "N20",
+        "N21"
+      ]
+    }
+  ]
+}

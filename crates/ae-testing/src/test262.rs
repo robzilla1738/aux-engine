@@ -335,6 +335,9 @@ pub struct Test262TierCell {
     pub outcome: Result<JsCompletion, String>,
     /// Whether the completed outcome satisfies the Test262 metadata expectation.
     pub expectation_passed: bool,
+    /// Whether the JavaScript completion itself satisfied metadata, independent
+    /// of whether a compiled tier actually executed compiled code.
+    pub completion_passed: bool,
     /// Tier 1 baseline publication state reported by the adapter.
     pub baseline: Test262BaselineState,
     /// Loop-OSR evidence reported by the adapter.
@@ -363,14 +366,29 @@ pub struct Test262TierSummary {
     pub total: u64,
     /// Infrastructure failures in this tier.
     pub harness_errors: u64,
+    /// Cells classified as `interpreted` in `case_results`.
+    pub interpreted: u64,
+    /// Cells classified as `failed` in `case_results` (including unexpected
+    /// completions on uncompiled tiers).
+    pub failed: u64,
     /// Tier 1 cells that executed a whole-entry leaf or a guarded return template.
     pub emitted: u64,
     /// Tier 1 cells that executed compiled loop bodies through loop OSR.
     pub osr: u64,
-    /// Tier 1 cells the baseline declined to publish or compile.
+    /// Non-failing cells the baseline declined to publish or compile.
     pub deoptimized: u64,
-    /// Tier 1 cells the baseline could not attempt.
+    /// Non-failing cells the baseline could not attempt.
     pub unavailable: u64,
+    /// Total cells reporting `Deoptimized`, regardless of completion outcome.
+    pub compiled_deoptimized: u64,
+    /// Total cells reporting `Unavailable`, regardless of completion outcome.
+    pub compiled_unavailable: u64,
+    /// Total cells reporting `Unreported`, regardless of completion outcome.
+    pub compiled_unreported: u64,
+    /// `Deoptimized` cells whose completion violated Test262 metadata.
+    pub deoptimized_failed: u64,
+    /// `Unavailable` cells whose completion violated Test262 metadata.
+    pub unavailable_failed: u64,
     /// Emitted cells that satisfied metadata.
     pub emitted_passed: u64,
     /// Loop-OSR cells that satisfied metadata.
@@ -980,6 +998,7 @@ fn harness_error_case_matrix(
                 Test262TierCell {
                     outcome: Err(message.to_owned()),
                     expectation_passed: false,
+                    completion_passed: false,
                     baseline: Test262BaselineState::Unreported,
                     osr: None,
                     variants: Vec::new(),
@@ -1038,11 +1057,11 @@ fn execute_case_matrix(
             },
             Test262Tier::Tier0Interpreter => run.baseline == Test262BaselineState::Unreported,
         };
-        let expectation_passed = baseline_counts
-            && run
-                .outcome
-                .as_ref()
-                .is_ok_and(|completion| completion_satisfies_metadata(&case.metadata, completion));
+        let completion_passed = run
+            .outcome
+            .as_ref()
+            .is_ok_and(|completion| completion_satisfies_metadata(&case.metadata, completion));
+        let expectation_passed = baseline_counts && completion_passed;
         if let Ok(completion) = &run.outcome {
             completions.push(completion.clone());
         }
@@ -1051,6 +1070,7 @@ fn execute_case_matrix(
             Test262TierCell {
                 outcome: run.outcome.map_err(|err| err.message),
                 expectation_passed,
+                completion_passed,
                 baseline: run.baseline,
                 osr: run.osr,
                 variants: run.variants,
@@ -1086,14 +1106,17 @@ fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
             if cell.expectation_passed {
                 summary.passed += 1;
             }
-            // Deoptimized/Unavailable are reported baseline states, not
-            // infrastructure failures: only an unreported cell with an error
-            // outcome is a harness error.
-            if cell.outcome.is_err() && cell.baseline == Test262BaselineState::Unreported {
-                summary.harness_errors += 1;
+            let state = tier_cell_state(cell);
+            match state {
+                "interpreted" => summary.interpreted += 1,
+                "deoptimized" => summary.deoptimized += 1,
+                "unavailable" => summary.unavailable += 1,
+                "failed" => summary.failed += 1,
+                "error" => summary.harness_errors += 1,
+                _ => {}
             }
             match cell.baseline {
-                Test262BaselineState::Unreported => {}
+                Test262BaselineState::Unreported => summary.compiled_unreported += 1,
                 Test262BaselineState::Emitted => {
                     summary.emitted += 1;
                     if cell.expectation_passed {
@@ -1106,8 +1129,18 @@ fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
                         summary.osr_passed += 1;
                     }
                 }
-                Test262BaselineState::Deoptimized => summary.deoptimized += 1,
-                Test262BaselineState::Unavailable => summary.unavailable += 1,
+                Test262BaselineState::Deoptimized => {
+                    summary.compiled_deoptimized += 1;
+                    if state == "failed" {
+                        summary.deoptimized_failed += 1;
+                    }
+                }
+                Test262BaselineState::Unavailable => {
+                    summary.compiled_unavailable += 1;
+                    if state == "failed" {
+                        summary.unavailable_failed += 1;
+                    }
+                }
             }
             if let Some(observation) = &cell.osr {
                 if observation.executed_compiled() {
@@ -1214,6 +1247,31 @@ pub fn completion_satisfies_metadata(
     }
 }
 
+/// Single source of truth for per-cell `case_results` and diagnostic labels.
+/// An unexpected JS completion is always `failed`, even on an uncompiled tier.
+fn tier_cell_state(cell: &Test262TierCell) -> &'static str {
+    if cell.outcome.is_err() {
+        return match cell.baseline {
+            Test262BaselineState::Unavailable => "unavailable",
+            Test262BaselineState::Deoptimized => "deoptimized",
+            Test262BaselineState::Unreported
+            | Test262BaselineState::Emitted
+            | Test262BaselineState::Osr => "error",
+        };
+    }
+    if !cell.completion_passed {
+        return "failed";
+    }
+    match (cell.baseline, cell.expectation_passed) {
+        (Test262BaselineState::Unavailable, _) => "unavailable",
+        (Test262BaselineState::Deoptimized, _) => "deoptimized",
+        (Test262BaselineState::Emitted, true) => "emitted",
+        (Test262BaselineState::Osr, true) => "osr",
+        (Test262BaselineState::Unreported, true) => "interpreted",
+        (_, false) => "failed",
+    }
+}
+
 /// Serializes a parity matrix as deterministic pretty JSON for CI evidence.
 #[must_use]
 pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
@@ -1228,18 +1286,9 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
                 .cells
                 .iter()
                 .map(|(tier, cell)| {
-                    let state = match (cell.baseline, cell.expectation_passed) {
-                        (Test262BaselineState::Unavailable, _) => "unavailable",
-                        (Test262BaselineState::Deoptimized, _) => "deoptimized",
-                        (Test262BaselineState::Emitted, true) => "emitted",
-                        (Test262BaselineState::Osr, true) => "osr",
-                        (Test262BaselineState::Unreported, true) => "interpreted",
-                        (_, false) if cell.outcome.is_err() => "error",
-                        (_, false) => "failed",
-                    };
                     (
                         tier.report_label().to_owned(),
-                        JsonValue::String(state.to_owned()),
+                        JsonValue::String(tier_cell_state(cell).to_owned()),
                     )
                 })
                 .collect();
@@ -1326,6 +1375,8 @@ fn tier_summary_json(tier: Test262Tier, summary: Test262TierSummary) -> JsonValu
         "harness_errors".to_owned(),
         json_u64(summary.harness_errors),
     );
+    row.insert("interpreted".to_owned(), json_u64(summary.interpreted));
+    row.insert("failed".to_owned(), json_u64(summary.failed));
     row.insert("emitted".to_owned(), json_u64(summary.emitted));
     row.insert("deoptimized".to_owned(), json_u64(summary.deoptimized));
     row.insert("unavailable".to_owned(), json_u64(summary.unavailable));
@@ -1333,6 +1384,30 @@ fn tier_summary_json(tier: Test262Tier, summary: Test262TierSummary) -> JsonValu
     // two ways Tier 1 can run compiled code, and `passed` is their
     // metadata-satisfying subset.
     row.insert("osr".to_owned(), json_u64(summary.osr));
+    let mut coverage = BTreeMap::new();
+    coverage.insert("emitted".to_owned(), json_u64(summary.emitted));
+    coverage.insert("osr".to_owned(), json_u64(summary.osr));
+    coverage.insert(
+        "deoptimized".to_owned(),
+        json_u64(summary.compiled_deoptimized),
+    );
+    coverage.insert(
+        "unavailable".to_owned(),
+        json_u64(summary.compiled_unavailable),
+    );
+    coverage.insert(
+        "unreported".to_owned(),
+        json_u64(summary.compiled_unreported),
+    );
+    coverage.insert(
+        "deoptimized_failed".to_owned(),
+        json_u64(summary.deoptimized_failed),
+    );
+    coverage.insert(
+        "unavailable_failed".to_owned(),
+        json_u64(summary.unavailable_failed),
+    );
+    row.insert("compiled_coverage".to_owned(), JsonValue::Object(coverage));
     if tier != Test262Tier::Tier0Interpreter {
         row.insert(
             "emitted_passed".to_owned(),
@@ -1390,15 +1465,13 @@ fn diagnostic_samples_json(matrix: &Test262ParityMatrix, per_tier: usize) -> Jso
             if cell.expectation_passed {
                 continue;
             }
-            // A declined or unattempted baseline is a reported state, not a
-            // harness failure. Only an unreported cell with an error outcome is
-            // labelled `harness_error`.
-            let kind = match (cell.baseline, &cell.outcome) {
-                (Test262BaselineState::Deoptimized, _) => "deoptimized",
-                (Test262BaselineState::Unavailable, _) => "unavailable",
-                (Test262BaselineState::Emitted | Test262BaselineState::Osr, _)
-                | (Test262BaselineState::Unreported, Ok(_)) => "completion",
-                (Test262BaselineState::Unreported, Err(_)) => "harness_error",
+            // Derive diagnostic kind from the same classification as `case_results`
+            // so unexpected completions on uncompiled tiers stay `completion`.
+            let kind = match tier_cell_state(cell) {
+                "deoptimized" => "deoptimized",
+                "unavailable" => "unavailable",
+                "error" => "harness_error",
+                _ => "completion",
             };
             let mut sample = BTreeMap::new();
             sample.insert("test_id".to_owned(), JsonValue::String(row.test_id.clone()));
@@ -2710,6 +2783,141 @@ throw new TypeError("x");
         let json = test262_parity_matrix_json(&matrix);
         assert!(json.contains("\"kind\": \"deoptimized\""), "{json}");
         assert!(!json.contains("\"kind\": \"harness_error\""), "{json}");
+        Ok(())
+    }
+
+    struct WrongCompletionDecliningExecutor;
+
+    impl Test262Executor for WrongCompletionDecliningExecutor {
+        fn execute(
+            &self,
+            _tier: Test262Tier,
+            case: &Test262Case,
+        ) -> Result<JsCompletion, Test262ExecutionError> {
+            if case.metadata.negative.is_some() {
+                Ok(JsCompletion::Normal)
+            } else {
+                Ok(JsCompletion::Throw {
+                    error_type: "ReferenceError".to_owned(),
+                    message: Some("unexpected".to_owned()),
+                })
+            }
+        }
+
+        fn execute_detailed(&self, tier: Test262Tier, case: &Test262Case) -> Test262TierRun {
+            let baseline = match tier {
+                Test262Tier::Tier0Interpreter => Test262BaselineState::Unreported,
+                Test262Tier::Tier1BaselineJit | Test262Tier::Tier3PeakOptimizingCompiler => {
+                    Test262BaselineState::Deoptimized
+                }
+                Test262Tier::Tier2FastOptimizingJit => Test262BaselineState::Unavailable,
+            };
+            Test262TierRun {
+                baseline,
+                osr: None,
+                variants: Vec::new(),
+                outcome: self.execute(tier, case),
+            }
+        }
+    }
+
+    struct EmittedErrorExecutor;
+
+    impl Test262Executor for EmittedErrorExecutor {
+        fn execute(
+            &self,
+            _tier: Test262Tier,
+            _case: &Test262Case,
+        ) -> Result<JsCompletion, Test262ExecutionError> {
+            Err(Test262ExecutionError {
+                message: "synthetic tier failure".to_owned(),
+            })
+        }
+
+        fn execute_detailed(&self, tier: Test262Tier, case: &Test262Case) -> Test262TierRun {
+            let baseline = if tier == Test262Tier::Tier1BaselineJit {
+                Test262BaselineState::Emitted
+            } else {
+                Test262BaselineState::Unreported
+            };
+            Test262TierRun {
+                baseline,
+                osr: None,
+                variants: Vec::new(),
+                outcome: self.execute(tier, case),
+            }
+        }
+    }
+
+    #[test]
+    fn unexpected_completion_is_failed_even_when_not_compiled() -> Result<(), Test262Error> {
+        let pos_src = "/*---\ndescription: positive\n---*/\n1 + 1;\n";
+        let neg_src = "/*---\ndescription: negative\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\nthrow new TypeError('x');\n";
+        let cases = vec![
+            Test262Case {
+                test_id: "pos.js".to_owned(),
+                path: PathBuf::from("pos.js"),
+                source: pos_src.to_owned(),
+                metadata: parse_test262_frontmatter(pos_src)?,
+            },
+            Test262Case {
+                test_id: "neg.js".to_owned(),
+                path: PathBuf::from("neg.js"),
+                source: neg_src.to_owned(),
+                metadata: parse_test262_frontmatter(neg_src)?,
+            },
+        ];
+        let matrix = run_test262_parity_matrix(&cases, &WrongCompletionDecliningExecutor);
+        let json = test262_parity_matrix_json(&matrix);
+        assert!(json.contains("\"tier0-interpreter\": \"failed\""), "{json}");
+        assert!(
+            json.contains("\"tier1-baseline-jit\": \"failed\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"tier2-fast-optimizing-jit\": \"failed\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"tier3-peak-optimizing-compiler\": \"failed\""),
+            "{json}"
+        );
+        assert!(
+            !json.contains("\"tier1-baseline-jit\": \"deoptimized\""),
+            "{json}"
+        );
+        assert!(
+            !json.contains("\"tier2-fast-optimizing-jit\": \"unavailable\""),
+            "{json}"
+        );
+        assert!(
+            !json.contains("\"tier3-peak-optimizing-compiler\": \"deoptimized\""),
+            "{json}"
+        );
+        assert!(json.contains("\"kind\": \"completion\""), "{json}");
+        assert!(!json.contains("\"kind\": \"deoptimized\""), "{json}");
+        assert!(!json.contains("\"kind\": \"unavailable\""), "{json}");
+        assert!(json.contains("\"compiled_coverage\""), "{json}");
+        assert!(json.contains("\"deoptimized_failed\": 2"), "{json}");
+        assert!(json.contains("\"unavailable_failed\": 2"), "{json}");
+        let err_matrix = run_test262_single_tier_matrix(
+            &cases[..1],
+            &EmittedErrorExecutor,
+            Test262Tier::Tier1BaselineJit,
+        );
+        assert_eq!(
+            err_matrix.tier_summaries[&Test262Tier::Tier1BaselineJit].harness_errors,
+            1
+        );
+        let err_json = test262_parity_matrix_json(&err_matrix);
+        assert!(
+            err_json.contains("\"tier1-baseline-jit\": \"error\""),
+            "{err_json}"
+        );
+        assert!(
+            err_json.contains("\"kind\": \"harness_error\""),
+            "{err_json}"
+        );
         Ok(())
     }
 

@@ -1,0 +1,112 @@
+{
+  "case_count": 52336,
+  "chunk_count": 103,
+  "chunk_size": 512,
+  "denominator_scope": "full-corpus",
+  "harness": ".corpora/test262/harness",
+  "is_full_corpus": true,
+  "result_bytes": 392028941,
+  "result_gz_bytes": 9523149,
+  "result_gz_path": "test262-all-tiers-2026-12-22.json.gz",
+  "result_gz_sha256": "f48d3998bbcd08295b03b9567b5b411536f954d62aad155f47b2663ed0aa9a6e",
+  "result_sha256": "872d2ff6fcff6a28bd49095fec3b9ab2d3a069f4a00997792d6ff7b66ad7c8da",
+  "runner_sha256": "8d0e4f48b5de485a042e2cca949d86becbd8ed3d0cc99669130912fc7e5e5b3b",
+  "schema": "aux-engine/conformance/test262-all-tiers/1",
+  "selection": "all non-staging .js tests excluding *_FIXTURE.js",
+  "tests_manifest_digest": "60957e9851d09c8b89a822e4072fa32fbb442cfb59d7074b49472a2c16c61a5f",
+  "tests_root": ".corpora/test262/test",
+  "tiers": {
+    "tier0-interpreter": {
+      "compiled_coverage": {
+        "deoptimized": 0,
+        "deoptimized_failed": 0,
+        "emitted": 0,
+        "osr": 0,
+        "unavailable": 0,
+        "unavailable_failed": 0,
+        "unreported": 52336
+      },
+      "deoptimized": 0,
+      "emitted": 0,
+      "failed": 19,
+      "harness_errors": 16,
+      "interpreted": 52301,
+      "osr": 0,
+      "passed": 52301,
+      "total": 52336,
+      "unavailable": 0
+    },
+    "tier1-baseline-jit": {
+      "compiled_coverage": {
+        "deoptimized": 46198,
+        "deoptimized_failed": 19,
+        "emitted": 816,
+        "osr": 5,
+        "unavailable": 5301,
+        "unavailable_failed": 0,
+        "unreported": 16
+      },
+      "deoptimized": 46179,
+      "emitted": 816,
+      "emitted_not_passed": 0,
+      "emitted_passed": 816,
+      "failed": 19,
+      "harness_errors": 16,
+      "interpreted": 0,
+      "osr": 5,
+      "osr_not_passed": 0,
+      "osr_passed": 5,
+      "passed": 821,
+      "total": 52336,
+      "unavailable": 5301
+    },
+    "tier2-fast-optimizing-jit": {
+      "compiled_coverage": {
+        "deoptimized": 301,
+        "deoptimized_failed": 0,
+        "emitted": 46505,
+        "osr": 0,
+        "unavailable": 5514,
+        "unavailable_failed": 0,
+        "unreported": 16
+      },
+      "deoptimized": 301,
+      "emitted": 46505,
+      "emitted_not_passed": 106,
+      "emitted_passed": 46399,
+      "failed": 106,
+      "harness_errors": 16,
+      "interpreted": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 46399,
+      "total": 52336,
+      "unavailable": 5514
+    },
+    "tier3-peak-optimizing-compiler": {
+      "compiled_coverage": {
+        "deoptimized": 8916,
+        "deoptimized_failed": 0,
+        "emitted": 19614,
+        "osr": 5,
+        "unavailable": 23785,
+        "unavailable_failed": 0,
+        "unreported": 16
+      },
+      "deoptimized": 8916,
+      "emitted": 19614,
+      "emitted_not_passed": 0,
+      "emitted_passed": 19614,
+      "failed": 0,
+      "harness_errors": 16,
+      "interpreted": 0,
+      "osr": 5,
+      "osr_not_passed": 0,
+      "osr_passed": 5,
+      "passed": 19619,
+      "total": 52336,
+      "unavailable": 23785
+    }
+  }
+}

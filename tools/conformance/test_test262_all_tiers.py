@@ -60,6 +60,19 @@ if fail_id and any(fail_id in item for item in files):
     print("injected failure", file=sys.stderr)
     raise SystemExit(7)
 
+sigkill_id = os.environ.get("FAKE_T262_SIGKILL_ID", "")
+if sigkill_id and any(sigkill_id in item for item in files):
+    import signal
+    os.kill(os.getpid(), signal.SIGKILL)
+
+sleep_secs = float(os.environ.get("FAKE_T262_SLEEP_SECS", "0") or "0")
+if sleep_secs > 0 and any(os.environ.get("FAKE_T262_RSS_ID", "") in item for item in files):
+    import time
+    marker = os.environ.get("FAKE_T262_RSS_MARKER", "")
+    if marker:
+        Path(marker).write_text("active\n", encoding="utf-8")
+    time.sleep(sleep_secs)
+
 drop_id = os.environ.get("FAKE_T262_DROP_ID", "")
 if drop_id:
     files = [item for item in files if drop_id not in item]
@@ -80,10 +93,21 @@ for tier_name in tiers:
         "passed": len(files),
         "total": len(files),
         "harness_errors": 0,
+        "interpreted": len(files) if tier_name == tiers[0] else 0,
+        "failed": 0,
         "emitted": 0 if tier_name == tiers[0] else len(files),
         "deoptimized": 0,
         "unavailable": 0,
         "osr": 0,
+        "compiled_coverage": {
+            "emitted": 0 if tier_name == tiers[0] else len(files),
+            "osr": 0,
+            "deoptimized": 0,
+            "unavailable": 0,
+            "unreported": len(files) if tier_name == tiers[0] else 0,
+            "deoptimized_failed": 0,
+            "unavailable_failed": 0,
+        },
     }
     if tier_name != tiers[0]:
         summary.update(emitted_passed=len(files), osr_passed=0, emitted_not_passed=0, osr_not_passed=0)
@@ -108,6 +132,8 @@ report = {
 }
 out.parent.mkdir(parents=True, exist_ok=True)
 out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+sidecar = out.with_name(out.name[:-len(".json")] + ".receipt.json")
+sidecar.write_text("{}\n", encoding="utf-8")
 """
 
 
@@ -334,11 +360,212 @@ class OrchestratorTest(unittest.TestCase):
                 repo_root=self.fixture.repo,
             )
 
+    def test_signal_crash_bisects_and_preserves_full_denominator(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_T262_SIGKILL_ID": "c.js"}):
+            result, out, _ = self.run_fixture("bisect.json", chunk_size=5)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["case_count"], 5)
+        self.assertEqual(len(document["case_results"]), 5)
+        self.assertEqual(len(document["tier0_failures"]), 1)
+        self.assertEqual(document["tier0_failures"][0]["id"], "language/c.js")
+        self.assertIn("signal 9", document["tier0_failures"][0]["completion"])
+        for tier in orch.TIERS:
+            summary = document["tiers"][tier]
+            self.assertEqual(summary["total"], 5)
+            self.assertEqual(summary["passed"], 4)
+            self.assertEqual(summary["harness_errors"], 1)
+            self.assertEqual(document["case_results"]["language/c.js"][tier], "error")
+            samples = [s for s in document["diagnostic_samples"][tier] if s["test_id"] == "language/c.js"]
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(samples[0]["kind"], "harness_error")
+            self.assertIn("signal 9", samples[0]["message"])
+        self.assertEqual(result["meta"]["case_count"], 5)
+
+    def test_max_rss_watchdog_kills_and_bisects_single_case(self) -> None:
+        marker = self.fixture.root / "rss.active"
+
+        def fake_rss(_pid: int) -> int:
+            return (2048 * 1024) if marker.exists() else (64 * 1024)
+
+        real_popen = orch.subprocess.Popen
+
+        def wrapping_popen(*args, **kwargs):
+            marker.unlink(missing_ok=True)
+            return real_popen(*args, **kwargs)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "FAKE_T262_RSS_ID": "d.js",
+                    "FAKE_T262_SLEEP_SECS": "5",
+                    "FAKE_T262_RSS_MARKER": str(marker),
+                },
+            ),
+            mock.patch.object(orch, "_read_proc_rss_kib", side_effect=fake_rss),
+            mock.patch.object(orch.subprocess, "Popen", side_effect=wrapping_popen),
+        ):
+            _, out, _ = self.run_fixture("rss.json", chunk_size=5, max_rss_mib=1024)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["case_count"], 5)
+        for tier in orch.TIERS:
+            self.assertEqual(document["case_results"]["language/d.js"][tier], "error")
+            self.assertEqual(document["tiers"][tier]["passed"], 4)
+            self.assertEqual(document["tiers"][tier]["harness_errors"], 1)
+        self.assertIn("max-rss-mib 1024", document["tier0_failures"][0]["completion"])
+
     def test_shard_with_dropped_case_is_rejected(self) -> None:
         with mock.patch.dict(os.environ, {"FAKE_T262_DROP_ID": "e.js"}):
             with self.assertRaises(orch.OrchestratorError) as raised:
                 self.run_fixture("drop.json")
         self.assertIn("case_ids mismatch", str(raised.exception))
+
+    def _valid_shard(self, test_id: str = "language/a.js") -> dict:
+        tiers = {}
+        for tier in orch.TIERS:
+            summary = {
+                "passed": 1,
+                "total": 1,
+                "harness_errors": 0,
+                "interpreted": 1 if tier == orch.TIERS[0] else 0,
+                "failed": 0,
+                "emitted": 0 if tier == orch.TIERS[0] else 1,
+                "deoptimized": 0,
+                "unavailable": 0,
+                "osr": 0,
+                "compiled_coverage": {
+                    "emitted": 0 if tier == orch.TIERS[0] else 1,
+                    "osr": 0,
+                    "deoptimized": 0,
+                    "unavailable": 0,
+                    "unreported": 1 if tier == orch.TIERS[0] else 0,
+                    "deoptimized_failed": 0,
+                    "unavailable_failed": 0,
+                },
+            }
+            if tier != orch.TIERS[0]:
+                summary.update(
+                    emitted_passed=1, osr_passed=0, emitted_not_passed=0, osr_not_passed=0
+                )
+            tiers[tier] = summary
+        return {
+            "case_count": 1,
+            "case_results": {
+                test_id: {
+                    tier: ("interpreted" if tier == orch.TIERS[0] else "emitted")
+                    for tier in orch.TIERS
+                }
+            },
+            "tiers": tiers,
+            "osr": {
+                "cases_with_compiled_entries": 0,
+                "compiled_loops": 0,
+                "compiled_entries": 0,
+                "compiled_iterations": 0,
+                "emulated_iterations": 0,
+                "deopts": 0,
+                "refusals": {},
+            },
+            "divergent_cases": [],
+            "tier0_failures": [],
+            "diagnostic_samples": {tier: [] for tier in orch.TIERS},
+            "variant_traces": {},
+        }
+
+    def test_shard_rejects_masked_completion_and_summary_mismatch(self) -> None:
+        masked = self._valid_shard()
+        masked["case_results"]["language/a.js"][orch.TIERS[1]] = "deoptimized"
+        masked["tiers"][orch.TIERS[1]].update(
+            passed=0, emitted=0, emitted_passed=0, deoptimized=1
+        )
+        masked["tiers"][orch.TIERS[1]]["compiled_coverage"].update(emitted=0, deoptimized=1)
+        masked["diagnostic_samples"][orch.TIERS[1]] = [
+            {
+                "test_id": "language/a.js",
+                "kind": "completion",
+                "baseline": "deoptimized",
+                "completion": "Throw { error_type: \"ReferenceError\", message: None }",
+            }
+        ]
+        with self.assertRaises(orch.OrchestratorError):
+            orch.validate_shard_report(masked, ["language/a.js"])
+
+        bad_failed = self._valid_shard()
+        bad_failed["tiers"][orch.TIERS[2]]["failed"] = 1
+        with self.assertRaises(orch.OrchestratorError):
+            orch.validate_shard_report(bad_failed, ["language/a.js"])
+
+        bad_cov = self._valid_shard()
+        bad_cov["tiers"][orch.TIERS[1]]["compiled_coverage"]["deoptimized_failed"] = 1
+        with self.assertRaises(orch.OrchestratorError):
+            orch.validate_shard_report(bad_cov, ["language/a.js"])
+
+    def test_main_emits_v2_receipt_and_refuses_dirty_tree(self) -> None:
+        sys.path.insert(0, str(HERE.parent / "evidence"))
+        import receipt as receipt_v2
+
+        out = self.fixture.repo / "target" / "cli-out.json"
+        state = self.fixture.repo / "target" / "cli-out.state"
+        meta = self.fixture.repo / "target" / "cli-out.meta.json"
+        argv = [
+            "--tests-root",
+            str(self.fixture.tests),
+            "--harness",
+            str(self.fixture.harness),
+            "--runner",
+            str(self.fixture.runner),
+            "--out",
+            str(out),
+            "--state-dir",
+            str(state),
+            "--meta-out",
+            str(meta),
+            "--chunk-size",
+            "2",
+        ]
+        dirty = {"engineSha": "a" * 40, "treeHash": "b" * 40, "dirty": True}
+        with mock.patch.object(receipt_v2, "probe_git", return_value=dirty):
+            rc = orch.main(argv)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(out.exists())
+        self.assertFalse(receipt_v2.receipt_path_for(out).exists())
+
+        clean = {"engineSha": "a" * 40, "treeHash": "b" * 40, "dirty": False}
+        with mock.patch.object(receipt_v2, "probe_git", return_value=clean):
+            rc = orch.main(argv + ["--fresh"])
+        self.assertEqual(rc, 0)
+        sidecar = receipt_v2.receipt_path_for(out)
+        self.assertTrue(sidecar.is_file())
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        receipt_v2.validate_receipt(doc)
+        meta_doc = json.loads(meta.read_text(encoding="utf-8"))
+        self.assertEqual(doc["corpus"]["digest"], meta_doc["tests_manifest_digest"])
+        self.assertEqual(doc["rawSamples"]["sha256"], receipt_v2.sha256_file(out))
+        self.assertEqual(
+            sorted(p.name for p in (state / "reports").iterdir()),
+            ["chunk-0000.json", "chunk-0001.json", "chunk-0002.json"],
+        )
+
+    def test_aux_corpora_dir_controls_full_corpus_scope(self) -> None:
+        corpora = self.fixture.root / "ext-corpora"
+        tests = corpora / "test262" / "test"
+        harness = corpora / "test262" / "harness"
+        (tests / "language").mkdir(parents=True)
+        harness.mkdir(parents=True)
+        (tests / "language" / "a.js").write_text("/*--- description: a ---*/\n1;\n", encoding="utf-8")
+        (harness / "assert.js").write_text("function assert() {}\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AUX_CORPORA_DIR": str(corpora)}):
+            result = orch.run_orchestrator(
+                tests_root=tests,
+                harness=harness,
+                runner=self.fixture.runner,
+                out_path=self.fixture.repo / "target" / "ext.json",
+                state_dir=self.fixture.repo / "target" / "ext.state",
+                chunk_size=2,
+                repo_root=self.fixture.repo,
+            )
+        self.assertTrue(result["meta"]["is_full_corpus"])
+        self.assertEqual(result["meta"]["denominator_scope"], "full-corpus")
 
     def test_cli_has_no_sampling_or_exclusion_flags(self) -> None:
         with self.assertRaises(SystemExit):

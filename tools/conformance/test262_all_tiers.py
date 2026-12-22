@@ -31,6 +31,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,8 @@ TIER_SUMMARY_FIELDS = {
         "passed",
         "total",
         "harness_errors",
+        "interpreted",
+        "failed",
         "emitted",
         "deoptimized",
         "unavailable",
@@ -55,6 +59,8 @@ TIER_SUMMARY_FIELDS = {
         "passed",
         "total",
         "harness_errors",
+        "interpreted",
+        "failed",
         "emitted",
         "deoptimized",
         "unavailable",
@@ -68,6 +74,8 @@ TIER_SUMMARY_FIELDS = {
         "passed",
         "total",
         "harness_errors",
+        "interpreted",
+        "failed",
         "emitted",
         "deoptimized",
         "unavailable",
@@ -81,6 +89,8 @@ TIER_SUMMARY_FIELDS = {
         "passed",
         "total",
         "harness_errors",
+        "interpreted",
+        "failed",
         "emitted",
         "deoptimized",
         "unavailable",
@@ -90,6 +100,21 @@ TIER_SUMMARY_FIELDS = {
         "emitted_not_passed",
         "osr_not_passed",
     ),
+}
+COMPILED_COVERAGE_FIELDS = (
+    "emitted",
+    "osr",
+    "deoptimized",
+    "unavailable",
+    "unreported",
+    "deoptimized_failed",
+    "unavailable_failed",
+)
+DIAGNOSTIC_KIND_STATES = {
+    "completion": "failed",
+    "harness_error": "error",
+    "deoptimized": "deoptimized",
+    "unavailable": "unavailable",
 }
 OSR_FIELDS = (
     "cases_with_compiled_entries",
@@ -214,6 +239,109 @@ def build_staging(
         _link_or_copy(tests_root / relative, shard_root / relative)
 
 
+def _corpora_root(repo_root: Path) -> Path:
+    override = os.environ.get("AUX_CORPORA_DIR", "").strip()
+    if override:
+        path = Path(override)
+        return path if path.is_absolute() else repo_root / path
+    return repo_root / ".corpora"
+
+
+def _probe_corpus_revision(tests_root: Path) -> str | None:
+    root = tests_root.resolve().parent
+    if not (root / ".git").exists():
+        return None
+    completed = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        return None
+    sha = completed.stdout.strip()
+    if len(sha) == 40 and all(ch in "0123456789abcdef" for ch in sha):
+        return sha
+    return None
+
+
+def _is_count(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
+
+
+def _reconcile_tier(
+    tier: str,
+    summary: dict[str, Any],
+    counts: Counter[str],
+    expected_total: int,
+) -> None:
+    if summary["total"] != expected_total:
+        raise OrchestratorError(
+            f"shard tier {tier}.total {summary['total']} != {expected_total}"
+        )
+    expected_passed = counts["interpreted"] + counts["emitted"] + counts["osr"]
+    exact_checks = {
+        "passed": expected_passed,
+        "interpreted": counts["interpreted"],
+        "deoptimized": counts["deoptimized"],
+        "unavailable": counts["unavailable"],
+        "failed": counts["failed"],
+        "harness_errors": counts["error"],
+    }
+    for field, expected_value in exact_checks.items():
+        if summary[field] != expected_value:
+            raise OrchestratorError(
+                f"shard tier {tier}.{field} {summary[field]} != case_results {expected_value}"
+            )
+    partition_sum = (
+        summary["passed"]
+        + summary["deoptimized"]
+        + summary["unavailable"]
+        + summary["failed"]
+        + summary["harness_errors"]
+    )
+    if partition_sum != expected_total:
+        raise OrchestratorError(
+            f"shard tier {tier} partition sum {partition_sum} != {expected_total}"
+        )
+    if summary["emitted"] < counts["emitted"] or summary["osr"] < counts["osr"]:
+        raise OrchestratorError(
+            f"shard tier {tier} compiled counts below passing case_results"
+        )
+    if tier != TIERS[0]:
+        if summary["emitted_passed"] != counts["emitted"]:
+            raise OrchestratorError(f"shard tier {tier}.emitted_passed disagrees with case_results")
+        if summary["osr_passed"] != counts["osr"]:
+            raise OrchestratorError(f"shard tier {tier}.osr_passed disagrees with case_results")
+        if summary["emitted_passed"] + summary["emitted_not_passed"] != summary["emitted"]:
+            raise OrchestratorError(f"shard tier {tier}.emitted breakdown disagrees")
+        if summary["osr_passed"] + summary["osr_not_passed"] != summary["osr"]:
+            raise OrchestratorError(f"shard tier {tier}.osr breakdown disagrees")
+    coverage = summary.get("compiled_coverage")
+    if not isinstance(coverage, dict):
+        raise OrchestratorError(f"shard tier {tier}.compiled_coverage is not an object")
+    for field in COMPILED_COVERAGE_FIELDS:
+        if not _is_count(coverage.get(field)):
+            raise OrchestratorError(f"shard tier {tier}.compiled_coverage.{field} is not a count")
+    coverage_total = (
+        coverage["emitted"]
+        + coverage["osr"]
+        + coverage["deoptimized"]
+        + coverage["unavailable"]
+        + coverage["unreported"]
+    )
+    if coverage_total != expected_total:
+        raise OrchestratorError(
+            f"shard tier {tier}.compiled_coverage sum {coverage_total} != {expected_total}"
+        )
+    if coverage["emitted"] != summary["emitted"] or coverage["osr"] != summary["osr"]:
+        raise OrchestratorError(f"shard tier {tier}.compiled_coverage disagrees with emitted/osr")
+    if coverage["deoptimized"] != summary["deoptimized"] + coverage["deoptimized_failed"]:
+        raise OrchestratorError(f"shard tier {tier}.compiled_coverage.deoptimized disagrees")
+    if coverage["unavailable"] != summary["unavailable"] + coverage["unavailable_failed"]:
+        raise OrchestratorError(f"shard tier {tier}.compiled_coverage.unavailable disagrees")
+
+
 def validate_shard_report(report: Any, expected_ids: list[str]) -> None:
     if not isinstance(report, dict):
         raise OrchestratorError("shard report is not a JSON object")
@@ -230,6 +358,7 @@ def validate_shard_report(report: Any, expected_ids: list[str]) -> None:
         raise OrchestratorError(
             f"shard case_count {report.get('case_count')!r} != {len(expected_ids)}"
         )
+    tier_counts: dict[str, Counter[str]] = {tier: Counter() for tier in TIERS}
     for test_id, cells in case_results.items():
         if not isinstance(cells, dict) or set(cells) != set(TIERS):
             raise OrchestratorError(f"shard case {test_id} lacks all four tiers")
@@ -238,6 +367,7 @@ def validate_shard_report(report: Any, expected_ids: list[str]) -> None:
                 raise OrchestratorError(
                     f"shard case {test_id} has invalid {tier} state {state!r}"
                 )
+            tier_counts[tier][state] += 1
     tiers = report.get("tiers")
     if not isinstance(tiers, dict) or set(tiers) != set(TIERS):
         raise OrchestratorError("shard report lacks all four tier summaries")
@@ -246,19 +376,14 @@ def validate_shard_report(report: Any, expected_ids: list[str]) -> None:
         if not isinstance(summary, dict):
             raise OrchestratorError(f"shard tier summary {tier} is not an object")
         for field in fields:
-            value = summary.get(field)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            if not _is_count(summary.get(field)):
                 raise OrchestratorError(f"shard tier {tier}.{field} is not a count")
-        if summary["total"] != len(expected_ids):
-            raise OrchestratorError(
-                f"shard tier {tier}.total {summary['total']} != {len(expected_ids)}"
-            )
+        _reconcile_tier(tier, summary, tier_counts[tier], len(expected_ids))
     osr = report.get("osr")
     if not isinstance(osr, dict):
         raise OrchestratorError("shard report lacks osr summary")
     for field in OSR_FIELDS:
-        value = osr.get(field)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        if not _is_count(osr.get(field)):
             raise OrchestratorError(f"shard osr.{field} is not a count")
     if not isinstance(osr.get("refusals"), dict):
         raise OrchestratorError("shard osr.refusals is not an object")
@@ -268,6 +393,21 @@ def validate_shard_report(report: Any, expected_ids: list[str]) -> None:
     for field in ("diagnostic_samples", "variant_traces"):
         if not isinstance(report.get(field), dict):
             raise OrchestratorError(f"shard report lacks {field} object")
+    for tier, samples in report["diagnostic_samples"].items():
+        if tier not in TIERS or not isinstance(samples, list):
+            continue
+        for sample in samples:
+            if not isinstance(sample, dict):
+                continue
+            expected_state = DIAGNOSTIC_KIND_STATES.get(str(sample.get("kind")))
+            test_id = sample.get("test_id")
+            if expected_state and test_id in case_results:
+                actual_state = case_results[test_id][tier]
+                if actual_state != expected_state:
+                    raise OrchestratorError(
+                        f"shard diagnostic {tier} {test_id} kind={sample.get('kind')!r} "
+                        f"contradicts case_results state {actual_state!r}"
+                    )
 
 
 def merge_shard_reports(
@@ -278,8 +418,12 @@ def merge_shard_reports(
     if len(reports) != len(chunks):
         raise OrchestratorError("merge received the wrong number of shards")
     merged_cases: dict[str, Any] = {}
-    merged_tiers: dict[str, dict[str, int]] = {
-        tier: {field: 0 for field in fields} for tier, fields in TIER_SUMMARY_FIELDS.items()
+    merged_tiers: dict[str, dict[str, Any]] = {
+        tier: {
+            **{field: 0 for field in fields},
+            "compiled_coverage": {field: 0 for field in COMPILED_COVERAGE_FIELDS},
+        }
+        for tier, fields in TIER_SUMMARY_FIELDS.items()
     }
     merged_osr: dict[str, Any] = {field: 0 for field in OSR_FIELDS}
     merged_refusals: dict[str, int] = {}
@@ -297,6 +441,10 @@ def merge_shard_reports(
         for tier, fields in TIER_SUMMARY_FIELDS.items():
             for field in fields:
                 merged_tiers[tier][field] += report["tiers"][tier][field]
+            for field in COMPILED_COVERAGE_FIELDS:
+                merged_tiers[tier]["compiled_coverage"][field] += report["tiers"][tier][
+                    "compiled_coverage"
+                ][field]
         osr = report["osr"]
         for field in OSR_FIELDS:
             merged_osr[field] += osr[field]
@@ -346,7 +494,13 @@ def merge_shard_reports(
         "osr": {key: merged_osr[key] for key in (*OSR_FIELDS, "refusals")},
         "tier0_failures": [tier0_failures[key] for key in sorted(tier0_failures)],
         "tiers": {
-            tier: {field: merged_tiers[tier][field] for field in fields}
+            tier: {
+                **{field: merged_tiers[tier][field] for field in fields},
+                "compiled_coverage": {
+                    field: merged_tiers[tier]["compiled_coverage"][field]
+                    for field in COMPILED_COVERAGE_FIELDS
+                },
+            }
             for tier, fields in TIER_SUMMARY_FIELDS.items()
         },
         "variant_traces": {
@@ -439,6 +593,210 @@ def _reset_state_dir(state_dir: Path) -> None:
     shutil.rmtree(state_dir)
 
 
+def _read_proc_rss_kib(pid: int) -> int | None:
+    status_path = Path(f"/proc/{pid}/status")
+    try:
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _run_runner_checked(
+    command: list[str],
+    *,
+    cwd: Path,
+    max_rss_mib: int,
+) -> tuple[int, str, str, str | None]:
+    if max_rss_mib <= 0:
+        completed = subprocess.run(
+            command,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return completed.returncode, completed.stdout, completed.stderr, None
+    limit_kib = max_rss_mib * 1024
+    proc = subprocess.Popen(
+        command,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    rss_reason: str | None = None
+    while proc.poll() is None:
+        rss_kib = _read_proc_rss_kib(proc.pid)
+        if rss_kib is not None and rss_kib > limit_kib:
+            rss_reason = f"runner exceeded --max-rss-mib {max_rss_mib} ({rss_kib // 1024} MiB)"
+            proc.kill()
+            break
+        time.sleep(0.2)
+    stdout, stderr = proc.communicate()
+    return proc.returncode, stdout or "", stderr or "", rss_reason
+
+
+def _crash_shard_report(test_id: str, reason: str) -> dict[str, Any]:
+    message = reason[:500]
+    tiers: dict[str, Any] = {}
+    for tier in TIERS:
+        summary: dict[str, Any] = {
+            "passed": 0,
+            "total": 1,
+            "harness_errors": 1,
+            "interpreted": 0,
+            "failed": 0,
+            "emitted": 0,
+            "deoptimized": 0,
+            "unavailable": 0,
+            "osr": 0,
+            "compiled_coverage": {
+                field: (1 if field == "unreported" else 0)
+                for field in COMPILED_COVERAGE_FIELDS
+            },
+        }
+        if tier != TIERS[0]:
+            summary.update(
+                emitted_passed=0, osr_passed=0, emitted_not_passed=0, osr_not_passed=0
+            )
+        tiers[tier] = summary
+    return {
+        "case_count": 1,
+        "case_results": {test_id: {tier: "error" for tier in TIERS}},
+        "tiers": tiers,
+        "osr": {
+            **{field: 0 for field in OSR_FIELDS},
+            "refusals": {},
+        },
+        "divergent_cases": [],
+        "tier0_failures": [{"id": test_id, "completion": f"harness error: {message}"}],
+        "diagnostic_samples": {
+            tier: [
+                {
+                    "test_id": test_id,
+                    "kind": "harness_error",
+                    "baseline": "unreported",
+                    "message": message,
+                }
+            ]
+            for tier in TIERS
+        },
+        "variant_traces": {},
+    }
+
+
+def _run_chunk_with_bisection(
+    *,
+    index: int,
+    tag: str,
+    chunk_ids: list[str],
+    tests_root: Path,
+    harness: Path,
+    runner: Path,
+    staging_root: Path,
+    reports_dir: Path,
+    support_ids: list[str],
+    jobs: int,
+    max_rss_mib: int,
+    repo_root: Path,
+) -> dict[str, Any]:
+    shard_root = staging_root / tag
+    temporary_report = reports_dir / f".{tag}.tmp.json"
+    temporary_receipt = reports_dir / f".{tag}.tmp.receipt.json"
+    try:
+        build_staging(tests_root, shard_root, chunk_ids, support_ids)
+        for stale in (temporary_report, temporary_receipt):
+            if stale.exists():
+                stale.unlink()
+        command = [
+            str(runner),
+            "--tests",
+            str(shard_root),
+            "--harness",
+            str(harness),
+            "--tier",
+            "all",
+            "--jobs",
+            str(jobs),
+            "--out",
+            str(temporary_report),
+        ]
+        rc, stdout, stderr, rss_reason = _run_runner_checked(
+            command,
+            cwd=repo_root,
+            max_rss_mib=max_rss_mib,
+        )
+        if rc < 0 or rss_reason is not None:
+            reason = rss_reason or f"runner terminated by signal {-rc}"
+            if len(chunk_ids) == 1:
+                print(
+                    f"test262-all-tiers: recording {chunk_ids[0]} as harness_error ({reason})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return _crash_shard_report(chunk_ids[0], reason)
+            mid = len(chunk_ids) // 2
+            left, right = chunk_ids[:mid], chunk_ids[mid:]
+            print(
+                f"test262-all-tiers: chunk {index + 1} ({tag}, {len(chunk_ids)} cases) "
+                f"{reason}; bisecting into {len(left)} + {len(right)} with --jobs 1",
+                file=sys.stderr,
+                flush=True,
+            )
+            left_report = _run_chunk_with_bisection(
+                index=index,
+                tag=f"{tag}-L",
+                chunk_ids=left,
+                tests_root=tests_root,
+                harness=harness,
+                runner=runner,
+                staging_root=staging_root,
+                reports_dir=reports_dir,
+                support_ids=support_ids,
+                jobs=1,
+                max_rss_mib=max_rss_mib,
+                repo_root=repo_root,
+            )
+            right_report = _run_chunk_with_bisection(
+                index=index,
+                tag=f"{tag}-R",
+                chunk_ids=right,
+                tests_root=tests_root,
+                harness=harness,
+                runner=runner,
+                staging_root=staging_root,
+                reports_dir=reports_dir,
+                support_ids=support_ids,
+                jobs=1,
+                max_rss_mib=max_rss_mib,
+                repo_root=repo_root,
+            )
+            return merge_shard_reports(chunk_ids, [left, right], [left_report, right_report])
+        if rc != 0:
+            detail = (stderr or stdout).strip().splitlines()
+            tail = detail[-1] if detail else ""
+            raise OrchestratorError(
+                f"test262_runner failed on chunk {index} ({len(chunk_ids)} cases) "
+                f"with exit {rc}: {tail[:300]}"
+            )
+        if not temporary_report.is_file():
+            raise OrchestratorError(f"test262_runner wrote no report for chunk {index}")
+        candidate = json.loads(temporary_report.read_text(encoding="utf-8"))
+        validate_shard_report(candidate, chunk_ids)
+        return candidate
+    finally:
+        for stale in (temporary_report, temporary_receipt):
+            if stale.exists():
+                stale.unlink()
+        if shard_root.exists():
+            shutil.rmtree(shard_root, ignore_errors=True)
+
+
 def run_orchestrator(
     *,
     tests_root: Path,
@@ -448,6 +806,7 @@ def run_orchestrator(
     state_dir: Path,
     chunk_size: int = 512,
     jobs: int = 1,
+    max_rss_mib: int = 0,
     fresh: bool = False,
     require_existing_state: bool = False,
     meta_out: Path | None = None,
@@ -464,6 +823,8 @@ def run_orchestrator(
         raise OrchestratorError(f"test262_runner binary does not exist: {runner}")
     if jobs < 1:
         raise OrchestratorError("--jobs must be positive")
+    if max_rss_mib < 0:
+        raise OrchestratorError("--max-rss-mib must be non-negative")
     ids = enumerate_test_ids(tests_root)
     chunks = partition(ids, chunk_size)
     config = _config_document(
@@ -523,53 +884,40 @@ def run_orchestrator(
                 except OSError:
                     pass
         if report is None:
-            shard_root = staging_root / f"chunk-{index:04d}"
-            try:
-                build_staging(tests_root, shard_root, chunk_ids, support_ids)
-                temporary_report = reports_dir / f".chunk-{index:04d}.tmp.json"
-                if temporary_report.exists():
-                    temporary_report.unlink()
-                command = [
-                    str(runner),
-                    "--tests",
-                    str(shard_root),
-                    "--harness",
-                    str(harness),
-                    "--tier",
-                    "all",
-                    "--jobs",
-                    str(jobs),
-                    "--out",
-                    str(temporary_report),
-                ]
-                completed = subprocess.run(command, capture_output=True, text=True, check=False)
-                if completed.returncode != 0:
-                    detail = (completed.stderr or completed.stdout).strip().splitlines()
-                    tail = detail[-1] if detail else ""
-                    raise OrchestratorError(
-                        f"test262_runner failed on chunk {index} ({len(chunk_ids)} cases) "
-                        f"with exit {completed.returncode}: {tail[:300]}"
-                    )
-                if not temporary_report.is_file():
-                    raise OrchestratorError(f"test262_runner wrote no report for chunk {index}")
-                candidate = json.loads(temporary_report.read_text(encoding="utf-8"))
-                validate_shard_report(candidate, chunk_ids)
-                os.replace(temporary_report, report_path)
-                report = candidate
-                executed_chunks += 1
-            finally:
-                if shard_root.exists():
-                    shutil.rmtree(shard_root, ignore_errors=True)
+            report = _run_chunk_with_bisection(
+                index=index,
+                tag=f"chunk-{index:04d}",
+                chunk_ids=chunk_ids,
+                tests_root=tests_root,
+                harness=harness,
+                runner=runner,
+                staging_root=staging_root,
+                reports_dir=reports_dir,
+                support_ids=support_ids,
+                jobs=jobs,
+                max_rss_mib=max_rss_mib,
+                repo_root=repo_root,
+            )
+            _write_json_atomic(report_path, report)
+            executed_chunks += 1
+            if len(chunks) >= 10:
+                print(
+                    f"test262-all-tiers: chunk {index + 1}/{len(chunks)} done "
+                    f"({len(chunk_ids)} cases)",
+                    file=sys.stderr,
+                    flush=True,
+                )
         shard_reports.append(report)
 
     aggregate = merge_shard_reports(ids, chunks, shard_reports)
     _write_json_atomic(out_path, aggregate)
 
-    is_full = tests_root.resolve() == (repo_root / ".corpora" / "test262" / "test").resolve()
+    is_full = tests_root.resolve() == (_corpora_root(repo_root) / "test262" / "test").resolve()
     meta = {
         "schema": SCHEMA,
         "tests_root": display_path(tests_root, repo_root),
         "harness": display_path(harness, repo_root),
+        "tests_manifest_digest": config["tests_manifest_digest"],
         "runner_sha256": config["runner_sha256"],
         "denominator_scope": "full-corpus" if is_full else "subset",
         "is_full_corpus": is_full,
@@ -591,15 +939,18 @@ def run_orchestrator(
 
 
 def main(argv: list[str] | None = None) -> int:
+    repo_root = Path(__file__).resolve().parents[2]
+    corpora_root = _corpora_root(repo_root)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tests-root", default=".corpora/test262/test")
-    parser.add_argument("--harness", default=".corpora/test262/harness")
-    parser.add_argument("--runner", default="target/debug/test262_runner")
+    parser.add_argument("--tests-root", default=str(corpora_root / "test262" / "test"))
+    parser.add_argument("--harness", default=str(corpora_root / "test262" / "harness"))
+    parser.add_argument("--runner", default="target/release/test262_runner")
     parser.add_argument("--out", required=True)
     parser.add_argument("--state-dir", default="")
     parser.add_argument("--meta-out", default="")
     parser.add_argument("--chunk-size", type=int, default=512)
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--max-rss-mib", type=int, default=0)
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
@@ -615,7 +966,6 @@ def main(argv: list[str] | None = None) -> int:
     meta_out = Path(args.meta_out) if args.meta_out else None
     if meta_out is not None and not meta_out.is_absolute():
         meta_out = Path.cwd() / meta_out
-    repo_root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo_root / "tools" / "evidence"))
     import receipt as receipt_v2
 
@@ -623,6 +973,9 @@ def main(argv: list[str] | None = None) -> int:
         git_state = receipt_v2.probe_git(repo_root)
     except receipt_v2.ReceiptError as error:
         print(f"test262-all-tiers: {error}", file=sys.stderr)
+        return 1
+    if git_state["dirty"]:
+        print("test262-all-tiers: refusing to emit aux-engine/receipt/2 from a dirty git tree", file=sys.stderr)
         return 1
     started_at = receipt_v2.now_rfc3339_utc()
     try:
@@ -634,6 +987,7 @@ def main(argv: list[str] | None = None) -> int:
             state_dir=state_dir,
             chunk_size=args.chunk_size,
             jobs=args.jobs,
+            max_rss_mib=args.max_rss_mib,
             fresh=args.fresh,
             require_existing_state=args.resume,
             meta_out=meta_out,
@@ -658,7 +1012,11 @@ def main(argv: list[str] | None = None) -> int:
             argv=[sys.argv[0], *(sys.argv[1:] if argv is None else argv)],
             started_at=started_at,
             ended_at=ended_at,
-            corpus=receipt_v2.make_corpus("test262"),
+            corpus=receipt_v2.make_corpus(
+                "test262",
+                revision=_probe_corpus_revision(Path(args.tests_root)),
+                digest=str(meta["tests_manifest_digest"]),
+            ),
             selection=receipt_v2.make_selection(selection_kind, scope, total if selection_kind == "full" else None),
             counts=receipt_v2.make_counts(passed=passed, failed=failed, error=errors),
             process_model="subprocess-sharded",
@@ -677,7 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
         row = meta["tiers"][tier]
         print(
             f"  {tier}: passed {row['passed']}/{row['total']} "
-            f"harness_errors {row['harness_errors']}",
+            f"failed {row['failed']} harness_errors {row['harness_errors']}",
             file=sys.stderr,
         )
     return 0

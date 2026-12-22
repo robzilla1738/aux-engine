@@ -83,10 +83,11 @@ fn run() -> Result<(), String> {
             continue;
         };
         let line = format!(
-            "  {}: passed {}/{} emitted {} osr {} deoptimized {} unavailable {} harness_errors {}\n",
+            "  {}: passed {}/{} failed {} emitted {} osr {} deoptimized {} unavailable {} harness_errors {}\n",
             tier.report_label(),
             summary.passed,
             summary.total,
+            summary.failed,
             summary.emitted,
             summary.osr,
             summary.deoptimized,
@@ -217,6 +218,26 @@ impl RunnerOptions {
     }
 }
 
+fn probe_corpus_revision(tests_root: &std::path::Path) -> Option<String> {
+    let parent = tests_root.canonicalize().ok()?.parent()?.to_path_buf();
+    if !parent.join(".git").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .args(["-C", parent.to_str()?, "rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then_some(sha)
+}
+
 fn emit_receipt(
     options: &RunnerOptions,
     args: &[String],
@@ -269,7 +290,10 @@ fn emit_receipt(
             argv: args.to_vec(),
             started_at,
             ended_at,
-            corpus: CorpusInfo::named("test262"),
+            corpus: CorpusInfo {
+                revision: probe_corpus_revision(&options.tests),
+                ..CorpusInfo::named("test262")
+            },
             selection: SelectionInfo {
                 kind: if is_subset {
                     SelectionKind::Subset

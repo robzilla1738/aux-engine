@@ -603,6 +603,122 @@ class ReferenceComparisonTest(unittest.TestCase):
         )
         self.assertNotEqual(code, 0)
 
+    def test_test_level_error_with_passing_subtests_exits_nonzero(self) -> None:
+        import json
+
+        reference = self._write_wptreport(
+            self.fixture.root / "chrome-wptreport.json",
+            [
+                {
+                    "test": "/dom/a.html",
+                    "status": "OK",
+                    "subtests": [{"name": "x", "status": "PASS", "message": None}],
+                }
+            ],
+        )
+        stored = self._write_wptreport(
+            self.fixture.root / "aux-timeout.json",
+            [
+                {
+                    "test": "/dom/a.html",
+                    "status": "TIMEOUT",
+                    "subtests": [{"name": "x", "status": "PASS", "message": None}],
+                }
+            ],
+        )
+        out = self.fixture.root / "compare-timeout.json"
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--corpus-root",
+                str(self.fixture.corpus),
+                "--exclusions",
+                str(self.fixture.exclusions),
+                "--classifier",
+                "builtin",
+                "--runner-dir",
+                str(self.fixture.bin),
+                "--work-dir",
+                str(self.fixture.work),
+                "--select-source",
+                "dom/a.html",
+                "--reference",
+                str(reference),
+                "--compare-results",
+                str(stored),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertEqual(code, 1)
+        receipt = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["reference_comparison"]["regressions"], 1)
+        self.assertEqual(receipt["reference_comparison"]["regression_details"][0]["actual"], "TIMEOUT")
+
+    def test_empty_selection_and_duplicate_reference_exit_nonzero(self) -> None:
+        reference = self._write_wptreport(
+            self.fixture.root / "chrome-wptreport.json",
+            [{"test": "/dom/a.html", "status": "PASS", "subtests": []}],
+        )
+        out = self.fixture.root / "compare-empty.json"
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--corpus-root",
+                str(self.fixture.corpus),
+                "--exclusions",
+                str(self.fixture.exclusions),
+                "--classifier",
+                "builtin",
+                "--runner-dir",
+                str(self.fixture.bin),
+                "--work-dir",
+                str(self.fixture.work),
+                "--select-source",
+                "nonexistent/",
+                "--reference",
+                str(reference),
+                "--compare-results",
+                str(reference),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertEqual(code, 2)
+
+        dup = self._write_wptreport(
+            self.fixture.root / "dup-ref.json",
+            [
+                {"test": "/dom/a.html", "status": "PASS", "subtests": []},
+                {"test": "/dom/a.html", "status": "FAIL", "subtests": []},
+            ],
+        )
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--corpus-root",
+                str(self.fixture.corpus),
+                "--exclusions",
+                str(self.fixture.exclusions),
+                "--classifier",
+                "builtin",
+                "--runner-dir",
+                str(self.fixture.bin),
+                "--work-dir",
+                str(self.fixture.work),
+                "--reference",
+                str(dup),
+                "--compare-results",
+                str(reference),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertEqual(code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -140,6 +140,64 @@ class WptReferenceTest(unittest.TestCase):
         with self.assertRaises(wpt_reference.ReferenceError):
             wpt_reference.load_pins(self.repo)
 
+    def test_check_with_explicit_corpus_root_ignores_aux_corpora_dir_manifest(self) -> None:
+        from unittest import mock
+
+        r1, r2 = self._build_sample()
+        wpt_reference.build_reference_bundle(
+            run1_source=r1,
+            run2_source=r2,
+            out_dir=self.evidence,
+            repo_root=self.repo,
+            corpus_root=self.corpus,
+            exclusions_path=self.exclusions,
+            test_types=["testharness"],
+        )
+        other = self.root / "other-corpora"
+        (other / "tools").mkdir(parents=True)
+        (other / "tools" / "MANIFEST.json").write_text(
+            json.dumps({"items": {"testharness": {"FileAPI": {}, "dom": {}, "url": {}}}}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict("os.environ", {"AUX_CORPORA_DIR": str(other)}):
+            code = wpt_reference.main(
+                [
+                    "--check",
+                    "--repo-root",
+                    str(self.repo),
+                    "--corpus-root",
+                    str(self.corpus),
+                    "--exclusions",
+                    str(self.exclusions),
+                    "--evidence-dir",
+                    str(self.evidence),
+                ]
+            )
+        self.assertEqual(code, 0)
+
+    def test_check_rejects_lockfile_sha_mismatch(self) -> None:
+        lock = self.repo / "tools" / "conformance" / "wpt-runner-requirements.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_text("# lock v1\n", encoding="utf-8")
+        r1, r2 = self._build_sample()
+        wpt_reference.build_reference_bundle(
+            run1_source=r1,
+            run2_source=r2,
+            out_dir=self.evidence,
+            repo_root=self.repo,
+            corpus_root=self.corpus,
+            exclusions_path=self.exclusions,
+            test_types=["testharness"],
+        )
+        lock.write_text("# lock v2\n", encoding="utf-8")
+        with self.assertRaises(wpt_reference.ReferenceError):
+            wpt_reference.check_reference_bundle(
+                evidence_dir=self.evidence,
+                repo_root=self.repo,
+                corpus_root=self.corpus,
+                exclusions_path=self.exclusions,
+            )
+
     def test_merge_rejects_duplicate_entries(self) -> None:
         r1 = self.root / "dup"
         self._write_shard(r1, "a.json", [{"test": "/dom/a.html", "status": "PASS", "subtests": []}])

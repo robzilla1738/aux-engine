@@ -455,6 +455,14 @@ def check_reference_bundle(
         for field in ("chrome_sha256", "chromedriver_sha256"):
             if pins[field] and summary.get(field) != pins[field]:
                 raise ReferenceError(f"{field} mismatch: summary={summary.get(field)!r} pin={pins[field]!r}")
+    lock_path = repo_root / "tools" / "conformance" / "wpt-runner-requirements.lock"
+    if lock_path.is_file():
+        expected_lock = sha256_file(lock_path)
+        if summary.get("wpt_requirements_lock_sha256") != expected_lock:
+            raise ReferenceError(
+                f"wpt_requirements_lock_sha256 mismatch: "
+                f"summary={summary.get('wpt_requirements_lock_sha256')!r} lock={expected_lock!r}"
+            )
 
     artifacts = summary.get("artifacts")
     if not isinstance(artifacts, dict):
@@ -647,12 +655,15 @@ def main(argv: list[str] | None = None) -> int:
             if not evidence_dir.is_absolute():
                 evidence_dir = repo_root / evidence_dir
             default_manifest = corpora_root / "tools" / "MANIFEST.json"
+            fallback_manifest = (
+                default_manifest if (not args.corpus_root and default_manifest.is_file()) else None
+            )
             stats = check_reference_bundle(
                 evidence_dir=evidence_dir,
                 repo_root=repo_root,
                 corpus_root=corpus_root if corpus_root.is_dir() else None,
                 exclusions_path=exclusions_path,
-                manifest_path=manifest_opt or (default_manifest if default_manifest.is_file() else None),
+                manifest_path=manifest_opt or fallback_manifest,
             )
             print(
                 f"wpt-reference check OK: {stats['directories']} directories, "

@@ -958,6 +958,8 @@ def _index_reference_report(document: Any) -> dict[str, dict[str, Any]]:
         if subsuite:
             continue
         test_url = str(row["test"])
+        if test_url in indexed:
+            raise HarnessError(f"duplicate test entry {test_url!r} in reference wptreport")
         subtests_raw = row.get("subtests")
         subtests = _normalize_subtest_map(subtests_raw) if isinstance(subtests_raw, list) else {}
         indexed[test_url] = {
@@ -1060,15 +1062,16 @@ def compare_against_reference(
                             "actual": actual_sub_status,
                         }
                     )
-            if not test_regressed and (actual_row is not None and actual_row["status"] in ("PASS", "OK")):
+            actual_status = actual_row["status"] if actual_row is not None else "MISSING"
+            if not test_regressed and actual_status in ("PASS", "OK"):
                 tests_matched += 1
-            elif actual_row is None and not test_regressed and ref_status in ("PASS", "OK"):
+            elif not test_regressed and ref_status in ("PASS", "OK"):
                 regressions.append(
                     {
                         "test": test_url,
                         "subtest": None,
                         "reference": ref_status,
-                        "actual": "MISSING",
+                        "actual": actual_status,
                     }
                 )
         else:
@@ -1087,6 +1090,8 @@ def compare_against_reference(
                     }
                 )
 
+    if selection_active and tests_compared == 0:
+        raise HarnessError("selection matched 0 tests in reference wptreport")
     regressions.sort(key=lambda row: (row["test"], row["subtest"] or ""))
     return {
         "schema": "aux-engine/conformance/wpt-reference-comparison/1",

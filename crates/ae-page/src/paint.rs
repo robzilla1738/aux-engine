@@ -13,7 +13,7 @@ use ae_paint::{
     FontFaceId, PaintError, TextProvider,
 };
 use ae_raster::{
-    CpuRasterizer, FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, Path, RasterError,
+    FaceId, FastCpuRasterizer, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, Path, RasterError,
 };
 use ae_style::{ComputedStyle, PropertyValue};
 use ae_text::{Face, FontQuery, FontSet, OutlineCommand};
@@ -327,7 +327,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
 
     let image = {
         let _raster_span = phase_trace::span(Phase::Raster);
-        CpuRasterizer::new()
+        FastCpuRasterizer::new()
             .rasterize(&scene)
             .map_err(RenderError::Raster)?
     };

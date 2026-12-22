@@ -720,5 +720,215 @@ class ReferenceComparisonTest(unittest.TestCase):
         self.assertEqual(code, 2)
 
 
+class HardeningTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = Fixture()
+        self.addCleanup(self.fixture.cleanup)
+
+    def _run(self, **overrides):
+        out = overrides.pop("out", self.fixture.repo / "hardened.json")
+        return wpt_harness.run_harness(
+            repo_root=self.fixture.repo,
+            corpus_root=self.fixture.corpus,
+            exclusions_path=self.fixture.exclusions,
+            out_path=out,
+            runner_dir=overrides.pop("runner_dir", self.fixture.bin),
+            work_dir=overrides.pop("work_dir", self.fixture.work),
+            classifier="builtin",
+            include_results=True,
+            **overrides,
+        )
+
+    def test_injected_hang_and_crash_in_dom_cost_one_item_each(self) -> None:
+        self.fixture.write(
+            "dom/hang.html",
+            '<script src="/resources/testharness.js"></script>\n<script>test(function(){}, "hang");</script>\n',
+        )
+        self.fixture.write(
+            "dom/crash.html",
+            '<script src="/resources/testharness.js"></script>\n<script>test(function(){}, "crash");</script>\n',
+        )
+        write_executable(
+            self.fixture.bin / "wpt_dom_runner",
+            """\
+            #!/usr/bin/env python3
+            import json, os, signal, sys, time
+            from pathlib import Path
+            args = sys.argv[1:]
+            tests = Path(args[args.index("--tests") + 1])
+            out = Path(args[args.index("--out") + 1])
+            if tests.name == "hang.html":
+                time.sleep(5)
+            if tests.name == "crash.html":
+                os.kill(os.getpid(), signal.SIGABRT)
+            counts = {"PASS": 1, "FAIL": 0, "ERROR": 0, "UNSUPPORTED": 0}
+            if "fail" in tests.name:
+                counts = {"PASS": 0, "FAIL": 1, "ERROR": 0, "UNSUPPORTED": 0}
+            report = {"schema": 1, "files": [{"path": tests.name, "counts": counts, "subtests": [{"name": "x", "status": "PASS" if counts["PASS"] else "FAIL"}], "skipped_external": [], "notes": []}]}
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(report), encoding="utf-8")
+            """,
+        )
+        receipt = self._run(timeout_ms=250)
+        by_url = {row["url"]: row for row in receipt["run"]["results"]}
+        self.assertEqual(by_url["/dom/hang.html"]["status"], "fail")
+        self.assertEqual(by_url["/dom/hang.html"]["reason"], "timeout-250ms")
+        self.assertTrue(by_url["/dom/hang.html"]["detail"]["timed_out"])
+        self.assertEqual(by_url["/dom/crash.html"]["status"], "fail")
+        self.assertEqual(by_url["/dom/crash.html"]["reason"], "crash-signal:SIGABRT")
+        self.assertEqual(by_url["/dom/a.html"]["status"], "pass")
+        self.assertEqual(by_url["/dom/fail.html"]["status"], "fail")
+        self.assertNotIn("not-selected", receipt["run"]["unmeasured_reasons"])
+
+    def test_injected_hang_and_crash_in_reftest_isolate_per_file(self) -> None:
+        self.fixture.write(
+            "dom/reftest-hang.html",
+            '<link rel="match" href="reftest-ref.html">\n<div>hang</div>\n',
+        )
+        self.fixture.write(
+            "dom/reftest-crash.html",
+            '<link rel="match" href="reftest-ref.html">\n<div>crash</div>\n',
+        )
+        self.fixture.write(
+            "dom/extra-reftest.html",
+            '<link rel="match" href="reftest-ref.html">\n<div>ok</div>\n',
+        )
+        self.fixture.write(
+            "dom/prefix-reftest.html",
+            '<link rel="match" href="reftest-ref.html">\n<div>collide</div>\n',
+        )
+        write_executable(
+            self.fixture.bin / "wpt_reftest_runner",
+            """\
+            #!/usr/bin/env python3
+            import json, os, signal, sys, time
+            from pathlib import Path
+            args = sys.argv[1:]
+            tests = Path(args[args.index("--tests") + 1])
+            out = Path(args[args.index("--out") + 1])
+            filt = args[args.index("--filter") + 1] if "--filter" in args else None
+            rows = []
+            for path in sorted(tests.rglob("*.html")):
+                if path.name.endswith("-ref.html"):
+                    continue
+                if 'rel="match"' not in path.read_text(encoding="utf-8", errors="replace"):
+                    continue
+                name = path.relative_to(tests).as_posix()
+                if filt is not None and filt not in name:
+                    continue
+                if path.name == "reftest-hang.html":
+                    time.sleep(5)
+                if path.name in ("reftest-crash.html", "prefix-reftest.html"):
+                    os.kill(os.getpid(), signal.SIGSEGV)
+                rows.append({"name": name, "status": "pass", "differing_pixels": 0, "max_channel_delta": 0})
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps({"schema": "aux-engine-wpt-reftest/1", "tests": rows}), encoding="utf-8")
+            """,
+        )
+        receipt = self._run(timeout_ms=250)
+        by_url = {row["url"]: row for row in receipt["run"]["results"]}
+        self.assertEqual(by_url["/dom/reftest.html"]["status"], "pass")
+        self.assertEqual(by_url["/dom/extra-reftest.html"]["status"], "pass")
+        self.assertEqual(by_url["/dom/reftest-hang.html"]["status"], "fail")
+        self.assertEqual(by_url["/dom/reftest-hang.html"]["reason"], "timeout-250ms")
+        self.assertEqual(by_url["/dom/reftest-crash.html"]["status"], "fail")
+        self.assertEqual(by_url["/dom/reftest-crash.html"]["reason"], "crash-signal:SIGSEGV")
+        self.assertEqual(by_url["/dom/prefix-reftest.html"]["status"], "fail")
+        self.assertEqual(by_url["/dom/prefix-reftest.html"]["reason"], "crash-signal:SIGSEGV")
+
+    def test_sharding_and_merge_match_full_run_with_zero_not_selected(self) -> None:
+        import json
+
+        full_path = self.fixture.repo / "full.json"
+        full = self._run(out=full_path)
+        shard_paths = []
+        for idx in range(3):
+            sp = self.fixture.repo / f"shard-{idx}.json"
+            shard = self._run(
+                out=sp,
+                work_dir=self.fixture.work / f"s{idx}",
+                shard_index=idx,
+                shard_count=3,
+            )
+            self.assertEqual(shard["selection"]["mode"], "shard")
+            self.assertFalse(shard["selection"]["is_full_corpus"])
+            shard_paths.append(sp)
+        merged_path = self.fixture.repo / "merged.json"
+        code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--merge-shards",
+                *[str(p) for p in shard_paths],
+                "--out",
+                str(merged_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+        merged = json.loads(merged_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged["selection"]["mode"], "full")
+        self.assertTrue(merged["selection"]["is_full_corpus"])
+        self.assertNotIn("not-selected", merged["run"]["unmeasured_reasons"])
+        self.assertNotIn("other-shard", merged["run"]["unmeasured_reasons"])
+        self.assertEqual(merged["run"]["results_digest"], full["run"]["results_digest"])
+        self.assertEqual(merged["run"]["status_counts"], full["run"]["status_counts"])
+        self.assertEqual(merged["run"]["results"], full["run"]["results"])
+
+        bad_code = wpt_harness.main(
+            [
+                "--repo-root",
+                str(self.fixture.repo),
+                "--merge-shards",
+                str(shard_paths[0]),
+                str(shard_paths[1]),
+                "--out",
+                str(self.fixture.repo / "bad-merge.json"),
+            ]
+        )
+        self.assertEqual(bad_code, 2)
+
+    def test_resume_skips_completed_units_and_handles_torn_checkpoint(self) -> None:
+        log_path = self.fixture.root / "invocations.log"
+        write_executable(
+            self.fixture.bin / "wpt_dom_runner",
+            f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            tests = Path(args[args.index("--tests") + 1])
+            out = Path(args[args.index("--out") + 1])
+            with open({str(log_path)!r}, "a", encoding="utf-8") as log:
+                log.write(tests.name + "\\n")
+            counts = {{"PASS": 1, "FAIL": 0, "ERROR": 0, "UNSUPPORTED": 0}}
+            if "fail" in tests.name:
+                counts = {{"PASS": 0, "FAIL": 1, "ERROR": 0, "UNSUPPORTED": 0}}
+            report = {{"schema": 1, "files": [{{"path": tests.name, "counts": counts, "subtests": [{{"name": "x", "status": "PASS" if counts["PASS"] else "FAIL"}}], "skipped_external": [], "notes": []}}]}}
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(report), encoding="utf-8")
+            """,
+        )
+        work = self.fixture.work / "resume"
+        first = self._run(out=self.fixture.repo / "r1.json", work_dir=work, resume=True)
+        first_calls = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertIn("a.html", first_calls)
+        self.assertIn("fail.html", first_calls)
+        ckpt = work / "checkpoint.jsonl"
+        lines = ckpt.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(lines), 2)
+        ckpt.write_text("\n".join(lines[:-1]) + '\n{"torn":', encoding="utf-8")
+        log_path.write_text("", encoding="utf-8")
+        resumed = self._run(out=self.fixture.repo / "r2.json", work_dir=work, resume=True)
+        resumed_calls = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(resumed_calls), 1)
+        self.assertEqual(resumed["run"]["results_digest"], first["run"]["results_digest"])
+        self.assertEqual(resumed["run"]["results"], first["run"]["results"])
+
+        log_path.write_text("", encoding="utf-8")
+        self._run(out=self.fixture.repo / "r3.json", work_dir=work, resume=True, timeout_ms=500)
+        rerun_calls = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(rerun_calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

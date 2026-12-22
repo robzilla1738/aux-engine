@@ -471,6 +471,29 @@ fn resolve_inset_edges(style: &ComputedStyle) -> Result<Edges<Specified>, Layout
     })
 }
 
+fn resolve_font_query(
+    style: &ComputedStyle,
+    inherited: &Inherited,
+    font_size: f32,
+) -> Result<FontQuery, LayoutError> {
+    use crate::error::or_fallback_with;
+
+    let weight = or_fallback_with(resolve_weight(style, inherited.font_weight), || {
+        inherited.font_weight
+    })?;
+    Ok(FontQuery {
+        families: font_families(style),
+        weight,
+        italic: or_fallback_with(font_italic(style), || false)?,
+        stretch: or_fallback_with(font_stretch(style), || 100.0)?,
+        size_px: font_size,
+        direction: or_fallback_with(direction(style), || inherited.direction)?,
+        unicode_bidi: or_fallback_with(unicode_bidi(style), || UnicodeBidi::Normal)?,
+        lang: None,
+        variations: Vec::new(),
+    })
+}
+
 pub(crate) fn resolve_with_fonts(
     style: &ComputedStyle,
     inherited: &Inherited,
@@ -485,20 +508,7 @@ pub(crate) fn resolve_with_fonts(
     } else {
         style.root_font_size_px.unwrap_or(inherited.root_font_size)
     };
-    let weight = or_fallback_with(resolve_weight(style, inherited.font_weight), || {
-        inherited.font_weight
-    })?;
-    let font = FontQuery {
-        families: font_families(style),
-        weight,
-        italic: or_fallback_with(font_italic(style), || false)?,
-        stretch: or_fallback_with(font_stretch(style), || 100.0)?,
-        size_px: font_size,
-        direction: or_fallback_with(direction(style), || inherited.direction)?,
-        unicode_bidi: or_fallback_with(unicode_bidi(style), || UnicodeBidi::Normal)?,
-        lang: None,
-        variations: Vec::new(),
-    };
+    let font = resolve_font_query(style, inherited, font_size)?;
     let zero_len = || LengthPercentage::Length(0.0, LengthUnit::Px);
     let mut used = UsedStyle {
         display: or_fallback_with(display_of(style), || Display::Block)?,

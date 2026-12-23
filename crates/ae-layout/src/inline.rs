@@ -1041,14 +1041,7 @@ fn push_shaped_text(
         &text.used.features,
         cache,
     )?;
-    let main_shaped = build_shaped_run(
-        &prepared,
-        &shaped.clusters,
-        text.used,
-        fonts,
-        cache,
-        *prev_char,
-    );
+    let main_shaped = build_shaped_run(&prepared, shaped, text.used, fonts, cache, *prev_char);
     *prev_char = prepared.chars().last();
     let mut run = Run::new(false, false, None);
     run.node = text.node;
@@ -1084,14 +1077,7 @@ fn push_shaped_text(
             cache,
         )?;
         run.first_line = Some(FirstLineRun {
-            shaped: build_shaped_run(
-                &prepared,
-                &fl_shaped.clusters,
-                first_line.used,
-                fonts,
-                cache,
-                None,
-            ),
+            shaped: build_shaped_run(&prepared, fl_shaped, first_line.used, fonts, cache, None),
             font_size: first_line.used.font_size,
             line_height: first_line.used.line_height,
             align: first_line.align,
@@ -1103,13 +1089,14 @@ fn push_shaped_text(
 
 fn build_shaped_run(
     prepared: &str,
-    raw_clusters: &[Cluster],
+    shaped: Arc<ae_text::ShapedText>,
     used: &UsedStyle,
     fonts: &FontSet,
     cache: Option<&LayoutCache>,
     prev_run_char: Option<char>,
 ) -> ShapedRun {
-    let mut clusters = raw_clusters.to_vec();
+    // A cache hit unpacks its own copy, which becomes the run's.
+    let mut clusters = Arc::unwrap_or_clone(shaped).clusters;
     let n = clusters.len();
     let mut autospace_before = vec![0.0; n];
     let mut emphasis_ok = vec![false; n];

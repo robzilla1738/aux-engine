@@ -228,10 +228,13 @@ pub trait OutlineSource {
     fn outline(&self, key: GlyphKey) -> Result<Option<Path>, RasterError>;
 }
 
+/// The bits of a [`SyntheticStyle`]'s bold offset and slant, zero for none.
+type StyleBits = [u32; 2];
+
 /// Cached glyph coverage masks.
 #[derive(Debug, Clone, Default)]
 pub struct GlyphAtlas {
-    masks: HashMap<GlyphKey, Arc<GlyphMask>>,
+    masks: HashMap<(GlyphKey, StyleBits), Arc<GlyphMask>>,
     hits: usize,
     misses: usize,
 }
@@ -280,29 +283,17 @@ impl GlyphAtlas {
         source: &dyn OutlineSource,
         key: GlyphKey,
     ) -> Result<Option<Arc<GlyphMask>>, RasterError> {
-        if let Some(mask) = self.masks.get(&key) {
-            self.hits = self.hits.saturating_add(1);
-            return Ok(Some(Arc::clone(mask)));
-        }
-        self.misses = self.misses.saturating_add(1);
-        let Some(outline) = source.outline(key)? else {
-            return Ok(None);
-        };
-        let mask = Arc::new(rasterize_outline(&outline, FillRule::NonZero)?);
-        self.masks.insert(key, Arc::clone(&mask));
-        Ok(Some(mask))
+        self.mask_styled(source, key, SyntheticStyle::NONE)
     }
 
     /// Reads a cached mask without rasterizing.
     #[must_use]
     pub fn get(&self, key: GlyphKey) -> Option<&Arc<GlyphMask>> {
-        self.masks.get(&key)
+        self.masks.get(&(key, StyleBits::default()))
     }
 
-    /// Returns the mask for `key` with optional synthetic bold/oblique styling.
-    ///
-    /// When `style` is [`SyntheticStyle::NONE`], this shares the regular cache
-    /// entry directly via [`Self::mask`].
+    /// Like [`Self::mask`] with synthetic bold and oblique styling, cached per
+    /// style.
     ///
     /// # Errors
     /// Returns the source's error or a validation error for invalid geometry.
@@ -312,14 +303,26 @@ impl GlyphAtlas {
         key: GlyphKey,
         style: SyntheticStyle,
     ) -> Result<Option<Arc<GlyphMask>>, RasterError> {
-        if style.is_none() {
-            return self.mask(source, key);
+        let bits = if style.is_none() {
+            StyleBits::default()
+        } else {
+            [style.bold_offset_px.to_bits(), style.oblique_tan.to_bits()]
+        };
+        if let Some(mask) = self.masks.get(&(key, bits)) {
+            self.hits = self.hits.saturating_add(1);
+            return Ok(Some(Arc::clone(mask)));
         }
+        self.misses = self.misses.saturating_add(1);
         let Some(outline) = source.outline(key)? else {
             return Ok(None);
         };
-        let mask = rasterize_outline_styled(&outline, FillRule::NonZero, style)?;
-        Ok(Some(Arc::new(mask)))
+        let mask = Arc::new(rasterize_outline_styled(
+            &outline,
+            FillRule::NonZero,
+            style,
+        )?);
+        self.masks.insert((key, bits), Arc::clone(&mask));
+        Ok(Some(mask))
     }
 }
 
@@ -792,7 +795,9 @@ fn mask_edge(value: f32) -> Result<u32, RasterError> {
 mod tests {
     use std::sync::Arc;
 
-    use super::{FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, rasterize_outline};
+    use super::{
+        FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, SyntheticStyle, rasterize_outline,
+    };
     use crate::RasterError;
     use crate::path::{FillRule, Path};
 
@@ -923,6 +928,28 @@ mod tests {
             (boundary - 0.5).abs() <= 0.01,
             "half-pixel phase interpolates, got {boundary}"
         );
+        Ok(())
+    }
+
+    /// A synthesized style is cached like the plain glyph, under its own entry.
+    #[test]
+    fn styled_masks_are_cached_per_style() -> TestResult {
+        let mut atlas = GlyphAtlas::new();
+        let key = GlyphKey::new(FaceId(0), 16.0, 1)?;
+        let bold = SyntheticStyle {
+            bold_offset_px: 1.0,
+            oblique_tan: 0.0,
+        };
+        let source = Square::default();
+        let first = atlas.mask_styled(&source, key, bold)?;
+        let again = atlas.mask_styled(&source, key, bold)?;
+        assert!(
+            matches!((&first, &again), (Some(a), Some(b)) if Arc::ptr_eq(a, b)),
+            "the styled glyph was rasterized twice"
+        );
+        let plain = atlas.mask(&source, key)?;
+        assert_eq!((atlas.len(), atlas.hits(), atlas.misses()), (2, 1, 2));
+        assert_ne!(first, plain);
         Ok(())
     }
 

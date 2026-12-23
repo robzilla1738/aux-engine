@@ -23,7 +23,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
@@ -368,7 +368,7 @@ fn read_smaps_rollup_as_root(pid: u32) -> Result<Option<String>, MemoryError> {
     if output.status.success() {
         return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
     }
-    if !Path::new(&format!("/proc/{pid}")).exists() {
+    if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
         return Ok(None);
     }
     Err(harness(format!(
@@ -400,7 +400,7 @@ fn process_pss_bytes(pid: u32) -> Result<Option<u64>, MemoryError> {
             // as InvalidInput/Other; treat an unreadable rollup of a live pid
             // as an error only when the pid still exists.
             Err(error) => {
-                if Path::new(&format!("/proc/{pid}")).exists() {
+                if std::path::Path::new(&format!("/proc/{pid}")).exists() {
                     return Err(harness(format!("read smaps_rollup of {pid}: {error}")));
                 }
                 return Ok(None);

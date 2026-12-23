@@ -2839,6 +2839,13 @@ pub(crate) fn marker_run(
     Ok(marker)
 }
 
+/// A shaped cross-axis glyph offset on the quarter-pixel grid glyph masks are
+/// positioned on, so offsets that differ only by rounding in a font's
+/// variation arithmetic draw the same pixels.
+fn snap_offset(offset: f64) -> f64 {
+    (offset * 4.0).round() / 4.0
+}
+
 pub(crate) fn paint_cluster(
     cluster: &Cluster,
     pen: &mut f64,
@@ -2861,7 +2868,7 @@ pub(crate) fn paint_cluster(
             glyph_id: glyph.glyph_id,
             cluster: glyph.cluster,
             x: *pen + glyph.x_offset,
-            y: baseline - glyph.y_offset,
+            y: baseline - snap_offset(glyph.y_offset),
             advance: glyph.advance,
             missing: glyph.missing,
             face_index: Some(cluster.face_index),

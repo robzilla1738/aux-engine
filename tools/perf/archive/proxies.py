@@ -402,12 +402,18 @@ class _ReplayHandler(_ProxyHandler):
         self.send_recorded(entry.response(body), self.state.downlink)
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    # Python's default backlog of 5 drops connections a page opens at once,
+    # and the client retries each a second or more later.
+    request_queue_size = 128
+
+
 class ProxyServer:
     """A recording or replaying proxy bound to an ephemeral loopback port."""
 
     def __init__(self, handler: type, state: _ProxyState) -> None:
         bound = type("BoundHandler", (handler,), {"state": state})
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), bound)
+        self.server = _Server(("127.0.0.1", 0), bound)
         self.state = state
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 

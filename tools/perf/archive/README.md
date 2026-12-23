@@ -22,7 +22,9 @@ python3 -B tools/perf/archive/page_archive.py record \
 python3 -B tools/perf/archive/page_archive.py replay \
   --archive /private/archives/mypage --profile 3g-fast
 
-# The gate: verify digests, then replay twice and compare every answer.
+# The gate: verify digests, then replay twice and compare every answer. Pass
+# --summary with the committed summary.json to hold the manifest to it; the
+# copy inside the archive only finds an edit that left it alone.
 python3 -B tools/perf/archive/page_archive.py check \
   --archive /private/archives/mypage --profile cable --out /tmp/archive-check.json
 
@@ -48,8 +50,9 @@ cd tools/perf/archive && python3 -B -m unittest test_page_archive test_shared_li
 ## https
 
 The proxy ends TLS itself. Each recording and each replay makes its own
-certificate authority in a private temporary directory, deleted afterwards;
-nothing is installed on the machine. The recording browser runs in a
+certificate authority whose private keys never have a name on disk; its
+certificates sit in a temporary directory, deleted afterwards. Nothing is
+installed on the machine. The recording browser runs in a
 throwaway profile and accepts that authority by its public key pin
 (`--ignore-certificate-errors-spki-list`), so no other browser or profile
 trusts it. The proxy verifies the real server's certificate; `--origin-ca`
@@ -61,7 +64,8 @@ lookups) that switches cannot all turn off; they are recorded like any other.
 
 ## Privacy (owner decision O6)
 
-Archives are **private**. Never commit a recorded third-party page: no
+Archives are **private**, and the recorder refuses to write one inside a
+repository. Never commit a recorded third-party page: no
 `manifest.json`, no `bodies/`. They hold response headers (cookies included)
 and request bodies. The committable surface is `summary.json` (page name,
 digests, totals) and check reports/receipts, which name entries by number,

@@ -4,7 +4,9 @@
 //! (`ae_layout::svg_path` and `ae_layout::svg_filter`).
 
 use ae_base::NodeSlot;
+use ae_css::filter::parse_filter_value_list;
 use ae_css::parser::serialize_component_values;
+use ae_css::values::ValueContext;
 use ae_css::{Rgba, parse_color, parse_component_values_str};
 use ae_dom::DomError;
 use ae_layout::{SvgPreserveAspectRatio, ViewBox, ViewportTransform};
@@ -97,6 +99,39 @@ impl Viewport<'_> {
             }
         }
         Ok(Some(raw.to_owned()))
+    }
+
+    /// The element's `filter` with lengths in px, or `None` for `none` and for
+    /// an attribute outside the grammar.
+    ///
+    /// Spec: Filter Effects 1 §5.
+    pub(super) fn used_filter(&self, node: NodeSlot) -> Result<Option<String>, DomError> {
+        let Some(raw) = self.value(node, "filter")? else {
+            return Ok(None);
+        };
+        let Some(list) = parse_filter_value_list(&parse_component_values_str(&raw)) else {
+            return Ok(None);
+        };
+        let style = self.styles.style(node);
+        let mut values = match style.map(|style| (style.viewport_width, style.viewport_height)) {
+            Some((Some(width), Some(height))) if width > 0.0 && height > 0.0 => {
+                ValueContext::with_viewport(width, height)
+            }
+            _ => ValueContext::default(),
+        };
+        let color = style.map_or(Rgba::BLACK, |style| style.current_color());
+        if let Some(style) = style {
+            values.root_font_size = style.root_font_size_px.unwrap_or(values.root_font_size);
+            values.font_size = style.font_size_px().unwrap_or(values.font_size);
+        }
+        let used: Option<Vec<String>> = list
+            .iter()
+            .map(|function| Some(function.resolve(&values, color)?.to_string()))
+            .collect();
+        // A function that depends on more than fonts and the viewport stays
+        // as written, and the draw collection counts it.
+        let used = used.map_or(raw, |used| used.join(" "));
+        Ok(Some(used).filter(|used| !used.is_empty()))
     }
 
     pub(super) fn opacity(&self, node: NodeSlot, name: &str) -> Result<f32, DomError> {

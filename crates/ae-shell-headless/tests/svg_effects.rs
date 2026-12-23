@@ -1,17 +1,22 @@
 //! SVG 2 §§13–14 and Filter Effects 1 §§9.10 and 9.13.
 //! Compare against independent channel values and plain CSS boxes.
 
+use std::fmt::Write as _;
+
 use ae_codec::Image;
 use ae_shell_headless::render::{RenderOptions, render_html};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn render(body: &str) -> TestResult<Image> {
+    let mut options = RenderOptions::new(80.0);
+    // A resource loader, so that `data:` images resolve.
+    options.document_dir = Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"));
     let page = render_html(
         &format!(
             "<!doctype html><style>body{{margin:0}} svg,a{{display:block}}</style><body>{body}"
         ),
-        &RenderOptions::new(80.0),
+        &options,
     )?;
     assert_eq!(page.diagnostics.unsupported_svg_elements, 0);
     Ok(ae_codec::decode_png(&page.png)?)
@@ -273,4 +278,246 @@ fn visibility_hidden_skips_painting_until_a_child_restores_it() -> TestResult {
     sample(&image, 5, 5, [255, 255, 255])?;
     sample(&image, 15, 5, [0, 128, 0])?;
     Ok(())
+}
+
+/// A 1x1 opaque red PNG.
+const RED_PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+#[test]
+fn dash_lengths_far_below_a_pixel_keep_their_coverage() -> TestResult {
+    for (dashes, offset) in [
+        ("1e-300 1e-300", "0"),
+        ("0.00001", "0"),
+        ("0.00001 0.00001", "-1e300"),
+        ("1e-9 1e-9 1e-9 1e-9", "1e300"),
+    ] {
+        let image = render(&format!(
+            r#"<svg width="60" height="10">
+            <path d="M0 5H60" stroke="black" stroke-width="10"
+              stroke-dasharray="{dashes}" stroke-dashoffset="{offset}"/></svg>"#
+        ))?;
+        // As much ink as a solid line with half the alpha.
+        for x in [5, 30, 55] {
+            sample(&image, x, 5, [127, 127, 127])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_length_dashes_draw_their_caps() -> TestResult {
+    let image = render(
+        r#"<svg width="60" height="10">
+        <path d="M5 5H55" stroke="green" stroke-width="10" stroke-linecap="square"
+          stroke-dasharray="0 25"/></svg>"#,
+    )?;
+    for x in [2, 8, 27, 33] {
+        sample(&image, x, 5, [0, 128, 0])?;
+    }
+    for x in [15, 20, 40, 45] {
+        sample(&image, x, 5, [255, 255, 255])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn dashes_on_a_path_that_runs_far_outside_the_viewport_stay_in_phase() -> TestResult {
+    let image = render(
+        r#"<svg width="60" height="10">
+        <path d="M-2000000000 5H2000000000" stroke="green" stroke-width="10"
+          stroke-dasharray="10 10"/></svg>"#,
+    )?;
+    sample(&image, 5, 5, [0, 128, 0])?;
+    sample(&image, 15, 5, [255, 255, 255])?;
+    sample(&image, 45, 5, [0, 128, 0])
+}
+
+#[test]
+fn dilating_by_more_than_the_region_fills_it() -> TestResult {
+    let image = render(
+        r#"<svg width="60" height="40">
+        <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="60" height="40">
+          <feMorphology operator="dilate" radius="100000"/></filter>
+        <rect x="20" y="20" width="4" height="4" fill="green" filter="url(#f)"/></svg>"#,
+    )?;
+    for (x, y) in [(1, 1), (58, 1), (1, 38), (58, 38), (22, 22)] {
+        sample(&image, x, y, [0, 128, 0])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn eroding_treats_the_outside_of_the_region_as_transparent() -> TestResult {
+    let image = render(
+        r#"<svg width="40" height="40">
+        <filter id="f" filterUnits="userSpaceOnUse" x="10" y="10" width="20" height="20">
+          <feMorphology operator="erode" radius="5"/></filter>
+        <rect width="40" height="40" fill="green" filter="url(#f)"/></svg>"#,
+    )?;
+    sample(&image, 12, 20, [255, 255, 255])?;
+    sample(&image, 20, 20, [0, 128, 0])
+}
+
+#[test]
+fn a_filtered_group_filters_its_images_and_nested_filters() -> TestResult {
+    let image = render(&format!(
+        r#"<svg width="30" height="10">
+        <filter id="swap" color-interpolation-filters="sRGB"><feColorMatrix
+          values="0 0 1 0 0  0 1 0 0 0  1 0 0 0 0  0 0 0 1 0"/></filter>
+        <filter id="same"><feOffset/></filter>
+        <g filter="url(#swap)">
+          <rect width="10" height="10" fill="red"/>
+          <image x="10" width="10" height="10" href="{RED_PIXEL}"/>
+          <rect x="20" width="10" height="10" fill="red" filter="url(#same)"/>
+        </g></svg>"#
+    ))?;
+    for x in [5, 15, 25] {
+        sample(&image, x, 5, [0, 0, 255])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn hidden_shapes_still_size_and_run_a_filter() -> TestResult {
+    let image = render(
+        r#"<svg width="40" height="10">
+        <filter id="f" x="0" y="0" width="1" height="1"><feFlood flood-color="green"/></filter>
+        <rect width="10" height="10" fill="red" visibility="hidden" filter="url(#f)"/>
+        <g filter="url(#f)"><rect x="20" width="10" height="10" style="visibility:hidden"/></g>
+        </svg>"#,
+    )?;
+    sample(&image, 5, 5, [0, 128, 0])?;
+    sample(&image, 15, 5, [255, 255, 255])?;
+    sample(&image, 25, 5, [0, 128, 0])
+}
+
+#[test]
+fn an_invalid_filter_value_is_not_a_declaration() -> TestResult {
+    let image = render(
+        r#"<svg width="40" height="10">
+        <filter id="f" x="0" y="0" width="1" height="1"><feFlood flood-color="green"/></filter>
+        <g style="filter: alpha(opacity=50)"><rect width="10" height="10" fill="blue"/></g>
+        <g filter="alpha(opacity=50)"><rect x="10" width="10" height="10" fill="blue"/></g>
+        <g style="filter: url(#f); filter: blur(2)"><rect x="20" width="10" height="10" fill="red"/></g>
+        </svg>"#,
+    )?;
+    sample(&image, 5, 5, [0, 0, 255])?;
+    sample(&image, 15, 5, [0, 0, 255])?;
+    sample(&image, 25, 5, [0, 128, 0])
+}
+
+#[test]
+fn css_filter_functions_apply_to_svg_groups() -> TestResult {
+    let image = render(
+        r#"<svg width="80" height="20" style="font-size:2px">
+        <filter id="f" color-interpolation-filters="sRGB"><feColorMatrix
+          values="0 0 1 0 0  0 1 0 0 0  1 0 0 0 0  0 0 0 1 0"/></filter>
+        <g style="filter:invert(1)"><rect width="10" height="20" fill="red"/></g>
+        <g filter="url(#f) opacity(0.5)"><rect x="10" width="10" height="20" fill="red"/></g>
+        <g style="filter:drop-shadow(5em 0 0 green)"><rect x="20" width="10" height="20" fill="red"/></g>
+        <g filter="blur(2px)"><rect x="60" y="-20" width="20" height="60"/></g>
+        </svg>"#,
+    )?;
+    sample(&image, 5, 10, [0, 255, 255])?;
+    sample(&image, 15, 10, [128, 128, 255])?;
+    sample(&image, 25, 10, [255, 0, 0])?;
+    sample(&image, 35, 10, [0, 128, 0])?;
+    // The blurred edge falls off symmetrically around x = 60.
+    let at = |x: u32| image.rgba()[usize::try_from(10 * image.width() + x).unwrap_or(0) * 4];
+    assert_eq!(at(50), 255);
+    assert!(at(57) > at(59) && at(59) > at(61) && at(61) > at(63));
+    assert!(
+        (120..=136).contains(&u8::midpoint(at(59), at(60))),
+        "{}",
+        at(59)
+    );
+    assert_eq!(at(70), 0);
+    // Content above and below the viewport reaches the blur.
+    let top = image.rgba()[70 * 4];
+    assert_eq!(top, 0);
+    Ok(())
+}
+
+#[test]
+fn clip_and_mask_both_apply_after_the_filter() -> TestResult {
+    let image = render(
+        r#"<svg width="40" height="40">
+        <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="40">
+          <feFlood flood-color="green"/></filter>
+        <clipPath id="c"><rect width="40" height="20"/></clipPath>
+        <mask id="m" maskContentUnits="objectBoundingBox" x="0" y="0" width="1" height="1">
+          <rect width=".5" height="1" fill="white"/></mask>
+        <rect width="40" height="40" filter="url(#f)" clip-path="url(#c)" mask="url(#m)"/>
+        </svg>"#,
+    )?;
+    sample(&image, 10, 10, [0, 128, 0])?;
+    sample(&image, 30, 10, [255, 255, 255])?;
+    sample(&image, 10, 30, [255, 255, 255])
+}
+
+#[test]
+fn circular_references_render_nothing() -> TestResult {
+    let image = render(
+        r##"<svg width="60" height="10">
+        <use id="self" href="#self"/>
+        <g id="outer"><rect width="10" height="10" fill="green"/><use x="10" href="#outer"/></g>
+        <use id="a" href="#b"/><use id="b" href="#a"/>
+        <marker id="m" markerWidth="4" markerHeight="4"><path d="M0 0H4" stroke="red"
+          marker-start="url(#m)"/></marker>
+        <mask id="k"><rect width="60" height="10" fill="white" mask="url(#k)"/></mask>
+        <rect x="40" width="10" height="10" fill="green" mask="url(#k)"/>
+        </svg>"##,
+    )?;
+    sample(&image, 5, 5, [0, 128, 0])?;
+    sample(&image, 15, 5, [255, 255, 255])?;
+    sample(&image, 45, 5, [0, 128, 0])
+}
+
+#[test]
+fn use_applies_the_transform_and_effects_of_its_target() -> TestResult {
+    let image = render(
+        r##"<svg width="60" height="10">
+        <defs><clipPath id="c"><rect width="5" height="10"/></clipPath>
+        <g id="t" transform="translate(10)" clip-path="url(#c)">
+          <rect width="10" height="10" fill="green"/></g></defs>
+        <use href="#t" x="20"/></svg>"##,
+    )?;
+    sample(&image, 25, 5, [255, 255, 255])?;
+    sample(&image, 32, 5, [0, 128, 0])?;
+    sample(&image, 37, 5, [255, 255, 255])
+}
+
+#[test]
+fn reference_expansion_shares_one_budget_across_the_document() -> TestResult {
+    // Each level instantiates the previous one three times.
+    let mut levels = String::from(r#"<rect id="l0" width="1" height="1"/>"#);
+    for level in 1..40 {
+        let below = level - 1;
+        write!(
+            levels,
+            r##"<g id="l{level}"><use href="#l{below}"/><use href="#l{below}"/><use href="#l{below}"/></g>"##
+        )?;
+    }
+    let page = render_html(
+        &format!(
+            r##"<!doctype html><svg width="10" height="10"><defs>{levels}</defs><use href="#l39"/></svg>
+            <svg width="10" height="10"><use href="#l39"/></svg>"##
+        ),
+        &RenderOptions::new(80.0),
+    )?;
+    assert!(page.diagnostics.unsupported_svg_elements > 0);
+    Ok(())
+}
+
+#[test]
+fn a_long_chain_of_references_is_drawn_to_its_end() -> TestResult {
+    let mut chain = String::from(r#"<rect id="u0" width="10" height="10" fill="green"/>"#);
+    for link in 1..2000 {
+        let before = link - 1;
+        write!(chain, r##"<use id="u{link}" href="#u{before}"/>"##)?;
+    }
+    let image = render(&format!(
+        r##"<svg width="10" height="10"><defs>{chain}</defs><use href="#u1999"/></svg>"##
+    ))?;
+    sample(&image, 5, 5, [0, 128, 0])
 }

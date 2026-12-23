@@ -362,7 +362,33 @@ fn decode_asset_on_worker(
             image,
         });
     }
-    decode_svg_asset(bytes, fragment, target_size, 0)
+    decode_svg_asset(bytes, fragment, target_size, 0, &mut SvgBudget::default())
+}
+
+/// Limits an SVG image shares with the images nested in it.
+#[derive(Default)]
+struct SvgBudget {
+    draws: ae_layout::SvgDrawStats,
+    filter_pixels: usize,
+}
+
+/// The `<image>` references in `draws`, masks included.
+fn image_references(draws: &[ae_layout::SvgDraw]) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut pending: Vec<&[ae_layout::SvgDraw]> = vec![draws];
+    while let Some(draws) = pending.pop() {
+        for draw in draws {
+            match draw {
+                ae_layout::SvgDraw::Image(image) => found.push(image.href.as_str()),
+                ae_layout::SvgDraw::Group(group) => {
+                    pending.push(&group.draws);
+                    pending.extend(group.masks.iter().map(AsRef::as_ref));
+                }
+                ae_layout::SvgDraw::Path(_) | ae_layout::SvgDraw::Text(_) => {}
+            }
+        }
+    }
+    found
 }
 
 /// Rasterizes one standalone `.svg` asset, resolving nested `data:` `<image>`
@@ -372,16 +398,18 @@ fn decode_svg_asset(
     fragment: Option<&str>,
     target_size: Option<(u32, u32)>,
     depth: usize,
+    budget: &mut SvgBudget,
 ) -> Option<DecodedAsset> {
-    let render = ae_runtime::dom::svg::rasterizable_svg_image(bytes, fragment, target_size)?;
+    let render = ae_runtime::dom::svg::rasterizable_svg_image(
+        bytes,
+        fragment,
+        target_size,
+        &mut budget.draws,
+    )?;
     let (full_w, full_h) = render.full_size;
     let mut nested: HashMap<String, Arc<ae_raster::scene::Image>> = HashMap::new();
     if depth < 3 {
-        for draw in &render.draws {
-            let ae_layout::SvgDraw::Image(image_draw) = draw else {
-                continue;
-            };
-            let href = image_draw.href.as_str();
+        for href in image_references(&render.draws) {
             if !href
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
@@ -414,14 +442,20 @@ fn decode_svg_asset(
                         image: Arc::new(img),
                     })
             } else {
-                decode_svg_asset(&data_bytes, data_fragment, None, depth + 1)
+                decode_svg_asset(&data_bytes, data_fragment, None, depth + 1, budget)
             };
             if let Some(asset) = decoded {
                 nested.insert(href.to_owned(), asset.image);
             }
         }
     }
-    let image = ae_paint::rasterize_svg_draws_with_images(full_w, full_h, &render.draws, &nested)?;
+    let image = ae_paint::rasterize_svg_draws_with_images(
+        full_w,
+        full_h,
+        &render.draws,
+        &|href| nested.get(href).cloned(),
+        &mut budget.filter_pixels,
+    )?;
     let image = match render.crop {
         Some(crop) => crop_image(&image, crop)?,
         None => image,

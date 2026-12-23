@@ -1,0 +1,1662 @@
+//! The SVG element walk: turns a borrowed node tree into paint-order draws.
+//!
+//! Spec: SVG 2 §§5, 8, 12, and 13, CSS Masking 1, and Filter Effects 1 §5.
+//! The walk keeps its own step stack, so element and reference nesting do not
+//! grow the native stack. Referenced content is charged to a budget the whole
+//! document shares, and an element inside its own reference renders nothing.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::f64::consts::TAU;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use ae_css::color::Rgba;
+use ae_css::filter::{FilterFunction, ResolvedFilter, parse_filter_value_list};
+use ae_css::parse_component_values_str;
+use ae_css::values::{LengthPercentage, ValueContext};
+
+use super::{
+    GradientDef, ResolvedPathPaint, SvgFillRule, SvgGroupDraw, SvgImageDraw, SvgLineCap,
+    SvgLineJoin, SvgPathDraw, SvgPathOp, SvgStroke, apply_affine, attr_len,
+    extract_url_fragment_id, mul_svg_affine, ops_transformed_bounds, parse_dash_array,
+    parse_dash_length, parse_linear_grad_def, parse_radial_grad_def, parse_svg_color,
+    parse_svg_transform, percent_decode_fragment, rect_to_svg_ops, resolve_paint, shape_ops,
+    svg_prop, svg_viewport_affine,
+};
+use crate::svg::{SvgDraw, SvgNode, SvgPaint, SvgPreserveAspectRatio, ViewBox, ViewportTransform};
+use crate::svg_filter::{SvgFilterGraph, filter_function_graph, parse_filter_graph};
+use crate::{ConstraintSpace, PhysicalRect, SvgSizing};
+
+/// Elements one document may instantiate through `use`, markers, masks, and
+/// clip paths. Directly authored elements are not charged.
+const MAX_EXPANSIONS: usize = 1 << 19;
+/// Open elements, counting every reference on the path.
+const MAX_OPEN_ELEMENTS: usize = 4096;
+/// Open filter, mask, clip, and viewport groups. Each one is a layer the
+/// rasterizer holds at the same time.
+const MAX_OPEN_GROUPS: usize = 32;
+/// Masks whose content is itself masked.
+const MAX_OPEN_MASKS: usize = 8;
+
+/// Counters and the shared budget of one document's draw collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SvgDrawStats {
+    /// Elements skipped because a referenced resource or value is not
+    /// supported; per anti-approximation policy they are never drawn wrong.
+    pub unsupported: usize,
+    /// Referenced elements this document may still instantiate. Pass the same
+    /// value to every collection of one document.
+    pub expansions: usize,
+}
+
+impl Default for SvgDrawStats {
+    fn default() -> Self {
+        Self {
+            unsupported: 0,
+            expansions: MAX_EXPANSIONS,
+        }
+    }
+}
+
+/// Shared per-document context for one draw-collection walk.
+struct WalkCtx<'a> {
+    /// First `id` in tree order wins (SVG 2 references resolve in tree order).
+    defs: HashMap<&'a str, &'a SvgNode<'a>>,
+    /// Inherited `currentColor` at each definition site, keyed like `defs`.
+    def_colors: HashMap<&'a str, Rgba>,
+    /// Pre-parsed gradient definitions.
+    grads: HashMap<&'a str, GradientDef>,
+    /// Elements refused rather than approximated.
+    unsupported: Cell<usize>,
+    /// Remaining [`SvgDrawStats::expansions`].
+    expansions: Cell<usize>,
+    /// Ancestors of the current element, through references.
+    open: RefCell<Vec<&'a SvgNode<'a>>>,
+    open_groups: Cell<usize>,
+    /// Open groups whose effects measure their content's geometry.
+    open_effects: Cell<usize>,
+    open_masks: Cell<usize>,
+}
+
+impl<'a> WalkCtx<'a> {
+    fn refuse(&self) {
+        self.unsupported.set(self.unsupported.get() + 1);
+    }
+
+    /// Takes one referenced element from the budget.
+    fn charge(&self) -> bool {
+        let Some(left) = self.expansions.get().checked_sub(1) else {
+            self.refuse();
+            return false;
+        };
+        self.expansions.set(left);
+        true
+    }
+
+    /// Whether `target` is the current element or one of its ancestors, which
+    /// makes a reference to it circular (SVG 2 §5.5).
+    fn is_open(&self, target: &SvgNode<'a>) -> bool {
+        self.open
+            .borrow()
+            .iter()
+            .any(|node| node.is_same_element(target))
+    }
+
+    /// The referenced definition, unless the reference is circular.
+    fn definition(&self, id: &str, name: &str) -> Option<&'a SvgNode<'a>> {
+        let target = *self.defs.get(id)?;
+        (target.name == name && !self.is_open(target)).then_some(target)
+    }
+}
+
+#[derive(Clone)]
+struct DrawState {
+    fill_raw: Option<String>,
+    fill_rule: SvgFillRule,
+    fill_opacity: f64,
+    stroke_raw: Option<String>,
+    stroke_width: f64,
+    stroke_linecap: SvgLineCap,
+    stroke_linejoin: SvgLineJoin,
+    stroke_miterlimit: f64,
+    stroke_opacity: f64,
+    opacity: f64,
+    current_color: Rgba,
+    dash_raw: Option<String>,
+    dash_offset_raw: Option<String>,
+    non_scaling_stroke: bool,
+    visible: bool,
+    marker_start_raw: Option<String>,
+    marker_mid_raw: Option<String>,
+    marker_end_raw: Option<String>,
+    font_size: f64,
+}
+
+impl DrawState {
+    fn root(current_color: Rgba) -> Self {
+        Self {
+            fill_raw: None,
+            fill_rule: SvgFillRule::NonZero,
+            fill_opacity: 1.0,
+            stroke_raw: None,
+            stroke_width: 1.0,
+            stroke_linecap: SvgLineCap::Butt,
+            stroke_linejoin: SvgLineJoin::Miter,
+            stroke_miterlimit: 4.0,
+            stroke_opacity: 1.0,
+            opacity: 1.0,
+            current_color,
+            dash_raw: None,
+            dash_offset_raw: None,
+            non_scaling_stroke: false,
+            visible: true,
+            marker_start_raw: None,
+            marker_mid_raw: None,
+            marker_end_raw: None,
+            font_size: 16.0,
+        }
+    }
+
+    fn child(&self, node: &SvgNode<'_>) -> Self {
+        let mut next = self.clone();
+        if let Some(v) = svg_prop(node, "color")
+            && let Some(c) = parse_svg_color(v, next.current_color)
+        {
+            next.current_color = c;
+        }
+        if let Some(v) = svg_prop(node, "fill") {
+            next.fill_raw = Some(v.to_owned());
+        }
+        if let Some(v) = svg_prop(node, "fill-rule") {
+            next.fill_rule = if v.trim().eq_ignore_ascii_case("evenodd") {
+                SvgFillRule::EvenOdd
+            } else {
+                SvgFillRule::NonZero
+            };
+        }
+        if let Some(v) = svg_prop(node, "fill-opacity").and_then(|s| s.trim().parse::<f64>().ok()) {
+            next.fill_opacity = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = svg_prop(node, "stroke") {
+            next.stroke_raw = Some(v.to_owned());
+        }
+        if let Some(v) = svg_prop(node, "stroke-width")
+            .and_then(|s| s.trim().trim_end_matches("px").parse::<f64>().ok())
+        {
+            next.stroke_width = v.max(0.0);
+        }
+        if let Some(v) = svg_prop(node, "stroke-linecap") {
+            next.stroke_linecap = match v.trim().to_ascii_lowercase().as_str() {
+                "round" => SvgLineCap::Round,
+                "square" => SvgLineCap::Square,
+                _ => SvgLineCap::Butt,
+            };
+        }
+        if let Some(v) = svg_prop(node, "stroke-linejoin") {
+            next.stroke_linejoin = match v.trim().to_ascii_lowercase().as_str() {
+                "round" => SvgLineJoin::Round,
+                "bevel" => SvgLineJoin::Bevel,
+                _ => SvgLineJoin::Miter,
+            };
+        }
+        if let Some(v) =
+            svg_prop(node, "stroke-miterlimit").and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            next.stroke_miterlimit = v.max(1.0);
+        }
+        if let Some(v) = svg_prop(node, "stroke-opacity").and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            next.stroke_opacity = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = svg_prop(node, "opacity").and_then(|s| s.trim().parse::<f64>().ok()) {
+            next.opacity *= v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = svg_prop(node, "stroke-dasharray") {
+            next.dash_raw = Some(v.to_owned());
+        }
+        if let Some(v) = svg_prop(node, "stroke-dashoffset") {
+            next.dash_offset_raw = Some(v.to_owned());
+        }
+        // Spec: CSS 2.2 §11.2 — `visibility` inherits and a child can turn it
+        // back on.
+        if let Some(v) = svg_prop(node, "visibility").map(|v| v.trim().to_ascii_lowercase()) {
+            match v.as_str() {
+                "visible" => next.visible = true,
+                "hidden" | "collapse" => next.visible = false,
+                _ => {}
+            }
+        }
+        // Spec: SVG 2 §13.6 — `vector-effect` is not inherited; it resets on
+        // every element.
+        next.non_scaling_stroke = svg_prop(node, "vector-effect")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("non-scaling-stroke"));
+        // Spec: SVG 2 §13.7 — `marker` is a shorthand for all three positions.
+        if let Some(v) = svg_prop(node, "marker") {
+            next.marker_start_raw = Some(v.to_owned());
+            next.marker_mid_raw = Some(v.to_owned());
+            next.marker_end_raw = Some(v.to_owned());
+        }
+        if let Some(v) = svg_prop(node, "marker-start") {
+            next.marker_start_raw = Some(v.to_owned());
+        }
+        if let Some(v) = svg_prop(node, "marker-mid") {
+            next.marker_mid_raw = Some(v.to_owned());
+        }
+        if let Some(v) = svg_prop(node, "marker-end") {
+            next.marker_end_raw = Some(v.to_owned());
+        }
+        if let Some(px) = svg_prop(node, "font-size")
+            .and_then(|v| LengthPercentage::parse(&parse_component_values_str(v)).ok())
+            .and_then(|size| {
+                size.resolve(&ValueContext {
+                    font_size: self.font_size,
+                    percentage_basis: Some(self.font_size),
+                    ..ValueContext::default()
+                })
+            })
+            .filter(|px| px.is_finite() && *px >= 0.0)
+        {
+            next.font_size = px;
+        }
+        next
+    }
+}
+
+/// Converts a full standalone `<svg>` node tree (including `<path>`, basic
+/// shapes, `<g>`, `<use>`, `<defs>`, gradients, masks, clip paths, filters,
+/// `transform`, and `viewBox`) into [`SvgDraw`] commands sized to
+/// `(width, height)`.
+#[must_use]
+pub fn collect_svg_node_draws(
+    root: &SvgNode<'_>,
+    viewport_w: f64,
+    viewport_h: f64,
+    current_color: Rgba,
+) -> Vec<SvgDraw> {
+    collect_svg_node_draws_with_stats(
+        root,
+        viewport_w,
+        viewport_h,
+        current_color,
+        &mut SvgDrawStats::default(),
+    )
+}
+
+/// [`collect_svg_node_draws`] that also reports refused elements in `stats`.
+#[must_use]
+pub fn collect_svg_node_draws_with_stats(
+    root: &SvgNode<'_>,
+    viewport_w: f64,
+    viewport_h: f64,
+    current_color: Rgba,
+    stats: &mut SvgDrawStats,
+) -> Vec<SvgDraw> {
+    let view_box = root.attribute("viewBox").and_then(ViewBox::parse);
+    // Spec: SVG 2 §8.6 — a `viewBox` width or height of zero disables
+    // rendering of the element; a negative value is invalid and is ignored.
+    if view_box.is_some_and(|vb| vb.width == 0.0 || vb.height == 0.0) {
+        return Vec::new();
+    }
+    let preserve = root
+        .attribute("preserveAspectRatio")
+        .and_then(SvgPreserveAspectRatio::parse)
+        .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
+    let mut width = viewport_w;
+    let mut height = viewport_h;
+    if !(width > 0.0 && height > 0.0) {
+        let sizing = SvgSizing::from_attributes(root.attributes).unwrap_or(SvgSizing {
+            width: crate::svg::SvgLength::Auto,
+            height: crate::svg::SvgLength::Auto,
+        });
+        let used = sizing.used_size(
+            &ConstraintSpace::horizontal(1280.0),
+            view_box.and_then(ViewBox::ratio),
+        );
+        width = used.width;
+        height = used.height;
+    }
+    let vt = match view_box {
+        Some(vb) if vb.width > 0.0 && vb.height > 0.0 => ViewportTransform::for_viewport(
+            PhysicalRect::new(0.0, 0.0, width, height),
+            vb,
+            preserve,
+        ),
+        _ => ViewportTransform::IDENTITY,
+    };
+    let mut base_tx = svg_viewport_affine(vt);
+    if let Some(t) = root.attribute("transform").and_then(parse_svg_transform) {
+        base_tx = mul_svg_affine(base_tx, t);
+    }
+    let root_state = DrawState::root(current_color).child(root);
+    let coord_viewport = match view_box {
+        Some(vb) if vb.width > 0.0 && vb.height > 0.0 => (vb.width, vb.height),
+        _ => (width.max(0.0), height.max(0.0)),
+    };
+    let mut defs = HashMap::new();
+    let mut def_colors = HashMap::new();
+    index_svg_defs(root, root_state.current_color, &mut defs, &mut def_colors);
+    let mut grads = HashMap::new();
+    for (&id, &node) in &defs {
+        let color = def_colors
+            .get(id)
+            .copied()
+            .unwrap_or(root_state.current_color);
+        if node.name == "linearGradient"
+            && let Some(grad) =
+                parse_linear_grad_def(node, &defs, &def_colors, color, coord_viewport, 0)
+        {
+            grads.insert(id, GradientDef::Linear(grad));
+        } else if node.name == "radialGradient"
+            && let Some(grad) =
+                parse_radial_grad_def(node, &defs, &def_colors, color, coord_viewport, 0)
+        {
+            grads.insert(id, GradientDef::Radial(grad));
+        }
+    }
+    let ctx = WalkCtx {
+        defs,
+        def_colors,
+        grads,
+        unsupported: Cell::new(0),
+        expansions: Cell::new(stats.expansions),
+        open: RefCell::new(vec![root]),
+        open_groups: Cell::new(0),
+        open_effects: Cell::new(0),
+        open_masks: Cell::new(0),
+    };
+    let draws = Walker::collect(
+        &ctx,
+        root,
+        &Site {
+            state: Rc::new(root_state),
+            tx: base_tx,
+            viewport: coord_viewport,
+            referenced: false,
+            size: None,
+        },
+    );
+    stats.unsupported += ctx.unsupported.get();
+    stats.expansions = ctx.expansions.get();
+    draws
+}
+
+/// Indexes every `id` (first in tree order wins, SVG 2 §14.3) together with
+/// the inherited `currentColor` at the definition site (CSS Color 4 §7.1).
+fn index_svg_defs<'a>(
+    node: &'a SvgNode<'a>,
+    inherited_color: Rgba,
+    defs: &mut HashMap<&'a str, &'a SvgNode<'a>>,
+    def_colors: &mut HashMap<&'a str, Rgba>,
+) {
+    let color = svg_prop(node, "color")
+        .and_then(|raw| parse_svg_color(raw, inherited_color))
+        .unwrap_or(inherited_color);
+    if let Some(id) = node.attribute("id")
+        && !defs.contains_key(id)
+    {
+        defs.insert(id, node);
+        def_colors.insert(id, color);
+    }
+    for child in node.children {
+        index_svg_defs(child, color, defs, def_colors);
+    }
+}
+
+/// Where an element is placed: what it inherits and its coordinate system.
+#[derive(Clone)]
+struct Site {
+    state: Rc<DrawState>,
+    tx: [f64; 6],
+    viewport: (f64, f64),
+    /// Whether a reference instantiated this element.
+    referenced: bool,
+    /// `width` and `height` of the `use` that instantiated a viewport element.
+    size: Option<[Option<f64>; 2]>,
+}
+
+enum Step<'a> {
+    Visit(&'a SvgNode<'a>, Site),
+    Marker(Box<MarkerInstance<'a>>),
+    /// Ends the innermost open element.
+    CloseElement,
+    /// Ends the innermost open group.
+    CloseGroup(Box<GroupEffects<'a>>),
+}
+
+/// Effects that composite one element's content as a unit.
+struct GroupEffects<'a> {
+    filter: Vec<FilterFunction>,
+    clip: Option<&'a SvgNode<'a>>,
+    mask: Option<&'a SvgNode<'a>>,
+    /// The clip of a nested viewport.
+    viewport: Option<Arc<[SvgDraw]>>,
+    site: Site,
+}
+
+impl GroupEffects<'_> {
+    fn viewport_clip(clip: Arc<[SvgDraw]>, site: Site) -> Self {
+        Self {
+            filter: Vec::new(),
+            clip: None,
+            mask: None,
+            viewport: Some(clip),
+            site,
+        }
+    }
+
+    /// Whether resolving the effects reads the content's bounding box.
+    fn measures_content(&self) -> bool {
+        !self.filter.is_empty() || self.clip.is_some() || self.mask.is_some()
+    }
+}
+
+/// How a filter list resolved against the collected draws.
+enum FilterResolution {
+    /// A reference does not name a `<filter>`: the source stays visible.
+    Ignored,
+    Graphs(Vec<SvgFilterGraph>),
+    /// The filter cannot be evaluated: refuse the element.
+    Refused,
+    /// The filter region is empty: the element renders nothing.
+    Empty,
+}
+
+/// Resolves a `<clipPath>` or `<mask>` against the content it applies to;
+/// `None` when the content cannot be reproduced.
+type ResolveMask<'a> =
+    fn(&'a SvgNode<'a>, &[SvgDraw], &Site, &WalkCtx<'a>) -> Option<Arc<[SvgDraw]>>;
+
+struct Walker<'c, 'a> {
+    ctx: &'c WalkCtx<'a>,
+    steps: Vec<Step<'a>>,
+    /// Draws of each open group, innermost last. The first is the result.
+    layers: Vec<Vec<SvgDraw>>,
+}
+
+impl<'a> Walker<'_, 'a> {
+    /// Collects the children of `parent` in paint order.
+    fn collect(ctx: &WalkCtx<'a>, parent: &SvgNode<'a>, site: &Site) -> Vec<SvgDraw> {
+        let mut walker = Walker {
+            ctx,
+            steps: Vec::new(),
+            layers: vec![Vec::new()],
+        };
+        walker.push_children(parent, site);
+        while let Some(step) = walker.steps.pop() {
+            match step {
+                Step::Visit(node, site) => walker.visit(node, &site),
+                Step::Marker(instance) => walker.open_marker(*instance),
+                Step::CloseElement => {
+                    ctx.open.borrow_mut().pop();
+                }
+                Step::CloseGroup(effects) => walker.close_group(*effects),
+            }
+        }
+        walker.layers.pop().unwrap_or_default()
+    }
+
+    fn push_children(&mut self, parent: &SvgNode<'a>, site: &Site) {
+        for child in parent.children.iter().rev() {
+            self.steps.push(Step::Visit(child, site.clone()));
+        }
+    }
+
+    fn emit(&mut self, draw: SvgDraw) {
+        if let Some(layer) = self.layers.last_mut() {
+            layer.push(draw);
+        }
+    }
+
+    /// Enters `node`; [`Step::CloseElement`] leaves it after the steps pushed
+    /// on top of it.
+    fn open_element(&mut self, node: &'a SvgNode<'a>) -> bool {
+        let mut open = self.ctx.open.borrow_mut();
+        if open.len() >= MAX_OPEN_ELEMENTS {
+            self.ctx.refuse();
+            return false;
+        }
+        open.push(node);
+        self.steps.push(Step::CloseElement);
+        true
+    }
+
+    /// Starts collecting into a group that [`Step::CloseGroup`] composites.
+    fn open_group(&mut self, effects: GroupEffects<'a>) -> bool {
+        if self.ctx.open_groups.get() >= MAX_OPEN_GROUPS {
+            self.ctx.refuse();
+            return false;
+        }
+        self.ctx.open_groups.set(self.ctx.open_groups.get() + 1);
+        if effects.measures_content() {
+            self.ctx.open_effects.set(self.ctx.open_effects.get() + 1);
+        }
+        self.layers.push(Vec::new());
+        self.steps.push(Step::CloseGroup(Box::new(effects)));
+        true
+    }
+
+    fn close_group(&mut self, effects: GroupEffects<'a>) {
+        self.ctx.open_groups.set(self.ctx.open_groups.get() - 1);
+        let mut draws = self.layers.pop().unwrap_or_default();
+        if effects.measures_content() {
+            self.ctx.open_effects.set(self.ctx.open_effects.get() - 1);
+        }
+        let GroupEffects {
+            filter,
+            clip,
+            mask,
+            viewport,
+            site,
+        } = effects;
+        let mut masks: Vec<Arc<[SvgDraw]>> = viewport.into_iter().collect();
+        for (node, resolve) in [
+            (clip, resolve_svg_clip_path as ResolveMask<'a>),
+            (mask, resolve_svg_mask),
+        ] {
+            let Some(node) = node else { continue };
+            match resolve(node, &draws, &site, self.ctx) {
+                Some(shapes) if shapes.is_empty() => return,
+                Some(shapes) => masks.push(shapes),
+                None => {
+                    self.ctx.refuse();
+                    return;
+                }
+            }
+        }
+        let mut graphs = Vec::new();
+        if !filter.is_empty() {
+            match resolve_filter(&filter, &draws, &site, self.ctx) {
+                FilterResolution::Ignored => {}
+                FilterResolution::Graphs(resolved) => graphs = resolved,
+                FilterResolution::Refused => {
+                    self.ctx.refuse();
+                    return;
+                }
+                FilterResolution::Empty => return,
+            }
+        }
+        if graphs.is_empty() {
+            if draws.is_empty() {
+                return;
+            }
+            if masks.is_empty() {
+                if let Some(layer) = self.layers.last_mut() {
+                    layer.append(&mut draws);
+                }
+                return;
+            }
+            // Masks of directly nested groups multiply, so one layer holds them.
+            if draws.len() == 1
+                && let Some(SvgDraw::Group(inner)) = draws.first_mut()
+                && inner.filter.is_empty()
+            {
+                inner.masks.append(&mut masks);
+                self.emit(draws.remove(0));
+                return;
+            }
+        }
+        self.emit(SvgDraw::Group(Box::new(SvgGroupDraw {
+            draws,
+            filter: graphs,
+            masks,
+        })));
+    }
+
+    fn visit(&mut self, node: &'a SvgNode<'a>, parent: &Site) {
+        if svg_prop(node, "display").is_some_and(|d| d.trim().eq_ignore_ascii_case("none"))
+            || is_never_rendered(node.name)
+            || parent.referenced && !self.ctx.charge()
+        {
+            return;
+        }
+        let state = Rc::new(parent.state.child(node));
+        let mut tx = parent.tx;
+        if let Some(local) = node.attribute("transform").and_then(parse_svg_transform) {
+            tx = mul_svg_affine(tx, local);
+        }
+        let site = Site {
+            state,
+            tx,
+            viewport: parent.viewport,
+            referenced: parent.referenced,
+            size: None,
+        };
+        if !self.open_element(node) || !self.open_effects(node, &site) {
+            return;
+        }
+        match node.name {
+            "g" | "a" => self.push_children(node, &site),
+            "svg" => {
+                let [width, height] = parent.size.unwrap_or_default();
+                let x = attr_len(node, "x", site.viewport.0).unwrap_or(0.0);
+                let y = attr_len(node, "y", site.viewport.1).unwrap_or(0.0);
+                let width = width.or_else(|| attr_len(node, "width", site.viewport.0));
+                let height = height.or_else(|| attr_len(node, "height", site.viewport.1));
+                self.open_viewport(node, &site, [x, y], [width, height]);
+            }
+            "use" => self.visit_use(node, &site),
+            "image" => {
+                if let Some(draw) = svg_image_draw(node, &site)
+                    && (site.state.visible || self.ctx.open_effects.get() > 0)
+                {
+                    self.emit(SvgDraw::Image(Box::new(draw)));
+                }
+            }
+            // Spec: SVG 2 §5.8 — `switch` renders the first direct child whose
+            // conditional processing attributes all evaluate to true.
+            "switch" => {
+                if let Some(child) = node.children.iter().find(|c| switch_child_passes(c)) {
+                    self.steps.push(Step::Visit(child, site));
+                }
+            }
+            _ => self.visit_shape(node, &site),
+        }
+    }
+
+    /// Opens the group for `filter`, `mask`, and `clip-path`. Returns `false`
+    /// when the element is refused.
+    ///
+    /// Spec: Filter Effects 1 §5 and CSS Masking 1 §2 — the filter applies
+    /// first, then clipping, then masking.
+    fn open_effects(&mut self, node: &'a SvgNode<'a>, site: &Site) -> bool {
+        // A value outside the grammar is an invalid declaration: no filter.
+        let filter = svg_prop(node, "filter")
+            .and_then(|raw| parse_filter_value_list(&parse_component_values_str(raw)))
+            .unwrap_or_default();
+        let resource = |property, name| {
+            svg_prop(node, property)
+                .and_then(extract_url_fragment_id)
+                .and_then(|id| self.ctx.definition(&id, name))
+        };
+        let effects = GroupEffects {
+            filter,
+            clip: resource("clip-path", "clipPath"),
+            mask: resource("mask", "mask"),
+            viewport: None,
+            site: site.clone(),
+        };
+        !effects.measures_content() || self.open_group(effects)
+    }
+
+    /// Opens the viewport an `svg` or `symbol` establishes and pushes its
+    /// children.
+    ///
+    /// Spec: SVG 2 §§8.2 and 8.8 — `auto` sizes are `100%`, and the viewport
+    /// clips unless `overflow` lets content out.
+    fn open_viewport(
+        &mut self,
+        node: &'a SvgNode<'a>,
+        site: &Site,
+        [x, y]: [f64; 2],
+        [width, height]: [Option<f64>; 2],
+    ) {
+        let width = width.unwrap_or(site.viewport.0);
+        let height = height.unwrap_or(site.viewport.1);
+        if !(width > 0.0 && height > 0.0) {
+            return;
+        }
+        let positioned = mul_svg_affine(site.tx, [1.0, 0.0, 0.0, 1.0, x, y]);
+        if clips_overflow(node)
+            && !self.open_group(GroupEffects::viewport_clip(
+                viewport_clip_mask(positioned, width, height),
+                site.clone(),
+            ))
+        {
+            return;
+        }
+        let (tx, viewport) = apply_viewport_box(node, positioned, width, height);
+        self.push_children(
+            node,
+            &Site {
+                tx,
+                viewport,
+                ..site.clone()
+            },
+        );
+    }
+
+    /// Spec: SVG 2 §5.5 — `use` instantiates its target as a child at
+    /// `(x, y)`. A reference to the element itself or an ancestor is an error
+    /// and renders nothing.
+    fn visit_use(&mut self, node: &'a SvgNode<'a>, site: &Site) {
+        let Some(id) = node
+            .attribute("href")
+            .or_else(|| node.attribute("xlink:href"))
+            .and_then(|href| href.trim().strip_prefix('#'))
+        else {
+            return;
+        };
+        let Some(&target) = self
+            .ctx
+            .defs
+            .get(id)
+            .or_else(|| self.ctx.defs.get(percent_decode_fragment(id).as_str()))
+        else {
+            return;
+        };
+        if self.ctx.is_open(target) {
+            return;
+        }
+        let x = attr_len(node, "x", site.viewport.0).unwrap_or(0.0);
+        let y = attr_len(node, "y", site.viewport.1).unwrap_or(0.0);
+        let dimensions = [
+            attr_len(node, "width", site.viewport.0),
+            attr_len(node, "height", site.viewport.1),
+        ];
+        let placed = Site {
+            tx: mul_svg_affine(site.tx, [1.0, 0.0, 0.0, 1.0, x, y]),
+            referenced: true,
+            size: Some(dimensions),
+            ..site.clone()
+        };
+        if target.name != "symbol" {
+            self.steps.push(Step::Visit(target, placed));
+            return;
+        }
+        if !self.ctx.charge() || !self.open_element(target) {
+            return;
+        }
+        let symbol = Site {
+            state: Rc::new(placed.state.child(target)),
+            size: None,
+            ..placed
+        };
+        let [width, height] = dimensions;
+        self.open_viewport(
+            target,
+            &symbol,
+            [0.0, 0.0],
+            [
+                width.or_else(|| attr_len(target, "width", site.viewport.0)),
+                height.or_else(|| attr_len(target, "height", site.viewport.1)),
+            ],
+        );
+    }
+
+    /// Draws one basic shape or path and its markers.
+    fn visit_shape(&mut self, node: &'a SvgNode<'a>, site: &Site) {
+        let Some(ops) = shape_ops(node, site.viewport).filter(|ops| !ops.is_empty()) else {
+            return;
+        };
+        let state = &site.state;
+        let markers =
+            if state.visible && matches!(node.name, "path" | "line" | "polyline" | "polygon") {
+                self.marker_steps(&ops, site)
+            } else {
+                Vec::new()
+            };
+        let draw = svg_shape_draw(node, ops, site, self.ctx);
+        // Spec: Filter Effects 1 §8.1 — the bounding box counts geometry that
+        // is hidden or has no paint.
+        if draw.fill.is_some()
+            || draw.radial_fill.is_some()
+            || draw.stroke.is_some()
+            || self.ctx.open_effects.get() > 0
+        {
+            self.emit(SvgDraw::Path(Box::new(draw)));
+        }
+        self.steps.extend(markers.into_iter().rev());
+    }
+
+    /// Spec: SVG 2 §13.7 — marker instances in vertex order.
+    fn marker_steps(&self, ops: &[SvgPathOp], site: &Site) -> Vec<Step<'a>> {
+        let state = &site.state;
+        let find = |raw: &Option<String>| {
+            raw.as_deref()
+                .and_then(extract_url_fragment_id)
+                .and_then(|id| self.ctx.definition(&id, "marker"))
+        };
+        let [start, mid, end] = [
+            find(&state.marker_start_raw),
+            find(&state.marker_mid_raw),
+            find(&state.marker_end_raw),
+        ];
+        if start.is_none() && mid.is_none() && end.is_none() {
+            return Vec::new();
+        }
+        let vertices = marker_vertices(ops);
+        let last = vertices.len().saturating_sub(1);
+        vertices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, vertex)| {
+                let marker = if index == 0 {
+                    start
+                } else if index == last {
+                    end
+                } else {
+                    mid
+                }?;
+                Some(Step::Marker(Box::new(MarkerInstance {
+                    marker,
+                    vertex,
+                    is_start: index == 0,
+                    site: site.clone(),
+                })))
+            })
+            .collect()
+    }
+}
+
+/// Whether an element only defines resources or metadata.
+fn is_never_rendered(name: &str) -> bool {
+    matches!(
+        name,
+        "defs"
+            | "symbol"
+            | "clipPath"
+            | "mask"
+            | "filter"
+            | "linearGradient"
+            | "radialGradient"
+            | "marker"
+            | "pattern"
+            | "view"
+            | "title"
+            | "desc"
+            | "metadata"
+            | "style"
+            | "script"
+    )
+}
+
+/// Spec: SVG 2 §8.8 — viewport elements hide overflow by default.
+fn clips_overflow(node: &SvgNode<'_>) -> bool {
+    !svg_prop(node, "overflow").is_some_and(|value| {
+        let value = value.trim();
+        value.eq_ignore_ascii_case("visible") || value.eq_ignore_ascii_case("auto")
+    })
+}
+
+/// Applies `target`'s `viewBox` + `preserveAspectRatio` into a `(width, height)`
+/// viewport box, returning `(combined_tx, inner_coord_viewport)`.
+///
+/// Spec: SVG 2 §5.1, §5.6, and §8.2.
+fn apply_viewport_box(
+    target: &SvgNode<'_>,
+    base_tx: [f64; 6],
+    width: f64,
+    height: f64,
+) -> ([f64; 6], (f64, f64)) {
+    if let Some(vb) = target.attribute("viewBox").and_then(ViewBox::parse)
+        && vb.width > 0.0
+        && vb.height > 0.0
+        && width > 0.0
+        && height > 0.0
+    {
+        let preserve = target
+            .attribute("preserveAspectRatio")
+            .and_then(SvgPreserveAspectRatio::parse)
+            .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
+        let vt = ViewportTransform::for_viewport(
+            PhysicalRect::new(0.0, 0.0, width, height),
+            vb,
+            preserve,
+        );
+        return (
+            mul_svg_affine(base_tx, svg_viewport_affine(vt)),
+            (vb.width, vb.height),
+        );
+    }
+    (base_tx, (width, height))
+}
+
+/// A white rectangle mask clipping content to a nested viewport
+/// (SVG 2 §8.8: a nested `svg` or `symbol` viewport clips by default).
+fn viewport_clip_mask(tx: [f64; 6], w: f64, h: f64) -> Arc<[SvgDraw]> {
+    Arc::from(vec![solid_mask_shape(
+        rect_to_svg_ops(0.0, 0.0, w, h, 0.0, 0.0),
+        SvgFillRule::NonZero,
+        tx,
+    )])
+}
+
+/// One opaque shape of a clip.
+fn solid_mask_shape(ops: Vec<SvgPathOp>, rule: SvgFillRule, transform: [f64; 6]) -> SvgDraw {
+    SvgDraw::Path(Box::new(SvgPathDraw {
+        ops,
+        fill: Some((SvgPaint::Solid(Rgba::WHITE), rule, 1.0)),
+        radial_fill: None,
+        stroke: None,
+        transform,
+    }))
+}
+
+/// Spec: SVG 2 §12.3 — collect an `<image>` placement; the painter resolves
+/// the referenced pixels and applies `preserveAspectRatio`.
+///
+/// A hidden image keeps its geometry and draws with zero opacity.
+fn svg_image_draw(node: &SvgNode<'_>, site: &Site) -> Option<SvgImageDraw> {
+    let viewport = site.viewport;
+    let href = node
+        .attribute("href")
+        .or_else(|| node.attribute("xlink:href"))
+        .map(str::trim)
+        .filter(|href| !href.is_empty())?;
+    let width = attr_len(node, "width", viewport.0).filter(|w| *w > 0.0);
+    let height = attr_len(node, "height", viewport.1).filter(|h| *h > 0.0);
+    if node.attribute("width").is_some() && width.is_none()
+        || node.attribute("height").is_some() && height.is_none()
+    {
+        // An explicit zero or negative size disables rendering (SVG 2 §12.3).
+        return None;
+    }
+    let preserve = node
+        .attribute("preserveAspectRatio")
+        .and_then(SvgPreserveAspectRatio::parse)
+        .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
+    Some(SvgImageDraw {
+        href: href.to_owned(),
+        x: attr_len(node, "x", viewport.0).unwrap_or(0.0),
+        y: attr_len(node, "y", viewport.1).unwrap_or(0.0),
+        width,
+        height,
+        preserve,
+        transform: site.tx,
+        opacity: if site.state.visible {
+            site.state.opacity
+        } else {
+            0.0
+        },
+    })
+}
+
+/// Spec: SVG 2 §5.8.2–5.8.5. `requiredExtensions` and `requiredFeatures`
+/// evaluate to false unless empty; `systemLanguage` matches an `en` prefix,
+/// the engine's only configured language today.
+fn switch_child_passes(child: &SvgNode<'_>) -> bool {
+    if let Some(req) = child.attribute("requiredExtensions")
+        && !req.trim().is_empty()
+    {
+        return false;
+    }
+    if let Some(req) = child.attribute("requiredFeatures")
+        && !req.trim().is_empty()
+    {
+        return false;
+    }
+    if let Some(langs) = child.attribute("systemLanguage") {
+        return langs
+            .split(',')
+            .map(str::trim)
+            .any(|lang| lang == "en" || lang.starts_with("en-"));
+    }
+    true
+}
+
+/// The draw of one shape; a hidden shape keeps its geometry without paint.
+fn svg_shape_draw(
+    node: &SvgNode<'_>,
+    ops: Vec<SvgPathOp>,
+    site: &Site,
+    ctx: &WalkCtx<'_>,
+) -> SvgPathDraw {
+    let (state, tx, viewport) = (&site.state, site.tx, site.viewport);
+    let color = state.current_color;
+    let bbox = ops_transformed_bounds(&ops, tx);
+    let fill_opacity = state.fill_opacity * state.opacity;
+    let (fill, radial_fill) = match state
+        .visible
+        .then(|| resolve_paint(state.fill_raw.as_deref(), true, color, &ctx.grads, tx, bbox))
+        .flatten()
+    {
+        Some(ResolvedPathPaint::Standard(p)) => (Some((p, state.fill_rule, fill_opacity)), None),
+        Some(ResolvedPathPaint::Radial(r)) => (None, Some((r, state.fill_rule, fill_opacity))),
+        None => (None, None),
+    };
+    let stroke = if state.visible && state.stroke_width > 0.0 {
+        resolve_paint(
+            state.stroke_raw.as_deref(),
+            false,
+            color,
+            &ctx.grads,
+            tx,
+            bbox,
+        )
+        .map(|resolved| {
+            let (paint, radial) = match resolved {
+                ResolvedPathPaint::Standard(p) => (p, None),
+                ResolvedPathPaint::Radial(r) => (SvgPaint::Solid(Rgba::TRANSPARENT), Some(r)),
+            };
+            let dash_array = state
+                .dash_raw
+                .as_deref()
+                .map(|raw| parse_dash_array(raw, viewport))
+                .unwrap_or_default();
+            let diag = f64::midpoint(viewport.0 * viewport.0, viewport.1 * viewport.1).sqrt();
+            let dash_offset = state
+                .dash_offset_raw
+                .as_deref()
+                .and_then(|raw| parse_dash_length(raw.trim(), diag))
+                .unwrap_or(0.0);
+            SvgStroke {
+                paint,
+                radial,
+                width: state.stroke_width,
+                line_cap: state.stroke_linecap,
+                line_join: state.stroke_linejoin,
+                miter_limit: state.stroke_miterlimit,
+                opacity: state.stroke_opacity * state.opacity,
+                dash_array,
+                dash_offset,
+                non_scaling: state.non_scaling_stroke,
+                path_length: node
+                    .attribute("pathLength")
+                    .and_then(|raw| raw.trim().parse::<f64>().ok())
+                    .filter(|value| value.is_finite() && *value > 0.0),
+            }
+        })
+    } else {
+        None
+    };
+    SvgPathDraw {
+        ops,
+        fill,
+        radial_fill,
+        stroke,
+        transform: tx,
+    }
+}
+
+/// Resolves a `<filter-value-list>` into graphs that run one after another.
+///
+/// Spec: Filter Effects 1 §§5 and 8.
+fn resolve_filter(
+    list: &[FilterFunction],
+    draws: &[SvgDraw],
+    site: &Site,
+    ctx: &WalkCtx<'_>,
+) -> FilterResolution {
+    let state = &site.state;
+    let values = ValueContext {
+        font_size: state.font_size,
+        ..ValueContext::default()
+    };
+    let Ok(bbox) = bounds(draws, Extent::Geometry, IDENTITY) else {
+        return FilterResolution::Refused;
+    };
+    let mut painted = bounds(draws, Extent::Paint, IDENTITY).ok().flatten();
+    let mut graphs = Vec::with_capacity(list.len());
+    for function in list {
+        let Some(resolved) = function.resolve(&values, state.current_color) else {
+            return FilterResolution::Refused;
+        };
+        let graph = if let ResolvedFilter::Url(url) = &resolved {
+            let Some(id) = url.strip_prefix('#').map(percent_decode_fragment) else {
+                return FilterResolution::Refused;
+            };
+            let Some(&node) = ctx
+                .defs
+                .get(id.as_str())
+                .filter(|node| node.name == "filter")
+            else {
+                return FilterResolution::Ignored;
+            };
+            let color = ctx
+                .def_colors
+                .get(id.as_str())
+                .copied()
+                .unwrap_or(state.current_color);
+            let bbox = bbox.unwrap_or([0.0; 4]);
+            let Some(graph) = parse_filter_graph(node, bbox, site.tx, site.viewport, color) else {
+                return FilterResolution::Refused;
+            };
+            graph
+        } else {
+            let Some(source) = painted else {
+                return FilterResolution::Empty;
+            };
+            filter_function_graph(&resolved, source, site.tx)
+        };
+        if !(graph.region[2] > 0.0 && graph.region[3] > 0.0) {
+            return FilterResolution::Empty;
+        }
+        painted = Some(graph.region);
+        graphs.push(graph);
+    }
+    FilterResolution::Graphs(graphs)
+}
+
+/// Which box [`bounds`] measures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// The object bounding box: fill geometry only.
+    Geometry,
+    /// Everything that can be painted, strokes and filter output included.
+    Paint,
+}
+
+/// An image without a size, whose extent only the painter knows.
+struct UnknownExtent;
+
+const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// Bounding box `[x, y, width, height]` of `draws` after `space`, which maps
+/// device coordinates.
+fn bounds(
+    draws: &[SvgDraw],
+    extent: Extent,
+    space: [f64; 6],
+) -> Result<Option<[f64; 4]>, UnknownExtent> {
+    let mut corners: Option<[f64; 4]> = None;
+    let mut include = |[x, y, w, h]: [f64; 4]| {
+        let [x0, y0, x1, y1] = corners.unwrap_or([x, y, x + w, y + h]);
+        corners = Some([x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h)]);
+    };
+    for draw in draws {
+        match draw {
+            SvgDraw::Path(path) => {
+                if let Some((x, y, w, h)) =
+                    ops_transformed_bounds(&path.ops, mul_svg_affine(space, path.transform))
+                {
+                    let reach = match &path.stroke {
+                        Some(stroke) if extent == Extent::Paint => stroke_reach(path, stroke),
+                        _ => 0.0,
+                    };
+                    include([x - reach, y - reach, w + 2.0 * reach, h + 2.0 * reach]);
+                }
+            }
+            SvgDraw::Image(image) => {
+                let (Some(w), Some(h)) = (image.width, image.height) else {
+                    return Err(UnknownExtent);
+                };
+                let ops = rect_to_svg_ops(image.x, image.y, w, h, 0.0, 0.0);
+                if let Some((x, y, w, h)) =
+                    ops_transformed_bounds(&ops, mul_svg_affine(space, image.transform))
+                {
+                    include([x, y, w, h]);
+                }
+            }
+            SvgDraw::Group(group) => {
+                if extent == Extent::Paint && !group.filter.is_empty() {
+                    if let Some(graph) = group.filter.last() {
+                        include(graph.region);
+                    }
+                } else if let Some(inner) = bounds(&group.draws, extent, space)? {
+                    include(inner);
+                }
+            }
+            SvgDraw::Text(_) => {}
+        }
+    }
+    Ok(corners.map(|[x0, y0, x1, y1]| [x0, y0, x1 - x0, y1 - y0]))
+}
+
+/// How far a stroke, its joins, and its caps reach past the geometry.
+fn stroke_reach(path: &SvgPathDraw, stroke: &SvgStroke) -> f64 {
+    let [a, b, c, d, ..] = path.transform;
+    let scale = if stroke.non_scaling {
+        1.0
+    } else {
+        a.hypot(b).max(c.hypot(d))
+    };
+    let join = if stroke.line_join == SvgLineJoin::Miter {
+        stroke.miter_limit
+    } else {
+        1.0
+    };
+    0.5 * stroke.width * scale * join.max(std::f64::consts::SQRT_2)
+}
+
+/// One marker position on a path (SVG 2 §13.7.1).
+struct MarkerVertex {
+    point: [f64; 2],
+    /// Incoming tangent angle in radians, when a segment ends here.
+    angle_in: Option<f64>,
+    /// Outgoing tangent angle in radians, when a segment starts here.
+    angle_out: Option<f64>,
+}
+
+fn segment_angles(from: [f64; 2], to: [f64; 2]) -> Option<f64> {
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    (dx != 0.0 || dy != 0.0).then(|| dy.atan2(dx))
+}
+
+/// Collects marker vertices with incoming/outgoing tangents from path ops.
+fn marker_vertices(ops: &[SvgPathOp]) -> Vec<MarkerVertex> {
+    let mut vertices: Vec<MarkerVertex> = Vec::new();
+    let mut current: Option<[f64; 2]> = None;
+    let mut subpath_start: Option<[f64; 2]> = None;
+    for op in ops {
+        match *op {
+            SvgPathOp::MoveTo(p) => {
+                vertices.push(MarkerVertex {
+                    point: p,
+                    angle_in: None,
+                    angle_out: None,
+                });
+                current = Some(p);
+                subpath_start = Some(p);
+            }
+            SvgPathOp::LineTo(p) => {
+                let from = current.unwrap_or(p);
+                let angle = segment_angles(from, p);
+                if let Some(last) = vertices.last_mut() {
+                    last.angle_out = last.angle_out.or(angle);
+                }
+                vertices.push(MarkerVertex {
+                    point: p,
+                    angle_in: angle,
+                    angle_out: None,
+                });
+                current = Some(p);
+            }
+            SvgPathOp::QuadTo { c, end } => {
+                let from = current.unwrap_or(end);
+                let out_angle = segment_angles(from, c).or_else(|| segment_angles(from, end));
+                let in_angle = segment_angles(c, end).or_else(|| segment_angles(from, end));
+                if let Some(last) = vertices.last_mut() {
+                    last.angle_out = last.angle_out.or(out_angle);
+                }
+                vertices.push(MarkerVertex {
+                    point: end,
+                    angle_in: in_angle,
+                    angle_out: None,
+                });
+                current = Some(end);
+            }
+            SvgPathOp::CubicTo { c1, c2, end } => {
+                let from = current.unwrap_or(end);
+                let out_angle = segment_angles(from, c1).or_else(|| segment_angles(from, end));
+                let in_angle = segment_angles(c2, end).or_else(|| segment_angles(from, end));
+                if let Some(last) = vertices.last_mut() {
+                    last.angle_out = last.angle_out.or(out_angle);
+                }
+                vertices.push(MarkerVertex {
+                    point: end,
+                    angle_in: in_angle,
+                    angle_out: None,
+                });
+                current = Some(end);
+            }
+            SvgPathOp::Close => {
+                if let (Some(from), Some(start)) = (current, subpath_start) {
+                    let angle = segment_angles(from, start);
+                    if let Some(last) = vertices.last_mut() {
+                        last.angle_out = last.angle_out.or(angle);
+                    }
+                    vertices.push(MarkerVertex {
+                        point: start,
+                        angle_in: angle,
+                        angle_out: None,
+                    });
+                    current = Some(start);
+                }
+            }
+        }
+    }
+    vertices
+}
+/// One marker placement, ready to instantiate.
+struct MarkerInstance<'a> {
+    marker: &'a SvgNode<'a>,
+    vertex: MarkerVertex,
+    is_start: bool,
+    site: Site,
+}
+
+impl<'a> Walker<'_, 'a> {
+    fn open_marker(&mut self, instance: MarkerInstance<'a>) {
+        let MarkerInstance {
+            marker,
+            vertex,
+            is_start,
+            site,
+        } = instance;
+        let (state, tx, viewport) = (&site.state, site.tx, site.viewport);
+        let width = attr_len(marker, "markerWidth", viewport.0).unwrap_or(3.0);
+        let height = attr_len(marker, "markerHeight", viewport.1).unwrap_or(3.0);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        // markerUnits defaults to strokeWidth (SVG 2 §13.7.2).
+        let units_scale = if marker
+            .attribute("markerUnits")
+            .is_some_and(|u| u.trim() == "userSpaceOnUse")
+        {
+            1.0
+        } else {
+            state.stroke_width
+        };
+        if units_scale <= 0.0 {
+            return;
+        }
+        let angle = match marker.attribute("orient").map(str::trim) {
+            None => 0.0,
+            Some("auto") => vertex_angle(&vertex),
+            Some("auto-start-reverse") => {
+                let base = vertex_angle(&vertex);
+                if is_start {
+                    base + std::f64::consts::PI
+                } else {
+                    base
+                }
+            }
+            Some(value) => value
+                .trim_end_matches("deg")
+                .trim()
+                .parse::<f64>()
+                .map_or(0.0, f64::to_radians),
+        };
+        let (sin, cos) = angle.sin_cos();
+        let mut marker_tx =
+            mul_svg_affine(tx, [1.0, 0.0, 0.0, 1.0, vertex.point[0], vertex.point[1]]);
+        marker_tx = mul_svg_affine(marker_tx, [cos, sin, -sin, cos, 0.0, 0.0]);
+        marker_tx = mul_svg_affine(marker_tx, [units_scale, 0.0, 0.0, units_scale, 0.0, 0.0]);
+        let (content_tx, marker_viewport) = apply_viewport_box(marker, marker_tx, width, height);
+        // refX/refY are in the marker's viewBox coordinate system and move the
+        // marker so the reference point lands on the vertex (SVG 2 §13.7.2).
+        let ref_x = attr_len(marker, "refX", marker_viewport.0).unwrap_or(0.0);
+        let ref_y = attr_len(marker, "refY", marker_viewport.1).unwrap_or(0.0);
+        let origin = apply_affine(content_tx, ref_x, ref_y);
+        let anchor = apply_affine(marker_tx, 0.0, 0.0);
+        let shift = [anchor[0] - origin[0], anchor[1] - origin[1]];
+        let content_tx = [
+            content_tx[0],
+            content_tx[1],
+            content_tx[2],
+            content_tx[3],
+            content_tx[4] + shift[0],
+            content_tx[5] + shift[1],
+        ];
+        let clip_tx = [
+            marker_tx[0],
+            marker_tx[1],
+            marker_tx[2],
+            marker_tx[3],
+            marker_tx[4] + shift[0],
+            marker_tx[5] + shift[1],
+        ];
+        if !self.ctx.charge() || !self.open_element(marker) {
+            return;
+        }
+        // Marker content never inherits from the path (SVG 2 §13.7.2).
+        let marker_state = DrawState::root(state.current_color).child(marker);
+        let content = Site {
+            state: Rc::new(marker_state),
+            tx: content_tx,
+            viewport: marker_viewport,
+            referenced: true,
+            size: None,
+        };
+        if clips_overflow(marker)
+            && !self.open_group(GroupEffects::viewport_clip(
+                viewport_clip_mask(clip_tx, width, height),
+                content.clone(),
+            ))
+        {
+            return;
+        }
+        self.push_children(marker, &content);
+    }
+}
+
+fn vertex_angle(vertex: &MarkerVertex) -> f64 {
+    match (vertex.angle_in, vertex.angle_out) {
+        (Some(a), Some(b)) => {
+            // Spec: SVG 2 §13.7.2 — the bisector of the in and out tangents.
+            let diff = (b - a).rem_euclid(TAU);
+            a + diff / 2.0
+        }
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => 0.0,
+    }
+}
+
+fn parse_clip_rule(node: &SvgNode<'_>, inherited: SvgFillRule) -> SvgFillRule {
+    match svg_prop(node, "clip-rule").map(|r| r.trim().to_ascii_lowercase()) {
+        Some(ref r) if r == "evenodd" => SvgFillRule::EvenOdd,
+        Some(ref r) if r == "nonzero" => SvgFillRule::NonZero,
+        _ => inherited,
+    }
+}
+
+/// The object bounding box in the element's user space.
+fn object_bounding_box(draws: &[SvgDraw], site: &Site) -> Result<Option<[f64; 4]>, UnknownExtent> {
+    match invert_affine(site.tx) {
+        Some(to_user) => bounds(draws, Extent::Geometry, to_user),
+        None => Ok(None),
+    }
+}
+
+fn invert_affine(tx: [f64; 6]) -> Option<[f64; 6]> {
+    let det = tx[0] * tx[3] - tx[1] * tx[2];
+    if !det.is_normal() {
+        return None;
+    }
+    let linear = [tx[3] / det, -tx[1] / det, -tx[2] / det, tx[0] / det];
+    Some([
+        linear[0],
+        linear[1],
+        linear[2],
+        linear[3],
+        -(linear[0] * tx[4] + linear[2] * tx[5]),
+        -(linear[1] * tx[4] + linear[3] * tx[5]),
+    ])
+}
+
+/// Maps the unit square onto `[x, y, width, height]`.
+const fn unit_square_affine([x, y, width, height]: [f64; 4]) -> [f64; 6] {
+    [width, 0.0, 0.0, height, x, y]
+}
+
+/// Resolves a `<clipPath>` into opaque shapes whose union is the clip.
+///
+/// Spec: CSS Masking 1 §5.1 — only shapes and `use` elements that reference
+/// one directly contribute; `fill`, `stroke`, and `opacity` do not. An empty
+/// `<clipPath>` clips the element away.
+fn resolve_svg_clip_path<'a>(
+    clip: &'a SvgNode<'a>,
+    draws: &[SvgDraw],
+    site: &Site,
+    ctx: &WalkCtx<'a>,
+) -> Option<Arc<[SvgDraw]>> {
+    let viewport = site.viewport;
+    let place = |node: &SvgNode<'_>, tx: [f64; 6]| match node
+        .attribute("transform")
+        .and_then(parse_svg_transform)
+    {
+        Some(local) => mul_svg_affine(tx, local),
+        None => tx,
+    };
+    let units = if clip.attribute("clipPathUnits").map(str::trim) == Some("objectBoundingBox") {
+        let Some(bbox) = object_bounding_box(draws, site).ok()? else {
+            return Some(Arc::default());
+        };
+        mul_svg_affine(site.tx, unit_square_affine(bbox))
+    } else {
+        site.tx
+    };
+    let clip_tx = place(clip, units);
+    let clip_rule = parse_clip_rule(clip, SvgFillRule::NonZero);
+    let mut shapes = Vec::new();
+    for child in clip.children {
+        if !ctx.charge() {
+            return None;
+        }
+        let mut shape = child;
+        let mut tx = place(child, clip_tx);
+        let mut rule = parse_clip_rule(child, clip_rule);
+        if is_clip_shape_hidden(child) {
+            continue;
+        }
+        if child.name == "use" {
+            let Some(&target) = child
+                .attribute("href")
+                .or_else(|| child.attribute("xlink:href"))
+                .and_then(|raw| raw.trim().strip_prefix('#'))
+                .and_then(|id| ctx.defs.get(id))
+            else {
+                continue;
+            };
+            if is_clip_shape_hidden(target) {
+                continue;
+            }
+            let dx = attr_len(child, "x", viewport.0).unwrap_or(0.0);
+            let dy = attr_len(child, "y", viewport.1).unwrap_or(0.0);
+            tx = place(target, mul_svg_affine(tx, [1.0, 0.0, 0.0, 1.0, dx, dy]));
+            rule = parse_clip_rule(target, rule);
+            shape = target;
+        }
+        if let Some(ops) = shape_ops(shape, viewport) {
+            shapes.push(solid_mask_shape(ops, rule, tx));
+        }
+    }
+    Some(Arc::from(shapes))
+}
+
+/// Spec: CSS Masking 1 §5.1 — `display: none` and `visibility: hidden` shapes
+/// do not contribute to the clip.
+fn is_clip_shape_hidden(node: &SvgNode<'_>) -> bool {
+    svg_prop(node, "display").is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+        || svg_prop(node, "visibility").is_some_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse")
+        })
+}
+
+/// Resolves a `<mask>` into draws whose alpha is the mask value.
+///
+/// Spec: CSS Masking 1 §§7.1 and 7.4 (`mask-type: luminance | alpha`).
+fn resolve_svg_mask<'a>(
+    mask: &'a SvgNode<'a>,
+    draws: &[SvgDraw],
+    site: &Site,
+    ctx: &WalkCtx<'a>,
+) -> Option<Arc<[SvgDraw]>> {
+    if ctx.open_masks.get() >= MAX_OPEN_MASKS {
+        return None;
+    }
+    let Some(bbox) = object_bounding_box(draws, site).ok()? else {
+        return Some(Arc::default());
+    };
+    let on_box = |name: &str, default: &str| {
+        mask.attribute(name).map_or(default, str::trim) == "objectBoundingBox"
+    };
+    let content_tx = if on_box("maskContentUnits", "userSpaceOnUse") {
+        mul_svg_affine(site.tx, unit_square_affine(bbox))
+    } else {
+        site.tx
+    };
+    let content = Site {
+        state: Rc::new(DrawState::root(site.state.current_color).child(mask)),
+        tx: content_tx,
+        referenced: true,
+        size: None,
+        ..site.clone()
+    };
+    let refused = ctx.unsupported.get();
+    ctx.open.borrow_mut().push(mask);
+    ctx.open_masks.set(ctx.open_masks.get() + 1);
+    let mut shapes = Walker::collect(ctx, mask, &content);
+    ctx.open_masks.set(ctx.open_masks.get() - 1);
+    ctx.open.borrow_mut().pop();
+    let alpha = svg_prop(mask, "mask-type").is_some_and(|v| v.trim().eq_ignore_ascii_case("alpha"));
+    if ctx.unsupported.get() > refused || !alpha && !convert_to_luminance(&mut shapes) {
+        // A mask missing part of its content would show or hide the wrong area.
+        ctx.unsupported.set(refused);
+        return None;
+    }
+    // Spec: CSS Masking 1 §7.3 — the mask region clips the mask content.
+    let (region_tx, region) = if on_box("maskUnits", "objectBoundingBox") {
+        let part = |name, default| attr_len(mask, name, 1.0).unwrap_or(default);
+        (
+            mul_svg_affine(site.tx, unit_square_affine(bbox)),
+            [
+                part("x", -0.1),
+                part("y", -0.1),
+                part("width", 1.2),
+                part("height", 1.2),
+            ],
+        )
+    } else {
+        let (width, height) = site.viewport;
+        let part =
+            |name, basis, default: f64| attr_len(mask, name, basis).unwrap_or(default * basis);
+        (
+            site.tx,
+            [
+                part("x", width, -0.1),
+                part("y", height, -0.1),
+                part("width", width, 1.2),
+                part("height", height, 1.2),
+            ],
+        )
+    };
+    let [x, y, width, height] = region;
+    if shapes.is_empty() || !(width > 0.0 && height > 0.0) {
+        return Some(Arc::default());
+    }
+    let clip = solid_mask_shape(
+        rect_to_svg_ops(x, y, width, height, 0.0, 0.0),
+        SvgFillRule::NonZero,
+        region_tx,
+    );
+    if region_tx[1] == 0.0
+        && region_tx[2] == 0.0
+        && let Ok(Some([bx, by, bw, bh])) = bounds(&shapes, Extent::Paint, IDENTITY)
+        && let Some((rx, ry, rw, rh)) =
+            ops_transformed_bounds(&rect_to_svg_ops(x, y, width, height, 0.0, 0.0), region_tx)
+        && bx >= rx
+        && by >= ry
+        && bx + bw <= rx + rw
+        && by + bh <= ry + rh
+    {
+        return Some(Arc::from(shapes));
+    }
+    Some(Arc::from(vec![SvgDraw::Group(Box::new(SvgGroupDraw {
+        draws: shapes,
+        filter: Vec::new(),
+        masks: vec![Arc::from(vec![clip])],
+    }))]))
+}
+
+/// Rewrites mask content so its alpha is luminance times alpha. Returns
+/// `false` for pixels the walk cannot convert.
+fn convert_to_luminance(draws: &mut [SvgDraw]) -> bool {
+    draws.iter_mut().all(|draw| match draw {
+        SvgDraw::Path(path) => {
+            convert_mask_draw_to_luminance_alpha(path);
+            true
+        }
+        SvgDraw::Group(group) => group.filter.is_empty() && convert_to_luminance(&mut group.draws),
+        SvgDraw::Text(_) | SvgDraw::Image(_) => false,
+    })
+}
+
+fn rgba_to_luminance_alpha(rgba: Rgba) -> Rgba {
+    // Spec: CSS Masking 1 §7.1 — Rec.709 luminance weight multiplied by alpha.
+    let lum = (0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b).clamp(0.0, 1.0);
+    Rgba::new(1.0, 1.0, 1.0, (lum * rgba.a).clamp(0.0, 1.0))
+}
+
+fn convert_paint_to_luminance_alpha(paint: &mut SvgPaint) {
+    match paint {
+        SvgPaint::Solid(rgba) => *rgba = rgba_to_luminance_alpha(*rgba),
+        SvgPaint::Linear(grad) => {
+            for (_, rgba) in &mut grad.stops {
+                *rgba = rgba_to_luminance_alpha(*rgba);
+            }
+        }
+    }
+}
+
+fn convert_mask_draw_to_luminance_alpha(draw: &mut SvgPathDraw) {
+    if let Some((ref mut paint, _, _)) = draw.fill {
+        convert_paint_to_luminance_alpha(paint);
+    }
+    if let Some((ref mut radial, _, _)) = draw.radial_fill {
+        for (_, rgba) in &mut radial.stops {
+            *rgba = rgba_to_luminance_alpha(*rgba);
+        }
+    }
+    if let Some(ref mut stroke) = draw.stroke {
+        convert_paint_to_luminance_alpha(&mut stroke.paint);
+        if let Some(ref mut radial) = stroke.radial {
+            for (_, rgba) in &mut radial.stops {
+                *rgba = rgba_to_luminance_alpha(*rgba);
+            }
+        }
+    }
+}

@@ -340,118 +340,72 @@ pub(in crate::builder) fn emit_svg(
     };
     let start = items.len();
     let mut overflows = false;
-    let mut draw_idx = 0;
-    while draw_idx < draws.len() {
-        match &draws[draw_idx] {
-            ae_layout::SvgDraw::Path(path_draw) => {
-                if let Some(filter) = &path_draw.filter {
-                    let mut group = vec![path_draw.as_ref()];
-                    let mut next_idx = draw_idx + 1;
-                    while next_idx < draws.len() {
-                        if let ae_layout::SvgDraw::Path(next_path) = &draws[next_idx]
-                            && next_path
-                                .filter
-                                .as_ref()
-                                .is_some_and(|other| std::sync::Arc::ptr_eq(filter, other))
-                        {
-                            group.push(next_path.as_ref());
-                            next_idx += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if super::svg_filter::emit_filtered_path_group(
-                        viewport,
-                        &group,
-                        filter,
-                        slot,
-                        diagnostics,
-                        items,
-                    ) {
-                        overflows = true;
-                    } else {
-                        diagnostics.unsupported_svg_surfaces += 1;
-                    }
-                    draw_idx = next_idx;
-                    continue;
-                }
-                if let Some(mask) = &path_draw.mask {
-                    let mut group = vec![path_draw.as_ref()];
-                    let mut next_idx = draw_idx + 1;
-                    while next_idx < draws.len() {
-                        if let ae_layout::SvgDraw::Path(next_path) = &draws[next_idx]
-                            && next_path.mask.as_ref().is_some_and(|other| {
-                                std::sync::Arc::ptr_eq(mask, other) || mask == other
-                            })
-                        {
-                            group.push(next_path.as_ref());
-                            next_idx += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if svg::emit_masked_path_group(
-                        viewport,
-                        bounds,
-                        &group,
-                        mask,
-                        slot,
-                        diagnostics,
-                        items,
-                    ) {
-                        overflows = true;
-                    }
-                    draw_idx = next_idx;
-                    continue;
-                }
-                if svg::emit_path_draw(viewport, path_draw, slot, diagnostics, items) {
-                    overflows = true;
-                }
-                draw_idx += 1;
+    let lookup = |href: &str| {
+        let store = images?;
+        let key = store
+            .resolve_url
+            .as_ref()
+            .and_then(|resolve| resolve(href))
+            .unwrap_or_else(|| href.to_owned());
+        store.by_url.get(&key).cloned()
+    };
+    let mut kinds = Vec::new();
+    for draw in draws {
+        let ae_layout::SvgDraw::Text(run) = draw else {
+            overflows |= svg::SvgPainter {
+                images: &lookup,
+                surface_limit: svg::MAX_SURFACE_PIXELS,
+                diagnostics,
             }
-            ae_layout::SvgDraw::Image(image_draw) => {
-                if svg::emit_image_draw(viewport, image_draw, images, slot, diagnostics, items) {
-                    overflows = true;
-                }
-                draw_idx += 1;
-            }
-            ae_layout::SvgDraw::Text(run) => {
-                // Glyph ink can extend outside its typographic bounds.
-                overflows = true;
-                let text_start = items.len();
-                let fragment = run.placed(viewport.x0, viewport.y0);
-                super::text::emit_text(
-                    &fragment,
-                    slot,
-                    Some(&run.style),
-                    false,
-                    false,
-                    false,
-                    text,
-                    items,
-                );
-                if let Some(([rx, ry], angle)) = run.rotation
-                    && angle.abs() > 1e-6
-                    && text_start < items.len()
-                {
-                    let cx = viewport.x0 + rx;
-                    let cy = viewport.y0 + ry;
-                    let cos = angle.cos();
-                    let sin = angle.sin();
-                    transforms.push(ItemTransform {
-                        local: ae_raster::AffineTransform {
-                            a: cos as f32,
-                            b: sin as f32,
-                            c: (-sin) as f32,
-                            d: cos as f32,
-                            e: (cx - cos * cx + sin * cy) as f32,
-                            f: (cy - sin * cx - cos * cy) as f32,
-                        },
-                        items: text_start..items.len(),
-                    });
-                }
-                draw_idx += 1;
-            }
+            .collect(
+                svg::Frame::viewport(viewport),
+                std::slice::from_ref(draw),
+                &mut kinds,
+            );
+            diagnostics.image_items += kinds.len();
+            items.extend(kinds.drain(..).map(|kind| DisplayItem {
+                node: slot,
+                kind,
+                transform: crate::properties::TransformNodeId::ROOT,
+                clip: None,
+                effect: crate::properties::EffectNodeId::ROOT,
+                scroll: crate::properties::ScrollNodeId::ROOT,
+            }));
+            continue;
+        };
+        // Glyph ink can extend outside its typographic bounds.
+        overflows = true;
+        let text_start = items.len();
+        let fragment = run.placed(viewport.x0, viewport.y0);
+        super::text::emit_text(
+            &fragment,
+            slot,
+            Some(&run.style),
+            false,
+            false,
+            false,
+            text,
+            items,
+        );
+        if let Some(([rx, ry], angle)) = run.rotation
+            && angle.abs() > 1e-6
+            && text_start < items.len()
+        {
+            let cx = viewport.x0 + rx;
+            let cy = viewport.y0 + ry;
+            let cos = angle.cos();
+            let sin = angle.sin();
+            transforms.push(ItemTransform {
+                local: ae_raster::AffineTransform {
+                    a: cos as f32,
+                    b: sin as f32,
+                    c: (-sin) as f32,
+                    d: cos as f32,
+                    e: (cx - cos * cx + sin * cy) as f32,
+                    f: (cy - sin * cx - cos * cy) as f32,
+                },
+                items: text_start..items.len(),
+            });
         }
     }
     ((overflows || !corners.is_zero()) && start < items.len()).then_some(ItemClip {

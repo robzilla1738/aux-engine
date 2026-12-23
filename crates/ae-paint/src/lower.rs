@@ -1643,6 +1643,24 @@ fn lower_item_kind(
     Ok(())
 }
 
+/// Lowers item kinds that need no fonts into commands over an identity
+/// transform, for content rasterized while the display list is built.
+pub(crate) fn lower_kinds(kinds: &[DisplayItemKind]) -> Result<Vec<DisplayCommand>, PaintError> {
+    let mut commands = Vec::new();
+    for kind in kinds {
+        lower_item_kind(
+            kind,
+            &[],
+            1.0,
+            AffineTransform::IDENTITY,
+            None,
+            &mut NoText,
+            &mut commands,
+        )?;
+    }
+    Ok(commands)
+}
+
 fn lower_repeated_image_item(
     rect: Rect,
     tile: &crate::display::ImageTile,

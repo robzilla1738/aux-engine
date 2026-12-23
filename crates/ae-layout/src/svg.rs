@@ -43,6 +43,8 @@ pub enum SvgDraw {
     /// An `<image>` reference placed in the viewport (SVG 2 §12.3); the
     /// painter resolves the pixels by URL.
     Image(Box<crate::svg_path::SvgImageDraw>),
+    /// Content that a filter, mask, clip path, or viewport composites as one.
+    Group(Box<crate::svg_path::SvgGroupDraw>),
 }
 
 /// Default object width when no intrinsic dimension exists (CSS Images 3 §4.3.1).
@@ -65,6 +67,9 @@ pub struct SvgNode<'a> {
     pub attributes: &'a [(&'a str, &'a str)],
     /// Child elements in source order.
     pub children: &'a [SvgNode<'a>],
+    /// Identifies the document element this node was copied from, so a
+    /// reference is recognized as circular across copies.
+    pub source: Option<u64>,
 }
 
 impl<'a> SvgNode<'a> {
@@ -79,7 +84,21 @@ impl<'a> SvgNode<'a> {
             name,
             attributes,
             children,
+            source: None,
         }
+    }
+
+    /// Records the document element this node copies.
+    #[must_use]
+    pub const fn with_source(mut self, source: u64) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Whether both nodes stand for the same document element.
+    #[must_use]
+    pub fn is_same_element(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.source.is_some() && self.source == other.source
     }
 
     /// The value of the first attribute named `name`.
@@ -1115,7 +1134,10 @@ mod tests {
         let attrs = [("width", "200"), ("height", "200")];
         let root = svg(&attrs, std::slice::from_ref(&inner));
         let draws = collect_svg_node_draws(&root, 200.0, 200.0, Rgba::BLACK);
-        let SvgDraw::Path(path) = draws.first().ok_or("no draws")? else {
+        let SvgDraw::Group(group) = draws.first().ok_or("no draws")? else {
+            return Err("expected a clipped group".to_owned());
+        };
+        let SvgDraw::Path(path) = group.draws.first().ok_or("no draws")? else {
             return Err("expected path draw".to_owned());
         };
         // 25 user units scale 2x inside the viewport that starts at (10, 10).
@@ -1123,8 +1145,7 @@ mod tests {
         near("origin x", origin[0], 10.0)?;
         near("origin y", origin[1], 10.0)?;
         near("scale x", path.transform[0], 2.0)?;
-        // The nested viewport clips: the draw carries a viewport mask.
-        assert!(path.mask.is_some(), "nested svg content is clipped");
+        assert_eq!(group.masks.len(), 1, "nested svg content is clipped");
         Ok(())
     }
 

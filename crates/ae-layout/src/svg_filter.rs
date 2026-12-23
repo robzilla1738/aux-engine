@@ -10,7 +10,10 @@
 //! morphology radius) through the transform's row norms; that is the same
 //! filter-space approximation the major engines use.
 
+use std::collections::HashMap;
+
 use ae_css::Rgba;
+use ae_css::filter::ResolvedFilter;
 
 use crate::svg::SvgNode;
 
@@ -38,22 +41,32 @@ pub struct SvgFilterPrimitive {
     pub input: SvgFilterInput,
     /// Second input (`in2`) where the primitive takes one.
     pub input2: SvgFilterInput,
-    /// `result` name for later primitives to reference.
-    pub result: Option<String>,
+}
+
+impl SvgFilterPrimitive {
+    /// The inputs this primitive reads.
+    #[must_use]
+    pub fn inputs(&self) -> Vec<SvgFilterInput> {
+        match &self.kind {
+            SvgFilterKind::Flood { .. } | SvgFilterKind::Turbulence { .. } => Vec::new(),
+            SvgFilterKind::Merge { inputs } => inputs.clone(),
+            SvgFilterKind::Composite { .. }
+            | SvgFilterKind::Blend { .. }
+            | SvgFilterKind::DisplacementMap { .. } => vec![self.input, self.input2],
+            _ => vec![self.input],
+        }
+    }
 }
 
 /// A primitive input reference (Filter Effects 1 §9.3).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SvgFilterInput {
-    /// Unspecified: the previous primitive's result, or `SourceGraphic` for
-    /// the first primitive.
-    Auto,
     /// The rasterized element.
     SourceGraphic,
     /// The alpha channel of the rasterized element.
     SourceAlpha,
-    /// A named `result` of an earlier primitive.
-    Named(String),
+    /// The output of the earlier primitive at this index.
+    Primitive(usize),
 }
 
 /// A `feComposite` Porter-Duff or arithmetic operator (Filter Effects 1 §9.9).
@@ -406,13 +419,74 @@ fn number_list(raw: &str) -> Option<Vec<f64>> {
     Some(out)
 }
 
-fn parse_input(raw: Option<&str>) -> SvgFilterInput {
-    match raw.map(str::trim) {
-        None | Some("") => SvgFilterInput::Auto,
-        Some("SourceGraphic") => SvgFilterInput::SourceGraphic,
-        Some("SourceAlpha") => SvgFilterInput::SourceAlpha,
-        Some(name) => SvgFilterInput::Named(name.to_owned()),
+/// The primitives before the one being parsed.
+struct Earlier<'a> {
+    count: usize,
+    /// `result` names; a later primitive replaces an earlier one.
+    names: HashMap<&'a str, usize>,
+}
+
+impl Earlier<'_> {
+    /// Spec: Filter Effects 1 §9.3 — a missing `in`, or one naming no earlier
+    /// result, is the previous primitive's output, or `SourceGraphic` for the
+    /// first primitive. `None` for the inputs this engine does not provide.
+    fn input(&self, node: &SvgNode<'_>, name: &str) -> Option<SvgFilterInput> {
+        let previous = match self.count.checked_sub(1) {
+            Some(index) => SvgFilterInput::Primitive(index),
+            None => SvgFilterInput::SourceGraphic,
+        };
+        Some(match node.attribute(name).map_or("", str::trim) {
+            "SourceGraphic" => SvgFilterInput::SourceGraphic,
+            "SourceAlpha" => SvgFilterInput::SourceAlpha,
+            "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint" => return None,
+            result => self
+                .names
+                .get(result)
+                .map_or(previous, |index| SvgFilterInput::Primitive(*index)),
+        })
     }
+}
+
+/// Keeps the primitives the last one reads, directly or not. Returns `None`
+/// when one of those could not be parsed.
+fn keep_read_primitives(
+    mut parsed: Vec<Option<SvgFilterPrimitive>>,
+) -> Option<Vec<SvgFilterPrimitive>> {
+    let mut read = vec![false; parsed.len()];
+    if let Some(last) = read.last_mut() {
+        *last = true;
+    }
+    for index in (0..parsed.len()).rev() {
+        if !read[index] {
+            continue;
+        }
+        for input in parsed[index].as_ref()?.inputs() {
+            if let SvgFilterInput::Primitive(earlier) = input {
+                read[earlier] = true;
+            }
+        }
+    }
+    let mut moved = vec![0; parsed.len()];
+    let mut kept = Vec::new();
+    for (index, slot) in parsed.iter_mut().enumerate() {
+        if !read[index] {
+            continue;
+        }
+        moved[index] = kept.len();
+        let mut primitive = slot.take()?;
+        let renumber = |input: &mut SvgFilterInput| {
+            if let SvgFilterInput::Primitive(earlier) = input {
+                *earlier = moved[*earlier];
+            }
+        };
+        renumber(&mut primitive.input);
+        renumber(&mut primitive.input2);
+        if let SvgFilterKind::Merge { inputs } = &mut primitive.kind {
+            inputs.iter_mut().for_each(renumber);
+        }
+        kept.push(primitive);
+    }
+    Some(kept)
 }
 
 /// Resolves `color-interpolation-filters` on a node, defaulting to `default`.
@@ -465,7 +539,11 @@ pub(crate) fn parse_filter_graph(
         });
     }
     let linear_rgb = interpolation(filter, true);
-    let mut primitives = Vec::new();
+    let mut parsed = Vec::new();
+    let mut earlier = Earlier {
+        count: 0,
+        names: HashMap::new(),
+    };
     for child in filter.children {
         if matches!(
             child.name,
@@ -473,24 +551,23 @@ pub(crate) fn parse_filter_graph(
         ) {
             continue;
         }
-        let kind = parse_primitive(child, &primitive_units, current_color)?;
-        let sub_attrs = region_attr_values(child, &primitive_units);
-        let subregion = sub_attrs
-            .iter()
-            .any(Option::is_some)
-            .then(|| primitive_units.region(sub_attrs, region));
-        primitives.push(SvgFilterPrimitive {
-            kind,
-            subregion,
-            input: parse_input(child.attribute("in")),
-            input2: parse_input(child.attribute("in2")),
-            result: child
-                .attribute("result")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        });
+        parsed.push(parse_node(
+            child,
+            &primitive_units,
+            current_color,
+            region,
+            &earlier,
+        ));
+        if let Some(name) = child
+            .attribute("result")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            earlier.names.insert(name, earlier.count);
+        }
+        earlier.count += 1;
     }
+    let primitives = keep_read_primitives(parsed)?;
     Some(SvgFilterGraph {
         region,
         primitives,
@@ -507,10 +584,31 @@ fn region_attr_values(node: &SvgNode<'_>, units: &FilterUnits) -> [Option<f64>; 
     ]
 }
 
+/// Parses one primitive element with its subregion and inputs.
+fn parse_node(
+    node: &SvgNode<'_>,
+    units: &FilterUnits,
+    current_color: Rgba,
+    region: [f64; 4],
+    earlier: &Earlier<'_>,
+) -> Option<SvgFilterPrimitive> {
+    let attrs = region_attr_values(node, units);
+    Some(SvgFilterPrimitive {
+        kind: parse_primitive(node, units, current_color, earlier)?,
+        subregion: attrs
+            .iter()
+            .any(Option::is_some)
+            .then(|| units.region(attrs, region)),
+        input: earlier.input(node, "in")?,
+        input2: earlier.input(node, "in2")?,
+    })
+}
+
 fn parse_primitive(
     node: &SvgNode<'_>,
     units: &FilterUnits,
     current_color: Rgba,
+    earlier: &Earlier<'_>,
 ) -> Option<SvgFilterKind> {
     match node.name {
         "feFlood" => Some(SvgFilterKind::Flood {
@@ -532,8 +630,8 @@ fn parse_primitive(
                 .children
                 .iter()
                 .filter(|child| child.name == "feMergeNode")
-                .map(|child| parse_input(child.attribute("in")))
-                .collect(),
+                .map(|child| earlier.input(child, "in"))
+                .collect::<Option<_>>()?,
         }),
         "feComposite" => Some(parse_composite(node)),
         "feColorMatrix" => parse_color_matrix(node),
@@ -895,4 +993,124 @@ fn parse_opacity(raw: &str) -> Option<f64> {
         raw.parse::<f64>().ok()?
     };
     value.is_finite().then_some(value.clamp(0.0, 1.0))
+}
+
+/// Builds the graph one CSS filter function stands for, applied to content
+/// painting inside `source` (`[x, y, width, height]` in device space).
+///
+/// Spec: Filter Effects 1 §13. The shorthands run in sRGB, and their region is
+/// large enough to hold all of the output.
+pub(crate) fn filter_function_graph(
+    function: &ResolvedFilter,
+    source: [f64; 4],
+    tx: [f64; 6],
+) -> SvgFilterGraph {
+    let units = FilterUnits {
+        bbox: source,
+        tx,
+        viewport: (0.0, 0.0),
+        object_bbox: false,
+    };
+    let rgb = |function: SvgTransferFn| SvgFilterKind::ComponentTransfer {
+        functions: Box::new([
+            function.clone(),
+            function.clone(),
+            function,
+            SvgTransferFn::Identity,
+        ]),
+    };
+    let linear = |slope, intercept| SvgTransferFn::Linear { slope, intercept };
+    let mut region = source;
+    // Three box passes reach just under three deviations (§9.11).
+    let mut grow = |dx: f64, dy: f64, std_x: f64, std_y: f64| {
+        let (reach_x, reach_y) = (3.0 * std_x + 1.0, 3.0 * std_y + 1.0);
+        region[0] += (dx - reach_x).min(0.0);
+        region[1] += (dy - reach_y).min(0.0);
+        region[2] += (dx - reach_x).min(0.0).abs() + (dx + reach_x).max(0.0);
+        region[3] += (dy - reach_y).min(0.0).abs() + (dy + reach_y).max(0.0);
+    };
+    let kind = match *function {
+        ResolvedFilter::Blur(radius) => {
+            let (std_x, std_y) = (units.length(radius, 0), units.length(radius, 1));
+            grow(0.0, 0.0, std_x, std_y);
+            SvgFilterKind::GaussianBlur { std_x, std_y }
+        }
+        ResolvedFilter::DropShadow {
+            dx,
+            dy,
+            blur,
+            color,
+        } => {
+            let (dx, dy) = (units.length(dx, 0), units.length(dy, 1));
+            let (std_x, std_y) = (units.length(blur, 0), units.length(blur, 1));
+            grow(dx, dy, std_x, std_y);
+            SvgFilterKind::DropShadow {
+                dx,
+                dy,
+                std_x,
+                std_y,
+                color,
+            }
+        }
+        ResolvedFilter::Brightness(amount) => rgb(linear(amount, 0.0)),
+        ResolvedFilter::Contrast(amount) => rgb(linear(amount, 0.5 - 0.5 * amount)),
+        ResolvedFilter::Invert(amount) => rgb(SvgTransferFn::Table(vec![amount, 1.0 - amount])),
+        ResolvedFilter::Opacity(amount) => SvgFilterKind::ComponentTransfer {
+            functions: Box::new([
+                SvgTransferFn::Identity,
+                SvgTransferFn::Identity,
+                SvgTransferFn::Identity,
+                linear(amount, 0.0),
+            ]),
+        },
+        ResolvedFilter::Grayscale(amount) => SvgFilterKind::ColorMatrix {
+            matrix: blend_to_identity(
+                [
+                    [0.2126, 0.7152, 0.0722],
+                    [0.2126, 0.7152, 0.0722],
+                    [0.2126, 0.7152, 0.0722],
+                ],
+                amount,
+            ),
+        },
+        ResolvedFilter::Sepia(amount) => SvgFilterKind::ColorMatrix {
+            matrix: blend_to_identity(
+                [
+                    [0.393, 0.769, 0.189],
+                    [0.349, 0.686, 0.168],
+                    [0.272, 0.534, 0.131],
+                ],
+                amount,
+            ),
+        },
+        ResolvedFilter::Saturate(amount) => SvgFilterKind::ColorMatrix {
+            matrix: saturate_matrix(amount),
+        },
+        ResolvedFilter::HueRotate(degrees) => SvgFilterKind::ColorMatrix {
+            matrix: hue_rotate_matrix(degrees),
+        },
+        ResolvedFilter::Url(_) => SvgFilterKind::Offset { dx: 0.0, dy: 0.0 },
+    };
+    SvgFilterGraph {
+        region,
+        primitives: vec![SvgFilterPrimitive {
+            kind,
+            subregion: None,
+            input: SvgFilterInput::SourceGraphic,
+            input2: SvgFilterInput::SourceGraphic,
+        }],
+        linear_rgb: false,
+    }
+}
+
+/// Interpolates from the identity matrix to the RGB matrix `full`.
+fn blend_to_identity(full: [[f64; 3]; 3], amount: f64) -> [f64; 20] {
+    let mut matrix = identity_matrix();
+    for (row, values) in full.iter().enumerate() {
+        for (column, value) in values.iter().enumerate() {
+            let cell = &mut matrix[row * 5 + column];
+            *cell += (value - *cell) * amount;
+        }
+    }
+    matrix
 }

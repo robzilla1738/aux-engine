@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use ae_base::NodeSlot;
 use ae_css::{ComponentValue, Token, parse_component_values_str};
 use ae_dom::{Document, DomError};
-use ae_layout::{FragmentTree, PhysicalRect, SvgDraw, parse_svg_transform};
+use ae_layout::{FragmentTree, PhysicalRect, SvgDraw, SvgDrawStats, parse_svg_transform};
 use ae_render_tree::StyleMap;
 use ae_style::computed::PropertyValue;
 
@@ -26,6 +26,10 @@ pub use vector::{
 
 use super::SVG_NAMESPACE_URI;
 use super::layout_tree::LayoutTreeError;
+
+/// Nodes the text passes of one document may visit, so many references to one
+/// subtree stay bounded.
+const MAX_VISITED_NODES: usize = 1_000_000;
 
 /// Vector graphics and glyphs produced by the SVG layout pass.
 #[derive(Debug, Default)]
@@ -68,6 +72,9 @@ pub fn layout_viewports(
     if roots.is_empty() {
         return Ok(content);
     }
+    // Every viewport of the document draws on the same budgets.
+    let mut stats = SvgDrawStats::default();
+    let mut budget = MAX_VISITED_NODES;
     let mut pending = vec![&tree.root];
     while let Some(fragment) = pending.pop() {
         pending.extend(&fragment.children);
@@ -88,9 +95,10 @@ pub fn layout_viewports(
                 ..fragment.rect
             },
         };
-        let fills = viewport.draw(root, &mut content.unsupported)?;
+        let fills = viewport.draw(root, &mut stats, &mut budget)?;
         content.fills.insert(root, fills);
     }
+    content.unsupported = stats.unsupported;
     Ok(content)
 }
 
@@ -141,14 +149,15 @@ impl Viewport<'_> {
     fn draw(
         &self,
         root: NodeSlot,
-        unsupported: &mut usize,
+        stats: &mut SvgDrawStats,
+        budget: &mut usize,
     ) -> Result<Vec<SvgDraw>, LayoutTreeError> {
         let mut fills = Vec::new();
         let root_tx = match self.check_transform(root, true)? {
             TransformCheck::None => false,
             TransformCheck::ValidSvg => true,
             TransformCheck::Unsupported => {
-                *unsupported += 1;
+                stats.unsupported += 1;
                 return Ok(fills);
             }
         };
@@ -158,8 +167,6 @@ impl Viewport<'_> {
             self.presentation(root, Presentation::default(), true)?,
             root_tx,
         )];
-        // Bound adversarial many-to-many references, not just the DOM's size.
-        let mut budget = 1_000_000usize;
         while let Some((Some(node), inherited, in_transform)) = pending.pop() {
             if let Some(next) = self.document.next_sibling(node)? {
                 pending.push((Some(next), inherited, in_transform));
@@ -171,10 +178,13 @@ impl Viewport<'_> {
                 in_transform,
                 &mut pending,
                 &mut vector_ctx,
-                &mut budget,
+                budget,
                 &mut fills,
-                unsupported,
+                stats,
             )?;
+        }
+        if let Some(ctx) = &mut vector_ctx {
+            ctx.flush(self, &mut fills, stats);
         }
         Ok(fills)
     }
@@ -190,7 +200,7 @@ impl Viewport<'_> {
         vector_ctx: &mut Option<VectorContext>,
         budget: &mut usize,
         fills: &mut Vec<SvgDraw>,
-        unsupported: &mut usize,
+        stats: &mut SvgDrawStats,
     ) -> Result<(), LayoutTreeError>
     where
         Self: 'a,
@@ -208,7 +218,7 @@ impl Viewport<'_> {
             self.check_transform(node, false)?
         };
         if matches!(node_tx, TransformCheck::Unsupported) {
-            *unsupported += 1;
+            stats.unsupported += 1;
             return Ok(());
         }
         let branch_tx = in_transform || matches!(node_tx, TransformCheck::ValidSvg);
@@ -221,9 +231,9 @@ impl Viewport<'_> {
             "g" | "a" | "svg" if name != "svg" || contents => {
                 if !contents && self.isolates(node)? {
                     if self.subtree_has_text(node, budget)? {
-                        *unsupported += 1;
+                        stats.unsupported += 1;
                     } else {
-                        self.emit_subtree(root, node, vector_ctx, fills, unsupported)?;
+                        self.emit_subtree(root, node, vector_ctx, fills, stats)?;
                     }
                 } else if let Some(first) = self.document.first_child(node)? {
                     pending.push((Some(first), context, branch_tx));
@@ -233,28 +243,31 @@ impl Viewport<'_> {
             // that clips its content by default.
             "svg" => {
                 if self.subtree_has_text(node, budget)? {
-                    *unsupported += 1;
+                    stats.unsupported += 1;
                 } else {
-                    self.emit_subtree(root, node, vector_ctx, fills, unsupported)?;
+                    self.emit_subtree(root, node, vector_ctx, fills, stats)?;
                 }
             }
             "text" if !contents => {
                 if branch_tx {
-                    *unsupported += 1;
+                    stats.unsupported += 1;
                 } else {
-                    self.draw_text(node, context, [0.0; 2], budget, fills, unsupported)?;
+                    if let Some(ctx) = vector_ctx {
+                        ctx.flush(self, fills, stats);
+                    }
+                    self.draw_text(
+                        node,
+                        context,
+                        [0.0; 2],
+                        budget,
+                        fills,
+                        &mut stats.unsupported,
+                    )?;
                 }
             }
             "use" => {
                 self.draw_use(
-                    root,
-                    node,
-                    context,
-                    branch_tx,
-                    vector_ctx,
-                    budget,
-                    fills,
-                    unsupported,
+                    root, node, context, branch_tx, vector_ctx, budget, fills, stats,
                 )?;
             }
             // Spec: SVG 2 §5.8 — `switch` renders its first direct child
@@ -276,15 +289,7 @@ impl Viewport<'_> {
                 }
                 if let Some(target) = chosen {
                     self.draw_element(
-                        root,
-                        target,
-                        context,
-                        branch_tx,
-                        pending,
-                        vector_ctx,
-                        budget,
-                        fills,
-                        unsupported,
+                        root, target, context, branch_tx, pending, vector_ctx, budget, fills, stats,
                     )?;
                 }
             }
@@ -294,14 +299,12 @@ impl Viewport<'_> {
                     Some(ctx) => ctx,
                     None => vector_ctx.insert(VectorContext::build(self, root)?),
                 };
-                let mut stats = ae_layout::SvgDrawStats::default();
-                ctx.emit_element(self, root, node, fills, &mut stats)?;
-                *unsupported += stats.unsupported;
+                ctx.emit_element(self, root, node, fills, stats)?;
             }
             "defs" | "clipPath" | "symbol" | "title" | "desc" | "style" | "script" | "metadata"
             | "linearGradient" | "radialGradient" | "filter" | "pattern" | "stop" | "mask"
             | "marker" | "view" => {}
-            _ => *unsupported += 1,
+            _ => stats.unsupported += 1,
         }
         Ok(())
     }
@@ -312,15 +315,13 @@ impl Viewport<'_> {
         node: NodeSlot,
         vector_ctx: &mut Option<VectorContext>,
         fills: &mut Vec<SvgDraw>,
-        unsupported: &mut usize,
+        stats: &mut SvgDrawStats,
     ) -> Result<(), LayoutTreeError> {
         let ctx = match vector_ctx.as_mut() {
             Some(ctx) => ctx,
             None => vector_ctx.insert(VectorContext::build(self, root)?),
         };
-        let mut stats = ae_layout::SvgDrawStats::default();
-        ctx.emit_group(self, root, node, fills, &mut stats)?;
-        *unsupported += stats.unsupported;
+        ctx.emit_group(self, root, node, fills, stats)?;
         Ok(())
     }
 
@@ -367,7 +368,10 @@ impl Viewport<'_> {
     /// Whether the element references a filter, mask, or clip path that makes
     /// its subtree one paint unit.
     fn isolates(&self, node: NodeSlot) -> Result<bool, DomError> {
-        for key in ["filter", "mask", "clip-path"] {
+        if self.used_filter(node)?.is_some() {
+            return Ok(true);
+        }
+        for key in ["mask", "clip-path"] {
             if self.value(node, key)?.is_some_and(|raw| {
                 !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("none")
             }) {
@@ -413,7 +417,7 @@ impl Viewport<'_> {
         vector_ctx: &mut Option<VectorContext>,
         budget: &mut usize,
         fills: &mut Vec<SvgDraw>,
-        unsupported: &mut usize,
+        stats: &mut SvgDrawStats,
     ) -> Result<(), LayoutTreeError>
     where
         Self: 'a,
@@ -425,22 +429,23 @@ impl Viewport<'_> {
             .is_some_and(|target| is_svg(self.document, target, "text").unwrap_or(false));
         if text_target {
             if branch_tx {
-                *unsupported += 1;
+                stats.unsupported += 1;
             } else {
-                self.use_text(node, context, budget, fills, unsupported)?;
+                if let Some(ctx) = vector_ctx {
+                    ctx.flush(self, fills, stats);
+                }
+                self.use_text(node, context, budget, fills, &mut stats.unsupported)?;
             }
         } else if let Some(href) = self.use_href_attr(node)?
             && !href.trim().starts_with('#')
         {
-            *unsupported += 1;
+            stats.unsupported += 1;
         } else {
             let ctx = match vector_ctx.as_mut() {
                 Some(ctx) => ctx,
                 None => vector_ctx.insert(VectorContext::build(self, root)?),
             };
-            let mut stats = ae_layout::SvgDrawStats::default();
-            ctx.emit_element(self, root, node, fills, &mut stats)?;
-            *unsupported += stats.unsupported;
+            ctx.emit_element(self, root, node, fills, stats)?;
         }
         Ok(())
     }

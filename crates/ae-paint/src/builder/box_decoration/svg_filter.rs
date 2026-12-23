@@ -1,28 +1,40 @@
-//! SVG filter graph evaluation over rasterized path groups.
+//! SVG filter graph evaluation over rasterized groups.
 //!
 //! Spec: Filter Effects Module Level 1 §§8–10 and SVG 2 §14. A filtered
-//! element's draws are rasterized into the filter region through the ordinary
-//! display-command rasterizer, the primitive graph runs over that buffer, and
-//! the result is emitted as one image display item, so filtered content works
-//! in every tiled CPU raster path.
+//! group's content is rasterized through the ordinary display-command
+//! rasterizer, the graphs run over that buffer, and the result is one image
+//! display item, so filtered content works in every tiled CPU raster path.
 
-use std::collections::{HashMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use ae_css::Rgba;
 use ae_css::color::{linear_to_srgb, srgb_to_linear};
 use ae_layout::{
-    SvgBlendMode, SvgCompositeOp, SvgDraw, SvgFilterGraph, SvgFilterInput, SvgFilterKind,
-    SvgFilterPrimitive, SvgLightSource, SvgPathDraw, SvgTransferFn,
+    SvgBlendMode, SvgCompositeOp, SvgFilterGraph, SvgFilterInput, SvgFilterKind,
+    SvgFilterPrimitive, SvgGroupDraw, SvgLightSource, SvgTransferFn,
 };
 use ae_raster::scene::{Image, pixel_byte_len};
 
-use super::svg::MAX_SURFACE_PIXELS;
-use super::{
-    BoxRect, BuildDiagnostics, DisplayItem, DisplayItemKind, EffectNodeId, ScrollNodeId,
-    TransformNodeId,
-};
+use super::BoxRect;
+use super::svg::{Frame, MAX_SURFACE_PIXELS, SvgPainter, rasterize_kinds};
 use crate::display::ImageTile;
+
+/// Pixels of primitive results one graph may hold at the same time.
+const MAX_LIVE_PIXELS: usize = 4 * MAX_SURFACE_PIXELS;
+/// Primitives one pass over the filter's pixels pays for.
+const PRIMITIVES_PER_CHARGE: usize = 16;
+
+/// What became of a filtered group.
+pub(super) enum FilteredGroup {
+    /// The filter output, placed in the target.
+    Tile(ImageTile),
+    /// The filter region is not visible.
+    Empty,
+    /// The filter needs more memory than the document may use.
+    Refused,
+}
 
 /// One working buffer: straight (non-premultiplied) RGBA in the filter color
 /// space, row-major over the filter region.
@@ -40,6 +52,9 @@ struct EvalCtx {
     /// Device position of the buffer's top-left pixel.
     origin: [f64; 2],
     linear: bool,
+    /// Whether the content continues past the left, top, right, and bottom
+    /// buffer edge. Past any other edge it is transparent.
+    continues: [bool; 4],
 }
 
 impl EvalCtx {
@@ -79,136 +94,208 @@ fn convert_color(color: Rgba, linear: bool) -> [f32; 4] {
     ]
 }
 
-/// Rasterizes `draws` into a `width`x`height` buffer whose top-left pixel sits
-/// at device `origin`, reusing the shared display-command rasterizer.
-fn rasterize_group(
-    draws: &[&SvgPathDraw],
-    width: u32,
-    height: u32,
-    origin: [f64; 2],
-) -> Option<Image> {
-    let translated: Vec<SvgDraw> = draws
-        .iter()
-        .map(|draw| {
-            let mut copy = (*draw).clone();
-            copy.transform[4] -= origin[0];
-            copy.transform[5] -= origin[1];
-            copy.filter = None;
-            if let Some(mask) = copy.mask.take() {
-                let shifted: Vec<SvgPathDraw> = mask
-                    .iter()
-                    .map(|m| {
-                        let mut m = m.clone();
-                        m.transform[4] -= origin[0];
-                        m.transform[5] -= origin[1];
-                        m
-                    })
-                    .collect();
-                copy.mask = Some(Arc::from(shifted));
+/// The buffer a filter runs in: `[x0, y0, x1, y1]` in viewport coordinates.
+type WorkArea = [f64; 4];
+
+/// The pixels every region of `graphs` covers, limited to `limit`.
+fn work_area(graphs: &[SvgFilterGraph], limit: WorkArea) -> Option<WorkArea> {
+    let mut area = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for graph in graphs {
+        let [x, y, width, height] = graph.region;
+        area[0] = area[0].min(x);
+        area[1] = area[1].min(y);
+        area[2] = area[2].max(x + width);
+        area[3] = area[3].max(y + height);
+    }
+    let area = [
+        area[0].floor().max(limit[0].floor()),
+        area[1].floor().max(limit[1].floor()),
+        area[2].ceil().min(limit[2].ceil()),
+        area[3].ceil().min(limit[3].ceil()),
+    ];
+    (area[2] > area[0] && area[3] > area[1]).then_some(area)
+}
+
+/// How far, on each axis, output can depend on input around it.
+fn graph_reach(graphs: &[SvgFilterGraph]) -> [f64; 2] {
+    let mut reach = [0.0_f64; 2];
+    for primitive in graphs.iter().flat_map(|graph| &graph.primitives) {
+        let [x, y] = match &primitive.kind {
+            SvgFilterKind::GaussianBlur { std_x, std_y } => [3.0 * std_x, 3.0 * std_y],
+            SvgFilterKind::Offset { dx, dy } => [dx.abs(), dy.abs()],
+            SvgFilterKind::DropShadow {
+                dx,
+                dy,
+                std_x,
+                std_y,
+                ..
+            } => [dx.abs() + 3.0 * std_x, dy.abs() + 3.0 * std_y],
+            SvgFilterKind::Morphology {
+                radius_x, radius_y, ..
+            } => [*radius_x, *radius_y],
+            SvgFilterKind::DisplacementMap { scale, .. } => [scale.abs() / 2.0; 2],
+            #[allow(clippy::cast_precision_loss)]
+            SvgFilterKind::ConvolveMatrix {
+                order_x, order_y, ..
+            } => [*order_x as f64, *order_y as f64],
+            SvgFilterKind::DiffuseLighting { .. } | SvgFilterKind::SpecularLighting { .. } => {
+                [1.0; 2]
             }
-            SvgDraw::Path(Box::new(copy))
-        })
-        .collect();
-    super::svg::rasterize_svg_draws(width, height, &translated)
+            _ => [0.0; 2],
+        };
+        reach[0] += x;
+        reach[1] += y;
+    }
+    reach
 }
 
-/// Evaluates `graph` over `draws` and emits the filtered image.
-///
-/// Returns `true` when an item was emitted.
-pub(super) fn emit_filtered_path_group(
-    viewport: BoxRect,
-    draws: &[&SvgPathDraw],
-    graph: &SvgFilterGraph,
-    slot: ae_base::NodeSlot,
-    diagnostics: &mut BuildDiagnostics,
-    items: &mut Vec<DisplayItem>,
-) -> bool {
-    let Some(image) = filtered_group_image(viewport, draws, graph, diagnostics) else {
-        return false;
-    };
-    let (left, top, image) = image;
-    let rect = BoxRect {
-        x0: left + viewport.x0,
-        y0: top + viewport.y0,
-        x1: left + viewport.x0 + f64::from(image.width),
-        y1: top + viewport.y0 + f64::from(image.height),
-    };
-    let Some(rect) = rect.raster() else {
-        return false;
-    };
-    diagnostics.image_items += 1;
-    items.push(DisplayItem {
-        node: slot,
-        kind: DisplayItemKind::Image(ImageTile {
-            rect,
-            image: Arc::new(image),
-        }),
-        transform: TransformNodeId::ROOT,
-        clip: None,
-        effect: EffectNodeId::ROOT,
-        scroll: ScrollNodeId::ROOT,
-    });
-    true
-}
-
-/// Rasterizes and filters one group, returning `(x0, y0, image)` in viewport
-/// coordinates. Standalone-image rasterization uses it with a zero offset.
-pub(super) fn filtered_group_image(
-    viewport: BoxRect,
-    draws: &[&SvgPathDraw],
-    graph: &SvgFilterGraph,
-    diagnostics: &mut BuildDiagnostics,
-) -> Option<(f64, f64, Image)> {
-    let [rx, ry, rw, rh] = graph.region;
-    let x0 = rx.floor().max(0.0);
-    let y0 = ry.floor().max(0.0);
-    let x1 = (rx + rw).ceil().min(viewport.width());
-    let y1 = (ry + rh).ceil().min(viewport.height());
-    if !(x1 > x0 && y1 > y0) {
-        return None;
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (width, height) = ((x1 - x0) as u32, (y1 - y0) as u32);
-    let count = pixel_byte_len(width, height).ok()?;
-    let total = diagnostics.svg_surface_pixels.checked_add(count / 4)?;
-    if total > MAX_SURFACE_PIXELS {
-        return None;
-    }
-    diagnostics.svg_surface_pixels = total;
-    let ctx = EvalCtx {
-        width: width as usize,
-        height: height as usize,
-        origin: [x0, y0],
-        linear: graph.linear_rgb,
-    };
-    let source = rasterize_group(draws, width, height, [x0, y0])?;
-    let mut source_graphic = ctx.blank();
-    for (dst, chunk) in source_graphic
-        .px
-        .iter_mut()
-        .zip(source.pixels.as_chunks::<4>().0)
-    {
-        let a = f32::from(chunk[3]) / 255.0;
-        *dst = [
-            decode_channel(f32::from(chunk[0]) / 255.0, ctx.linear),
-            decode_channel(f32::from(chunk[1]) / 255.0, ctx.linear),
-            decode_channel(f32::from(chunk[2]) / 255.0, ctx.linear),
-            a,
+impl SvgPainter<'_> {
+    /// Rasterizes a group's content and runs its filter graphs over it.
+    pub(super) fn filtered_group(&mut self, frame: Frame, group: &SvgGroupDraw) -> FilteredGroup {
+        let [left, top] = frame.origin;
+        let shown = [
+            frame.visible.x0 - left,
+            frame.visible.y0 - top,
+            frame.visible.x1 - left,
+            frame.visible.y1 - top,
         ];
+        if work_area(&group.filter, shown).is_none() {
+            return FilteredGroup::Empty;
+        }
+        // Content just outside the visible area still blurs or moves into it.
+        let [reach_x, reach_y] = graph_reach(&group.filter);
+        let widened = [
+            shown[0] - reach_x,
+            shown[1] - reach_y,
+            shown[2] + reach_x,
+            shown[3] + reach_y,
+        ];
+        let Some(area) = [widened, shown].into_iter().find_map(|limit| {
+            work_area(&group.filter, limit).filter(|area| self.charge_filter(*area, &group.filter))
+        }) else {
+            return FilteredGroup::Refused;
+        };
+        let Some(image) = self.filter_area(group, area) else {
+            return FilteredGroup::Refused;
+        };
+        let rect = BoxRect {
+            x0: area[0] + left,
+            y0: area[1] + top,
+            x1: area[2] + left,
+            y1: area[3] + top,
+        };
+        match rect.raster() {
+            Some(rect) => FilteredGroup::Tile(ImageTile {
+                rect,
+                image: Arc::new(image),
+            }),
+            None => FilteredGroup::Empty,
+        }
     }
-    let result = evaluate_graph(&ctx, &source_graphic, graph)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(count).ok()?;
-    for px in &result.px {
-        let color = Rgba::new(
-            encode_channel(f64::from(px[0]), ctx.linear),
-            encode_channel(f64::from(px[1]), ctx.linear),
-            encode_channel(f64::from(px[2]), ctx.linear),
-            px[3],
-        );
-        out.extend_from_slice(&color.to_u8_rgba());
+
+    /// Takes the filter's pixels from the document budget, if they fit.
+    fn charge_filter(&mut self, area: WorkArea, graphs: &[SvgFilterGraph]) -> bool {
+        let Some(pixels) = area_size(area)
+            .and_then(|(width, height)| pixel_byte_len(width, height).ok())
+            .map(|bytes| bytes / 4)
+        else {
+            return false;
+        };
+        let passes: usize = graphs
+            .iter()
+            .map(|graph| {
+                graph
+                    .primitives
+                    .len()
+                    .div_ceil(PRIMITIVES_PER_CHARGE)
+                    .max(1)
+            })
+            .sum();
+        let live = graphs.iter().map(peak_live_results).max().unwrap_or(0);
+        if live
+            .checked_mul(pixels)
+            .is_none_or(|held| held > MAX_LIVE_PIXELS)
+        {
+            return false;
+        }
+        let Some(total) = pixels
+            .checked_mul(passes)
+            .and_then(|used| used.checked_add(self.diagnostics.svg_surface_pixels))
+            .filter(|total| *total <= self.surface_limit)
+        else {
+            return false;
+        };
+        self.diagnostics.svg_surface_pixels = total;
+        true
     }
-    Some((x0, y0, Image::new(width, height, out).ok()?))
+
+    fn filter_area(&mut self, group: &SvgGroupDraw, area: WorkArea) -> Option<Image> {
+        let (width, height) = area_size(area)?;
+        let origin = [area[0], area[1]];
+        let mut kinds = Vec::new();
+        let content = Frame {
+            origin: [-origin[0], -origin[1]],
+            visible: BoxRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: area[2] - area[0],
+                y1: area[3] - area[1],
+            },
+        };
+        self.collect(content, &group.draws, &mut kinds);
+        let source = rasterize_kinds(width, height, &kinds)?;
+        let mut buffer = Buffer {
+            px: source
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px.map(|channel| f32::from(channel) / 255.0))
+                .collect(),
+            tile_rect: None,
+        };
+        for graph in &group.filter {
+            let [x, y, w, h] = graph.region;
+            let ctx = EvalCtx {
+                width: width as usize,
+                height: height as usize,
+                origin,
+                linear: graph.linear_rgb,
+                continues: [x < area[0], y < area[1], x + w > area[2], y + h > area[3]],
+            };
+            // Spec: Filter Effects 1 §8.2 — the region is a hard clip on the
+            // filter's input and output.
+            let region = clip_rect_to_buffer(&ctx, graph.region);
+            clip_buffer(&ctx, &mut buffer, region);
+            buffer.tile_rect = Some(region);
+            for px in &mut buffer.px {
+                for channel in &mut px[..3] {
+                    *channel = decode_channel(*channel, ctx.linear);
+                }
+            }
+            buffer = evaluate_graph(&ctx, &buffer, graph)?;
+            clip_buffer(&ctx, &mut buffer, region);
+            for px in &mut buffer.px {
+                for channel in &mut px[..3] {
+                    *channel = encode_channel(f64::from(*channel), ctx.linear);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(pixel_byte_len(width, height).ok()?)
+            .ok()?;
+        for [r, g, b, a] in buffer.px {
+            out.extend_from_slice(&Rgba::new(r, g, b, a).to_u8_rgba());
+        }
+        Image::new(width, height, out).ok()
+    }
+}
+
+/// Pixel dimensions of a non-empty area.
+fn area_size([x0, y0, x1, y1]: WorkArea) -> Option<(u32, u32)> {
+    let fits = |length: f64| length >= 1.0 && length <= f64::from(u32::MAX);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    (fits(x1 - x0) && fits(y1 - y0)).then_some(((x1 - x0) as u32, (y1 - y0) as u32))
 }
 
 fn source_alpha(source: &Buffer) -> Buffer {
@@ -218,27 +305,75 @@ fn source_alpha(source: &Buffer) -> Buffer {
     }
 }
 
+/// How many later primitives read each primitive's output.
+fn read_counts(graph: &SvgFilterGraph) -> Vec<usize> {
+    let mut reads = vec![0; graph.primitives.len()];
+    for input in graph.primitives.iter().flat_map(SvgFilterPrimitive::inputs) {
+        if let SvgFilterInput::Primitive(index) = input {
+            reads[index] += 1;
+        }
+    }
+    reads
+}
+
+/// Drops the outputs `primitive` was the last to read.
+fn release_inputs<T>(
+    primitive: &SvgFilterPrimitive,
+    reads: &mut [usize],
+    results: &mut [Option<T>],
+) {
+    for input in primitive.inputs() {
+        if let SvgFilterInput::Primitive(index) = input {
+            reads[index] -= 1;
+            if reads[index] == 0 {
+                results[index] = None;
+            }
+        }
+    }
+}
+
+/// The most primitive outputs [`evaluate_graph`] holds at once.
+fn peak_live_results(graph: &SvgFilterGraph) -> usize {
+    let mut reads = read_counts(graph);
+    let mut results = vec![None; graph.primitives.len()];
+    let (mut live, mut peak) = (0, 0);
+    for (index, primitive) in graph.primitives.iter().enumerate() {
+        results[index] = Some(());
+        live += 1;
+        peak = peak.max(live);
+        let inputs = primitive.inputs();
+        release_inputs(primitive, &mut reads, &mut results);
+        live -= inputs
+            .iter()
+            .enumerate()
+            .filter(|(position, input)| {
+                matches!(input, SvgFilterInput::Primitive(earlier)
+                    if results[*earlier].is_none() && !inputs[..*position].contains(input))
+            })
+            .count();
+    }
+    peak
+}
+
 fn evaluate_graph(ctx: &EvalCtx, source: &Buffer, graph: &SvgFilterGraph) -> Option<Buffer> {
-    let mut named: HashMap<&str, Buffer> = HashMap::new();
-    let mut previous: Option<Buffer> = None;
     if graph.primitives.is_empty() {
         // Spec: Filter Effects 1 §5 — a filter with no primitives has no
         // filter primitive tree, so the element renders nothing.
         return Some(ctx.blank());
     }
-    for primitive in &graph.primitives {
-        let mut result = apply_primitive(ctx, source, primitive, previous.as_ref(), &named)?;
+    let mut reads = read_counts(graph);
+    let mut results: Vec<Option<Buffer>> = vec![None; graph.primitives.len()];
+    for (index, primitive) in graph.primitives.iter().enumerate() {
+        let mut result = apply_primitive(ctx, source, primitive, &results)?;
         if let Some(sub) = primitive.subregion {
             let local = clip_rect_to_buffer(ctx, sub);
             clip_buffer(ctx, &mut result, local);
             result.tile_rect = Some(local);
         }
-        if let Some(name) = &primitive.result {
-            named.insert(name.as_str(), result.clone());
-        }
-        previous = Some(result);
+        results[index] = Some(result);
+        release_inputs(primitive, &mut reads, &mut results);
     }
-    previous
+    results.pop().flatten()
 }
 
 fn clip_rect_to_buffer(ctx: &EvalCtx, sub: [f64; 4]) -> [usize; 4] {
@@ -275,16 +410,14 @@ fn clip_buffer(ctx: &EvalCtx, buffer: &mut Buffer, rect: [usize; 4]) {
 
 fn resolve_input<'a>(
     source: &'a Buffer,
-    input: &SvgFilterInput,
-    previous: Option<&'a Buffer>,
-    named: &'a HashMap<&str, Buffer>,
-) -> Option<Buffer> {
-    match input {
-        SvgFilterInput::Auto => Some(previous.unwrap_or(source).clone()),
-        SvgFilterInput::SourceGraphic => Some(source.clone()),
-        SvgFilterInput::SourceAlpha => Some(source_alpha(source)),
-        SvgFilterInput::Named(name) => named.get(name.as_str()).cloned(),
-    }
+    input: SvgFilterInput,
+    results: &'a [Option<Buffer>],
+) -> Option<Cow<'a, Buffer>> {
+    Some(match input {
+        SvgFilterInput::SourceGraphic => Cow::Borrowed(source),
+        SvgFilterInput::SourceAlpha => Cow::Owned(source_alpha(source)),
+        SvgFilterInput::Primitive(index) => Cow::Borrowed(results.get(index)?.as_ref()?),
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -292,11 +425,10 @@ fn apply_primitive(
     ctx: &EvalCtx,
     source: &Buffer,
     primitive: &SvgFilterPrimitive,
-    previous: Option<&Buffer>,
-    named: &HashMap<&str, Buffer>,
+    results: &[Option<Buffer>],
 ) -> Option<Buffer> {
-    let input = || resolve_input(source, &primitive.input, previous, named);
-    let input2 = || resolve_input(source, &primitive.input2, previous, named);
+    let input = || resolve_input(source, primitive.input, results);
+    let input2 = || resolve_input(source, primitive.input2, results);
     Some(match &primitive.kind {
         SvgFilterKind::Flood { color } => {
             let fill = convert_color(*color, ctx.linear);
@@ -306,15 +438,15 @@ fn apply_primitive(
             }
         }
         SvgFilterKind::GaussianBlur { std_x, std_y } => {
-            let mut buf = input()?;
+            let mut buf = input()?.into_owned();
             gaussian_blur(ctx, &mut buf, *std_x, *std_y);
             buf
         }
-        SvgFilterKind::Offset { dx, dy } => offset(ctx, &input()?, *dx, *dy),
+        SvgFilterKind::Offset { dx, dy } => offset(ctx, input()?.as_ref(), *dx, *dy),
         SvgFilterKind::Merge { inputs } => {
             let mut acc = ctx.blank();
             for item in inputs {
-                let layer = resolve_input(source, item, previous, named)?;
+                let layer = resolve_input(source, *item, results)?;
                 composite_over(&mut acc, &layer);
             }
             acc
@@ -324,7 +456,7 @@ fn apply_primitive(
             let b = input2()?;
             composite(&a, &b, *op, *k)
         }
-        SvgFilterKind::ColorMatrix { matrix } => color_matrix(&input()?, matrix),
+        SvgFilterKind::ColorMatrix { matrix } => color_matrix(input()?.as_ref(), matrix),
         SvgFilterKind::Blend { mode } => {
             let a = input()?;
             let b = input2()?;
@@ -348,9 +480,9 @@ fn apply_primitive(
             composite_over(&mut out, &src);
             out
         }
-        SvgFilterKind::Tile => tile(ctx, &input()?),
+        SvgFilterKind::Tile => tile(ctx, input()?.as_ref()),
         SvgFilterKind::ComponentTransfer { functions } => {
-            let mut buf = input()?;
+            let mut buf = input()?.into_owned();
             for px in &mut buf.px {
                 for (channel, func) in px.iter_mut().zip(functions.iter()) {
                     *channel = transfer(*channel, func);
@@ -362,7 +494,7 @@ fn apply_primitive(
             dilate,
             radius_x,
             radius_y,
-        } => morphology(ctx, &input()?, *dilate, *radius_x, *radius_y),
+        } => morphology(ctx, input()?.as_ref(), *dilate, *radius_x, *radius_y),
         SvgFilterKind::DiffuseLighting {
             surface_scale,
             diffuse_constant,
@@ -370,7 +502,7 @@ fn apply_primitive(
             light,
         } => lighting(
             ctx,
-            &input()?,
+            input()?.as_ref(),
             *surface_scale,
             &LightModel::Diffuse {
                 constant: *diffuse_constant,
@@ -386,7 +518,7 @@ fn apply_primitive(
             light,
         } => lighting(
             ctx,
-            &input()?,
+            input()?.as_ref(),
             *surface_scale,
             &LightModel::Specular {
                 constant: *specular_constant,
@@ -419,7 +551,7 @@ fn apply_primitive(
             preserve_alpha,
         } => convolve(
             ctx,
-            &input()?,
+            input()?.as_ref(),
             *order_x,
             *order_y,
             kernel,
@@ -748,8 +880,8 @@ fn tile(ctx: &EvalCtx, input: &Buffer) -> Buffer {
 
 /// Spec: Filter Effects 1 §9.16 — erode/dilate on premultiplied values. The
 /// box structuring element separates into one horizontal and one vertical
-/// sliding min/max pass, so the cost is independent of the radius and a huge
-/// radius produces its exact result (the extreme over the clamped window).
+/// sliding min/max pass, so the cost is independent of the radius. A window
+/// that passes the end of the content reads transparent black there.
 fn morphology(ctx: &EvalCtx, input: &Buffer, dilate: bool, rx: f64, ry: f64) -> Buffer {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let (rx, ry) = (
@@ -759,12 +891,13 @@ fn morphology(ctx: &EvalCtx, input: &Buffer, dilate: bool, rx: f64, ry: f64) -> 
     if rx == 0 && ry == 0 {
         return input.clone();
     }
+    let [left, top, right, bottom] = ctx.continues;
     let mut pre: Vec<[f32; 4]> = input.px.iter().map(|p| premultiply(*p)).collect();
     if rx > 0 {
         let mut line = vec![[0.0_f32; 4]; ctx.width];
         for y in 0..ctx.height {
             let row = &mut pre[y * ctx.width..(y + 1) * ctx.width];
-            sliding_extreme(row, &mut line, rx, dilate);
+            sliding_extreme(row, &mut line, rx, dilate, [left, right]);
             row.copy_from_slice(&line[..row.len()]);
         }
     }
@@ -775,7 +908,7 @@ fn morphology(ctx: &EvalCtx, input: &Buffer, dilate: bool, rx: f64, ry: f64) -> 
             for y in 0..ctx.height {
                 column[y] = pre[y * ctx.width + x];
             }
-            sliding_extreme(&column, &mut out_column, ry, dilate);
+            sliding_extreme(&column, &mut out_column, ry, dilate, [top, bottom]);
             for y in 0..ctx.height {
                 pre[y * ctx.width + x] = out_column[y];
             }
@@ -788,9 +921,16 @@ fn morphology(ctx: &EvalCtx, input: &Buffer, dilate: bool, rx: f64, ry: f64) -> 
 }
 
 /// Writes into `out[i]` the per-channel extreme of `src[i-radius ..= i+radius]`
-/// (clamped to the line), using a monotonic wedge so each element enters and
-/// leaves once.
-fn sliding_extreme(src: &[[f32; 4]], out: &mut [[f32; 4]], radius: usize, maximum: bool) {
+/// using a monotonic wedge so each element enters and leaves once. `continues`
+/// tells for each end whether the values past it are unknown and ignored, or
+/// zero.
+fn sliding_extreme(
+    src: &[[f32; 4]],
+    out: &mut [[f32; 4]],
+    radius: usize,
+    maximum: bool,
+    continues: [bool; 2],
+) {
     let mut wedge: VecDeque<usize> = VecDeque::new();
     for channel in 0..4 {
         wedge.clear();
@@ -814,9 +954,14 @@ fn sliding_extreme(src: &[[f32; 4]], out: &mut [[f32; 4]], radius: usize, maximu
             while wedge.front().is_some_and(|front| front + radius < index) {
                 wedge.pop_front();
             }
-            if let Some(&front) = wedge.front() {
-                slot[channel] = src[front][channel];
-            }
+            let past_start = index < radius && !continues[0];
+            let past_end = radius >= src.len() - index && !continues[1];
+            slot[channel] = match wedge.front() {
+                // Premultiplied values are never negative, so an outside zero
+                // only matters for the minimum.
+                Some(&front) if maximum || !past_start && !past_end => src[front][channel],
+                _ => 0.0,
+            };
         }
     }
 }
@@ -1265,6 +1410,7 @@ mod tests {
             height,
             origin: [0.0, 0.0],
             linear: false,
+            continues: [true, false, false, true],
         };
         let mut state = 7_u32;
         let mut next = || {
@@ -1289,6 +1435,10 @@ mod tests {
         for y in 0..ctx.height {
             for x in 0..ctx.width {
                 let mut extreme = premultiply(input.px[y * ctx.width + x]);
+                // The noise continues past the left and bottom edges only.
+                if !dilate && (y < r[1] || x + r[0] >= ctx.width) {
+                    continue;
+                }
                 for sy in y.saturating_sub(r[1])..=(y + r[1]).min(ctx.height - 1) {
                     for sx in x.saturating_sub(r[0])..=(x + r[0]).min(ctx.width - 1) {
                         let px = premultiply(input.px[sy * ctx.width + sx]);

@@ -71,6 +71,7 @@ fn fetch_http(
         cancel: Some(cancel),
         max_bytes: ae_ipc_schema::MAX_HTML_SHM_BYTES,
         show_error_pages: true,
+        show_text: true,
     };
     let document = fetch_navigation(profile, &request).map_err(|failure| {
         failed(format!(

@@ -396,10 +396,17 @@ impl View {
             navigation.cancel.store(true, Ordering::Release);
         }
         self.waiting.clear();
-        if let Some(session) = self.session.take() {
+        self.end_session();
+        self.host.telemetry.set_renderer(self.id, None);
+    }
+
+    /// Lets go of the renderer. Its script is interrupted first, so that a page
+    /// that loops does not hold up its own goodbye.
+    fn end_session(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            session.stop_frame(session.root_frame(), &mut self.trace);
             let _ = session.shutdown();
         }
-        self.host.telemetry.set_renderer(self.id, None);
     }
 
     fn handle(&mut self, command: ViewCommand) {

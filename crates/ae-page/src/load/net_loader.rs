@@ -1908,6 +1908,9 @@ pub struct DocumentRequest<'a> {
     /// Whether an HTML response with a non-success status is a document too,
     /// as a browser shows a server's error page.
     pub show_error_pages: bool,
+    /// Whether `text/plain` is a document too, shown as it is. A renderer of
+    /// pages refuses it instead.
+    pub show_text: bool,
 }
 
 impl<'a> DocumentRequest<'a> {
@@ -1923,6 +1926,7 @@ impl<'a> DocumentRequest<'a> {
             cancel: None,
             max_bytes: usize::MAX,
             show_error_pages: false,
+            show_text: false,
         }
     }
 }
@@ -1959,7 +1963,8 @@ pub fn fetch_navigation(
         });
     }
     let url = response.url.clone();
-    read_document(response).map_err(|err| with_url(err.to_navigation_failure(), &url))
+    read_document(response, request.show_text)
+        .map_err(|err| with_url(err.to_navigation_failure(), &url))
 }
 
 fn send_navigation(
@@ -1995,11 +2000,14 @@ fn success_document(response: ServiceResponse) -> Result<FetchedDocument, Networ
             status: response.status,
         });
     }
-    read_document(response)
+    read_document(response, false)
 }
 
 /// Turns a response into a document, or says why it cannot be one.
-fn read_document(response: ServiceResponse) -> Result<FetchedDocument, NetworkError> {
+fn read_document(
+    response: ServiceResponse,
+    show_text: bool,
+) -> Result<FetchedDocument, NetworkError> {
     // Spec: WHATWG HTML §7.4.5: a response to be downloaded loads no document.
     let attachment = response
         .headers
@@ -2015,7 +2023,7 @@ fn read_document(response: ServiceResponse) -> Result<FetchedDocument, NetworkEr
     let content_type = content_type_of(&response).unwrap_or_default();
     let essence = MimeType::parse(&content_type).map(|mime| mime.essence());
     // Spec: WHATWG HTML §7.5.3 (loading a text document).
-    let html = if essence.as_deref() == Some("text/plain") {
+    let html = if show_text && essence.as_deref() == Some("text/plain") {
         plain_text_document(&decode_document(&response.body, &content_type))
     } else {
         require_html(&response)?;

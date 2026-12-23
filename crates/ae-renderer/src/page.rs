@@ -176,19 +176,30 @@ fn connect_resources(
     embed: &mut Embed,
     directory: Option<&std::path::Path>,
     resources: Option<&Rc<PageResources>>,
+    policy: Option<Arc<DocumentPolicy>>,
 ) {
+    // A `data:` source is decoded here, without a loader, so the document's
+    // policy is asked here too.
+    let data_source = move |src: &str| {
+        policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows_script_fetch(src))
+            .then(|| decode_data_module(src))
+            .flatten()
+    };
     // Classic scripts the host did not inline resolve only from the same
     // `data:` map; an unknown one fails immediately instead of waiting.
     let script_resources = resources.cloned();
+    let script_data = data_source.clone();
     embed.set_script_loader(move |src: &str| {
-        decode_data_module(src).or_else(|| script_resources.as_ref()?.script(src))
+        script_data(src).or_else(|| script_resources.as_ref()?.script(src))
     });
     // Module graphs resolve from the host-brokered `data:` map first; a
     // file document falls back to its own directory when it has one.
     let file_dir = directory.map(std::path::Path::to_path_buf);
     let module_resources = resources.cloned();
     embed.set_module_loader(move |spec| {
-        if let Some(text) = decode_data_module(spec) {
+        if let Some(text) = data_source(spec) {
             return Ok(text);
         }
         if let Some(resources) = &module_resources {
@@ -353,7 +364,12 @@ impl Page {
                 .map_err(|err| PageError::new(err.to_string()))?;
             let _ = embed.set_url_base(url);
         }
-        connect_resources(&mut embed, source.directory.as_deref(), resources.as_ref());
+        connect_resources(
+            &mut embed,
+            source.directory.as_deref(),
+            resources.as_ref(),
+            options.content_security_policy.clone(),
+        );
         let render_cache = Rc::new(RefCell::new(LiveRenderCache::new()));
         if brokered_fonts.is_some() {
             render_cache.borrow_mut().set_brokered_fonts(brokered_fonts);

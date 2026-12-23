@@ -425,9 +425,7 @@ impl View {
         for (_, waiter) in std::mem::take(&mut self.waiting) {
             self.answer(waiter, Err(failed("the page was replaced")));
         }
-        if let Some(old) = self.session.take() {
-            let _ = old.shutdown();
-        }
+        self.end_session();
         let mut session = IsolatedSession::with_browser_kernel(
             Arc::clone(&self.host.kernel),
             self.host.storage_partition,
@@ -442,8 +440,7 @@ impl View {
             let process = session
                 .root_process()
                 .map_err(|err| failed(err.to_string()))?;
-            let pid = session.frame_os_pid(session.root_frame()).ok();
-            if !bundle.is_empty() && self.host.telemetry.needs_fonts(pid) {
+            if !bundle.is_empty() && self.host.telemetry.needs_fonts(process) {
                 session
                     .attach_font_bundle(process, bundle)
                     .map_err(|err| failed(err.to_string()))?;

@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use ae_agent::ReadOptions;
-use ae_base::StoragePartitionId;
+use ae_base::{ProcessId, StoragePartitionId};
 use ae_kernel::{BrowserKernel, Extent, SparePolicy};
 use ae_net::service::NetworkService;
 use ae_net::ua::UserAgent;
@@ -88,8 +88,9 @@ impl BrowserRuntimeConfig {
 pub(crate) struct Telemetry {
     /// Process of each view's live document.
     renderers: Mutex<BTreeMap<u64, u32>>,
-    /// Processes that have the system fonts.
-    fonted: Mutex<BTreeSet<u32>>,
+    /// Processes that have the system fonts, by the kernel's own identifiers,
+    /// which are not reused the way the OS's are.
+    fonted: Mutex<BTreeSet<ProcessId>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -106,8 +107,8 @@ impl Telemetry {
     }
 
     /// Whether `process` still has to be given the fonts.
-    pub(crate) fn needs_fonts(&self, process: Option<u32>) -> bool {
-        process.is_none_or(|process| locked(&self.fonted).insert(process))
+    pub(crate) fn needs_fonts(&self, process: ProcessId) -> bool {
+        locked(&self.fonted).insert(process)
     }
 }
 

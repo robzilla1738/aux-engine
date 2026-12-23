@@ -289,7 +289,8 @@ fn a_looping_page_holds_only_its_own_view() -> TestResult {
         "{:?}",
         started.elapsed()
     );
-    within(Duration::from_secs(20), move || {
+    // Closing it interrupts the script rather than waiting for the process.
+    within(Duration::from_secs(5), move || {
         let _ = stuck.close();
         drop(spinning);
     })?;
@@ -482,5 +483,57 @@ fn clearing_cookies_removes_them() -> TestResult {
         .clear_data(DataKinds::COOKIES, Timestamp::epoch())?;
     navigate(&view, &server.url("/after"))?;
     assert!(!server.sent_cookie("/after"), "the cookie was still sent");
+    Ok(())
+}
+
+/// A `data:` module is a source like any other: it loads only if the policy
+/// names it.
+#[test]
+fn a_policy_covers_modules_imported_from_data_urls() -> TestResult {
+    let server = Server::start(|path| {
+        let page = Response::html(
+            "<!doctype html><script>\
+             import('data:text/javascript,globalThis.DATA = 1')\
+               .catch(() => { globalThis.REFUSED = 1 })</script>",
+        );
+        match path {
+            "/open" => page,
+            "/closed" => page.header(
+                "Content-Security-Policy",
+                "script-src 'self' 'unsafe-inline'",
+            ),
+            _ => Response::missing(),
+        }
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let outcome = "[globalThis.DATA, globalThis.REFUSED].join(' ')";
+    for (path, expected) in [("/open", "1 "), ("/closed", " 1")] {
+        navigate(&view, &server.url(path))?;
+        assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+        assert_eq!(evaluate(&view, outcome)?, expected, "{path}");
+    }
+    Ok(())
+}
+
+/// Spec: WHATWG HTML §7.5.3 — a text document shows its text and runs nothing.
+#[test]
+fn a_text_response_is_shown_and_not_parsed() -> TestResult {
+    let server = Server::start(|_| {
+        Response::new(
+            "text/plain; charset=utf-8",
+            "<script>document.title='ran'</script>",
+        )
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/notes.txt"))?;
+    assert_eq!(
+        evaluate(
+            &view,
+            "document.title + '|' + document.body.textContent.trim()"
+        )?,
+        "|<script>document.title='ran'</script>"
+    );
     Ok(())
 }

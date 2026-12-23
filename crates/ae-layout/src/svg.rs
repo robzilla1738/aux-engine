@@ -540,7 +540,7 @@ pub struct SvgLinearGradient {
     /// Gradient endpoint.
     pub end: [f64; 2],
     /// Nondecreasing offsets in [0,1] and resolved stop colors.
-    pub stops: Vec<(f64, ae_css::Rgba)>,
+    pub stops: crate::svg_path::SvgStops,
     /// Interpolate in linear light when requested by color-interpolation.
     pub linear_rgb: bool,
     /// Behavior beyond the endpoints.
@@ -767,7 +767,7 @@ mod tests {
             max[0] = max[0].max(m[0]);
             max[1] = max[1].max(m[1]);
         };
-        for op in &path.ops {
+        for op in path.ops.iter() {
             match *op {
                 SvgPathOp::MoveTo(p) | SvgPathOp::LineTo(p) => include(p),
                 SvgPathOp::QuadTo { end, .. } | SvgPathOp::CubicTo { end, .. } => include(end),

@@ -101,12 +101,15 @@ pub struct SvgRadialGradient {
     /// Vertical radius in viewport CSS pixels.
     pub ry: f64,
     /// Ordered `(offset, sRGB RGBA)` stops.
-    pub stops: Vec<(f64, Rgba)>,
+    pub stops: SvgStops,
     /// Spread method (`pad`, `repeat`, `reflect`).
     pub spread: SvgSpread,
     /// Whether stop interpolation happens in linearRGB (SVG 2 §13.11).
     pub linear_rgb: bool,
 }
+
+/// Gradient stops as `(offset, color)`, shared by every shape that uses them.
+pub type SvgStops = Arc<[(f64, Rgba)]>;
 
 /// Internal resolved paint for SVG path fills and strokes.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,8 +136,8 @@ pub struct SvgStroke {
     /// Stroke opacity in `0.0..=1.0`.
     pub opacity: f64,
     /// Resolved dash lengths in user units (`stroke-dasharray`, SVG 2 §13.5.6).
-    /// Empty means a solid stroke.
-    pub dash_array: Vec<f64>,
+    /// Empty means a solid stroke. Shapes with one value share the list.
+    pub dash_array: Arc<[f64]>,
     /// Phase into the dash pattern in user units (`stroke-dashoffset`).
     pub dash_offset: f64,
     /// `vector-effect: non-scaling-stroke` (SVG 2 §13.6): the stroke width is
@@ -190,7 +193,7 @@ pub struct SvgGroupDraw {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SvgPathDraw {
     /// Path geometry in the element's local user coordinate system.
-    pub ops: Vec<SvgPathOp>,
+    pub ops: Arc<[SvgPathOp]>,
     /// Optional fill `(paint, fill_rule, fill_opacity)` for solid or linear gradients.
     pub fill: Option<(SvgPaint, SvgFillRule, f64)>,
     /// Optional radial-gradient fill `(gradient, fill_rule, fill_opacity)` (SVG 2 §13.2.3).
@@ -883,7 +886,7 @@ struct LinearGradDef {
     user_space: bool,
     spread: SvgSpread,
     transform: [f64; 6],
-    stops: Vec<(f64, Rgba)>,
+    stops: SvgStops,
     linear_rgb: bool,
 }
 
@@ -895,13 +898,13 @@ struct RadialGradDef {
     user_space: bool,
     spread: SvgSpread,
     transform: [f64; 6],
-    stops: Vec<(f64, Rgba)>,
+    stops: SvgStops,
     linear_rgb: bool,
 }
 
 /// Parses `<stop>` children, resolving each stop's `currentColor` against its
 /// own inherited color (SVG 2 §14.2.2: stop color belongs to the stop).
-fn parse_grad_stops(node: &SvgNode<'_>, inherited_color: Rgba) -> Vec<(f64, Rgba)> {
+fn parse_grad_stops(node: &SvgNode<'_>, inherited_color: Rgba) -> SvgStops {
     let mut stops = Vec::new();
     let mut last_offset = 0.0_f64;
     for child in node.children {
@@ -944,7 +947,7 @@ fn parse_grad_stops(node: &SvgNode<'_>, inherited_color: Rgba) -> Vec<(f64, Rgba
         }
         stops.push((last_offset, color));
     }
-    stops
+    stops.into()
 }
 
 fn parse_spread_method(node: &SvgNode<'_>, default: SvgSpread) -> SvgSpread {

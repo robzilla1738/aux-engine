@@ -19,7 +19,7 @@ use ae_css::values::{LengthPercentage, ValueContext};
 use super::transform::{TransformContext, local_transform};
 use super::{
     GradientDef, ResolvedPathPaint, SvgFillRule, SvgGroupDraw, SvgImageDraw, SvgLineCap,
-    SvgLineJoin, SvgPathDraw, SvgPathOp, SvgStroke, apply_affine, attr_len,
+    SvgLineJoin, SvgPathDraw, SvgPathOp, SvgStops, SvgStroke, apply_affine, attr_len,
     extract_url_fragment_id, mul_svg_affine, ops_transformed_bounds, parse_dash_array,
     parse_dash_length, parse_linear_grad_def, parse_radial_grad_def, parse_svg_color,
     percent_decode_fragment, rect_to_svg_ops, resolve_paint, shape_ops, svg_prop,
@@ -44,8 +44,9 @@ pub const SVG_NATURAL_SIZE: &str = "natural size";
 /// clip paths. Directly authored elements are not charged. Chrome finishes a
 /// quarter million instances in seconds and not a million in ninety.
 const MAX_EXPANSIONS: usize = 1 << 20;
-/// Path commands of instantiated shapes, which bounds the memory they hold.
-const MAX_EXPANDED_COMMANDS: usize = 1 << 23;
+/// Path commands of instantiated shapes, which bounds the work of placing them;
+/// the geometry itself is shared and the painter bounds what it emits.
+const MAX_EXPANDED_COMMANDS: usize = 1 << 25;
 /// Open filter, mask, clip, and viewport groups, and masks or `feImage`
 /// references inside one another. Both recurse in the painter, which runs deep
 /// trees on their own stack; this bounds that stack.
@@ -100,7 +101,14 @@ struct WalkCtx<'a> {
     /// Measured bounding boxes, by node, viewport, and [`Extent`].
     boxes: RefCell<HashMap<BoxKey, Option<[f64; 4]>>>,
     open_measures: Cell<usize>,
+    /// Shape geometry by node and viewport, shared by every instance.
+    shapes: RefCell<HashMap<ShapeKey, Arc<[SvgPathOp]>>>,
+    /// Dash lengths by declaration and viewport.
+    dashes: RefCell<HashMap<DashKey, Arc<[f64]>>>,
 }
+
+type ShapeKey = (usize, [u64; 2]);
+type DashKey = (usize, usize, [u64; 2]);
 
 type BoxKey = (usize, [u64; 2], bool);
 
@@ -183,10 +191,10 @@ impl OpenElements {
 
 #[derive(Clone)]
 struct DrawState {
-    fill_raw: Option<String>,
+    fill_raw: Option<Rc<str>>,
     fill_rule: SvgFillRule,
     fill_opacity: f64,
-    stroke_raw: Option<String>,
+    stroke_raw: Option<Rc<str>>,
     stroke_width: f64,
     stroke_linecap: SvgLineCap,
     stroke_linejoin: SvgLineJoin,
@@ -194,14 +202,16 @@ struct DrawState {
     stroke_opacity: f64,
     opacity: f64,
     current_color: Rgba,
-    dash_raw: Option<String>,
-    dash_offset_raw: Option<String>,
+    dash_raw: Option<Rc<str>>,
+    /// Where `dash_raw` was declared, so that its lengths are parsed once.
+    dash_key: (usize, usize),
+    dash_offset_raw: Option<Rc<str>>,
     non_scaling_stroke: bool,
     visible: bool,
     stored_arrangement: bool,
-    marker_start_raw: Option<String>,
-    marker_mid_raw: Option<String>,
-    marker_end_raw: Option<String>,
+    marker_start_raw: Option<Rc<str>>,
+    marker_mid_raw: Option<Rc<str>>,
+    marker_end_raw: Option<Rc<str>>,
     font_size: f64,
 }
 
@@ -220,6 +230,7 @@ impl DrawState {
             opacity: 1.0,
             current_color,
             dash_raw: None,
+            dash_key: (0, 0),
             dash_offset_raw: None,
             non_scaling_stroke: false,
             visible: true,
@@ -234,18 +245,18 @@ impl DrawState {
     fn apply_markers(&mut self, node: &SvgNode<'_>) {
         // Spec: SVG 2 §13.7 — `marker` is a shorthand for all three positions.
         if let Some(v) = svg_prop(node, "marker") {
-            self.marker_start_raw = Some(v.to_owned());
-            self.marker_mid_raw = Some(v.to_owned());
-            self.marker_end_raw = Some(v.to_owned());
+            self.marker_start_raw = Some(Rc::from(v));
+            self.marker_mid_raw = Some(Rc::from(v));
+            self.marker_end_raw = Some(Rc::from(v));
         }
         if let Some(v) = svg_prop(node, "marker-start") {
-            self.marker_start_raw = Some(v.to_owned());
+            self.marker_start_raw = Some(Rc::from(v));
         }
         if let Some(v) = svg_prop(node, "marker-mid") {
-            self.marker_mid_raw = Some(v.to_owned());
+            self.marker_mid_raw = Some(Rc::from(v));
         }
         if let Some(v) = svg_prop(node, "marker-end") {
-            self.marker_end_raw = Some(v.to_owned());
+            self.marker_end_raw = Some(Rc::from(v));
         }
     }
 
@@ -257,7 +268,7 @@ impl DrawState {
             next.current_color = c;
         }
         if let Some(v) = svg_prop(node, "fill") {
-            next.fill_raw = Some(v.to_owned());
+            next.fill_raw = Some(Rc::from(v));
         }
         if let Some(v) = svg_prop(node, "fill-rule") {
             next.fill_rule = if v.trim().eq_ignore_ascii_case("evenodd") {
@@ -270,7 +281,7 @@ impl DrawState {
             next.fill_opacity = v.clamp(0.0, 1.0);
         }
         if let Some(v) = svg_prop(node, "stroke") {
-            next.stroke_raw = Some(v.to_owned());
+            next.stroke_raw = Some(Rc::from(v));
         }
         if let Some(v) = svg_prop(node, "stroke-width")
             .and_then(|s| s.trim().trim_end_matches("px").parse::<f64>().ok())
@@ -304,10 +315,11 @@ impl DrawState {
             next.opacity *= v.clamp(0.0, 1.0);
         }
         if let Some(v) = svg_prop(node, "stroke-dasharray") {
-            next.dash_raw = Some(v.to_owned());
+            next.dash_raw = Some(Rc::from(v));
+            next.dash_key = (v.as_ptr().addr(), v.len());
         }
         if let Some(v) = svg_prop(node, "stroke-dashoffset") {
-            next.dash_offset_raw = Some(v.to_owned());
+            next.dash_offset_raw = Some(Rc::from(v));
         }
         // Spec: CSS 2.2 §11.2 — `visibility` inherits and a child can turn it
         // back on.
@@ -456,6 +468,8 @@ pub fn collect_svg_node_draws_with_stats(
         open_masks: Cell::new(0),
         boxes: RefCell::new(HashMap::new()),
         open_measures: Cell::new(0),
+        shapes: RefCell::new(HashMap::new()),
+        dashes: RefCell::new(HashMap::new()),
     };
     ctx.open.borrow_mut().push(root);
     let draws = Walker::collect(
@@ -731,7 +745,7 @@ impl<'a> Walker<'_, 'a> {
         };
         // Spec: SVG 2 §§10 and 12.3 — a graphics element with nothing to draw
         // is not rendered, so its filter does not run either.
-        let Some(graphic) = graphic(node, &site) else {
+        let Some(graphic) = graphic(self.ctx, node, &site) else {
             return;
         };
         self.open_element(node);
@@ -919,7 +933,7 @@ impl<'a> Walker<'_, 'a> {
     }
 
     /// Draws one basic shape or path and its markers.
-    fn visit_shape(&mut self, node: &'a SvgNode<'a>, ops: Vec<SvgPathOp>, site: &Site) {
+    fn visit_shape(&mut self, node: &'a SvgNode<'a>, ops: Arc<[SvgPathOp]>, site: &Site) {
         let state = &site.state;
         let markers =
             if state.visible && matches!(node.name, "path" | "line" | "polyline" | "polygon") {
@@ -946,7 +960,7 @@ impl<'a> Walker<'_, 'a> {
     /// Spec: SVG 2 §13.7 — marker instances in vertex order.
     fn marker_steps(&self, ops: &[SvgPathOp], site: &Site) -> Vec<Step<'a>> {
         let state = &site.state;
-        let find = |raw: &Option<String>| {
+        let find = |raw: &Option<Rc<str>>| {
             raw.as_deref()
                 .and_then(extract_url_fragment_id)
                 .and_then(|id| self.ctx.definition(&id, "marker"))
@@ -1046,21 +1060,58 @@ fn measure<'a>(
     measured
 }
 
+/// The dash lengths of `state`, parsed once for each declaration.
+fn shared_dashes(ctx: &WalkCtx<'_>, state: &DrawState, viewport: (f64, f64)) -> Arc<[f64]> {
+    let Some(raw) = state.dash_raw.as_deref() else {
+        return Arc::default();
+    };
+    let key = (
+        state.dash_key.0,
+        state.dash_key.1,
+        [viewport.0.to_bits(), viewport.1.to_bits()],
+    );
+    if let Some(shared) = ctx.dashes.borrow().get(&key) {
+        return Arc::clone(shared);
+    }
+    let parsed: Arc<[f64]> = parse_dash_array(raw, viewport).into();
+    ctx.dashes.borrow_mut().insert(key, Arc::clone(&parsed));
+    parsed
+}
+
+/// The geometry of a shape, shared by every instance of the element; `None`
+/// when it has nothing to draw.
+fn shared_shape(
+    ctx: &WalkCtx<'_>,
+    node: &SvgNode<'_>,
+    viewport: (f64, f64),
+) -> Option<Arc<[SvgPathOp]>> {
+    let key = (
+        std::ptr::from_ref(node).addr(),
+        [viewport.0.to_bits(), viewport.1.to_bits()],
+    );
+    if let Some(shared) = ctx.shapes.borrow().get(&key) {
+        return Some(Arc::clone(shared));
+    }
+    let ops: Arc<[SvgPathOp]> = shape_ops(node, viewport)
+        .filter(|ops| !ops.is_empty())?
+        .into();
+    ctx.shapes.borrow_mut().insert(key, Arc::clone(&ops));
+    Some(ops)
+}
+
 /// What an element draws itself.
 enum Graphic {
-    Shape(Vec<SvgPathOp>),
+    Shape(Arc<[SvgPathOp]>),
     Image(Box<SvgImageDraw>),
     /// A container, a reference, or an element this walk does not draw.
     Other,
 }
 
 /// `None` when a shape or image has nothing to draw.
-fn graphic(node: &SvgNode<'_>, site: &Site) -> Option<Graphic> {
+fn graphic(ctx: &WalkCtx<'_>, node: &SvgNode<'_>, site: &Site) -> Option<Graphic> {
     match node.name {
         "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
-            shape_ops(node, site.viewport)
-                .filter(|ops| !ops.is_empty())
-                .map(Graphic::Shape)
+            shared_shape(ctx, node, site.viewport).map(Graphic::Shape)
         }
         "image" => svg_image_draw(node, site).map(|draw| Graphic::Image(Box::new(draw))),
         _ => Some(Graphic::Other),
@@ -1141,9 +1192,13 @@ fn viewport_clip_mask(tx: [f64; 6], w: f64, h: f64) -> Arc<[SvgDraw]> {
 }
 
 /// One opaque shape of a clip.
-fn solid_mask_shape(ops: Vec<SvgPathOp>, rule: SvgFillRule, transform: [f64; 6]) -> SvgDraw {
+fn solid_mask_shape(
+    ops: impl Into<Arc<[SvgPathOp]>>,
+    rule: SvgFillRule,
+    transform: [f64; 6],
+) -> SvgDraw {
     SvgDraw::Path(Box::new(SvgPathDraw {
-        ops,
+        ops: ops.into(),
         fill: Some((SvgPaint::Solid(Rgba::WHITE), rule, 1.0)),
         radial_fill: None,
         stroke: None,
@@ -1245,7 +1300,7 @@ fn switch_child_passes(child: &SvgNode<'_>) -> bool {
 /// The draw of one shape; a hidden shape keeps its geometry without paint.
 fn svg_shape_draw(
     node: &SvgNode<'_>,
-    ops: Vec<SvgPathOp>,
+    ops: Arc<[SvgPathOp]>,
     site: &Site,
     ctx: &WalkCtx<'_>,
 ) -> SvgPathDraw {
@@ -1276,11 +1331,7 @@ fn svg_shape_draw(
                 ResolvedPathPaint::Standard(p) => (p, None),
                 ResolvedPathPaint::Radial(r) => (SvgPaint::Solid(Rgba::TRANSPARENT), Some(r)),
             };
-            let dash_array = state
-                .dash_raw
-                .as_deref()
-                .map(|raw| parse_dash_array(raw, viewport))
-                .unwrap_or_default();
+            let dash_array = shared_dashes(ctx, state, viewport);
             let diag = f64::midpoint(viewport.0 * viewport.0, viewport.1 * viewport.1).sqrt();
             let dash_offset = state
                 .dash_offset_raw
@@ -1990,14 +2041,17 @@ fn rgba_to_luminance_alpha(rgba: Rgba) -> Rgba {
     Rgba::new(1.0, 1.0, 1.0, (lum * rgba.a).clamp(0.0, 1.0))
 }
 
+fn luminance_stops(stops: &SvgStops) -> SvgStops {
+    stops
+        .iter()
+        .map(|&(offset, rgba)| (offset, rgba_to_luminance_alpha(rgba)))
+        .collect()
+}
+
 fn convert_paint_to_luminance_alpha(paint: &mut SvgPaint) {
     match paint {
         SvgPaint::Solid(rgba) => *rgba = rgba_to_luminance_alpha(*rgba),
-        SvgPaint::Linear(grad) => {
-            for (_, rgba) in &mut grad.stops {
-                *rgba = rgba_to_luminance_alpha(*rgba);
-            }
-        }
+        SvgPaint::Linear(grad) => grad.stops = luminance_stops(&grad.stops),
     }
 }
 
@@ -2006,16 +2060,12 @@ fn convert_mask_draw_to_luminance_alpha(draw: &mut SvgPathDraw) {
         convert_paint_to_luminance_alpha(paint);
     }
     if let Some((ref mut radial, _, _)) = draw.radial_fill {
-        for (_, rgba) in &mut radial.stops {
-            *rgba = rgba_to_luminance_alpha(*rgba);
-        }
+        radial.stops = luminance_stops(&radial.stops);
     }
     if let Some(ref mut stroke) = draw.stroke {
         convert_paint_to_luminance_alpha(&mut stroke.paint);
         if let Some(ref mut radial) = stroke.radial {
-            for (_, rgba) in &mut radial.stops {
-                *rgba = rgba_to_luminance_alpha(*rgba);
-            }
+            radial.stops = luminance_stops(&radial.stops);
         }
     }
 }

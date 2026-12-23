@@ -324,6 +324,90 @@ fn dest_fill_kind(rect: ae_raster::Rect, alpha: f32) -> Option<DisplayItemKind> 
     })
 }
 
+// Output is what costs memory, so it is what the limits count: the commands of
+// the paths a display list holds, its gradient stops, and the dash entries
+// walked to make them.
+
+/// Output of the SVG content of one display list.
+const MAX_SVG_OUTPUT: usize = 1 << 23;
+/// Commands of one stroke outline piece, well within what flattening accepts.
+const PIECE_COMMANDS: usize = 1 << 16;
+/// Points of one stroked run; longer runs are stroked in overlapping pieces.
+const PIECE_POINTS: usize = 1 << 13;
+/// Gradient stops kept apart; stops closer than one part in this many merge.
+const MAX_GRADIENT_STOPS: usize = 1024;
+
+/// Stroke outlines cut into paths that a rasterizer can flatten.
+struct Outline {
+    pieces: Vec<Path>,
+    builder: PathBuilder,
+    /// Commands in `builder`.
+    current: usize,
+    total: usize,
+    limit: usize,
+}
+
+impl Outline {
+    fn new(limit: usize) -> Self {
+        Self {
+            pieces: Vec::new(),
+            builder: PathBuilder::new(),
+            current: 0,
+            total: 0,
+            limit,
+        }
+    }
+
+    /// Adds one closed ring; `None` when the outline passes its limit.
+    fn ring(&mut self, ring: &[[f64; 2]]) -> Option<()> {
+        let commands = ring.len() + 1;
+        self.total = self.total.checked_add(commands)?;
+        if self.total > self.limit {
+            return None;
+        }
+        emit_poly_ring(ring, &mut self.builder)?;
+        self.current += commands;
+        if self.current >= PIECE_COMMANDS {
+            self.pieces
+                .push(std::mem::replace(&mut self.builder, PathBuilder::new()).finish());
+            self.current = 0;
+        }
+        Some(())
+    }
+
+    fn finish(mut self) -> Vec<Path> {
+        let last = self.builder.finish();
+        if !last.is_empty() {
+            self.pieces.push(last);
+        }
+        self.pieces
+    }
+}
+
+/// Takes `amount` of output from the display list's budget, or counts the
+/// drawing as unsupported.
+fn charge(diagnostics: &mut BuildDiagnostics, amount: usize) -> bool {
+    let total = diagnostics.svg_output.saturating_add(amount);
+    if total > MAX_SVG_OUTPUT {
+        diagnostics.unsupported_svg_surfaces += 1;
+        return false;
+    }
+    diagnostics.svg_output = total;
+    true
+}
+
+/// A fill path the rasterizer can flatten at any device scale in use.
+fn fillable(path: &Path) -> bool {
+    let large = path
+        .control_bounds()
+        .is_some_and(|bounds| bounds.width() > 65_536.0 || bounds.height() > 65_536.0);
+    if path.commands().len() <= PIECE_COMMANDS && !large {
+        return true;
+    }
+    path.flatten(ae_raster::cpu::REFERENCE_FLATTEN_TOLERANCE / 4.0)
+        .is_ok()
+}
+
 fn collect_path_draw_kinds(
     frame: Frame,
     draw: &SvgPathDraw,
@@ -339,44 +423,194 @@ fn collect_path_draw_kinds(
         (None, None) => None,
     };
     if let Some((paint, radial, rule, opacity)) = fill
+        && charge(diagnostics, draw.ops.len() + stop_count(paint, radial))
         && let Some(path) = ops_to_raster_path(&draw.ops, draw.transform, left, top)
     {
         let rule = match rule {
             SvgFillRule::NonZero => FillRule::NonZero,
             SvgFillRule::EvenOdd => FillRule::EvenOdd,
         };
-        paints.push((path, rule, paint, radial, opacity));
+        if fillable(&path) {
+            paints.push((vec![path], rule, paint, radial, opacity));
+        } else {
+            diagnostics.unsupported_svg_surfaces += 1;
+        }
     }
     if let Some(stroke) = &draw.stroke
         && stroke.width > 0.0
-        && let Some(path) =
-            stroke_ops_to_path(&draw.ops, draw.transform, left, top, stroke, frame.visible)
     {
         let radial = stroke.radial.as_ref();
-        paints.push((
-            path,
-            FillRule::NonZero,
-            &stroke.paint,
-            radial,
-            stroke.opacity,
-        ));
-    }
-    let mut overflows = false;
-    for (path, rule, paint, radial, opacity) in paints {
-        overflows |= path.control_bounds().is_some_and(|bounds| {
-            frame.overflows(BoxRect {
-                x0: f64::from(bounds.x0),
-                y0: f64::from(bounds.y0),
-                x1: f64::from(bounds.x1),
-                y1: f64::from(bounds.y1),
-            })
-        });
-        match paint_to_display_kind(path, rule, paint, radial, opacity, frame.origin) {
-            Some(kind) => kinds.push(kind),
-            None => diagnostics.unresolved_images += 1,
+        let entries = stroke.dash_array.len() + stop_count(&stroke.paint, radial);
+        if charge(diagnostics, draw.ops.len() + entries) {
+            let pieces = stroke_pieces(draw, frame, stroke, diagnostics);
+            paints.push((
+                pieces,
+                FillRule::NonZero,
+                &stroke.paint,
+                radial,
+                stroke.opacity,
+            ));
         }
     }
+    let mut overflows = false;
+    for (pieces, rule, paint, radial, opacity) in paints {
+        let Some(bounds) = union_bounds(&pieces) else {
+            continue;
+        };
+        overflows |= frame.overflows(bounds);
+        let fill = |path| paint_to_display_kind(path, rule, paint, radial, opacity, frame.origin);
+        push_pieces(
+            pieces,
+            bounds,
+            translucent(paint, radial, opacity),
+            &fill,
+            kinds,
+        );
+    }
     overflows
+}
+
+/// The stroke outline of `draw`, dashes included. Dashes that do not fit the
+/// output budget are drawn as a solid stroke, so the line stays visible.
+fn stroke_pieces(
+    draw: &SvgPathDraw,
+    frame: Frame,
+    stroke: &SvgStroke,
+    diagnostics: &mut BuildDiagnostics,
+) -> Vec<Path> {
+    let [left, top] = frame.origin;
+    let outline = |dashed: bool, diagnostics: &BuildDiagnostics| {
+        let remaining = MAX_SVG_OUTPUT.saturating_sub(diagnostics.svg_output);
+        let mut outline = Outline::new(remaining);
+        stroke_ops_to_path(
+            &draw.ops,
+            draw.transform,
+            [left, top],
+            stroke,
+            dashed,
+            frame.visible,
+            &mut outline,
+        )
+        .map(|()| (outline.total, outline.finish()))
+    };
+    let made = outline(true, diagnostics).or_else(|| {
+        diagnostics.unsupported_svg_surfaces += 1;
+        outline(false, diagnostics)
+    });
+    let Some((commands, pieces)) = made else {
+        return Vec::new();
+    };
+    diagnostics.svg_output += commands;
+    pieces
+}
+
+fn stop_count(paint: &SvgPaint, radial: Option<&SvgRadialGradient>) -> usize {
+    match (paint, radial) {
+        (_, Some(radial)) => radial.stops.len(),
+        (SvgPaint::Linear(linear), None) => linear.stops.len(),
+        (SvgPaint::Solid(_), None) => 0,
+    }
+}
+
+fn translucent(paint: &SvgPaint, radial: Option<&SvgRadialGradient>, opacity: f64) -> bool {
+    let clear = |stops: &[(f64, Rgba)]| stops.iter().any(|(_, color)| color.a < 1.0);
+    opacity < 1.0
+        || match (paint, radial) {
+            (_, Some(radial)) => clear(&radial.stops),
+            (SvgPaint::Linear(linear), None) => clear(&linear.stops),
+            (SvgPaint::Solid(color), None) => color.a < 1.0,
+        }
+}
+
+fn union_bounds(pieces: &[Path]) -> Option<BoxRect> {
+    pieces
+        .iter()
+        .filter_map(Path::control_bounds)
+        .map(|bounds| BoxRect {
+            x0: f64::from(bounds.x0),
+            y0: f64::from(bounds.y0),
+            x1: f64::from(bounds.x1),
+            y1: f64::from(bounds.y1),
+        })
+        .reduce(|a, b| BoxRect {
+            x0: a.x0.min(b.x0),
+            y0: a.y0.min(b.y0),
+            x1: a.x1.max(b.x1),
+            y1: a.y1.max(b.y1),
+        })
+}
+
+/// Paints the pieces of one outline. Pieces may overlap, so a translucent
+/// paint goes once over their union.
+fn push_pieces(
+    mut pieces: Vec<Path>,
+    bounds: BoxRect,
+    translucent: bool,
+    fill: &dyn Fn(Path) -> Option<DisplayItemKind>,
+    kinds: &mut Vec<DisplayItemKind>,
+) {
+    if !translucent || pieces.len() <= 1 {
+        kinds.extend(pieces.drain(..).filter_map(fill));
+        return;
+    }
+    let Some(area) = bounds.raster() else {
+        return;
+    };
+    let mut rect = PathBuilder::new();
+    let corners = [
+        [bounds.x0, bounds.y0],
+        [bounds.x1, bounds.y0],
+        [bounds.x1, bounds.y1],
+        [bounds.x0, bounds.y1],
+    ];
+    if emit_poly_ring(&corners, &mut rect).is_none() {
+        return;
+    }
+    let Some(layer) = fill(rect.finish()) else {
+        return;
+    };
+    kinds.push(DisplayItemKind::AlphaMaskedGroup {
+        layers: vec![layer],
+        mask_layers: pieces
+            .into_iter()
+            .map(|path| DisplayItemKind::FillPath {
+                path,
+                fill_rule: FillRule::NonZero,
+                color: LinearColor::WHITE,
+            })
+            .collect(),
+        bounds: area,
+    });
+}
+
+/// Gradient stops in the raster model, with stops too close to tell apart
+/// merged so that the list stays short.
+fn raster_stops(stops: &[(f64, Rgba)], alpha_scale: f32) -> Vec<GradientStop> {
+    #[allow(clippy::cast_precision_loss)]
+    let grid = (MAX_GRADIENT_STOPS / 2) as f64;
+    let bucket = |offset: f64| (offset * grid).floor();
+    let crowded = stops.len() > MAX_GRADIENT_STOPS;
+    stops
+        .iter()
+        .enumerate()
+        .filter(|&(index, &(offset, _))| {
+            // The first and last stop of each cell keep hard edges.
+            !crowded
+                || index == 0
+                || bucket(stops[index - 1].0) < bucket(offset)
+                || stops
+                    .get(index + 1)
+                    .is_none_or(|next| bucket(next.0) > bucket(offset))
+        })
+        .filter_map(|(_, &(offset, rgba))| {
+            let mut color = linear_color(rgba)?;
+            color.a *= alpha_scale;
+            Some(GradientStop {
+                offset: offset as f32,
+                color,
+            })
+        })
+        .collect()
 }
 
 fn paint_to_display_kind(
@@ -395,18 +629,7 @@ fn paint_to_display_kind(
         if !(grad.rx > 0.0 && grad.ry > 0.0 && grad.rx.is_finite() && grad.ry.is_finite()) {
             return None;
         }
-        let stops = grad
-            .stops
-            .iter()
-            .filter_map(|(offset, rgba)| {
-                let mut color = linear_color(*rgba)?;
-                color.a *= alpha_scale;
-                Some(GradientStop {
-                    offset: *offset as f32,
-                    color,
-                })
-            })
-            .collect::<Vec<_>>();
+        let stops = raster_stops(&grad.stops, alpha_scale);
         if stops.is_empty() {
             return None;
         }
@@ -445,18 +668,7 @@ fn paint_to_display_kind(
             // shears the bands. Solve for the device-space line whose
             // perpendicular projection reproduces `t(p)`.
             let (sx, sy, ex, ey) = linear_gradient_device_line(grad);
-            let stops = grad
-                .stops
-                .iter()
-                .filter_map(|(offset, rgba)| {
-                    let mut color = linear_color(*rgba)?;
-                    color.a *= alpha_scale;
-                    Some(GradientStop {
-                        offset: *offset as f32,
-                        color,
-                    })
-                })
-                .collect::<Vec<_>>();
+            let stops = raster_stops(&grad.stops, alpha_scale);
             if stops.is_empty() {
                 return None;
             }
@@ -635,14 +847,17 @@ fn ops_to_raster_path(
     (!path.is_empty()).then_some(path)
 }
 
+/// Strokes `ops` into `outline`; `None` when it passes the outline's limit or
+/// cannot be placed.
 fn stroke_ops_to_path(
     ops: &[SvgPathOp],
     tx: [f64; 6],
-    offset_x: f64,
-    offset_y: f64,
+    [offset_x, offset_y]: [f64; 2],
     stroke: &SvgStroke,
+    dashed: bool,
     visible: BoxRect,
-) -> Option<Path> {
+    outline: &mut Outline,
+) -> Option<()> {
     // Spec: SVG 2 §13.6 — `non-scaling-stroke` keeps the stroke width (and
     // its dash pattern) in device pixels.
     let scale = if stroke.non_scaling {
@@ -652,10 +867,9 @@ fn stroke_ops_to_path(
     };
     let half_w = 0.5 * stroke.width * scale;
     if !(half_w > 0.0 && half_w.is_finite()) {
-        return None;
+        return Some(());
     }
     let subpaths = flatten_ops_to_subpaths(ops, tx, offset_x, offset_y);
-    let mut builder = PathBuilder::new();
     // Spec: SVG 2 §9.9 — `pathLength` rescales distance-along-the-path, so
     // dash lengths multiply by computed length over the author's length.
     let dash_scale = match stroke.path_length {
@@ -672,7 +886,7 @@ fn stroke_ops_to_path(
         }
         None => scale,
     };
-    if !stroke.dash_array.is_empty() {
+    if dashed && !stroke.dash_array.is_empty() {
         let lengths: Vec<f64> = stroke.dash_array.iter().map(|d| d * dash_scale).collect();
         // Spec: SVG 2 §13.5.7 — a closed subpath dashes along its ring; each
         // dash is an open segment with the stroke's caps.
@@ -695,21 +909,54 @@ fn stroke_ops_to_path(
             viewport: [visible.x0, visible.y0, visible.x1, visible.y1],
         };
         match for_each_dash(&rings, &params, &mut |dash, cap| {
-            append_stroked_subpath(dash, false, half_w, stroke, cap, &mut builder)
+            append_stroked_run(dash, false, half_w, stroke, cap, outline)
         }) {
             Dashing::Solid => {}
             Dashing::Stopped => return None,
-            Dashing::Done => {
-                let path = builder.finish();
-                return (!path.is_empty()).then_some(path);
-            }
+            Dashing::Done => return Some(()),
         }
     }
     for (pts, closed) in subpaths {
-        append_stroked_subpath(&pts, closed, half_w, stroke, stroke.line_cap, &mut builder)?;
+        append_stroked_run(&pts, closed, half_w, stroke, stroke.line_cap, outline)?;
     }
-    let path = builder.finish();
-    (!path.is_empty()).then_some(path)
+    Some(())
+}
+
+/// Strokes one run of points. A run too long for one piece is cut into pieces
+/// that share a segment, with flat ends at the cuts.
+fn append_stroked_run(
+    pts: &[[f64; 2]],
+    closed: bool,
+    half_w: f64,
+    stroke: &SvgStroke,
+    cap: SvgLineCap,
+    outline: &mut Outline,
+) -> Option<()> {
+    if pts.len() <= PIECE_POINTS {
+        return append_stroked_subpath(pts, closed, half_w, stroke, [cap; 2], outline);
+    }
+    let mut line = pts.to_vec();
+    if closed {
+        line.extend_from_slice(&pts[..2]);
+    }
+    let mut start = 0;
+    loop {
+        let end = (start + PIECE_POINTS + 2).min(line.len());
+        let flat = SvgLineCap::Butt;
+        let caps = [
+            if start == 0 && !closed { cap } else { flat },
+            if end == line.len() && !closed {
+                cap
+            } else {
+                flat
+            },
+        ];
+        append_stroked_subpath(&line[start..end], false, half_w, stroke, caps, outline)?;
+        if end == line.len() {
+            return Some(());
+        }
+        start += PIECE_POINTS;
+    }
 }
 
 /// Total length of one flattened subpath in device pixels.
@@ -841,8 +1088,8 @@ fn append_stroked_subpath(
     closed: bool,
     half_w: f64,
     stroke: &SvgStroke,
-    cap: SvgLineCap,
-    builder: &mut PathBuilder,
+    [start_cap, end_cap]: [SvgLineCap; 2],
+    outline: &mut Outline,
 ) -> Option<()> {
     if pts.len() < 2 {
         return Some(());
@@ -891,9 +1138,9 @@ fn append_stroked_subpath(
             let neg_cur = [-normals[i][0], -normals[i][1]];
             add_join(clean[i], neg_cur, neg_prev, half_w, stroke, &mut inner);
         }
-        emit_poly_ring(&outer, builder)?;
+        outline.ring(&outer)?;
         inner.reverse();
-        emit_poly_ring(&inner, builder)?;
+        outline.ring(&inner)?;
         return Some(());
     }
     let mut ring = Vec::new();
@@ -902,7 +1149,7 @@ fn append_stroked_subpath(
         [-dirs[0][0], -dirs[0][1]],
         normals[0],
         half_w,
-        cap,
+        start_cap,
         &mut ring,
     );
     for i in 1..clean.len() - 1 {
@@ -922,7 +1169,7 @@ fn append_stroked_subpath(
         dirs[last_seg],
         [-normals[last_seg][0], -normals[last_seg][1]],
         half_w,
-        cap,
+        end_cap,
         &mut ring,
     );
     for i in (1..clean.len() - 1).rev() {
@@ -930,7 +1177,7 @@ fn append_stroked_subpath(
         let neg_prev = [-normals[i - 1][0], -normals[i - 1][1]];
         add_join(clean[i], neg_cur, neg_prev, half_w, stroke, &mut ring);
     }
-    emit_poly_ring(&ring, builder)
+    outline.ring(&ring)
 }
 
 fn add_cap(

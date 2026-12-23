@@ -921,3 +921,85 @@ fn a_missing_clip_or_mask_reference_leaves_the_group_drawn() -> TestResult {
     sample(&image, 25, 5, [0, 128, 0])?;
     sample(&image, 35, 5, [0, 128, 0])
 }
+
+#[test]
+fn thousands_of_dashes_draw_in_pieces() -> TestResult {
+    let mut grid = String::new();
+    for line in 0..400 {
+        write!(grid, "M0 {}H1000", line * 2)?;
+    }
+    for body in [
+        format!(
+            r#"<svg width="1000" height="800"><path d="{grid}" stroke="green"
+              stroke-width="2" stroke-linecap="round" stroke-dasharray="0 4"/></svg>"#
+        ),
+        r#"<svg width="600000" height="800"><path d="M0 1H600000" stroke="green"
+          stroke-width="2" stroke-dasharray="1 1"/></svg>"#
+            .to_owned(),
+    ] {
+        let image = render(&body)?;
+        // Both drawings cover the second row, half of it inked.
+        let inked = (0..64_u32)
+            .filter(|&x| image.rgba()[usize::try_from((80 + x) * 4).unwrap_or(0)] < 200)
+            .count();
+        assert!(inked >= 16, "{inked}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_translucent_dashed_stroke_cut_into_pieces_paints_once() -> TestResult {
+    // Enough lines for several pieces, each crossing the same vertical line.
+    let mut grid = String::from("M40 0V100");
+    for line in 0..100 {
+        write!(grid, "M0 {line}.5H8000")?;
+    }
+    let image = render(&format!(
+        r#"<svg width="8000" height="100"><path d="{grid}" stroke="black" stroke-opacity="0.5"
+          stroke-width="1" stroke-dasharray="100 1"/></svg>"#
+    ))?;
+    for y in [0, 50, 99] {
+        sample(&image, 40, y, [127, 127, 127])?;
+        sample(&image, 3, y, [127, 127, 127])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn output_past_the_budget_is_left_out_without_failing_the_page() -> TestResult {
+    let dashes = "1 1 ".repeat(1000);
+    let stops = r#"<stop offset="0.5" stop-color="green"/>"#.repeat(3000);
+    let mut uses = String::new();
+    for index in 0..20_000 {
+        write!(uses, r##"<use href="#l" y="{}"/>"##, index % 40)?;
+    }
+    let mut points = String::from("M0 0");
+    for index in 0..4000 {
+        write!(points, "L{} {}", index % 80, index % 40)?;
+    }
+    for shape in [
+        r#"<path d="M0 0H80" stroke="green" stroke-dasharray="1 1"/>"#.to_owned(),
+        format!(r#"<path d="M0 0H80" stroke="green" stroke-dasharray="{dashes}"/>"#),
+        format!(r#"<path d="{points}" stroke="green" fill="none"/>"#),
+        format!(
+            r#"<linearGradient id="g">{stops}</linearGradient><rect width="80" height="1" fill="url(#g)"/>"#
+        ),
+    ] {
+        let page = render_html(
+            &format!(
+                r#"<!doctype html><svg width="80" height="40"><defs><g id="l">{shape}</g></defs>{uses}
+                <rect width="10" height="10" fill="red"/></svg>"#
+            ),
+            &RenderOptions::new(80.0),
+        )?;
+        assert_eq!(ae_codec::decode_png(&page.png)?.width(), 80);
+    }
+    // A curve too long to flatten is left out; the rest of the page draws.
+    let page = render_html(
+        r#"<!doctype html><style>body{margin:0}</style><svg width="40" height="10">
+        <path d="M0 0C1e12 1e12 -1e12 1e12 0 0Z"/>
+        <rect x="20" width="10" height="10" fill="green"/></svg>"#,
+        &RenderOptions::new(40.0),
+    )?;
+    sample(&ae_codec::decode_png(&page.png)?, 25, 5, [0, 128, 0])
+}

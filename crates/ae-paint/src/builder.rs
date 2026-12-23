@@ -150,6 +150,8 @@ pub struct BuildDiagnostics {
     pub image_items: usize,
     /// Pixels allocated for SVG gradient and lighting surfaces.
     pub svg_surface_pixels: usize,
+    /// Path commands, gradient stops, and dash entries SVG content has emitted.
+    pub svg_output: usize,
     /// SVG effects whose surfaces exceeded the display-list raster budget.
     pub unsupported_svg_surfaces: usize,
     /// Image references that could not be painted (missing pixels, bad URL,

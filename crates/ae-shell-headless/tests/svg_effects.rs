@@ -334,13 +334,17 @@ fn dashes_on_a_path_that_runs_far_outside_the_viewport_stay_in_phase() -> TestRe
 
 #[test]
 fn dilating_by_more_than_the_region_fills_it() -> TestResult {
-    let image = render(
-        r#"<svg width="60" height="40">
-        <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="60" height="40">
+    // Large enough that a cost growing with the radius would not finish.
+    let page = render_html(
+        r#"<!doctype html><style>body{margin:0} svg{display:block}</style><body>
+        <svg width="780" height="580">
+        <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="780" height="580">
           <feMorphology operator="dilate" radius="100000"/></filter>
         <rect x="20" y="20" width="4" height="4" fill="green" filter="url(#f)"/></svg>"#,
+        &RenderOptions::new(800.0),
     )?;
-    for (x, y) in [(1, 1), (58, 1), (1, 38), (58, 38), (22, 22)] {
+    let image = ae_codec::decode_png(&page.png)?;
+    for (x, y) in [(1, 1), (778, 1), (1, 578), (778, 578), (22, 22)] {
         sample(&image, x, y, [0, 128, 0])?;
     }
     Ok(())

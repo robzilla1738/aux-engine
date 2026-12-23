@@ -461,3 +461,70 @@ fn replacing_the_storage_child_under_write_load_never_overlaps() -> Result<(), S
     client.shutdown();
     Ok(())
 }
+
+/// Stops `pid` and its children: on Linux the worker is a child of the process
+/// the client spawned.
+#[cfg(target_os = "linux")]
+fn suspend(pid: u32) -> Result<(), String> {
+    let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .map_err(|e| e.to_string())?;
+    for target in children
+        .split_whitespace()
+        .chain([pid.to_string().as_str()])
+    {
+        let status = Command::new("kill")
+            .args(["-STOP", target])
+            .status()
+            .map_err(|e| e.to_string())?;
+        assert!(status.success(), "kill -STOP {target} failed");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_storage_child_that_stops_answering_fails_the_call_and_is_replaced() -> Result<(), String> {
+    let dir = TempDir::new("unresponsive");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_ae-storage-proc"));
+    let mut client = StorageProcessClient::spawn(&exe, &dir.0, 8 * 1024 * 1024)
+        .map_err(|e| e.to_string())?
+        .with_call_timeout(Duration::from_secs(2));
+    let scope = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("stuck.example")?,
+        "https://stuck.example",
+        "default",
+    )
+    .map_err(|e| e.to_string())?;
+    seed_scope(&mut client, &scope)?;
+    let get = |id| -> Result<ClientToStorage, String> {
+        Ok(ClientToStorage::Get {
+            req_id: req(id)?,
+            kind: StoreKind::LocalStorage,
+            store: "default".to_owned(),
+            key: u16_bytes("greeting"),
+        })
+    };
+    let stuck = client.child_pid();
+    suspend(stuck)?;
+
+    // On a thread of its own, so a client that waits forever fails the test.
+    let (sent, received) = std::sync::mpsc::channel();
+    let request = get(900)?;
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let failed = client.call(&scope, request).is_err();
+        let _ = sent.send((failed, started.elapsed(), client, scope));
+    });
+    let (failed, waited, mut client, scope) = received
+        .recv_timeout(Duration::from_secs(20))
+        .map_err(|_| "the call never returned")?;
+    assert!(failed, "a stopped child cannot have answered");
+    assert!(waited < Duration::from_secs(12), "waited {waited:?}");
+
+    let reply = client.call(&scope, get(901)?).map_err(|e| e.to_string())?;
+    assert!(matches!(reply, StorageToClient::Value { .. }), "{reply:?}");
+    assert_ne!(client.child_pid(), stuck);
+    client.shutdown();
+    Ok(())
+}

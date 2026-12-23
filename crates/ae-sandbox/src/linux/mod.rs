@@ -13,4 +13,7 @@ pub mod status;
 mod sys;
 
 #[cfg(target_os = "linux")]
-pub(crate) use sys::{apply, check_mprotect_exec_blocked, check_ptrace_blocked, current_status};
+pub(crate) use sys::{
+    apply, check_mprotect_exec_blocked, check_parent_death_signal_locked, check_ptrace_blocked,
+    current_status,
+};

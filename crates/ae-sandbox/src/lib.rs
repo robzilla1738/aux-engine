@@ -750,6 +750,9 @@ mod os_sandbox {
         if !linux::check_mprotect_exec_blocked() {
             failed_checks.push("mprotect-exec");
         }
+        if !linux::check_parent_death_signal_locked() {
+            failed_checks.push("parent-death-signal");
+        }
     }
 }
 

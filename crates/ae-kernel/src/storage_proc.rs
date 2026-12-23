@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_ipc::{IpcError, RendererChannel};
@@ -42,6 +43,8 @@ const MAX_SCOPE_PART_BYTES: usize = 1024;
 const MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
 /// Maximum logical handle tokens carried alongside one `StorageToClient` reply.
 const MAX_REPLY_HANDLES: usize = 64;
+/// Longest wait for the storage child's answer, `fsync` included.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Kernel-trusted four-tuple scope envelope prepended to each `ClientToStorage` frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +174,7 @@ pub struct StorageProcessClient {
     bottle_quota: u64,
     child: SandboxedChild,
     restart_count: u64,
+    call_timeout: Duration,
 }
 
 impl StorageProcessClient {
@@ -217,7 +221,15 @@ impl StorageProcessClient {
             bottle_quota,
             child,
             restart_count: 0,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
         })
+    }
+
+    /// Overrides how long a call waits for the child.
+    #[must_use]
+    pub const fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
     }
 
     /// Canonical profile directory owned by this storage process.
@@ -262,6 +274,12 @@ impl StorageProcessClient {
                 self.restart()?;
                 self.exchange(&envelope)
             }
+            // A child that stopped answering is replaced. The request is not
+            // repeated, because the child may have applied it.
+            Err(err @ KernelError::Ipc(IpcError::Timeout)) => {
+                self.restart()?;
+                Err(err)
+            }
             Err(err) => Err(err),
         }
     }
@@ -272,11 +290,15 @@ impl StorageProcessClient {
     }
 
     fn exchange(&mut self, envelope: &[u8]) -> Result<StorageToClient, KernelError> {
-        self.child
-            .channel
-            .send_raw(envelope)
+        let channel = &mut self.child.channel;
+        // Bounds the send; the receive carries its own deadline.
+        channel
+            .set_deadline(Some(self.call_timeout))
             .map_err(KernelError::Ipc)?;
-        let reply = self.child.channel.recv_raw().map_err(KernelError::Ipc)?;
+        channel.send_raw(envelope).map_err(KernelError::Ipc)?;
+        let reply = channel
+            .recv_raw_within(self.call_timeout)
+            .map_err(KernelError::Ipc)?;
         decode_reply(&reply)
     }
 
@@ -336,10 +358,7 @@ fn spawn_ready(
         ],
     )
     .map_err(KernelError::Sandbox)?;
-    let _ = spawned
-        .channel
-        .set_deadline(Some(std::time::Duration::from_secs(30)));
-    let ready = match spawned.channel.recv_raw() {
+    let ready = match spawned.channel.recv_raw_within(DEFAULT_CALL_TIMEOUT) {
         Ok(frame) => frame,
         Err(err) => {
             let _ = spawned.terminate(CHILD_EXIT_DEADLINE);

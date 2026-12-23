@@ -69,6 +69,8 @@ pub const ERRNO_ENOSYS: u32 = 38;
 pub const PROT_EXEC: u32 = 0x4;
 /// `AF_UNIX` socket domain, the only family the display broker may create.
 const AF_UNIX: u32 = 1;
+/// `prctl(2)` option that sets the parent-death signal.
+const PR_SET_PDEATHSIG: u32 = 1;
 /// `clone(2)` flags required for in-process threads (e.g., GC marker threads).
 const CLONE_VM: u32 = 0x0000_0100;
 const CLONE_THREAD: u32 = 0x0001_0000;
@@ -127,6 +129,7 @@ struct SyscallTable {
     clone3: u32,
     socket: u32,
     socketpair: u32,
+    prctl: u32,
 }
 
 /// Verified Linux x86-64 ABI syscall numbers (`arch/x86/entry/syscalls/syscall_64.tbl`).
@@ -294,6 +297,7 @@ const X86_64_TABLE: SyscallTable = SyscallTable {
     clone3: 435,
     socket: 41,
     socketpair: 53,
+    prctl: 157,
 };
 
 /// Verified Linux ARM64 ABI syscall numbers (`include/uapi/asm-generic/unistd.h`).
@@ -434,6 +438,7 @@ const AARCH64_TABLE: SyscallTable = SyscallTable {
     clone3: 435,
     socket: 198,
     socketpair: 199,
+    prctl: 167,
 };
 
 const fn table_for(arch: LinuxArch) -> &'static SyscallTable {
@@ -460,7 +465,8 @@ const fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 ///
 /// The generated program:
 /// 1. Verifies `seccomp_data.arch` matches `arch` (killing on mismatch).
-/// 2. Rejects `mmap`/`mprotect` with `PROT_EXEC` set (`EPERM`).
+/// 2. Rejects `mmap`/`mprotect` with `PROT_EXEC` set, and `prctl` of the
+///    parent-death signal (`EPERM`).
 /// 3. Denies forbidden filesystem syscalls (`EACCES`) when `!allow_fs`.
 /// 4. Denies `socket`/`connect`/`bind`/`fork`/`vfork`/`clone`/`clone3`/`execve`/`execveat`/`ptrace`/`unshare`/`setns` (`EPERM`) unless explicitly permitted by `filter`.
 /// 5. Permits `socket`/`socketpair` for [`SeccompFilter::DisplayBroker`] only when `domain == AF_UNIX` (`EPERM` otherwise).
@@ -520,6 +526,14 @@ pub fn build_filter(arch: LinuxArch, filter: SeccompFilter, allow_fs: bool) -> V
         prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM));
         prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     }
+
+    // `prctl`, except the option that would let a worker survive the process
+    // that supervises it. The option is an `int`, so only its low half counts.
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, table.prctl, 0, 4));
+    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_PDEATHSIG, 0, 1));
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO_EPERM));
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
     // 3b. Return ENOSYS for `clone3` so pthread falls back to `clone`, whose `flags`
     // register can be verified without pointer dereferencing. Allow `clone` only for
@@ -782,6 +796,31 @@ mod tests {
             recvfrom: 207,
             getcwd: 17,
         });
+    }
+
+    #[test]
+    fn a_worker_cannot_change_its_parent_death_signal() {
+        for (arch, prctl) in [(LinuxArch::X86_64, 157), (LinuxArch::Aarch64, 167)] {
+            for filter in [
+                SeccompFilter::Strict,
+                SeccompFilter::NetworkBroker,
+                SeccompFilter::DisplayBroker,
+            ] {
+                let prog = build_filter(arch, filter, false);
+                let a = arch.audit_arch();
+                // PR_SET_PDEATHSIG. The kernel reads the option as an `int`,
+                // so the high half of the register must not matter.
+                for option in [1, 1 | (7 << 32)] {
+                    assert_eq!(
+                        eval_filter(&prog, a, prctl, option, 0),
+                        Ok(SECCOMP_RET_ERRNO | ERRNO_EPERM),
+                        "{arch:?} {filter:?} option {option:#x}"
+                    );
+                }
+                // PR_SET_NAME, which thread names use.
+                assert_eq!(eval_filter(&prog, a, prctl, 15, 0), Ok(SECCOMP_RET_ALLOW));
+            }
+        }
     }
 
     #[test]

@@ -1947,3 +1947,35 @@ fn request_target_preserves_query_string_across_redirects() -> Result<(), Box<dy
     );
     Ok(())
 }
+
+/// Commands reach a load while its connection attempts are still racing. The
+/// attempts keep their own poll registrations, which a command must not undo.
+#[test]
+fn a_command_during_connect_keeps_the_attempts_alive() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            thread::spawn(move || {
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    let service = NetworkService::with_platform_tls(test_ua())?;
+    let url = format!("http://127.0.0.1:{port}/");
+    for round in 0..50 {
+        let partition = make_partition(1, "http", "127.0.0.1", Some(port))?;
+        let (id, events) = service.start(RequestDescriptor::get(&url, partition))?;
+        service.pause(id)?;
+        service.credit(id, 64 * 1024)?;
+        let (_, body) = collect_body(&events, Duration::from_secs(5))
+            .map_err(|error| format!("round {round}: {error}"))?;
+        assert_eq!(body, b"ok");
+    }
+    Ok(())
+}

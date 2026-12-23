@@ -1,0 +1,67 @@
+{
+  "aa": null,
+  "argv": [
+    "./target/release/wpt_dom_runner",
+    "--tests",
+    ".corpora/wpt/input-events",
+    "--corpus-root",
+    ".corpora/wpt",
+    "--out",
+    "/tmp/ev2/wpt-input-events-full.json"
+  ],
+  "binarySha256": "e740ca9dedc0f7e439284f6aa742727cd6c8efd19343bc4ff39690cc50041f79",
+  "buildProfile": "release",
+  "corpus": {
+    "digest": null,
+    "name": "wpt",
+    "patchDigest": null,
+    "revision": null
+  },
+  "counts": {
+    "crash": 0,
+    "error": 0,
+    "executed": 682,
+    "fail": 552,
+    "manual": 0,
+    "pass": 130,
+    "skip": 246,
+    "timeout": 0,
+    "total": 928,
+    "unrun": 0
+  },
+  "design": null,
+  "dirty": false,
+  "endedAt": "2026-12-23T00:03:23Z",
+  "engineSha": "d3046bbd7dbed900fd42672cc1a98445f5969c36",
+  "estimate": null,
+  "gate": "wpt/dom",
+  "host": {
+    "cpu": "AMD EPYC",
+    "governor": null,
+    "gpu": null,
+    "kernel": "7.0.0-44-generic",
+    "os": "linux",
+    "ramBytes": 16764203008,
+    "virtualized": true
+  },
+  "processModel": "in-process",
+  "rawSamples": {
+    "path": "wpt-input-events-full.json",
+    "sha256": "b2f98642c386665cf88457a2f49352317f503c191485147580f5445d1fe63891"
+  },
+  "reference": null,
+  "runId": "2026-12-23T00:03:20Z-d3046bbd",
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "rustflags": null,
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": null,
+    "inventoryCount": 928,
+    "kind": "full"
+  },
+  "startedAt": "2026-12-23T00:03:20Z",
+  "timeoutMs": null,
+  "tolerance": null,
+  "toolSha": "d3046bbd7dbed900fd42672cc1a98445f5969c36",
+  "treeHash": "2a8e400bc78f8c545ae8f63eb1f83046d426407c"
+}

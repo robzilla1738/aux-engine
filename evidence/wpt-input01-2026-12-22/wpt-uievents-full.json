@@ -1,0 +1,6111 @@
+{
+  "directories": {
+    ".": {
+      "error": 0,
+      "fail": 3,
+      "files": 4,
+      "pass": 171,
+      "subtests": 174,
+      "unsupported": 0
+    },
+    "click": {
+      "error": 0,
+      "fail": 6,
+      "files": 7,
+      "pass": 1,
+      "subtests": 7,
+      "unsupported": 0
+    },
+    "constructors": {
+      "error": 0,
+      "fail": 6,
+      "files": 2,
+      "pass": 15,
+      "subtests": 23,
+      "unsupported": 2
+    },
+    "focusevents": {
+      "error": 0,
+      "fail": 0,
+      "files": 1,
+      "pass": 2,
+      "subtests": 2,
+      "unsupported": 0
+    },
+    "interface": {
+      "error": 0,
+      "fail": 7,
+      "files": 2,
+      "pass": 0,
+      "subtests": 7,
+      "unsupported": 0
+    },
+    "keyboard": {
+      "error": 0,
+      "fail": 0,
+      "files": 8,
+      "pass": 1,
+      "subtests": 16,
+      "unsupported": 15
+    },
+    "legacy": {
+      "error": 0,
+      "fail": 0,
+      "files": 1,
+      "pass": 4,
+      "subtests": 4,
+      "unsupported": 0
+    },
+    "legacy-domevents-tests": {
+      "error": 0,
+      "fail": 0,
+      "files": 1,
+      "pass": 0,
+      "subtests": 0,
+      "unsupported": 0
+    },
+    "legacy-domevents-tests/approved": {
+      "error": 0,
+      "fail": 1,
+      "files": 3,
+      "pass": 3,
+      "subtests": 4,
+      "unsupported": 0
+    },
+    "legacy-domevents-tests/submissions/Microsoft": {
+      "error": 1,
+      "fail": 0,
+      "files": 42,
+      "pass": 0,
+      "subtests": 1,
+      "unsupported": 0
+    },
+    "legacy-domevents-tests/submissions/Microsoft/converted": {
+      "error": 0,
+      "fail": 0,
+      "files": 1,
+      "pass": 1,
+      "subtests": 1,
+      "unsupported": 0
+    },
+    "mouse": {
+      "error": 0,
+      "fail": 80,
+      "files": 19,
+      "pass": 54,
+      "subtests": 148,
+      "unsupported": 14
+    },
+    "mouse/crashtests": {
+      "error": 0,
+      "fail": 0,
+      "files": 1,
+      "pass": 0,
+      "subtests": 0,
+      "unsupported": 0
+    },
+    "mouse/resources": {
+      "error": 0,
+      "fail": 0,
+      "files": 2,
+      "pass": 0,
+      "subtests": 0,
+      "unsupported": 0
+    },
+    "order-of-events/focus-events": {
+      "error": 0,
+      "fail": 5,
+      "files": 5,
+      "pass": 0,
+      "subtests": 6,
+      "unsupported": 1
+    },
+    "order-of-events/mouse-events": {
+      "error": 2,
+      "fail": 7,
+      "files": 11,
+      "pass": 3,
+      "subtests": 13,
+      "unsupported": 1
+    },
+    "textInput": {
+      "error": 7,
+      "fail": 3,
+      "files": 8,
+      "pass": 6,
+      "subtests": 16,
+      "unsupported": 0
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "click/auxclick_event.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "auxclick event sequence received.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "click/click_event_target_child_parent.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Click should be sent to the nearest common ancestor: expected \"mousedown@link1,mouseup@link_container1,click@link_container1,mousedown@link_container2,mouseup@link2,click@link_container2\" but got \"mousedown@link_container1,mouseup@link_container1,click@link_container1,mousedown@link_container2,mouseup@link_container2,click@link_container2\"",
+          "name": "Click targets the nearest common ancestor",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "click/click_event_target_siblings.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Click should be sent to the nearest common ancestor: expected \"mousedown@red_div,mouseup@blue_div,click@div_container,mousedown@button1,mouseup@button2,click@button_container,mousedown@link1,mouseup@link2,click@link_container\" but got \"mousedown@red_div,mouseup@blue_div,click@blue_div,mousedown@button1,mouseup@button2,click@button2,mousedown@link_container,mouseup@link_container,click@link_container\"",
+          "name": "Click targets the nearest common ancestor",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "click/click_events_on_input.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Test click and auxclick on input element",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "click/contextmenu_event.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Test contextmenu dispatched after mousedown",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "click/dblclick_event_mouse.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: Not expecting event, but got click event: expected true got false",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "click/dblclick_event_on_text_control_inputs.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: Not expecting event, but got click event: expected true got false",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 6,
+        "PASS": 10,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "constructors/event-getmodifierstate.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "KeyboardEvent.getModifierState() returns false for every modifier when none are set",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent.getModifierState('Control') reflects ctrlKey in isolation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent.getModifierState('Shift') reflects shiftKey in isolation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent.getModifierState('Alt') reflects altKey in isolation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent.getModifierState('Meta') reflects metaKey in isolation",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: AltGraph should be active: expected true got false",
+          "name": "KeyboardEvent.getModifierState('AltGraph') reflects modifierAltGraph in isolation",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: CapsLock should be active: expected true got false",
+          "name": "KeyboardEvent.getModifierState('CapsLock') reflects modifierCapsLock in isolation",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: AltGraph should be active: expected true got false",
+          "name": "KeyboardEvent.getModifierState() reports every modifier when all are set",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent.getModifierState() returns false for every modifier when none are set",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent.getModifierState('Control') reflects ctrlKey in isolation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent.getModifierState('Shift') reflects shiftKey in isolation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent.getModifierState('Alt') reflects altKey in isolation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "MouseEvent.getModifierState('Meta') reflects metaKey in isolation",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: AltGraph should be active: expected true got false",
+          "name": "MouseEvent.getModifierState('AltGraph') reflects modifierAltGraph in isolation",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: CapsLock should be active: expected true got false",
+          "name": "MouseEvent.getModifierState('CapsLock') reflects modifierCapsLock in isolation",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: AltGraph should be active: expected true got false",
+          "name": "MouseEvent.getModifierState() reports every modifier when all are set",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 5,
+        "UNSUPPORTED": 2
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "constructors/inputevent-constructor.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "InputEvent constructor without InputEventInit.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent construtor with InputEventInit where data is null",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent construtor with InputEventInit where data is empty string",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent construtor with InputEventInit where data is non empty string",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent constructor with an explicit inputType",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined reading 'getTargetRanges')",
+          "name": "InputEvent constructor with InputEventInit where targetRanges is empty",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined reading 'getTargetRanges')",
+          "name": "InputEvent constructor with InputEventInit where targetRanges has one item",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "focusevents/blur-relatedTarget.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "relatedTarget on self blur",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "relatedTarget for blur when focusing on another element",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "getModifierState.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected true but got false",
+          "name": "getModifierState true",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "getModifierState false",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "getModifierState Control true",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "getModifierState Control false",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "getModifierState Alt true",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "getModifierState Alt false",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "getModifierState invalid modifier",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "historical.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "WheelEvent#initWheelEvent",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "WheelEvent#initWebKitWheelEvent",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 163,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 0,
+          "path": "resources/webidl2/lib/webidl2.js",
+          "status": "LOADED",
+          "url": "/resources/WebIDLParser.js"
+        },
+        {
+          "ordinal": 0,
+          "path": "resources/idlharness.js",
+          "status": "LOADED",
+          "url": "/resources/idlharness.js"
+        }
+      ],
+      "notes": [],
+      "path": "idlharness.window.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "idl_test setup",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "idl_test validation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface KeyboardEvent: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface KeyboardEvent: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface CompositionEvent: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface CompositionEvent: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent[2]: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent[2]: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial dictionary UIEventInit: original dictionary defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial dictionary UIEventInit: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface KeyboardEvent[2]: original interface defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface KeyboardEvent[2]: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial dictionary KeyboardEventInit: original dictionary defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial dictionary KeyboardEventInit: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface Window: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes GlobalEventHandlers: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes WindowEventHandlers: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes WindowOrWorkerGlobalScope: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes AnimationFrameProvider: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes WindowSessionStorage: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes WindowLocalStorage: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: attribute view",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: attribute detail",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: operation initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: attribute which",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent must be primary interface of new UIEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new UIEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new UIEvent(\"event\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new UIEvent(\"event\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new UIEvent(\"event\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new UIEvent(\"event\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new UIEvent(\"event\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: attribute relatedTarget",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent must be primary interface of new FocusEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new FocusEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "FocusEvent interface: new FocusEvent(\"event\") must inherit property \"relatedTarget\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new FocusEvent(\"event\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new FocusEvent(\"event\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new FocusEvent(\"event\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new FocusEvent(\"event\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new FocusEvent(\"event\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: attribute data",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: attribute isComposing",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: attribute inputType",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent must be primary interface of new InputEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new InputEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: new InputEvent(\"event\") must inherit property \"data\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: new InputEvent(\"event\") must inherit property \"isComposing\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "InputEvent interface: new InputEvent(\"event\") must inherit property \"inputType\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new InputEvent(\"event\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new InputEvent(\"event\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new InputEvent(\"event\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new InputEvent(\"event\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new InputEvent(\"event\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_STANDARD on interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_STANDARD on interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_LEFT on interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_LEFT on interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_RIGHT on interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_RIGHT on interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_NUMPAD on interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_NUMPAD on interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute key",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute code",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute location",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute ctrlKey",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute shiftKey",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute altKey",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute metaKey",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute repeat",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute isComposing",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: operation getModifierState(DOMString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: operation initKeyboardEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString, optional unsigned long, optional boolean, optional boolean, optional boolean, optional boolean)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute charCode",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: attribute keyCode",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent must be primary interface of new KeyboardEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new KeyboardEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"DOM_KEY_LOCATION_STANDARD\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"DOM_KEY_LOCATION_LEFT\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"DOM_KEY_LOCATION_RIGHT\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"DOM_KEY_LOCATION_NUMPAD\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"key\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"code\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"location\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"ctrlKey\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"shiftKey\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"altKey\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"metaKey\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"repeat\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"isComposing\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"getModifierState(DOMString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: calling getModifierState(DOMString) on new KeyboardEvent(\"event\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"initKeyboardEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString, optional unsigned long, optional boolean, optional boolean, optional boolean, optional boolean)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: calling initKeyboardEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString, optional unsigned long, optional boolean, optional boolean, optional boolean, optional boolean) on new KeyboardEvent(\"event\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"charCode\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "KeyboardEvent interface: new KeyboardEvent(\"event\") must inherit property \"keyCode\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new KeyboardEvent(\"event\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new KeyboardEvent(\"event\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new KeyboardEvent(\"event\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new KeyboardEvent(\"event\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new KeyboardEvent(\"event\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: attribute data",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: operation initCompositionEvent(DOMString, optional boolean, optional boolean, optional WindowProxy?, optional DOMString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent must be primary interface of new CompositionEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new CompositionEvent(\"event\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: new CompositionEvent(\"event\") must inherit property \"data\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: new CompositionEvent(\"event\") must inherit property \"initCompositionEvent(DOMString, optional boolean, optional boolean, optional WindowProxy?, optional DOMString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "CompositionEvent interface: calling initCompositionEvent(DOMString, optional boolean, optional boolean, optional WindowProxy?, optional DOMString) on new CompositionEvent(\"event\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new CompositionEvent(\"event\") must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new CompositionEvent(\"event\") must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new CompositionEvent(\"event\") must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on new CompositionEvent(\"event\") with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: new CompositionEvent(\"event\") must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: attribute data",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: operation initTextEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString)",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent must be primary interface of (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })()",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })() must inherit property \"data\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })() must inherit property \"initTextEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TextEvent interface: calling initTextEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString) on (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })() with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })() must inherit property \"view\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })() must inherit property \"detail\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })() must inherit property \"initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: calling initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long) on (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })() with too few arguments must throw TypeError",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "UIEvent interface: (() => { const ev = document.createEvent(\"TextEvent\"); ev.initTextEvent(\"event\"); return ev; })() must inherit property \"which\" with the proper type",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 3,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "resources/accesskey.js",
+          "status": "LOADED",
+          "url": "/resources/accesskey.js"
+        }
+      ],
+      "notes": [],
+      "path": "interface/keyboard-accesskey-click-event.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Test that the Keyboard generated click does not fire pointer or mouse events for button",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Test that the Keyboard generated click does not fire pointer or mouse events for inputbutton",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Test that the Keyboard generated click does not fire pointer or mouse events for label",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "interface/keyboard-click-event.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Test that the Keyboard generated click does not fire pointer or mouse events for button when pressing space key",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Test that the Keyboard generated click does not fire pointer or mouse events for inputbutton when pressing space key",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Test that the Keyboard generated click does not fire pointer or mouse events for button when pressing enter key",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Test that the Keyboard generated click does not fire pointer or mouse events for inputbutton when pressing enter key",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "uievents/keyboard/key.js",
+          "status": "LOADED",
+          "url": "key.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "keyboard/key-101en-us-manual.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "uievents/keyboard/key.js",
+          "status": "LOADED",
+          "url": "key.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "keyboard/key-102fr-fr-manual.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 3
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyboard/keyboardevent-composed.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "keydown event must be composed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "keypress event must be composed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "keyup event must be composed",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyboard/keyboardevent-legacy.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "KeyboardEvent constructor should initialize legacy keyCode and charCode",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 2
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyboard/keydown-input-events.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "keyDown performs character insertion before completing",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "Canceling keydown suppresses its editing default action",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 2
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyboard/keypress-not-fired-for-modifier-shortcuts.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "keypress must not be dispatched for Meta + v",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "keypress must be dispatched for a plain key",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 4
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyboard/modifier-keys-combinations.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "Check sending \"Shift + y\" key combination",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "Check sending \"Control + y\" key combination",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "Check sending \"Alt + y\" key combination",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "Check sending \"Meta + y\" key combination",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 4
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyboard/modifier-keys.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "Check sending Shift key",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "Check sending Control key",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "Check sending Alt key",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.send_keys is not a function",
+          "name": "Check sending Meta key",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 4,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "legacy/Event-subclasses-init.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Call initUIEvent without parameters",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Call initMouseEvent without parameters",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Call initKeyboardEvent without parameters",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Call initCompositionEvent without parameters",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "legacy-domevents-tests/Status.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "legacy-domevents-tests/approved/dispatchEvent.click.checkbox.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Checkbox state is unchanged before the synthetic click event is dispatched",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: expected property 0 to be true but got false",
+          "name": "Test Description: MouseEvent: Default action is performed when a synthetic click event is dispatched on a checkbox element",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "legacy-domevents-tests/approved/stopImmediatePropagation.effect.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Test Description: stopImmediatePropagation() prevents other event listeners from being triggered and, unlike Event.stopPropagation(), its effect must be immediate. Once it has been called, further calls to this method have no additional effect.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "legacy-domevents-tests/approved/stopPropagation.deferred.effect.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Test Description: stopPropagation() prevents other event listeners from being triggered but its effect must be deferred until all event listeners attached on the Event.currentTarget have been triggered.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/CompositionEvent.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/Event.defaultPrevented.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/Event.eventPhase.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/Event.stopPropagation.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/KeyboardEvent.key.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/KeyboardEvent.location.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/KeyboardEvent.modifiers.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/MouseEvent.button.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/MouseEvent.image.map.area.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/MouseEvent.preventDefault.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/ProcessingInstruction.DOMCharacterDataModified.fail.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/TextEvent.hasFeature.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/TextEvent.initTextEvent.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/TextEvent.inputMode.IME.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/TextEvent.inputMode.drop.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/TextEvent.inputMode.keyboard.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/TextEvent.inputMode.paste.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/TextEvent.inputMode.script.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/UIEvent.load.stylesheet.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/WheelEvent.Capture.Bubble.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/WheelEvent.ctrlKey.zoom.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/WheelEvent.deltaMode.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/WheelEvent.hasFeature.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/WheelEvent.initWheelEvent.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/WheelEvent.preventDefault.scroll.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 2,
+      "externals": [],
+      "notes": [],
+      "path": "legacy-domevents-tests/submissions/Microsoft/abort.img.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "SecurityError: The operation is insecure.",
+          "name": "<script #2 line 53>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/abort.testresult.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/blur.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/compositionstart.data.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/compositionstart.keydown.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/compositionstart.preventDefault.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "legacy-domevents-tests/submissions/Microsoft/converted/EventListener.dispatch.new.event.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Test Description: Implementations of the DOM event model must be reentrant. Event listeners may perform actions that cause additional events to be dispatched. Such events are handled in a synchronous manner, the event propagation that causes the event listener to be triggered must resume only after the event dispatch of the new event is completed.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/dispatchEvent.click.checkbox.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/error.image.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/focusin.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/focusin.relatedTarget.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/focusout.relatedTarget.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/hasFeature.Events.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/hasFeature.feature.string.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/load.image.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/mouseenter.ctrlKey.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/mouseenter.relatedTarget.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "legacy-domevents-tests/submissions/Microsoft/mouseleave.relatedTarget.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/mouse/resources/utils.js",
+          "status": "LOADED",
+          "url": "resources/utils.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/attributes.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "MouseEvent attributes",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/mouse/resources/utils.js",
+          "status": "LOADED",
+          "url": "resources/utils.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/cancel-mousedown-in-subframe.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Child frame receives mousedown/mouseup when mousedown is not-canceled",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Child frame receives mousedown/mouseup when mousedown is canceled",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "mouse/crashtests/retrieve_coords_after_moving_target_outside_subdoc_and_hide_the_subdoc.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/layer-coords-transform.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: layerX: expected (\"number\") 200 but got (\"undefined\") undefined",
+          "name": "inside",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "outside",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/layout_change_should_fire_mouseover.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "Tests that the mouseover event is fired and the element has a hover effect when the element underneath the mouse cursor is changed.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 11,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouse_boundary_events_after_reappending_last_over_target.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child\" but got \"mousemove@div#child\"",
+          "name": "After re-appending the last over element at mouseover, mouse boundary events should be fired as just over on the target",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child\" but got \"mousemove@div#child\"",
+          "name": "After re-appending the last over element at mouseenter, mouse boundary events should not be fired",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child\" but got \"mousemove@div#child\"",
+          "name": "After re-appending the last over element after mouseover, mouse boundary events should not be fired",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child, mouseleave@div#parent, mouseover@div#child, mouseenter@div#child\" but got \"mousemove@div#child\"",
+          "name": "After re-appending the last over element to outside the deepest mouseenter target (but keeps it as under the cursor) at mouseover, mouse boundary events should be fired on it again to correct the following mouseleave targets",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child, mouseover@div#parent\" but got \"mousemove@div#child\"",
+          "name": "After re-appending the last over element to outside the deepest mouseenter target at mouseover, mouse boundary events should be fired only on the element under the cursor",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child\" but got \"mousemove@div#child\"",
+          "name": "After re-appending the last over element to the deepest mouseenter target without the original parent at mouseover, mouse boundary events should not be fired",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child, mouseleave@div#parent, mouseover@div#child, mouseenter@div#child\" but got \"mousemove@div#child\"",
+          "name": "After re-appending the last over element to outside the deepest mouseenter target (but keeps under the cursor) after mouseover, mouse boundary events should be fired on it again to correct the following mouseleave event targets",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child, mouseover@div#parent\" but got \"mousemove@div#child\"",
+          "name": "After re-appending the last over element to outside the deepest mouseenter target after mouseover, mouse boundary events should be fired only on the element under the cursor",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child\" but got \"mousemove@div#child\"",
+          "name": "After re-appending the last over element to the deepest mouseenter target without the original parent after mouseover, mouse boundary events should not be fired",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child\" but got \"mousemove@div#child\"",
+          "name": "After removing and re-appending the last over element with flushing layout after mouseover, mouse boundary events should not be fired",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#child, mouseenter@body, mouseenter@div#grandparent, mouseenter@div#parent, mouseenter@div#child, mousemove@div#child, mouseover@div#parent, mouseout@div#parent, mouseover@div#child, mouseenter@div#child\" but got \"mousemove@div#child\"",
+          "name": "After removing after mouseover and re-appending the last over element at next animation frame, mouse boundary events should be fired",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouse_boundary_events_after_removing_last_over_element.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#parent, mouseout@div#parent, mouseleave@div#parent, mouseleave@div#grandparent, mouseover@body, mousemove@body\" but got \"mousemove@body\"",
+          "name": "After removing the last over element, redundant mouseenter events should not be fired on the ancestors",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"mouseover@div#shadowHost, mouseout@div#shadowHost, mouseleave@div#shadowHost, mouseleave@div#containerOfShadowHost, mouseover@body, mousemove@body\" but got \"[]\"",
+          "name": "After removing the root element in the shadow under the cursor, mouseleave events should be targeted outside the shadow, but redundant mouseenter events should not be fired",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 2
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouse_boundary_events_modifier_no_mouse_movement.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "Test undefined of mouse boundary events (modifiers are changed before move)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "Test undefined of mouse boundary events (modifiers are changed after move)",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 8,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouse_boundary_events_on_image_map.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[mouseover@area#area1-1, mouseenter@div#container, mouseenter@map#map1, mouseenter@area#area1-1, mousemove@area#area1-1, mouseout@area#area1-1, mouseleave@area#area1-1, mouseleave@map#map1, mouseleave@div#container]\" but got \"[mousemove@img#img1]\"",
+          "name": "mouse boundary events when simple over/out",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[mouseover@area#area1-1, mouseenter@div#container, mouseenter@map#map1, mouseenter@area#area1-1, mousemove@area#area1-1, mousemove@area#area1-1, mouseout@area#area1-1, mouseleave@area#area1-1, mouseleave@map#map1, mouseleave@div#container]\" but got \"[mousemove@img#img1, mousemove@img#img2]\"",
+          "name": "mouse boundary events when moved from an <area> to the same <area> shared by another <img>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[mouseover@area#area1-1, mouseenter@div#container, mouseenter@map#map1, mouseenter@area#area1-1, mousemove@area#area1-1, mouseout@area#area1-1, mouseleave@area#area1-1, mouseleave@map#map1, mouseover@img#img1, mouseenter@img#img1, mouseout@img#img1, mouseleave@img#img1, mouseleave@div#container]\" but got \"[mousemove@img#img1]\"",
+          "name": "mouse boundary events when the <area> is resized",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[mouseover@area#area1-1, mouseenter@div#container, mouseenter@map#map1, mouseenter@area#area1-1, mousemove@area#area1-1, mouseout@area#area1-1, mouseleave@area#area1-1, mouseleave@map#map1, mouseover@img#img1, mouseenter@img#img1, mouseout@img#img1, mouseleave@img#img1, mouseleave@div#container]\" but got \"[mousemove@img#img1]\"",
+          "name": "mouse boundary events when both <area> and <img> are resized",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[mouseover@area#area1-1, mouseenter@div#container, mouseenter@map#map1, mouseenter@area#area1-1, mousemove@area#area1-1, mouseout@area#area1-1, mouseleave@area#area1-1, mouseleave@map#map1, mouseover@area#area2-1, mouseenter@map#map2, mouseenter@area#area2-1, mouseout@area#area2-1, mouseleave@area#area2-1, mouseleave@map#map2, mouseleave@div#container]\" but got \"[mousemove@img#img1]\"",
+          "name": "mouse boundary events when usemap is modified",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[mouseover@area#area1-1, mouseenter@div#container, mouseenter@map#map1, mouseenter@area#area1-1, mousemove@area#area1-1, mouseout@area#area1-1, mouseleave@area#area1-1, mouseleave@map#map1, mouseover@area#area2-1, mouseenter@map#map2, mouseenter@area#area2-1, mouseout@area#area2-1, mouseleave@area#area2-1, mouseleave@map#map2, mouseleave@div#container]\" but got \"[mousemove@img#img1]\"",
+          "name": "mouse boundary events when usemap is modified and <img> is resized",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[mouseover@area#area1-1, mouseenter@div#container, mouseenter@map#map1, mouseenter@area#area1-1, mousemove@area#area1-1, mouseout@area#area1-1, mouseleave@area#area1-1, mouseover@area#area1-2, mouseenter@area#area1-2, mouseout@area#area1-2, mouseleave@area#area1-2, mouseleave@map#map1, mouseleave@div#container]\" but got \"[mousemove@img#img1]\"",
+          "name": "mouse boundary events when new <area> is available",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[mouseover@area#area1-1, mouseenter@div#container, mouseenter@map#map1, mouseenter@area#area1-1, mousemove@area#area1-1, mouseout@area#area1-1, mouseleave@area#area1-1, mouseover@area#area1-2, mouseenter@area#area1-2, mouseout@area#area1-2, mouseleave@area#area1-2, mouseleave@map#map1, mouseleave@div#container]\" but got \"[mousemove@img#img1]\"",
+          "name": "mouse boundary events when new <area> is available and the <img> is resized",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouse_buttons_back_forward.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "Tests that the mouseup is preventable.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 3,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouseenter-mouseleave-on-drag.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Move over outer element: Event  mismatch: expected \"mouseover@outer\" but got \"mousemove@outer\"",
+          "name": "Test dragging across inner div",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Move over outer element: Event  mismatch: expected \"mouseover@outer\" but got \"mousedown@outer\"",
+          "name": "Test dragging into inner div",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Move over inner element: Event  mismatch: expected \"mouseover@inner\" but got \"mousemove@outer\"",
+          "name": "Test dragging out of inner div",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 47,
+        "UNSUPPORTED": 12
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouseevent-constructor-button-range.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "new MouseEvent() with button -32768",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button -32768",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button -32768",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button -32768",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button -32768",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button -3",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button -3",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button -3",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button -3",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button -3",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button -2",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button -2",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button -2",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button -2",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button -2",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button -1",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button -1",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button -1",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button -1",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button -1",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button 0",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button 0",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button 0",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button 0",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button 0",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button 1",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button 1",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button 1",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button 1",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button 1",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button 2",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button 2",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button 2",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button 2",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button 2",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button 3",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button 3",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button 3",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button 3",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button 3",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button 4",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button 4",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button 4",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button 4",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button 4",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button 5",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button 5",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button 5",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button 5",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button 5",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() with button 32767",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() with button 32767",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() with button 32767",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() with button 32767",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initMouseEvent() with button 32767",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new MouseEvent() without button defaults to 0",
+          "status": "PASS"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function (undefined)",
+          "name": "new PointerEvent() without button defaults to 0",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "new WheelEvent() without button defaults to 0",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "new DragEvent() without button defaults to 0",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 6,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "common/get-host-info.sub.js",
+          "status": "LOADED",
+          "url": "/common/get-host-info.sub.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouseevent-pagexy-with-crossorigin-view.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Same-origin iframe view still adjusts pageX/pageY by scroll offset",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Same-site cross-origin (different port) view does not leak scroll offset",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Same-site cross-origin (different subdomain) iframe view does not leak scroll offset",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Sandboxed iframe view does not leak scroll offset",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Cross-site iframe view does not leak scroll offset",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "Cross-origin child cannot leak parent scroll offset using window.parent as view",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouseevent_move_button.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "mouse events fired without button state",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mousemove-action-interpolation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_greater_than: Should have more than 10 mousemove events over 500ms: expected a number greater than 10 but got 0",
+          "name": "Mousemove should transition smoothly over specified duration",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mousemove_after_mouseover_target_removed.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"object\") DIV#parent node but got (\"undefined\") undefined",
+          "name": "\"mousemove\" should be fired on the parent of \"mouseover\" target which was removed at \"mouseover\"",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"object\") DIV#parent node but got (\"undefined\") undefined",
+          "name": "\"mousemove\" should be fired on the parent of \"mouseover\" target which was replaced at \"mouseover\" (rather than new child)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"object\") DIV#grandparent node but got (\"undefined\") undefined",
+          "name": "\"mousemove\" should be fired on the grandparent of \"mouseover\" target which was removed at \"mouseover\" with the parent",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"object\") DIV#grandparent node but got (\"undefined\") undefined",
+          "name": "\"mousemove\" should be fired on the grandparent of \"mouseover\" target which was replaced at \"mouseover\" with the parent",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/mouse/resources/utils.js",
+          "status": "LOADED",
+          "url": "resources/utils.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mousemove_prevent_default_action.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: received events: expected \"mousedown,selectionchange,selectionchange\" but got \"mousedown\"",
+          "name": "selectionchange event firing when mousemove event is prevented",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: received events: expected \"mousedown,dragstart\" but got \"mousedown\"",
+          "name": "dragstart event firing when mousemove event is prevented",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 30,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/mouseover-at-removing-mousedown-target.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (0): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (0)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (1): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (1)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (2): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (2)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (3): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (3)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (4): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (4)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (5): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (5)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (6): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (6)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (7): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (7)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (8): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (8)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (9): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (9)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (10): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (10)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (11): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (11)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (12): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (12)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (13): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (13)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (14): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (14)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (15): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (15)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (16): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (16)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (17): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (17)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (18): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (18)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (19): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (19)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (20): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (20)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (21): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (21)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (22): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (22)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (23): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (23)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (24): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (24)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (25): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (25)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (26): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (26)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (27): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (27)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (28): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (28)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: mouseover should be fired before mouseup if mousedown target is removed (29): expected \"mousedown@div#child,mouseover@div#parent,mouseup@div#parent\" but got \"mousedown@div#child,mouseup@div#parent\"",
+          "name": "mouseover should be fired before mouseup if mousedown target is removed (29)",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 5,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/offset_and_page_after_dispatch.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Click on the target without moving the mouse cursor",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousedown offset point should equal mouseup offset point",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mousedown page point should equal mouseup page point",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: mousedown: offset: {undefined, undefined\n        } should not equal page: {undefined, undefined}: expected true got false",
+          "name": "mousedown: offset point should not equal its page point",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: mouseup: offset: {undefined, undefined\n        } should not equal page: {undefined, undefined}: expected true got false",
+          "name": "mouseup: offset point should not equal its page point",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "mousedown: offset and page points should not be changed after dispatch",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "mouseup: offset and page points should not be changed after dispatch",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "uievents/mouse/resources/utils.js",
+          "status": "LOADED",
+          "url": "utils.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "mouse/resources/mouse-event-reporter-subframe.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "mouse/resources/scrolled-subframe.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouse/synthetic-mouse-enter-leave-over-out-button-state-after-target-removed.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Setup event listeners and wait for load",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: Removing an element at mousedown: Some events should've been fired after mousedown: expected true got false",
+          "name": "Removing an element at mousedown",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: Removing an element at mouseup: Some events should've been fired after mousedown: expected true got false",
+          "name": "Removing an element at mouseup",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"{ 'mousedown' on 'child': button=NaN, buttons=NaN }\" but got \"{ 'mousedown' on 'child': button=0, buttons=1 }\"",
+          "name": "Removing an element at mousedown: mousedown should've been fired",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"{ 'mousedown' on 'child': button=NaN, buttons=NaN }\" but got \"{ 'mousedown' on 'parent': button=0, buttons=1 }\"",
+          "name": "Removing an element at mouseup: mousedown should've been fired",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/focus-events/focus-automated-blink-webkit.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_array_equals: Focus-related events should fire at the correct time relative to actual focus changes: expected property 2 to be \"body\" but got \"a\"",
+          "name": "Focus-related events should fire in the correct order (same DocumentOwner)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "RangeError",
+          "message": "RangeError: Maximum call stack size exceeded",
+          "name": "Focus-related events should fire in the correct order (different DocumentOwner)",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/resources/eventrecorder.js",
+          "status": "LOADED",
+          "url": "/uievents/resources/eventrecorder.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/focus-events/focus-contained.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: expected true got false",
+          "name": "Focus-related events should fire in the correct order",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/focus-events/focus-management-expectations.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "Keydown to focus should not trigger activation",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "uievents/resources/eventrecorder.js",
+          "status": "LOADED",
+          "url": "/uievents/resources/eventrecorder.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 6,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/focus-events/focus.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: expected true got false",
+          "name": "Focus-related events should fire in the correct order",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/focus-events/legacy-manual.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "Focus-related events should fire in the correct order",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/click-cancel.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "<unnamed test>",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/click-on-body.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Clicking on the body element itself should fire a click event targeted at the body element",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/click-on-div.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Clicking on a div element and having a click event listener on only document",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/click-on-html.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: target of click event must be the html element: expected HTML node but got BODY node",
+          "name": "Clicking on the html element itself should fire a click event targeted at the html element",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/resources/eventrecorder.js",
+          "status": "LOADED",
+          "url": "/uievents/resources/eventrecorder.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/click-order.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: expected true got false",
+          "name": "Click-related events should fire in the correct order",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/resources/eventrecorder.js",
+          "status": "LOADED",
+          "url": "/uievents/resources/eventrecorder.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/mousemove-across.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "Mousemove events across elements should fire in the correct order.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/resources/eventrecorder.js",
+          "status": "LOADED",
+          "url": "/uievents/resources/eventrecorder.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/mousemove-between.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "Mousemove events between elements should fire in the correct order.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/mouseover-out.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "Mouseover/out events",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 7,
+          "path": "uievents/resources/eventrecorder.js",
+          "status": "LOADED",
+          "url": "/uievents/resources/eventrecorder.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/wheel-basic.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "wheel event test",
+          "status": "FAIL"
+        },
+        {
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "<script #8 line 40>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/wheel-multiple-sources-deadlock.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "Simultaneous wheel events in different directions should not deadlock.",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 7,
+          "path": "uievents/resources/eventrecorder.js",
+          "status": "LOADED",
+          "url": "/uievents/resources/eventrecorder.js"
+        }
+      ],
+      "notes": [],
+      "path": "order-of-events/mouse-events/wheel-scrolling.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "wheel scrolling test",
+          "status": "FAIL"
+        },
+        {
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "name": "<script #8 line 38>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 3,
+        "PASS": 6,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "uievents/textInput/support/common.js",
+          "status": "LOADED",
+          "url": "support/common.js"
+        }
+      ],
+      "notes": [],
+      "path": "textInput/api.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "No constructor",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "document.CreateEvent('TextEvent') prototype chain",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initTextEvent() no arguments",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initTextEvent('foo')",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "initTextEvent('foo', true, true, window, 'bar')",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "case sensitivity: textInput vs textinput",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "execCommand('insertText', false, 'a'), <input>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "execCommand('insertText', false, 'a'), <textarea>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "execCommand('insertText', false, 'a'), <div contenteditable=\"\">",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 0,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "uievents/textInput/support/common.js",
+          "status": "LOADED",
+          "url": "support/common.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/textInput/support/no-textInput.sub.js",
+          "status": "LOADED",
+          "url": "support/no-textInput.sub.js?key=Backspace&selectionStart=2&selectionEnd=2&expectedValue=ac"
+        }
+      ],
+      "notes": [
+        "only-external-scripts"
+      ],
+      "path": "textInput/backspace.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "SyntaxError: syntax error at 5:25: expected property name",
+          "name": "<script src=\"support/no-textInput.sub.js?key=Backspace&selectionStart=2&selectionEnd=2&expectedValue=ac\">",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 0,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "uievents/textInput/support/common.js",
+          "status": "LOADED",
+          "url": "support/common.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/textInput/support/basic.sub.js",
+          "status": "LOADED",
+          "url": "support/basic.sub.js?key=a&selectionStart=0&selectionEnd=0&expectedValue=a"
+        }
+      ],
+      "notes": [
+        "only-external-scripts"
+      ],
+      "path": "textInput/basic.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "SyntaxError: syntax error at 5:25: expected property name",
+          "name": "<script src=\"support/basic.sub.js?key=a&selectionStart=0&selectionEnd=0&expectedValue=a\">",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 0,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "uievents/textInput/support/common.js",
+          "status": "LOADED",
+          "url": "support/common.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/textInput/support/no-textInput.sub.js",
+          "status": "LOADED",
+          "url": "support/no-textInput.sub.js?key=Delete&selectionStart=1&selectionEnd=2&expectedValue=ac"
+        }
+      ],
+      "notes": [
+        "only-external-scripts"
+      ],
+      "path": "textInput/delete-selection.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "SyntaxError: syntax error at 5:25: expected property name",
+          "name": "<script src=\"support/no-textInput.sub.js?key=Delete&selectionStart=1&selectionEnd=2&expectedValue=ac\">",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 0,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "uievents/textInput/support/common.js",
+          "status": "LOADED",
+          "url": "support/common.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/textInput/support/no-textInput.sub.js",
+          "status": "LOADED",
+          "url": "support/no-textInput.sub.js?key=Delete&selectionStart=1&selectionEnd=1&expectedValue=ac"
+        }
+      ],
+      "notes": [
+        "only-external-scripts"
+      ],
+      "path": "textInput/delete.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "SyntaxError: syntax error at 5:25: expected property name",
+          "name": "<script src=\"support/no-textInput.sub.js?key=Delete&selectionStart=1&selectionEnd=1&expectedValue=ac\">",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 0,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "uievents/textInput/support/common.js",
+          "status": "LOADED",
+          "url": "support/common.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/textInput/support/no-textInput.sub.js",
+          "status": "LOADED",
+          "url": "support/no-textInput.sub.js?key=Enter&selectionStart=0&selectionEnd=0&expectedValue="
+        }
+      ],
+      "notes": [
+        "only-external-scripts"
+      ],
+      "path": "textInput/enter-input.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "SyntaxError: syntax error at 5:25: expected property name",
+          "name": "<script src=\"support/no-textInput.sub.js?key=Enter&selectionStart=0&selectionEnd=0&expectedValue=\">",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 0,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "uievents/textInput/support/common.js",
+          "status": "LOADED",
+          "url": "support/common.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "uievents/textInput/support/basic.sub.js",
+          "status": "LOADED",
+          "url": "support/basic.sub.js?key=Enter&selectionStart=0&selectionEnd=0&expectedValue=\\n"
+        }
+      ],
+      "notes": [
+        "only-external-scripts"
+      ],
+      "path": "textInput/enter-textarea-contenteditable.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "SyntaxError: syntax error at 5:25: expected property name",
+          "name": "<script src=\"support/basic.sub.js?key=Enter&selectionStart=0&selectionEnd=0&expectedValue=\\\\n\">",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "uievents/textInput/support/common.js",
+          "status": "LOADED",
+          "url": "support/common.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "uievents/textInput/support/basic.sub.js",
+          "status": "LOADED",
+          "url": "support/basic.sub.js?key=🙂&selectionStart=0&selectionEnd=0&expectedValue=🙂"
+        }
+      ],
+      "notes": [],
+      "path": "textInput/smiley-manual.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "SyntaxError: syntax error at 5:25: expected property name",
+          "name": "<script src=\"support/basic.sub.js?key=🙂&selectionStart=0&selectionEnd=0&expectedValue=🙂\">",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "ui_event_pseudo_target.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: UIEvent.prototype should expose pseudoTarget: expected true got false",
+          "name": "pseudoTarget on UIEvent.prototype",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: MouseEvent.prototype should inherit pseudoTarget: expected true got false",
+          "name": "MouseEvent inherits pseudoTarget",
+          "status": "FAIL"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [
+    {
+      "files": [
+        "keyboard/keyboardevent-composed.html",
+        "keyboard/keydown-input-events.html",
+        "mouse/mouse_boundary_events_modifier_no_mouse_movement.html",
+        "order-of-events/focus-events/focus-management-expectations.html",
+        "order-of-events/mouse-events/wheel-multiple-sources-deadlock.html"
+      ],
+      "name": "test_driver_internal.action_sequence",
+      "occurrences": 9
+    },
+    {
+      "files": [
+        "keyboard/keypress-not-fired-for-modifier-shortcuts.html",
+        "keyboard/modifier-keys-combinations.html",
+        "keyboard/modifier-keys.html"
+      ],
+      "name": "test_driver_internal.send_keys",
+      "occurrences": 10
+    }
+  ],
+  "schema": 1,
+  "tests": ".corpora/wpt/uievents",
+  "totals": {
+    "error": 10,
+    "fail": 118,
+    "files_executed": 116,
+    "files_selected": 118,
+    "files_with_subtests": 71,
+    "pass": 261,
+    "skipped_by_extension": 34,
+    "subtests": 422,
+    "unresolved_unsupported": 14,
+    "unsupported": 33
+  }
+}

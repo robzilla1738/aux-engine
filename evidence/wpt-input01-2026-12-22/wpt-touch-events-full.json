@@ -1,0 +1,1677 @@
+{
+  "directories": {
+    ".": {
+      "error": 1,
+      "fail": 97,
+      "files": 16,
+      "pass": 77,
+      "subtests": 184,
+      "unsupported": 9
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 12,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "expose-legacy-touch-event-apis.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "'ontouchstart' in [object Window]",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "'ontouchstart' in [object HTMLElement]",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected true but got false",
+          "name": "'ontouchstart' in [object Element]",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "'ontouchstart' in [object Document]",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "'ontouchmove' in [object Window]",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "'ontouchmove' in [object HTMLElement]",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected true but got false",
+          "name": "'ontouchmove' in [object Element]",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "'ontouchmove' in [object Document]",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "'ontouchend' in [object Window]",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "'ontouchend' in [object HTMLElement]",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected true but got false",
+          "name": "'ontouchend' in [object Element]",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "'ontouchend' in [object Document]",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "'ontouchcancel' in [object Window]",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "'ontouchcancel' in [object HTMLElement]",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected true but got false",
+          "name": "'ontouchcancel' in [object Element]",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "'ontouchcancel' in [object Document]",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 3,
+        "UNSUPPORTED": 5
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "touch-events/support/touch.js",
+          "status": "LOADED",
+          "url": "support/touch.js"
+        }
+      ],
+      "notes": [],
+      "path": "historical.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Touch is not defined",
+          "name": "Touch::webkitRadiusX",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Touch is not defined",
+          "name": "Touch::webkitRadiusY",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Touch is not defined",
+          "name": "Touch::webkitRotationAngle",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Touch is not defined",
+          "name": "Touch::webkitForce",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: TouchList is not defined",
+          "name": "TouchList::identifiedTouch",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "message": "",
+          "name": "TouchEvent::initTouchEvent",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document::createTouch",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document::createTouchList",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 12,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "hover-state-caused-by-compatibility-mouse-events.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: The compatibility mouse events should set :hover: The target should keep having :hover state after \"click\": expected DIV node but got null",
+          "name": "The compatibility mouse events should set :hover",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: The compatibility mouse events should set :hover, but shouldn't be preserved after the target is replaced: The target parent should keep having :hover state even after the target is removed: expected DIV#container node but got null",
+          "name": "The compatibility mouse events should set :hover, but shouldn't be preserved after the target is replaced",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected DIV node but got null",
+          "name": "The compatibility mouse events should set :hover: mousemove: The tapped element should  have :hover state",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected DIV node but got null",
+          "name": "The compatibility mouse events should set :hover: mousedown: The tapped element should  have :hover state",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected DIV node but got null",
+          "name": "The compatibility mouse events should set :hover: mouseup: The tapped element should  have :hover state",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected DIV node but got null",
+          "name": "The compatibility mouse events should set :hover: click: The tapped element should  have :hover state",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[{ type: \\\"mouseover\\\", target: div.target },{ type: \\\"mousemove\\\", target: div.target },{ type: \\\"mousedown\\\", target: div.target },{ type: \\\"mouseup\\\", target: div.target },{ type: \\\"click\\\", target: div.target }]\" but got \"[{ type: \\\"mousemove\\\", target: div.target },{ type: \\\"mousedown\\\", target: div.target },{ type: \\\"mouseup\\\", target: div.target },{ type: \\\"click\\\", target: div.target }]\"",
+          "name": "The compatibility mouse events should set :hover: The compatibility mouse events should be fired",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected DIV node but got null",
+          "name": "The compatibility mouse events should set :hover, but shouldn't be preserved after the target is replaced: mousemove: The tapped element should  have :hover state",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected DIV node but got null",
+          "name": "The compatibility mouse events should set :hover, but shouldn't be preserved after the target is replaced: mousedown: The tapped element should  have :hover state",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected DIV node but got null",
+          "name": "The compatibility mouse events should set :hover, but shouldn't be preserved after the target is replaced: mouseup: The tapped element should  have :hover state",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected DIV node but got null",
+          "name": "The compatibility mouse events should set :hover, but shouldn't be preserved after the target is replaced: click: The tapped element should  have :hover state",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[{ type: \\\"mouseover\\\", target: div.target },{ type: \\\"mousemove\\\", target: div.target },{ type: \\\"mousedown\\\", target: div.target },{ type: \\\"mouseup\\\", target: div.target },{ type: \\\"click\\\", target: div.target }]\" but got \"[{ type: \\\"mousemove\\\", target: div.target },{ type: \\\"mousedown\\\", target: div.target },{ type: \\\"mouseup\\\", target: div.target },{ type: \\\"click\\\", target: div.target }]\"",
+          "name": "The compatibility mouse events should set :hover, but shouldn't be preserved after the target is replaced: The compatibility mouse events should be fired",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 67,
+        "PASS": 61,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 0,
+          "path": "resources/webidl2/lib/webidl2.js",
+          "status": "LOADED",
+          "url": "/resources/WebIDLParser.js"
+        },
+        {
+          "ordinal": 0,
+          "path": "resources/idlharness.js",
+          "status": "LOADED",
+          "url": "/resources/idlharness.js"
+        }
+      ],
+      "notes": [],
+      "path": "idlharness.window.js",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "idl_test setup",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "idl_test validation",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface mixin GlobalEventHandlers: original interface mixin defined",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface mixin GlobalEventHandlers: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface UIEvent[2]: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial dictionary UIEventInit: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface Document: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface Element: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface Document[2]: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Partial interface Window: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document includes GlobalEventHandlers: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLElement includes GlobalEventHandlers: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLElement includes ElementContentEditable: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLElement includes HTMLOrSVGOrMathMLElement: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes GlobalEventHandlers: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes WindowEventHandlers: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes WindowOrWorkerGlobalScope: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes AnimationFrameProvider: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes WindowSessionStorage: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window includes WindowLocalStorage: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document includes NonElementParentNode: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document includes DocumentOrShadowRoot: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document includes ParentNode: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Element includes ParentNode: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Element includes NonDocumentTypeChildNode: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Element includes ChildNode: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Element includes Slottable: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document includes XPathEvaluatorBase: member names are unique",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: existence and properties of interface object",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface object length",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface object name",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: existence and properties of interface prototype object",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute identifier",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute target",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute screenX",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute screenY",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute clientX",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute clientY",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute pageX",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute pageY",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute radiusX",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute radiusY",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute rotationAngle",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute force",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute altitudeAngle",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute azimuthAngle",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"Touch\": expected property \"Touch\" missing",
+          "name": "Touch interface: attribute touchType",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch must be primary interface of new Touch({identifier: 1, target: document})",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Stringification of new Touch({identifier: 1, target: document})",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"identifier\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"target\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"screenX\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"screenY\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"clientX\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"clientY\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"pageX\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"pageY\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"radiusX\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"radiusY\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"rotationAngle\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"force\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"altitudeAngle\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"azimuthAngle\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unexpected exception when evaluating object: expected null but got ReferenceError: Touch is not defined",
+          "name": "Touch interface: new Touch({identifier: 1, target: document}) must inherit property \"touchType\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"TouchList\": expected property \"TouchList\" missing",
+          "name": "TouchList interface: existence and properties of interface object",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"TouchList\": expected property \"TouchList\" missing",
+          "name": "TouchList interface object length",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"TouchList\": expected property \"TouchList\" missing",
+          "name": "TouchList interface object name",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"TouchList\": expected property \"TouchList\" missing",
+          "name": "TouchList interface: existence and properties of interface prototype object",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"TouchList\": expected property \"TouchList\" missing",
+          "name": "TouchList interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"TouchList\": expected property \"TouchList\" missing",
+          "name": "TouchList interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"TouchList\": expected property \"TouchList\" missing",
+          "name": "TouchList interface: attribute length",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: self does not have own property \"TouchList\": expected property \"TouchList\" missing",
+          "name": "TouchList interface: operation item(unsigned long)",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "TouchEvent interface: existence and properties of interface object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TouchEvent interface object length",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TouchEvent interface object name",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TouchEvent interface: existence and properties of interface prototype object",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TouchEvent interface: existence and properties of interface prototype object's \"constructor\" property",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "TouchEvent interface: existence and properties of interface prototype object's @@unscopables property",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: The prototype object must have a property \"touches\": expected true got false",
+          "name": "TouchEvent interface: attribute touches",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: The prototype object must have a property \"targetTouches\": expected true got false",
+          "name": "TouchEvent interface: attribute targetTouches",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: The prototype object must have a property \"changedTouches\": expected true got false",
+          "name": "TouchEvent interface: attribute changedTouches",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: The prototype object must have a property \"altKey\": expected true got false",
+          "name": "TouchEvent interface: attribute altKey",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: The prototype object must have a property \"metaKey\": expected true got false",
+          "name": "TouchEvent interface: attribute metaKey",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: The prototype object must have a property \"ctrlKey\": expected true got false",
+          "name": "TouchEvent interface: attribute ctrlKey",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: The prototype object must have a property \"shiftKey\": expected true got false",
+          "name": "TouchEvent interface: attribute shiftKey",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"getModifierState\" missing",
+          "name": "TouchEvent interface: operation getModifierState(DOMString)",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "TouchEvent must be primary interface of new TouchEvent(\"name\")",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Stringification of new TouchEvent(\"name\")",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"touches\" not found in prototype chain",
+          "name": "TouchEvent interface: new TouchEvent(\"name\") must inherit property \"touches\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"targetTouches\" not found in prototype chain",
+          "name": "TouchEvent interface: new TouchEvent(\"name\") must inherit property \"targetTouches\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"changedTouches\" not found in prototype chain",
+          "name": "TouchEvent interface: new TouchEvent(\"name\") must inherit property \"changedTouches\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"altKey\" not found in prototype chain",
+          "name": "TouchEvent interface: new TouchEvent(\"name\") must inherit property \"altKey\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"metaKey\" not found in prototype chain",
+          "name": "TouchEvent interface: new TouchEvent(\"name\") must inherit property \"metaKey\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"ctrlKey\" not found in prototype chain",
+          "name": "TouchEvent interface: new TouchEvent(\"name\") must inherit property \"ctrlKey\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"shiftKey\" not found in prototype chain",
+          "name": "TouchEvent interface: new TouchEvent(\"name\") must inherit property \"shiftKey\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"getModifierState\" not found in prototype chain",
+          "name": "TouchEvent interface: new TouchEvent(\"name\") must inherit property \"getModifierState(DOMString)\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"getModifierState\" not found in prototype chain",
+          "name": "TouchEvent interface: calling getModifierState(DOMString) on new TouchEvent(\"name\") with too few arguments must throw TypeError",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "HTMLElement interface: attribute ontouchstart",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLElement interface: attribute ontouchend",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLElement interface: attribute ontouchmove",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "HTMLElement interface: attribute ontouchcancel",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window interface: attribute ontouchstart",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window interface: attribute ontouchend",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window interface: attribute ontouchmove",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Window interface: attribute ontouchcancel",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"ontouchstart\" found on object expected in prototype chain",
+          "name": "GlobalEventHandlers interface: window must inherit property \"ontouchstart\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"ontouchend\" found on object expected in prototype chain",
+          "name": "GlobalEventHandlers interface: window must inherit property \"ontouchend\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"ontouchmove\" found on object expected in prototype chain",
+          "name": "GlobalEventHandlers interface: window must inherit property \"ontouchmove\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_inherits: property \"ontouchcancel\" found on object expected in prototype chain",
+          "name": "GlobalEventHandlers interface: window must inherit property \"ontouchcancel\" with the proper type",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "GlobalEventHandlers interface: document must inherit property \"ontouchstart\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "GlobalEventHandlers interface: document must inherit property \"ontouchend\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "GlobalEventHandlers interface: document must inherit property \"ontouchmove\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "GlobalEventHandlers interface: document must inherit property \"ontouchcancel\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "GlobalEventHandlers interface: document.body must inherit property \"ontouchstart\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "GlobalEventHandlers interface: document.body must inherit property \"ontouchend\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "GlobalEventHandlers interface: document.body must inherit property \"ontouchmove\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "GlobalEventHandlers interface: document.body must inherit property \"ontouchcancel\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document interface: attribute ontouchstart",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document interface: attribute ontouchend",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document interface: attribute ontouchmove",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document interface: attribute ontouchcancel",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document interface: document must inherit property \"ontouchstart\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document interface: document must inherit property \"ontouchend\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document interface: document must inherit property \"ontouchmove\" with the proper type",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Document interface: document must inherit property \"ontouchcancel\" with the proper type",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 7,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "mouseevents-after-touchend.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[ { type: touchend, target: child, changedTouches: 1, touches: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 1, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 1, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\" but got \"[ { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\"",
+          "name": "Single tap should cause a click",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[ { type: touchend, target: child, changedTouches: 1, touches: 0 } ]\" but got \"[ { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\"",
+          "name": "Single tap whose touchstart is consumed should not cause a click",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[ { type: touchend, target: child, changedTouches: 1, touches: 0 } ]\" but got \"[ { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\"",
+          "name": "Single tap whose touchend is consumed should not cause a click",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_in_array: value \"[ { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\" not in array [\"[ { type: touchend, target: child, changedTouches: 1, touches: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 1, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 1, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 }, { type: touchend, target: child, changedTouches: 1, touches: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 1, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 1, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\", \"[ { type: touchend, target: child, changedTouches: 1, touches: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 1, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 1, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 }, { type: touchend, target: child, changedTouches: 1, touches: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 2, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 2, button: 0, buttons: 0 }, { type: click, target: child, detail: 2, button: 0, buttons: 0 }, { type: dblclick, target: child, detail: 2, button: 0, buttons: 0 } ]\"]",
+          "name": "Double tap should cause single-click twice or a double-click",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[ { type: touchend, target: child, changedTouches: 1, touches: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 1, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 1, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 }, { type: touchend, target: child, changedTouches: 1, touches: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 1, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 1, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\" but got \"[ { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\"",
+          "name": "Tapping twice slowly should not cause a dblclick",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[ { type: touchend, target: child, changedTouches: 1, touches: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 1, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 1, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 }, { type: touchend, target: child, changedTouches: 1, touches: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 1, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 1, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\" but got \"[ { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\"",
+          "name": "Tapping too far points should not cause a dblclick",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"[ { type: touchend, target: child, changedTouches: 2, touches: 0 } ]\" but got \"[ { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 }, { type: mousemove, target: child, detail: 0, button: 0, buttons: 0 }, { type: mousedown, target: child, detail: 0, button: 0, buttons: 1 }, { type: mouseup, target: child, detail: 0, button: 0, buttons: 0 }, { type: click, target: child, detail: 1, button: 0, buttons: 0 } ]\"",
+          "name": "Multi tap should not cause mouse events",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 0,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "touch-events/multi-touch-interactions.js",
+          "status": "LOADED",
+          "url": "multi-touch-interactions.js"
+        }
+      ],
+      "notes": [
+        "only-external-scripts",
+        "no-subtests"
+      ],
+      "path": "multi-touch-interactions.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "multi-touch-interfaces.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "multi-touch-touchmove.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Should have captured 2 distinct touch identifiers: expected 2 but got 0",
+          "name": "Touchmove events should track multiple pointers",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "pinch-zoom-change.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined (reading 'scale')",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "single-tap-when-touchend-listener-use-sync-xhr.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "test did not settle before the runner finished",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "touch-events/support/touch.js",
+          "status": "LOADED",
+          "url": "support/touch.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "single-touch-vertical-rl.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 6,
+          "path": "touch-events/support/touch.js",
+          "status": "LOADED",
+          "url": "support/touch.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "single-touch.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "touch-action-document-crash.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "touch-globaleventhandler-interface.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: Touch event ontouchstart in SVGElement: expected true got false",
+          "name": "Touch events in GlobalEventHandlers",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: GlobalEventHandler SVGElement hasOwnProperty ontouchstart: expected true got false",
+          "name": "Touch events are GlobalEventHandlers' own property",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "Touch events not in Element.prototype",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "touch-retargeting-manual.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "touch_retargeting",
+          "status": "FAIL"
+        },
+        {
+          "message": "ReferenceError: on_event is not defined",
+          "name": "<script #3 line 13>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 3
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "touch-events/support/touch.js",
+          "status": "LOADED",
+          "url": "support/touch.js"
+        }
+      ],
+      "notes": [],
+      "path": "touch-touchevent-constructor.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_js: Touch constructor with no argument: threw ReferenceError: Touch is not defined (\"ReferenceError\") expected instance of \"TypeError\"",
+          "name": "Touch constructor with insufficient properties",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_js: Touch constructor with null target: threw ReferenceError: Touch is not defined (\"ReferenceError\") expected instance of \"TypeError\"",
+          "name": "Touch constructor with non-EventTarget target",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Touch is not defined",
+          "name": "Touch constructor exists and creates a Touch object with minimum properties",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Touch is not defined",
+          "name": "Touch constructor exists and creates a Touch object with requested properties",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: Touch is not defined",
+          "name": "TouchEvent constructor exists and creates a TouchEvent object with requested properties",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [
+    {
+      "files": [
+        "historical.html",
+        "touch-touchevent-constructor.html"
+      ],
+      "name": "Touch",
+      "occurrences": 7
+    },
+    {
+      "files": [
+        "historical.html"
+      ],
+      "name": "TouchList",
+      "occurrences": 1
+    }
+  ],
+  "schema": 1,
+  "tests": ".corpora/wpt/touch-events",
+  "totals": {
+    "error": 1,
+    "fail": 97,
+    "files_executed": 16,
+    "files_selected": 16,
+    "files_with_subtests": 11,
+    "pass": 77,
+    "skipped_by_extension": 4,
+    "subtests": 184,
+    "unresolved_unsupported": 1,
+    "unsupported": 9
+  }
+}

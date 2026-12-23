@@ -634,10 +634,26 @@ impl Document {
     ///
     /// # Errors
     /// Returns a DOM error on an invalid node or ancestor.
-    pub fn is_connected(&self, node: NodeSlot) -> Result<bool, DomError> {
-        let root = self.shadow_including_root(node)?;
-        let index = self.must(root)?;
-        Ok(self.columns.kind[index] == NodeKind::Document)
+    pub fn is_connected(&self, mut node: NodeSlot) -> Result<bool, DomError> {
+        let limit = self.columns.kind.len().saturating_add(1);
+        for _ in 0..limit {
+            let index = self.must(node)?;
+            // Marked on insertion, so a node of the document's own tree is
+            // answered without walking to its root.
+            if self.indexes.is_in_doc_tree(index) {
+                return Ok(true);
+            }
+            if let Some(parent) = self.columns.parent[index] {
+                node = parent;
+            } else if self.columns.kind[index] == NodeKind::ShadowRoot
+                && let Some(host) = self.columns.host[index]
+            {
+                node = host;
+            } else {
+                return Ok(self.columns.kind[index] == NodeKind::Document);
+            }
+        }
+        Err(DomError::InvalidNode)
     }
 
     pub(crate) fn attached_shadow(&self, index: usize) -> Option<NodeSlot> {

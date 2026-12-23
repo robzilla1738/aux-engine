@@ -15,7 +15,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ae_ipc_schema::{
     KernelToRenderer, MAX_MESSAGE_BYTES, RendererToKernel, WireError, decode_kernel_message,
@@ -189,7 +189,7 @@ impl Wire {
     fn wait_peer_closed(&mut self, deadline: Duration) -> bool {
         use std::io::Read as _;
         const STEP: Duration = Duration::from_millis(100);
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut sink = [0_u8; 4096];
         loop {
             let Some(remaining) = deadline.checked_sub(started.elapsed()) else {
@@ -299,8 +299,10 @@ impl Wire {
         }
     }
 
-    /// Reads one frame, accumulating across calls. `deadline` of `None` blocks.
+    /// Reads one frame, accumulating across calls. `deadline` bounds the wait
+    /// for the whole frame; `None` blocks.
     fn read_frame(&mut self, deadline: Option<Duration>) -> Result<Vec<u8>, IpcError> {
+        let until = deadline.and_then(|limit| Instant::now().checked_add(limit));
         self.set_read_deadline(deadline)?;
         loop {
             if self.has_complete_frame() {
@@ -345,6 +347,16 @@ impl Wire {
                             self.buffered.extend_from_slice(bytes);
                         }
                         None => return Err(IpcError::Closed),
+                    }
+                    // A peer that trickles bytes must not restart the clock.
+                    if let Some(until) = until
+                        && !self.has_complete_frame()
+                    {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(IpcError::Timeout);
+                        }
+                        self.set_read_deadline(Some(left))?;
                     }
                 }
                 Err(err) => return Err(err),
@@ -674,6 +686,32 @@ pub type PendingCommands = VecDeque<KernelToRenderer>;
 mod tests {
     use super::*;
     use ae_ipc_schema::{PROTOCOL_VERSION, ViewId};
+
+    #[test]
+    fn a_receive_deadline_covers_the_whole_frame() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        let (ours, mut theirs) = UnixStream::pair()?;
+        // A peer that keeps each read short of the deadline while the frame as
+        // a whole never completes.
+        let drip = std::thread::spawn(move || {
+            let _ = theirs.write_all(&1000_u32.to_le_bytes());
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(100));
+                if theirs.write_all(&[0]).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut channel = KernelChannel::from_stream(ours);
+        let started = Instant::now();
+        let outcome = channel.recv_raw_within(Duration::from_millis(500));
+        let waited = started.elapsed();
+        assert!(matches!(outcome, Err(IpcError::Timeout)), "{outcome:?}");
+        assert!(waited < Duration::from_secs(2), "waited {waited:?}");
+        drop(channel);
+        drip.join().map_err(|_| "drip thread")?;
+        Ok(())
+    }
 
     #[test]
     fn passes_a_descriptor_with_a_frame() -> Result<(), Box<dyn std::error::Error>> {

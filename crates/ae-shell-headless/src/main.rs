@@ -30,8 +30,12 @@ fn main() -> ExitCode {
     ae_base::stack::declare_main_thread();
     // HOST-12: parse raster images in the OS-sandboxed `ae-decoder` child
     // when its binary is built alongside this shell.
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = ae_shell_headless::install_sandboxed_image_decoding_near(&exe);
+    let sandboxed = std::env::current_exe()
+        .is_ok_and(|exe| ae_shell_headless::install_sandboxed_image_decoding_near(&exe));
+    if !sandboxed {
+        let _ = write_stderr(
+            "warning: ae-decoder is missing, so images are decoded in this process without its sandbox",
+        );
     }
     match run(std::env::args_os().skip(1)) {
         Ok(value) => {

@@ -348,6 +348,13 @@ fn decoder_role_decodes_via_shm_and_recovers_from_crash_without_killing_tab()
 /// the sandboxed `ae-decoder` process (the page pipeline's decode hook is
 /// installed exactly as the shells install it), and a hostile image that the
 /// decoder rejects costs only that image, never the page.
+fn svg_square(fill: &str) -> Vec<u8> {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="{fill}"/></svg>"#
+    )
+    .into_bytes()
+}
+
 #[test]
 fn page_image_decodes_in_the_sandboxed_decoder_process() -> Result<(), Box<dyn std::error::Error>> {
     let decoder_bin = locate_binary("ae-decoder")?;
@@ -363,27 +370,25 @@ fn page_image_decodes_in_the_sandboxed_decoder_process() -> Result<(), Box<dyn s
     let bmp = make_bmp_1x1(0xE1, 0x10, 0x22);
     let server = std::thread::spawn(move || {
         use std::io::{Read as _, Write as _};
-        for stream in listener.incoming().take(2) {
+        for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let mut sink = [0_u8; 2048];
             let _ = stream.read(&mut sink);
-            let path_is_bad = {
-                let head = String::from_utf8_lossy(&sink);
-                head.lines().next().is_some_and(|l| l.contains("/bad"))
-            };
-            let body: Vec<u8> = if path_is_bad {
-                b"this is not an image at all".to_vec()
-            } else {
-                make_bmp_1x1(0xE1, 0x10, 0x22)
+            let head = String::from_utf8_lossy(&sink);
+            let path = head.split_whitespace().nth(1).unwrap_or_default();
+            let (content_type, body): (&str, Vec<u8>) = match path {
+                "/bad.bmp" => ("image/bmp", b"this is not an image at all".to_vec()),
+                "/green.svg" => ("image/svg+xml", svg_square("#00ff00")),
+                "/blue.svg" => ("image/svg+xml", svg_square("#0000ff")),
+                _ => ("image/bmp", bmp.clone()),
             };
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(header.as_bytes());
             let _ = stream.write_all(&body);
         }
-        drop(bmp);
     });
 
     let (ok_before, fail_before) = ae_shell_headless::sandboxed_decode_counters();
@@ -428,6 +433,28 @@ fn page_image_decodes_in_the_sandboxed_decoder_process() -> Result<(), Box<dyn s
     assert!(
         fail_after > fail_before,
         "the rejected image must be counted against the sandboxed decoder"
+    );
+
+    // An SVG image is markup, not a codec bitstream: it must still appear,
+    // both as an `<img>` and as a CSS background.
+    let svg_html = format!(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+          <img src="http://127.0.0.1:{port}/green.svg" width="40" height="40" style="display:block">
+          <div style="width:40px;height:40px;background-image:url(http://127.0.0.1:{port}/blue.svg)"></div>
+        </body></html>"#
+    );
+    let page = ae_shell_headless::render::render_html(&svg_html, &options)?;
+    let shot = ae_codec::decode_png(&page.png)?;
+    let pixel = |x: usize, y: usize| -> Result<[u8; 3], std::num::TryFromIntError> {
+        let idx = (usize::try_from(shot.width())? * y + x) * 4;
+        let px = &shot.rgba()[idx..idx + 3];
+        Ok([px[0], px[1], px[2]])
+    };
+    assert_eq!(pixel(10, 10)?, [0, 255, 0], "SVG <img> must be painted");
+    assert_eq!(
+        pixel(10, 50)?,
+        [0, 0, 255],
+        "SVG background must be painted"
     );
     drop(server);
     Ok(())

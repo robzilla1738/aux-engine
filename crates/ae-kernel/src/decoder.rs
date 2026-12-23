@@ -11,6 +11,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ae_ipc::shm::Ring;
@@ -644,17 +645,18 @@ impl DecoderService {
         }
         let mut child = spawn_sandboxed_child(&self.executable, SandboxProfile::Decoder)?;
         let pid = child.child.id();
-        let ready = match child.channel.recv_raw_within(self.timeout) {
-            Ok(bytes) => decode_response(&bytes).map_err(|msg| DecoderError::Crashed {
-                reason: msg.to_owned(),
-            }),
-            Err(err) => {
+        let ready = child
+            .channel
+            .recv_raw_within(self.timeout)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| decode_response(&bytes).map_err(str::to_owned));
+        let ready = match ready {
+            Ok(ready) => ready,
+            Err(reason) => {
                 reap_child(&mut child);
-                Err(DecoderError::Crashed {
-                    reason: err.to_string(),
-                })
+                return Err(DecoderError::Crashed { reason });
             }
-        }?;
+        };
         // An untrusted decoder must not park descriptors in this process:
         // nothing in the readiness handshake legitimately carries one.
         while child.channel.take_fd().is_some() {}
@@ -1012,6 +1014,50 @@ fn check_rgba_geometry(width: u32, height: u32, out_len: usize) -> Result<(), De
             code: DecoderErrorCode::Internal,
             detail: format!("decoder claimed {width}x{height} but returned {out_len} bytes"),
         })
+    }
+}
+
+/// Decoder processes, one per site, so that a decoder flaw reached through one
+/// site's bytes cannot see another's.
+///
+/// Spec: Aux Engine SPEC §4 (decoder, per site).
+#[derive(Debug)]
+pub struct DecoderPool {
+    executable: PathBuf,
+    /// Least recently used first.
+    services: Mutex<Vec<(String, Arc<Mutex<DecoderService>>)>>,
+}
+
+/// Sites with a live decoder at once. The next one replaces the least recently
+/// used, whose decoder starts again if that site comes back.
+const LIVE_DECODER_SITES: usize = 8;
+
+impl DecoderPool {
+    /// Creates a pool that launches `executable` for each site.
+    #[must_use]
+    pub const fn new(executable: PathBuf) -> Self {
+        Self {
+            executable,
+            services: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The decoder of `site`. Its process starts with its first request.
+    #[must_use]
+    pub fn for_site(&self, site: &str) -> Arc<Mutex<DecoderService>> {
+        let mut services = self.services.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = if let Some(found) = services.iter().position(|(name, _)| name == site) {
+            services.remove(found)
+        } else {
+            if services.len() >= LIVE_DECODER_SITES {
+                services.remove(0);
+            }
+            let service = DecoderService::new(self.executable.clone());
+            (site.to_owned(), Arc::new(Mutex::new(service)))
+        };
+        let service = Arc::clone(&entry.1);
+        services.push(entry);
+        service
     }
 }
 

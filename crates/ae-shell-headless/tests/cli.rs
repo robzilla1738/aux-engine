@@ -126,3 +126,26 @@ fn binary_prints_the_value_and_fails_on_errors() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn a_missing_decoder_is_reported() -> Result<(), String> {
+    let error = |error: std::io::Error| error.to_string();
+    // A copy with no `ae-decoder` anywhere above it, as a broken install has.
+    let dir = env::temp_dir().join(format!("ae-no-decoder-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(error)?;
+    let alone = dir.join("ae-shell-headless");
+    std::fs::copy(binary()?, &alone).map_err(error)?;
+    let page = dir.join("page.html");
+    std::fs::write(&page, "<!doctype html><p>no images</p>").map_err(error)?;
+    let output = Command::new(&alone)
+        .arg("render")
+        .arg(&page)
+        .arg(dir.join("page.png"))
+        .output();
+    std::fs::remove_dir_all(&dir).map_err(error)?;
+    let output = output.map_err(error)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("ae-decoder"), "stderr: {stderr:?}");
+    Ok(())
+}

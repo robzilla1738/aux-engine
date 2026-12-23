@@ -531,7 +531,8 @@ impl ProgressiveNavigation {
                         .get(&job.key)
                         .copied()
                         .unwrap_or(ProgressiveResourceKind::Other);
-                    if record_noncritical_outcome(kind, &job.key, outcome, &cache) {
+                    let site = partition.frame_site.to_string();
+                    if record_noncritical_outcome(&site, kind, &job.key, outcome, &cache) {
                         emit_event(
                             &tx,
                             &cancelled,
@@ -812,7 +813,8 @@ fn run_background_subresource_pool(
                     .get(&job.key)
                     .copied()
                     .unwrap_or(ProgressiveResourceKind::Other);
-                if record_noncritical_outcome(kind, &job.key, outcome, &ctx.shared_cache) {
+                let site = partition.frame_site.to_string();
+                if record_noncritical_outcome(&site, kind, &job.key, outcome, &ctx.shared_cache) {
                     loaded_count += 1;
                     ctx.emit(ProgressiveEvent::ResourceReady(ResourceReadyUpdate {
                         token: ctx.token,
@@ -878,6 +880,7 @@ fn fetch_main_document(
 }
 
 fn record_noncritical_outcome(
+    site: &str,
     kind: ProgressiveResourceKind,
     url: &str,
     outcome: &Result<super::net_loader::ReadyBody, ResourceFailure>,
@@ -886,7 +889,7 @@ fn record_noncritical_outcome(
     match outcome {
         Ok(ready) => {
             if kind == ProgressiveResourceKind::Image
-                && let Some((width, height, rgba)) = super::decode_image_bytes(&ready.body)
+                && let Some((width, height, rgba)) = super::decode_image_bytes(site, &ready.body)
                 && let Ok(img) = ae_raster::scene::Image::new(width, height, rgba)
             {
                 cache.insert_decoded_image(url.to_owned(), Arc::new(img));

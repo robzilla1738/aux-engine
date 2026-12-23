@@ -97,7 +97,7 @@ use ae_raster::{Color, LinearColor, Rect};
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
-use super::decorators::Decorating;
+use super::decorators::{BoxId, Decorating};
 use crate::display::{DisplayItem, DisplayItemKind};
 use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
 
@@ -358,6 +358,7 @@ pub struct TextDiagnostics {
 }
 
 /// A style value paint cannot resolve exactly in this phase.
+#[derive(Clone, Copy)]
 struct Unresolved;
 
 /// Emits the glyph run for one text fragment, if it is fully resolvable.
@@ -576,31 +577,46 @@ pub(super) fn ancestor_lines(
 ) -> Arc<[TextDecoration]> {
     let mut lines = Vec::new();
     for decorating in boxes {
-        let style = &decorating.style;
-        let resolved = face_id(&decorating.metrics).and_then(|face| {
-            let color = text_fill_color(style, text_color(style)?)?;
-            let resolved = decorations(style, color, face_id(style)?.size_px)?;
-            Ok((face, resolved))
+        let known = decorating.id.and_then(|id| shared.boxes.get(&id).cloned());
+        let resolved = known.unwrap_or_else(|| {
+            let resolved = box_lines(decorating, shared);
+            if let Some(id) = decorating.id {
+                shared.boxes.insert(id, resolved.clone());
+            }
+            resolved
         });
         match resolved {
-            Ok((_, resolved)) if resolved.is_empty() => {}
-            Ok((face, resolved)) => {
-                let face = shared.face(face);
-                lines.extend(resolved.into_iter().map(|line| TextDecoration {
-                    face: Some(Arc::clone(&face)),
-                    ..line
-                }));
-            }
+            Ok(own) => lines.extend_from_slice(&own),
             Err(Unresolved) => diagnostics.unresolved_decorations += 1,
         }
     }
     shared.list(lines)
 }
 
+/// The lines one decorating box draws, with its face.
+fn box_lines(
+    decorating: &Decorating,
+    shared: &mut SharedLines,
+) -> Result<Arc<[TextDecoration]>, Unresolved> {
+    let style = &decorating.style;
+    let face = face_id(&decorating.metrics)?;
+    let color = text_fill_color(style, text_color(style)?)?;
+    let mut lines = decorations(style, color, face_id(style)?.size_px)?;
+    if !lines.is_empty() {
+        let face = shared.face(face);
+        for line in &mut lines {
+            line.face = Some(Arc::clone(&face));
+        }
+    }
+    Ok(lines.into())
+}
+
 /// Faces and lists of lines already built, so boxes that draw alike share them
 /// however many chains of boxes there are.
 #[derive(Default)]
 pub(super) struct SharedLines {
+    /// What each box resolved to.
+    boxes: HashMap<BoxId, Result<Arc<[TextDecoration]>, Unresolved>>,
     faces: HashMap<FaceBits, Arc<FontFaceId>>,
     /// Lists by the hash of their lines.
     lists: HashMap<u64, Vec<Arc<[TextDecoration]>>>,

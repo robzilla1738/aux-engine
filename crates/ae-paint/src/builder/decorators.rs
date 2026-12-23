@@ -61,7 +61,14 @@ pub(super) struct Decorating {
     pub(super) style: Arc<ComputedStyle>,
     /// The style whose font places the line.
     pub(super) metrics: Arc<ComputedStyle>,
+    /// Names the pair of styles, which every chain through the box shares.
+    /// `None` when `::first-line` recolored the box for this chain.
+    pub(super) id: Option<BoxId>,
 }
+
+/// A decorating box, and the block style whose font places its lines if that is
+/// not its own.
+pub(super) type BoxId = (usize, Option<usize>);
 
 /// The text run whose decorating boxes are being recorded.
 #[derive(Debug, Clone, Copy)]
@@ -173,12 +180,15 @@ impl TextDecorators {
         let block = key.block.and_then(|index| self.blocks.get(index));
         let mut boxes = Vec::new();
         let mut next = Some(key.link);
-        while let Some(link) = next.and_then(|index| self.links.get(index)) {
+        while let Some((index, link)) = next.and_then(|index| Some((index, self.links.get(index)?)))
+        {
+            let mut recolored = false;
             let style = match key.first_line {
                 Some((origin, bits))
                     if link.depth >= origin
                         && link.color_depth.is_none_or(|depth| depth <= origin) =>
                 {
+                    recolored = true;
                     let [r, g, b, a] = bits.map(f32::from_bits);
                     let mut style = (*link.style).clone();
                     style
@@ -188,10 +198,10 @@ impl TextDecorators {
                 }
                 _ => Arc::clone(&link.style),
             };
-            let metrics = block
-                .filter(|_| is_block(&link.style))
-                .map_or_else(|| Arc::clone(&style), Arc::clone);
-            boxes.push(Decorating { style, metrics });
+            let placed_by = block.filter(|_| is_block(&link.style));
+            let id = (!recolored).then(|| (index, placed_by.and(key.block)));
+            let metrics = placed_by.map_or_else(|| Arc::clone(&style), Arc::clone);
+            boxes.push(Decorating { style, metrics, id });
             next = link.outer;
         }
         boxes.reverse();

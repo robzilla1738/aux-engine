@@ -760,9 +760,18 @@ impl LineSet {
                     continue;
                 }
                 let (geometry, whole_pixels) = prepare(index);
-                let paints: Vec<LinePaint> = (0..shape.entries.len())
+                // Lines of other shapes no longer come between equal colors.
+                let mut paints: Vec<LinePaint> = Vec::new();
+                for paint in (0..shape.entries.len())
                     .filter_map(|entry| self.paint(shape, entry, whole_pixels))
-                    .collect();
+                {
+                    match paints.last_mut() {
+                        Some(last) if last.color == paint.color => {
+                            last.count = last.count.saturating_add(paint.count);
+                        }
+                        _ => paints.push(paint),
+                    }
+                }
                 draw(&geometry, &paints)?;
             }
             return Ok(());

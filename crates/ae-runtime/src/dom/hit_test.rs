@@ -29,7 +29,7 @@ use ae_text::{Face, FontSet};
 use std::collections::HashMap;
 
 use super::dom_host_error;
-use super::layout_tree::LayoutArena;
+use super::layout_tree::{LayoutArena, viewport_overflow_source};
 use super::stylesheets::{
     FileLoader, NoLoader, StylesheetLoader, collect_stylesheets_with_overrides,
     effective_sheet_text,
@@ -400,7 +400,7 @@ pub(super) fn unretargeted_elements_from_point_in(
     }
     let mut hits: Vec<NodeSlot> = scene
         .hit_test_all(viewport_point(x, y))
-        .map_err(paint_host_error)?
+        .map_err(|error| paint_host_error(&error))?
         .into_iter()
         .map(|region| region.dom_node)
         .collect();
@@ -425,7 +425,7 @@ pub(super) fn unretargeted_element_from_point_in(
     }
     match scene
         .hit_test_point(viewport_point(x, y))
-        .map_err(paint_host_error)?
+        .map_err(|error| paint_host_error(&error))?
     {
         Some(region) => Ok(Some(region.dom_node)),
         None => root_element(document),
@@ -475,7 +475,7 @@ fn viewport_point(x: f64, y: f64) -> Point {
     }
 }
 
-fn paint_host_error(error: ae_paint::PaintError) -> DomHostError {
+fn paint_host_error(error: &ae_paint::PaintError) -> DomHostError {
     DomHostError::Host(error.to_string())
 }
 
@@ -512,6 +512,7 @@ pub(super) fn boxes_in(
         viewport,
         root_font_px,
         resample_time_ms,
+        document.element_scroll_offsets(),
         &mut boxes,
     );
     Ok(boxes)
@@ -547,7 +548,7 @@ pub(super) fn box_metrics_in(
             ..LayoutBoxMetrics::EMPTY
         });
     }
-    Ok(compute_box_metrics(
+    let mut metrics = compute_box_metrics(
         document,
         styles,
         root,
@@ -556,7 +557,13 @@ pub(super) fn box_metrics_in(
         is_root_element,
         is_svg,
         viewport,
-    ))
+    );
+    // Spec: CSS Overflow 3 §3.3. The viewport takes this element's `overflow`,
+    // so the element itself has no scroll container.
+    if viewport_overflow_source(document, styles) == Some(element) {
+        metrics.clips_overflow = false;
+    }
+    Ok(metrics)
 }
 
 pub(super) fn intersection_clip_rect_in(
@@ -1646,6 +1653,8 @@ fn next_containing_block(
     Ok(None)
 }
 
+type ElementScrolls = HashMap<NodeSlot, (f32, f32)>;
+
 #[derive(Debug, Clone, Copy)]
 struct Affine2D {
     a: f64,
@@ -1732,6 +1741,7 @@ impl Affine2D {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_element_boxes_transformed(
     root: &Fragment,
     styles: &StyleMap,
@@ -1739,6 +1749,7 @@ fn collect_element_boxes_transformed(
     viewport: (f64, f64),
     root_font_px: f64,
     resample_time_ms: Option<f64>,
+    scrolls: &ElementScrolls,
     boxes: &mut Vec<PhysicalRect>,
 ) {
     collect_transformed(
@@ -1749,6 +1760,7 @@ fn collect_element_boxes_transformed(
         root_font_px,
         resample_time_ms,
         Affine2D::IDENTITY,
+        scrolls,
         boxes,
     );
     if boxes.is_empty() && !styles.style(element).is_some_and(|s| is_boxless_display(s)) {
@@ -1760,6 +1772,7 @@ fn collect_element_boxes_transformed(
             root_font_px,
             resample_time_ms,
             Affine2D::IDENTITY,
+            scrolls,
             boxes,
         );
     }
@@ -1774,6 +1787,7 @@ fn collect_transformed(
     root_font_px: f64,
     resample_time_ms: Option<f64>,
     parent_affine: Affine2D,
+    scrolls: &ElementScrolls,
     boxes: &mut Vec<PhysicalRect>,
 ) {
     let own_affine = if let Some(node) = border_box(fragment) {
@@ -1791,6 +1805,7 @@ fn collect_transformed(
     if border_box(fragment) == Some(element) {
         boxes.push(own_affine.map_rect(fragment.rect));
     }
+    let content_affine = scrolled_content(fragment, own_affine, scrolls);
     for child in &fragment.children {
         collect_transformed(
             child,
@@ -1799,7 +1814,8 @@ fn collect_transformed(
             viewport,
             root_font_px,
             resample_time_ms,
-            own_affine,
+            content_affine,
+            scrolls,
             boxes,
         );
     }
@@ -1814,6 +1830,7 @@ fn collect_inline_text_transformed(
     root_font_px: f64,
     resample_time_ms: Option<f64>,
     parent_affine: Affine2D,
+    scrolls: &ElementScrolls,
     boxes: &mut Vec<PhysicalRect>,
 ) {
     let own_affine = if let Some(node) = border_box(fragment) {
@@ -1834,6 +1851,7 @@ fn collect_inline_text_transformed(
     {
         boxes.push(own_affine.map_rect(fragment.rect));
     }
+    let content_affine = scrolled_content(fragment, own_affine, scrolls);
     for child in &fragment.children {
         collect_inline_text_transformed(
             child,
@@ -1842,9 +1860,21 @@ fn collect_inline_text_transformed(
             viewport,
             root_font_px,
             resample_time_ms,
-            own_affine,
+            content_affine,
+            scrolls,
             boxes,
         );
+    }
+}
+
+/// The space of `fragment`'s content: its own, moved by its element's scroll
+/// offset.
+///
+/// Spec: CSSOM View §6 (`getClientRects` reports scrolled positions).
+fn scrolled_content(fragment: &Fragment, own: Affine2D, scrolls: &ElementScrolls) -> Affine2D {
+    match border_box(fragment).and_then(|node| scrolls.get(&node)) {
+        Some(&(x, y)) => own.multiply(Affine2D::translation(-f64::from(x), -f64::from(y))),
+        None => own,
     }
 }
 

@@ -234,3 +234,31 @@ fn scrolling_the_page_does_not_scroll_its_frames() -> Result<(), Box<dyn std::er
     assert_eq!(count_green(&page.png)?, 200);
     Ok(())
 }
+
+/// Spec: CSSOM View §6. Rects follow element scrolling, a frame's root element
+/// reports the frame's viewport, and a `body` whose overflow went to the
+/// viewport does not scroll.
+#[test]
+fn scrolled_rects_and_frame_root_metrics_are_reported() -> Result<(), Box<dyn std::error::Error>> {
+    let page = render_html(
+        "<!doctype html><body style='margin:0'>\
+         <div id=s style='width:100px;height:20px;overflow:auto'>\
+         <div style='width:300px;height:20px'><span id=w style='display:inline-block;width:200px;height:10px'></span>\
+         <span id=t style='display:inline-block;width:50px;height:10px'></span></div></div>\
+         <iframe id=f style='border:0;width:120px;height:90px' \
+         srcdoc=\"<!doctype html><body style='margin:0;overflow:hidden'><div style='width:500px;height:400px'></div>\"></iframe>\
+         <script>\
+         s.scrollLeft = 150;\
+         const r = t.getBoundingClientRect();\
+         const at = document.elementFromPoint(r.left + 1, r.top + 1);\
+         console.log([r.left < 100, at === t].join());\
+         const d = f.contentDocument;\
+         d.body.scrollTop = 50;\
+         console.log([d.documentElement.clientWidth, d.documentElement.clientHeight, d.body.scrollTop].join());\
+         </script>",
+        &RenderOptions::new(400.0),
+    )?;
+    assert_eq!(page.diagnostics.script_errors, 0);
+    assert_eq!(page.console_messages, ["Log: true,true", "Log: 120,90,0"]);
+    Ok(())
+}

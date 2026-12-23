@@ -120,10 +120,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::number(0.0));
         }
         if metrics.is_root_element {
-            let (vw, vh) = self.dom_host_call(|host| {
-                let size = host.viewport_size();
-                Ok::<(f64, f64), crate::DomHostError>(size)
-            })?;
+            let (vw, vh) = self.dom_host_call(|host| host.element_viewport_size(element))?;
             let value = match id {
                 N_DOM_CLIENT_TOP | N_DOM_CLIENT_LEFT => 0.0,
                 N_DOM_CLIENT_WIDTH => vw,

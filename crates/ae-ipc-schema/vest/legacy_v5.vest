@@ -9,10 +9,10 @@ const MAX_URL_BYTES: u32 = 2097152;
 const MAX_HTML_BYTES: u32 = 262144;
 const MAX_BULK_BYTES: u32 = 536870912;
 const MAX_FONT_SHM_BYTES: u32 = 67108864;
-const MAX_FOCUS_STOPS: u32 = 512;
-const MAX_A11Y_NODES: u32 = 1024;
-const MAX_A11Y_TEXT_BYTES: u32 = 256;
-const MAX_FIND_MATCHES: u32 = 1024;
+const MAX_FOCUS_STOPS: u32 = 1048576;
+const MAX_A11Y_NODES: u32 = 1048576;
+const MAX_A11Y_TEXT_BYTES: u32 = 1048576;
+const MAX_FIND_MATCHES: u32 = 1048576;
 const MAX_CHUNK_BYTES: u32 = 65536;
 const MAX_RING_DAMAGE: u32 = 8;
 
@@ -281,7 +281,7 @@ legacy_dom_result = {
         1 => legacy_focus_req, // Focus
         2 => legacy_geometry_report, // Geometry
         3 => legacy_selection_report, // Selection
-        4 => Vec<legacy_find_match, len: u16le | { 0..=MAX_FIND_MATCHES }>, // Find
+        4 => Vec<legacy_find_match, len: u32le | { 0..=MAX_FIND_MATCHES }>, // Find
         5 => legacy_activation_result, // Activation
         6 => u8 | { 0..=1 }, // Ack
         7 => [u8; len: u32le | { 0..=MAX_BULK_BYTES }], // Text
@@ -340,13 +340,13 @@ legacy_renderer_frame = {
         12 => { reason: legacy_shutdown_reason }, // ShuttingDown
         13 => { view: view_id, nav: nav_id, task: task_id, request: u64le, dom_mutations: u32le, painted: u8 | { 0..=1 }, value: [u8; len: u32le | { 0..=MAX_BULK_BYTES }] }, // EvalDone
         14 => { view: view_id, nav: nav_id, request: u64le, found: u8 | { 0..=1 }, tag: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>, dom_id: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>, handle: u64le, href: utf8_bytes<len: u32le | { 0..=MAX_URL_BYTES }>, x: u32le /* finite IEEE-754 f32 */, y: u32le /* finite IEEE-754 f32 */, width: u32le /* finite IEEE-754 f32 */, height: u32le /* finite IEEE-754 f32 */ }, // HitTestDone
-        15 => { view: view_id, nav: nav_id, request: u64le, stops: Vec<legacy_focus_stop, len: u16le | { 0..=MAX_FOCUS_STOPS }> }, // FocusablesDone
+        15 => { view: view_id, nav: nav_id, request: u64le, stops: Vec<legacy_focus_stop, len: u32le | { 0..=MAX_FOCUS_STOPS }> }, // FocusablesDone
         16 => { view: view_id, nav: nav_id, request: u64le, text: [u8; len: u32le | { 0..=MAX_BULK_BYTES }] }, // VisibleTextDone
         17 => { view: view_id, nav: nav_id, request: u64le, changed: u8 | { 0..=1 }, painted: u8 | { 0..=1 }, allowed: u8 | { 0..=1 }, hover_changed: u8 | { 0..=1 } }, // InputDone
         18 => { view: view_id, name: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>, bytes: u32le }, // RingAttached
         19 => { view: view_id, detail: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }> }, // RingFailed
         20 => { view: view_id, nav: nav_id, frame: frame_seq, copied: u32le, damage: Vec<raw_rect, len: u16le | { 0..=MAX_RING_DAMAGE }> }, // FrameReady
-        21 => { view: view_id, nav: nav_id, request: u64le, nodes: Vec<legacy_a11y_node, len: u16le | { 0..=MAX_A11Y_NODES }> }, // AccessibilityDone
+        21 => { view: view_id, nav: nav_id, request: u64le, nodes: Vec<legacy_a11y_node, len: u32le | { 0..=MAX_A11Y_NODES }> }, // AccessibilityDone
         22 => { view: view_id, nav: nav_id, request: u64le, result: legacy_dom_result }, // DomDone
         23 => { request: u64le, bytes: u32le }, // BulkBegin
         24 => { request: u64le, bytes: [u8; len: u32le | { 0..=MAX_CHUNK_BYTES }] }, // BulkChunk

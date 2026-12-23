@@ -623,16 +623,14 @@ impl Page {
     /// Returns [`PageError`] when the expression fails.
     pub(crate) fn focusables(&mut self) -> Result<Vec<FocusStop>, PageError> {
         let listed = self.evaluate(
-            "(function(){var out=[];var pos=[];var nodes=document.querySelectorAll(\
-             'a[href],button,input,select,textarea,[tabindex]');\
-             var all=document.querySelectorAll('*');\
-             for(var i=0;i<nodes.length;i++){var n=nodes[i];\
+            "(function(){var out=[];var pos=[];var all=document.querySelectorAll('*');\
+             for(var i=0;i<all.length;i++){var n=all[i];\
+             if(!n.matches('a[href],button,input,select,textarea,[tabindex]'))continue;\
              if(n.disabled||n.hidden)continue;var ti=parseInt(n.getAttribute('tabindex'),10);\
              if(ti<0)continue;var r=n.getBoundingClientRect();\
              if(r.width<=0&&r.height<=0)continue;\
              var d=n.tagName.toLowerCase()+'#'+(n.id||'');\
-             var idx=-1;for(var ii=0;ii<all.length;ii++){if(all[ii]===n){idx=ii;break;}}\
-             if(ti>0){pos.push([ti,i,d,idx]);}else{out.push([d,idx]);}}\
+             if(ti>0){pos.push([ti,i,d,i]);}else{out.push([d,i]);}}\
              pos.sort(function(a,b){return a[0]-b[0]||a[1]-b[1];});\
              var lines=pos.map(function(x){return x[2]+'\\t'+x[3];}).concat(\
              out.map(function(x){return x[0]+'\\t'+x[1];}));\
@@ -643,6 +641,7 @@ impl Page {
             .embed
             .document()
             .ok_or_else(|| PageError::new("page has no live document"))?;
+        let elements = element_slots(&doc).map_err(|err| PageError::new(err.to_string()))?;
         for line in listed.lines().filter(|line| !line.is_empty()) {
             if stops.len() >= MAX_FOCUS_STOPS {
                 break;
@@ -653,13 +652,11 @@ impl Page {
                 .next()
                 .and_then(|raw| raw.parse::<i64>().ok())
                 .unwrap_or(-1);
-            let handle = if idx >= 0 {
-                element_slot_at_index(&doc, usize::try_from(idx).unwrap_or(usize::MAX))
-                    .map_err(|err| PageError::new(err.to_string()))?
-                    .map_or(0, node_handle)
-            } else {
-                0
-            };
+            let handle = usize::try_from(idx)
+                .ok()
+                .and_then(|idx| elements.get(idx))
+                .copied()
+                .map_or(0, node_handle);
             let local =
                 u32::try_from(stops.len()).map_err(|_| PageError::new("focus stop overflow"))?;
             stops.push(FocusStop {
@@ -892,6 +889,8 @@ impl Page {
             layout_live_document_with_cssom(&document, &options, &overrides, &adopted, &mut cache)
                 .map_err(|err| PageError::new(err.to_string()))?;
         drop(cache);
+        let boxes =
+            BoxIndex::new(&fragment, &document).map_err(|err| PageError::new(err.to_string()))?;
         let focused_slot = document.focused_element();
         let mut out = Vec::new();
         let mut stack: Vec<_> = roots.iter().rev().collect();
@@ -901,7 +900,8 @@ impl Page {
             }
             let slot = slots.get(&node.id).copied();
             let bounds = match slot {
-                Some(target) => slot_bounds(&fragment, &document, target)
+                Some(target) => boxes
+                    .bounds(&document, target)
                     .map_err(|err| PageError::new(err.to_string()))?
                     .unwrap_or((0.0, 0.0, 0.0, 0.0)),
                 None => (0.0, 0.0, 0.0, 0.0),
@@ -1098,7 +1098,8 @@ impl Page {
                 )
                 .map_err(|err| PageError::new(err.to_string()))?;
                 drop(cache);
-                let bounds = slot_bounds(&fragment, &document, slot)
+                let bounds = BoxIndex::new(&fragment, &document)
+                    .and_then(|boxes| boxes.bounds(&document, slot))
                     .map_err(|err| PageError::new(err.to_string()))?;
                 Ok(DomResult::Geometry(match bounds {
                     Some((x, y, width, height)) => GeometryReport {
@@ -1492,14 +1493,16 @@ pub(crate) struct TickReport {
 }
 
 fn element_slot_at_index(document: &Document, target: usize) -> Result<Option<NodeSlot>, DomError> {
-    let mut seen = 0_usize;
+    Ok(element_slots(document)?.get(target).copied())
+}
+
+/// Every element of the document, in the order of `querySelectorAll('*')`.
+fn element_slots(document: &Document) -> Result<Vec<NodeSlot>, DomError> {
+    let mut elements = Vec::new();
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
         if document.node_type(slot)? == 1 {
-            if seen == target {
-                return Ok(Some(slot));
-            }
-            seen = seen.saturating_add(1);
+            elements.push(slot);
         }
         let mut children = Vec::new();
         let mut child = document.first_child(slot)?;
@@ -1511,7 +1514,7 @@ fn element_slot_at_index(document: &Document, target: usize) -> Result<Option<No
             stack.push(node);
         }
     }
-    Ok(None)
+    Ok(elements)
 }
 
 fn element_index_of_slot(document: &Document, target: NodeSlot) -> Result<Option<usize>, DomError> {
@@ -1788,16 +1791,19 @@ fn find_text_matches(
             let raw = document.character_data(slot)?;
             let lower = raw.to_ascii_lowercase();
             let mut offset = 0_usize;
+            // UTF-16 units before `counted`, carried from match to match.
+            let (mut counted, mut units) = (0_usize, 0_usize);
             while let Some(found) = lower[offset..].find(query_lower) {
                 if matches.len() >= MAX_FIND_MATCHES {
                     break;
                 }
                 let start_byte = offset + found;
                 let end_byte = start_byte + query_lower.len();
-                let start_u16 =
-                    u32::try_from(raw[..start_byte].encode_utf16().count()).unwrap_or(u32::MAX);
-                let end_u16 =
-                    u32::try_from(raw[..end_byte].encode_utf16().count()).unwrap_or(u32::MAX);
+                units += raw[counted..start_byte].encode_utf16().count();
+                counted = start_byte;
+                let length = raw[start_byte..end_byte].encode_utf16().count();
+                let start_u16 = u32::try_from(units).unwrap_or(u32::MAX);
+                let end_u16 = u32::try_from(units + length).unwrap_or(u32::MAX);
                 matches.push((node_handle(slot), start_u16, end_u16));
                 offset = end_byte.max(offset + 1);
             }
@@ -1908,32 +1914,6 @@ fn element_border_box(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
     }
 }
 
-fn collect_border_boxes(
-    fragment: &ae_layout::Fragment,
-    target: NodeSlot,
-    out: &mut Vec<ae_layout::PhysicalRect>,
-) {
-    if element_border_box(fragment) == Some(target) {
-        out.push(fragment.rect);
-    }
-    for child in &fragment.children {
-        collect_border_boxes(child, target, out);
-    }
-}
-
-fn collect_text_boxes(
-    fragment: &ae_layout::Fragment,
-    owner: NodeSlot,
-    out: &mut Vec<ae_layout::PhysicalRect>,
-) {
-    if matches!(fragment.kind, ae_layout::FragmentKind::Text) && fragment.node == Some(owner) {
-        out.push(fragment.rect);
-    }
-    for child in &fragment.children {
-        collect_text_boxes(child, owner, out);
-    }
-}
-
 fn hit_target_node(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
     if fragment.box_pseudo.is_some() {
         return None;
@@ -1944,87 +1924,98 @@ fn hit_target_node(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
     element_border_box(fragment)
 }
 
-fn collect_inline_descendant_boxes(
-    fragment: &ae_layout::Fragment,
-    document: &Document,
-    target: NodeSlot,
-    out: &mut Vec<ae_layout::PhysicalRect>,
-) -> Result<(), DomError> {
-    if let Some(node) = hit_target_node(fragment)
-        && fragment.rect.width > 0.0
-        && fragment.rect.height > 0.0
-        && is_ancestor_or_self(document, target, node)?
-    {
-        out.push(fragment.rect);
-    }
-    for child in &fragment.children {
-        collect_inline_descendant_boxes(child, document, target, out)?;
-    }
-    Ok(())
+/// The box around a set of fragments, as `(x0, y0, x1, y1)`.
+type Extents = HashMap<NodeSlot, (f64, f64, f64, f64)>;
+
+fn extend(extents: &mut Extents, slot: NodeSlot, rect: ae_layout::PhysicalRect) {
+    let (x1, y1) = (rect.x + rect.width, rect.y + rect.height);
+    extents
+        .entry(slot)
+        .and_modify(|all| {
+            *all = (
+                all.0.min(rect.x),
+                all.1.min(rect.y),
+                all.2.max(x1),
+                all.3.max(y1),
+            );
+        })
+        .or_insert((rect.x, rect.y, x1, y1));
 }
 
-fn is_ancestor_or_self(
-    document: &Document,
-    ancestor: NodeSlot,
-    mut candidate: NodeSlot,
-) -> Result<bool, DomError> {
-    for _ in 0..256 {
-        if candidate == ancestor {
-            return Ok(true);
-        }
-        if let Some(parent) = document.parent(candidate)? {
-            candidate = parent;
-        } else if let Some(host) = document.shadow_host(candidate)? {
-            candidate = host;
-        } else {
-            return Ok(false);
-        }
-    }
-    Ok(false)
+/// Where every node of one layout is, gathered in one walk so that asking about
+/// each node of a large page costs no walk of its own.
+struct BoxIndex {
+    /// The border boxes of each element.
+    own: Extents,
+    /// The text fragments each node owns.
+    text: Extents,
+    /// What each node and its descendants paint, for elements with no box.
+    descendants: Extents,
 }
 
-#[allow(clippy::cast_possible_truncation)]
-fn slot_bounds(
-    root: &ae_layout::Fragment,
-    document: &Document,
-    slot: NodeSlot,
-) -> Result<Option<(f32, f32, f32, f32)>, DomError> {
-    if !document.is_connected(slot)? {
-        return Ok(None);
+impl BoxIndex {
+    fn new(fragment: &ae_layout::Fragment, document: &Document) -> Result<Self, DomError> {
+        let mut index = Self {
+            own: Extents::new(),
+            text: Extents::new(),
+            descendants: Extents::new(),
+        };
+        index.add(fragment, document)?;
+        Ok(index)
     }
-    let mut rects = Vec::new();
-    if document.node_type(slot)? == 3 {
-        if let Some(parent) = document.parent(slot)? {
-            collect_text_boxes(root, parent, &mut rects);
-            if rects.is_empty() {
-                collect_border_boxes(root, parent, &mut rects);
+
+    fn add(&mut self, fragment: &ae_layout::Fragment, document: &Document) -> Result<(), DomError> {
+        if let Some(element) = element_border_box(fragment) {
+            extend(&mut self.own, element, fragment.rect);
+        }
+        if matches!(fragment.kind, ae_layout::FragmentKind::Text)
+            && let Some(owner) = fragment.node
+        {
+            extend(&mut self.text, owner, fragment.rect);
+        }
+        if fragment.rect.width > 0.0 && fragment.rect.height > 0.0 {
+            let mut next = hit_target_node(fragment);
+            // Bounded like every ancestor walk over an untrusted tree.
+            for _ in 0..256 {
+                let Some(node) = next else { break };
+                extend(&mut self.descendants, node, fragment.rect);
+                next = match document.parent(node)? {
+                    Some(parent) => Some(parent),
+                    None => document.shadow_host(node)?,
+                };
             }
         }
-    } else {
-        collect_border_boxes(root, slot, &mut rects);
-        if rects.is_empty() {
-            collect_inline_descendant_boxes(root, document, slot, &mut rects)?;
+        for child in &fragment.children {
+            self.add(child, document)?;
         }
+        Ok(())
     }
-    let Some(first) = rects.first() else {
-        return Ok(None);
-    };
-    let mut x0 = first.x;
-    let mut y0 = first.y;
-    let mut x1 = first.x + first.width;
-    let mut y1 = first.y + first.height;
-    for rect in rects.iter().skip(1) {
-        x0 = x0.min(rect.x);
-        y0 = y0.min(rect.y);
-        x1 = x1.max(rect.x + rect.width);
-        y1 = y1.max(rect.y + rect.height);
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn bounds(
+        &self,
+        document: &Document,
+        slot: NodeSlot,
+    ) -> Result<Option<(f32, f32, f32, f32)>, DomError> {
+        if !document.is_connected(slot)? {
+            return Ok(None);
+        }
+        let found = if document.node_type(slot)? == 3 {
+            document
+                .parent(slot)?
+                .and_then(|parent| self.text.get(&parent).or_else(|| self.own.get(&parent)))
+        } else {
+            self.own.get(&slot).or_else(|| self.descendants.get(&slot))
+        };
+        Ok(found.map(|&(x0, y0, x1, y1)| {
+            (
+                x0 as f32,
+                y0 as f32,
+                (x1 - x0) as f32,
+                (y1 - y0).max(0.0) as f32,
+            )
+        }))
     }
-    Ok(Some((
-        x0 as f32,
-        y0 as f32,
-        (x1 - x0) as f32,
-        (y1 - y0).max(0.0) as f32,
-    )))
 }
 
 /// Directory of a `file:` document, for its relative subresources.

@@ -89,16 +89,16 @@ pub const MAX_HTML_BYTES: usize = 256 * 1024;
 pub const MAX_FONT_SHM_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum focus stops one scan may report.
-pub const MAX_FOCUS_STOPS: usize = 512;
+pub const MAX_FOCUS_STOPS: usize = generated::legacy_v5::MAX_FOCUS_STOPS;
 
 /// Maximum accessibility nodes one scan may report.
-pub const MAX_A11Y_NODES: usize = 1024;
+pub const MAX_A11Y_NODES: usize = generated::legacy_v5::MAX_A11Y_NODES;
 
 /// Maximum UTF-8 bytes carried per accessibility name or description.
-pub const MAX_A11Y_TEXT_BYTES: usize = 256;
+pub const MAX_A11Y_TEXT_BYTES: usize = generated::legacy_v5::MAX_A11Y_TEXT_BYTES;
 
 /// Maximum text matches one find query may report.
-pub const MAX_FIND_MATCHES: usize = 1024;
+pub const MAX_FIND_MATCHES: usize = generated::legacy_v5::MAX_FIND_MATCHES;
 
 /// Maximum damage rectangles one ringed frame may report.
 pub const MAX_RING_DAMAGE: usize = 8;
@@ -2059,13 +2059,13 @@ mod tests {
         oversized.extend_from_slice(&1_u64.to_le_bytes());
         oversized.extend_from_slice(&7_u64.to_le_bytes());
         oversized.extend_from_slice(
-            &u16::try_from(MAX_A11Y_NODES + 1)
-                .unwrap_or(u16::MAX)
+            &u32::try_from(MAX_A11Y_NODES + 1)
+                .unwrap_or(u32::MAX)
                 .to_le_bytes(),
         );
         assert_eq!(
             decode_renderer_message(&oversized),
-            Err(WireError::BlobTooLong)
+            Err(WireError::InvalidDomainValue)
         );
     }
 

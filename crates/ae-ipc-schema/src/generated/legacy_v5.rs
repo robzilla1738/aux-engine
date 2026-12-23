@@ -55,16 +55,16 @@ pub const MAX_BULK_BYTES: usize = 536_870_912;
 pub const MAX_FONT_SHM_BYTES: usize = 67_108_864;
 
 /// Bound constant `MAX_FOCUS_STOPS`.
-pub const MAX_FOCUS_STOPS: usize = 512;
+pub const MAX_FOCUS_STOPS: usize = 1_048_576;
 
 /// Bound constant `MAX_A11Y_NODES`.
-pub const MAX_A11Y_NODES: usize = 1024;
+pub const MAX_A11Y_NODES: usize = 1_048_576;
 
 /// Bound constant `MAX_A11Y_TEXT_BYTES`.
-pub const MAX_A11Y_TEXT_BYTES: usize = 256;
+pub const MAX_A11Y_TEXT_BYTES: usize = 1_048_576;
 
 /// Bound constant `MAX_FIND_MATCHES`.
-pub const MAX_FIND_MATCHES: usize = 1024;
+pub const MAX_FIND_MATCHES: usize = 1_048_576;
 
 /// Bound constant `MAX_CHUNK_BYTES`.
 pub const MAX_CHUNK_BYTES: usize = 65536;
@@ -1601,7 +1601,7 @@ impl LegacyDomResult {
             }
             Self::Find(v) => {
                 w.write_u8(4);
-                w.write_len16(v.len(), MAX_FIND_MATCHES)?;
+                w.write_len(v.len(), MAX_FIND_MATCHES)?;
                 for item in v {
                     item.encode(w)?;
                 }
@@ -1638,7 +1638,7 @@ impl LegacyDomResult {
             2 => Ok(Self::Geometry(LegacyGeometryReport::decode(r)?)),
             3 => Ok(Self::Selection(LegacySelectionReport::decode(r)?)),
             4 => Ok(Self::Find({
-                let count = r.read_vec16_len(MAX_FIND_MATCHES)?;
+                let count = r.read_vec_len(MAX_FIND_MATCHES)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     items.push(LegacyFindMatch::decode(r)?);
@@ -3705,7 +3705,7 @@ pub fn encode_legacy_renderer_into(
             view.encode(&mut w);
             nav.encode(&mut w);
             w.write_u64(*request);
-            w.write_len16(stops.len(), MAX_FOCUS_STOPS)?;
+            w.write_len(stops.len(), MAX_FOCUS_STOPS)?;
             for item in stops {
                 item.encode(&mut w)?;
             }
@@ -3778,7 +3778,7 @@ pub fn encode_legacy_renderer_into(
             view.encode(&mut w);
             nav.encode(&mut w);
             w.write_u64(*request);
-            w.write_len16(nodes.len(), MAX_A11Y_NODES)?;
+            w.write_len(nodes.len(), MAX_A11Y_NODES)?;
             for item in nodes {
                 item.encode(&mut w)?;
             }
@@ -3926,7 +3926,7 @@ pub fn decode_legacy_renderer(
             nav: NavId::decode(&mut r)?,
             request: r.read_u64()?,
             stops: {
-                let count = r.read_vec16_len(MAX_FOCUS_STOPS)?;
+                let count = r.read_vec_len(MAX_FOCUS_STOPS)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     items.push(LegacyFocusStop::decode(&mut r)?);
@@ -3977,7 +3977,7 @@ pub fn decode_legacy_renderer(
             nav: NavId::decode(&mut r)?,
             request: r.read_u64()?,
             nodes: {
-                let count = r.read_vec16_len(MAX_A11Y_NODES)?;
+                let count = r.read_vec_len(MAX_A11Y_NODES)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     items.push(LegacyA11yNode::decode(&mut r)?);

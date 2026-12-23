@@ -16,10 +16,10 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
     /// kernel); the receiver bounds and accounts for both.
     const MAX_BULK_BYTES = 536870912;
     const MAX_FONT_SHM_BYTES = 67108864;
-    const MAX_FOCUS_STOPS = 512;
-    const MAX_A11Y_NODES = 1024;
-    const MAX_A11Y_TEXT_BYTES = 256;
-    const MAX_FIND_MATCHES = 1024;
+    const MAX_FOCUS_STOPS = 1048576;
+    const MAX_A11Y_NODES = 1048576;
+    const MAX_A11Y_TEXT_BYTES = 1048576;
+    const MAX_FIND_MATCHES = 1048576;
     const MAX_CHUNK_BYTES = 65536;
     const MAX_RING_DAMAGE = 8;
 
@@ -244,7 +244,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
         Focus(LegacyFocusReq) = 1,
         Geometry(LegacyGeometryReport) = 2,
         Selection(LegacySelectionReport) = 3,
-        Find(vec16<LegacyFindMatch>[MAX_FIND_MATCHES]) = 4,
+        Find(vec<LegacyFindMatch>[MAX_FIND_MATCHES]) = 4,
         Activation(LegacyActivationResult) = 5,
         Ack(bool) = 6,
         Text(bytes[MAX_BULK_BYTES]) = 7,
@@ -507,7 +507,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             view: ViewId,
             nav: NavId,
             request: u64,
-            stops: vec16<LegacyFocusStop>[MAX_FOCUS_STOPS],
+            stops: vec<LegacyFocusStop>[MAX_FOCUS_STOPS],
         }
         VisibleTextDone = 16 {
             view: ViewId,
@@ -544,7 +544,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             view: ViewId,
             nav: NavId,
             request: u64,
-            nodes: vec16<LegacyA11yNode>[MAX_A11Y_NODES],
+            nodes: vec<LegacyA11yNode>[MAX_A11Y_NODES],
         }
         DomDone = 22 {
             view: ViewId,

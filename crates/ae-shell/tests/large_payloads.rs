@@ -194,3 +194,34 @@ fn cutting_more_than_a_few_mebibytes_reaches_the_clipboard_whole() -> TestResult
     assert_eq!(clipboard::read_isolated_memory()?.len(), length);
     Ok(())
 }
+
+#[test]
+fn a_page_with_many_elements_is_reported_to_the_last_one() -> TestResult {
+    // More focus stops, accessible nodes and matches than 512, 1024 and 1024.
+    let (buttons, items, matches) = (600, 500, 1100);
+    let label = "l".repeat(2000);
+    let mut html = String::from("<!doctype html><body><p>");
+    html.push_str(&"needle ".repeat(matches));
+    html.push_str("</p><ul>");
+    html.push_str(&"<li>i</li>".repeat(items));
+    html.push_str("</ul>");
+    for index in 0..buttons {
+        html.push_str(&format!("<button id=b{index}>b</button>"));
+    }
+    html.push_str(&format!(
+        "<button id=long aria-label=\"{label}\">x</button>"
+    ));
+    let mut browser = open(&html)?;
+
+    assert_eq!(browser.find_text_matches("needle")?.len(), matches);
+    let tree = browser.stitched_accessibility_tree()?;
+    assert!(
+        tree.len() > items + buttons && tree.iter().any(|node| node.name == label),
+        "the last button is missing or its name was cut: {} nodes",
+        tree.len()
+    );
+    // Backward from the start of the page is the last stop on it.
+    let (_, last) = browser.tab_prev()?;
+    assert_eq!(last.as_deref(), Some("long"));
+    Ok(())
+}

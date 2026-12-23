@@ -31,6 +31,7 @@ use ae_base::phase_trace::{self, RequestTrace};
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_url::Origin;
 
+use crate::address::AddressSpace;
 use crate::client::{ClientError, NegotiatedProtocol, RedirectMode, Timeouts, shared_tls_config};
 use crate::cookies::{Cookie, CookieStore};
 use crate::dns::{ConnectionCandidate, ResolverConfig};
@@ -133,6 +134,9 @@ pub struct RequestDescriptor {
     pub same_origin_credentials: bool,
     /// Fetch mode, for a transport that runs the Fetch protocol.
     pub mode: RequestMode,
+    /// The least public address space the request may connect to; `None` is
+    /// no limit, as for a navigation the user asked for.
+    pub address_space_limit: Option<AddressSpace>,
     /// Top-level-navigation flag for `SameSite=Lax`.
     pub is_top_level_navigation: bool,
     /// Initiating client origin for RFC 6265bis §5.2 same-site evaluation.
@@ -167,6 +171,7 @@ impl RequestDescriptor {
             include_credentials: true,
             same_origin_credentials: false,
             mode: RequestMode::NoCors,
+            address_space_limit: None,
             is_top_level_navigation: false,
             client_origin: None,
             ancestor_frame_sites: Vec::new(),
@@ -196,6 +201,8 @@ pub struct ResponseHead {
     pub protocol: NegotiatedProtocol,
     /// Whether this response came from the partitioned HTTP cache.
     pub from_cache: bool,
+    /// Address space of the peer that sent it; `None` when no connection did.
+    pub address_space: Option<AddressSpace>,
 }
 
 /// Terminal error for a load managed by [`NetworkService`].

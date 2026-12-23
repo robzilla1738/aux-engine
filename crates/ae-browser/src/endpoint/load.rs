@@ -9,12 +9,14 @@ use ae_fetch::{
     FetchHopState, HeadDecision, HeaderList, HopPlan, HostFetchHead, HostFetchRequest,
     evaluate_fetch_head, is_cors_safelisted_method, is_cors_safelisted_request_header,
     is_forbidden_request_header, is_no_cors_safelisted_request_header, is_valid_header_name,
-    prepare_fetch_hop, verify_cors_preflight,
+    prepare_fetch_hop, verify_cors_preflight, verify_cors_response,
 };
 use ae_ipc_schema::generated::loader as wire;
 use ae_ipc_schema::generated::types::LoadId as WireLoadId;
+use ae_net::address::AddressSpace;
 use ae_net::client::{ClientError, RedirectMode};
 use ae_net::headers::Headers;
+use ae_net::security::is_potentially_trustworthy_host;
 use ae_net::service::{LoadError, LoadEvent, LoadId, RequestDescriptor, ResponseHead};
 use ae_url::Url;
 
@@ -53,9 +55,9 @@ impl Stop {
             LoadError::Cancelled => Code::Cancelled,
             LoadError::Client(error) => match error {
                 ClientError::InvalidUrl(_) | ClientError::UnsupportedScheme(_) => Code::InvalidUrl,
-                ClientError::BlockedByReputation | ClientError::RedirectBlocked => {
-                    Code::BlockedByPolicy
-                }
+                ClientError::BlockedByReputation
+                | ClientError::RedirectBlocked
+                | ClientError::AddressSpaceBlocked(_) => Code::BlockedByPolicy,
                 ClientError::RedirectLimit => Code::RedirectLimit,
                 ClientError::Timeout(_) => Code::Timeout,
                 ClientError::Tls(_) => Code::TlsError,
@@ -214,8 +216,7 @@ impl Load {
             let mut descriptor = self.descriptor(&request, same_site_so_far)?;
             descriptor.priority = network_priority(priority);
             descriptor.initial_credit = initial_credit.max(ae_net::orb::SNIFF_BYTES);
-            let running = self.begin(descriptor)?;
-            let head = await_head(&running)?;
+            let (running, head) = self.exchange(&ready, descriptor)?;
             match evaluate_fetch_head(&ready, &request, &fetch_head(&head)) {
                 HeadDecision::Redirect { next_hop } => {
                     self.drain(&running);
@@ -263,8 +264,7 @@ impl Load {
         request: &HostFetchRequest,
         unsafe_headers: &[String],
     ) -> Result<(), Stop> {
-        let running = self.begin(self.descriptor(request, false)?)?;
-        let head = await_head(&running)?;
+        let (running, head) = self.exchange(hop, self.descriptor(request, false)?)?;
         self.drain(&running);
         let head = fetch_head(&head);
         let allowed = verify_cors_preflight(
@@ -302,22 +302,103 @@ impl Load {
         descriptor.body.clone_from(&request.body);
         descriptor.include_credentials = request.credentials != "omit";
         descriptor.redirect_mode = RedirectMode::Manual;
+        descriptor.address_space_limit = Some(self.context.space);
         Ok(descriptor)
     }
 
-    /// Starts a network load, unless the renderer has given this one up.
-    fn begin(&self, descriptor: RequestDescriptor) -> Result<Running, Stop> {
-        let mut current = locked(&self.control.current);
-        if self.control.cancelled.load(Ordering::Acquire) {
-            return Err(Stop::network(&LoadError::Cancelled));
+    /// Sends a request and waits for its head. A target on a less public
+    /// network than the document's is asked for its leave first.
+    fn exchange(
+        &self,
+        hop: &FetchHopState,
+        mut descriptor: RequestDescriptor,
+    ) -> Result<(Running, ResponseHead), Stop> {
+        match self.send_request(descriptor.clone()) {
+            Err(LoadError::Client(ClientError::AddressSpaceBlocked(target))) => {
+                self.ask_private_network(hop, &descriptor, target)?;
+                descriptor.address_space_limit = Some(target);
+                self.send_request(descriptor)
+            }
+            other => other,
         }
-        let (id, events) = self
-            .context
-            .network
-            .start(descriptor)
-            .map_err(|error| Stop::network(&LoadError::Client(error)))?;
-        *current = Some(id);
-        Ok(Running { id, events })
+        .map_err(|error| Stop::network(&error))
+    }
+
+    /// Starts a network load, unless the renderer has given this one up, and
+    /// waits for the head of its response.
+    fn send_request(
+        &self,
+        descriptor: RequestDescriptor,
+    ) -> Result<(Running, ResponseHead), LoadError> {
+        let running = {
+            let mut current = locked(&self.control.current);
+            if self.control.cancelled.load(Ordering::Acquire) {
+                return Err(LoadError::Cancelled);
+            }
+            let (id, events) = self
+                .context
+                .network
+                .start(descriptor)
+                .map_err(LoadError::Client)?;
+            *current = Some(id);
+            Running { id, events }
+        };
+        let head = await_head(&running)?;
+        Ok((running, head))
+    }
+
+    /// The preflight a server on a more private network answers to let a page
+    /// from a less private one reach it. Only a secure document may ask.
+    ///
+    /// Spec: WICG Private Network Access §3.1 (private network access
+    /// preflight).
+    fn ask_private_network(
+        &self,
+        hop: &FetchHopState,
+        request: &RequestDescriptor,
+        target: AddressSpace,
+    ) -> Result<(), Stop> {
+        let origin = &self.context.key.origin;
+        let secure = Url::parse(&origin.serialize()).is_ok_and(|url| {
+            is_potentially_trustworthy_host(url.scheme() == "https", &url.hostname())
+        });
+        if !secure {
+            return Err(Stop::refused(
+                "an insecure page may not reach a more private network",
+            ));
+        }
+        let mut preflight = RequestDescriptor::get(&request.url, self.context.key.clone());
+        "OPTIONS".clone_into(&mut preflight.method);
+        for (name, value) in [
+            ("origin", hop.doc_origin_serialized.as_str()),
+            ("access-control-request-method", request.method.as_str()),
+            ("access-control-request-private-network", "true"),
+        ] {
+            preflight
+                .headers
+                .append_str(name, value)
+                .map_err(|err| Stop::refused(err.to_string()))?;
+        }
+        preflight.include_credentials = false;
+        preflight.redirect_mode = RedirectMode::Manual;
+        preflight.address_space_limit = Some(target);
+        let (running, head) = self
+            .send_request(preflight)
+            .map_err(|error| Stop::network(&error))?;
+        self.drain(&running);
+        let head = fetch_head(&head);
+        let granted = (200..300).contains(&head.status)
+            && verify_cors_response(
+                &head.headers,
+                &hop.doc_origin_serialized,
+                hop.with_cors_credentials(),
+            )
+            && head.headers.iter().any(|(name, value)| {
+                name == "access-control-allow-private-network" && value.trim() == "true"
+            });
+        granted
+            .then_some(())
+            .ok_or_else(|| Stop::refused("the server does not allow private network access"))
     }
 
     /// Reads off a response nobody will see, so that its connection stays
@@ -352,17 +433,16 @@ impl Load {
     }
 }
 
-fn await_head(running: &Running) -> Result<ResponseHead, Stop> {
+fn await_head(running: &Running) -> Result<ResponseHead, LoadError> {
     loop {
         match running.events.recv() {
             Ok(LoadEvent::Head { head, .. }) => return Ok(head),
-            Ok(LoadEvent::Failed { error, .. }) => return Err(Stop::network(&error)),
+            Ok(LoadEvent::Failed { error, .. }) => return Err(error),
             Ok(LoadEvent::Redirect { .. } | LoadEvent::Data { .. }) => {}
             Ok(LoadEvent::End { .. }) | Err(_) => {
-                return Err(Stop::new(
-                    wire::LoadErrorCode::ProtocolError,
-                    "the response ended without headers",
-                ));
+                return Err(LoadError::Client(ClientError::Transport(
+                    "the response ended without headers".to_owned(),
+                )));
             }
         }
     }

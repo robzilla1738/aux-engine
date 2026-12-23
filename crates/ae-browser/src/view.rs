@@ -32,7 +32,7 @@ use crate::contract::{
     PageSnapshotBlob, PageState, PointerPhase, ResultSender, ScriptWorld, SemanticTree,
     SemanticTreeNode, SnapshotOptions, TreeOptions, ViewInput,
 };
-use crate::network::{FetchedDocument, fetch_document};
+use crate::network::{AddressSpaces, FetchedDocument, fetch_document};
 use crate::{Telemetry, endpoint};
 
 /// How soon the view looks for an answer that is due.
@@ -118,6 +118,7 @@ pub(crate) struct ViewHost {
     pub(crate) network: Arc<NetworkService>,
     pub(crate) storage_partition: StoragePartitionId,
     pub(crate) telemetry: Arc<Telemetry>,
+    pub(crate) address_spaces: Arc<AddressSpaces>,
     pub(crate) next_navigation: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) system_fonts: bool,
 }

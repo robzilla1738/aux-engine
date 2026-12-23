@@ -42,6 +42,7 @@ use crate::contract::{
     PartitionSpec, PendingResult, ResultSender, ScriptWorld, SemanticTree, SnapshotOptions,
     Timestamp, TreeOptions, ViewInput,
 };
+use crate::network::AddressSpaces;
 use crate::view::{View, ViewCommand, ViewHost};
 
 const DEFAULT_SCALE_MILLI: u32 = 1000;
@@ -135,6 +136,8 @@ impl ViewLink {
 struct Running {
     kernel: Arc<Mutex<BrowserKernel>>,
     network: Arc<NetworkService>,
+    /// What the browser knows of where each origin is served from.
+    address_spaces: Arc<AddressSpaces>,
     partitions: BTreeSet<u64>,
     views: BTreeMap<u64, ViewLink>,
 }
@@ -224,6 +227,7 @@ impl ViewFactory {
             network: Arc::clone(&running.network),
             storage_partition: StoragePartitionId::new(partition_id),
             telemetry: Arc::clone(&self.telemetry),
+            address_spaces: Arc::clone(&running.address_spaces),
             next_navigation: Arc::clone(&self.next_navigation),
             system_fonts: self.system_fonts,
         };
@@ -304,6 +308,7 @@ impl BrowserRuntime {
         let running = Running {
             kernel: Arc::new(Mutex::new(kernel)),
             network: Arc::new(network),
+            address_spaces: Arc::default(),
             partitions: BTreeSet::new(),
             views: BTreeMap::new(),
         };

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use ae_base::StoragePartitionId;
 use ae_encoding::{decode_with_bom_sniffing, determine_character_encoding};
+use ae_net::address::AddressSpace;
 use ae_net::client::{ClientError, RedirectMode, TimeoutStage, Timeouts};
 use ae_net::headers::Headers;
 use ae_net::mime::MimeType;
@@ -265,6 +266,7 @@ impl NetworkProfile {
                     })?;
                     let redirected = !redirect_chain.is_empty();
                     return Ok(ServiceResponse {
+                        address_space: head.address_space,
                         url: head.url,
                         status: head.status,
                         status_text: head.status_text,
@@ -494,6 +496,7 @@ struct InFlightLoad {
 }
 
 struct ServiceResponse {
+    address_space: Option<AddressSpace>,
     url: String,
     status: u16,
     status_text: String,
@@ -624,6 +627,9 @@ pub struct FetchedDocument {
     pub html: String,
     /// Final URL after redirects. Subresources resolve against this URL.
     pub final_url: String,
+    /// Address space of the server that sent the document; `None` when it came
+    /// from the cache.
+    pub address_space: Option<AddressSpace>,
     /// Final HTTP status.
     pub status: u16,
     /// Final `Content-Type` field value.
@@ -2060,6 +2066,7 @@ fn read_document(
         .join(",");
     Ok(FetchedDocument {
         html,
+        address_space: response.address_space,
         final_url: response.url,
         status: response.status,
         content_type,
@@ -2547,6 +2554,9 @@ fn map_client(url: &str, error: ClientError) -> NetworkError {
             detail: err.to_string(),
         },
         ClientError::Transport(detail) => NetworkError::Transport(format!("{url}: {detail}")),
+        blocked @ ClientError::AddressSpaceBlocked(_) => {
+            NetworkError::Transport(format!("{url}: {blocked}"))
+        }
     }
 }
 

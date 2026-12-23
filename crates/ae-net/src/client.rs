@@ -545,6 +545,9 @@ pub enum ClientError {
     ContentDecoding(String),
     /// Reputation delegate blocked the URL.
     BlockedByReputation,
+    /// The target is in a less public address space than the request may
+    /// reach (WICG Private Network Access). Names the target's space.
+    AddressSpaceBlocked(crate::address::AddressSpace),
     /// Too many redirects (WHATWG Fetch §4.4).
     RedirectLimit,
     /// Redirect refused because `RedirectMode::Error` was requested (WHATWG Fetch §4.4).
@@ -565,6 +568,9 @@ impl fmt::Display for ClientError {
             Self::Http2(e) => write!(f, "HTTP/2 error: {e}"),
             Self::ContentDecoding(m) => write!(f, "content decoding error: {m}"),
             Self::BlockedByReputation => f.write_str("blocked by URL reputation verdict"),
+            Self::AddressSpaceBlocked(space) => {
+                write!(f, "blocked from the {space:?} address space")
+            }
             Self::RedirectLimit => f.write_str("redirect limit exceeded"),
             Self::RedirectBlocked => f.write_str("redirect blocked by redirect mode 'error'"),
             Self::Timeout(stage) => write!(f, "network timeout during {stage}"),

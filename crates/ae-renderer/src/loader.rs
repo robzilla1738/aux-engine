@@ -346,6 +346,7 @@ fn event_from_wire(message: wire::NetworkToClient) -> (LoadId, LoadEvent) {
                     headers,
                     protocol: NegotiatedProtocol::Http11,
                     from_cache: head.from_cache,
+                    address_space: None,
                 },
             };
             (id, event)

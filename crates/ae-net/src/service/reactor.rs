@@ -23,6 +23,7 @@ use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token, Waker};
 use rustls::ClientConnection;
 
+use crate::address::AddressSpace;
 use crate::cache::{
     CacheDecision, CachedResponse, HttpCache, NoVarySearch, age_value, freshness_lifetime,
     is_storable_with_validators, now_unix, parse_http_date,
@@ -814,9 +815,11 @@ impl Reactor {
         cookie_header: Option<String>,
         pool_opt_in: bool,
     ) -> Result<(), ClientError> {
-        if let Some(load) = self.slots[slot_idx].as_mut() {
+        let limit = self.slots[slot_idx].as_mut().and_then(|load| {
             load.leave_phase();
-        }
+            load.desc.address_space_limit
+        });
+        let candidates = within_address_space(candidates, limit)?;
         if !secure {
             return self.start_race(
                 slot_idx,
@@ -2169,6 +2172,7 @@ impl Reactor {
                     headers,
                     protocol: NegotiatedProtocol::Http2,
                     from_cache: false,
+                    address_space: Some(AddressSpace::of(h2.peer_addr.ip())),
                 };
                 if let LoadStage::H2Stream {
                     head: head_slot,
@@ -3002,6 +3006,23 @@ impl ActiveLoad {
     }
 }
 
+/// The candidates a request limited to `limit` may connect to.
+fn within_address_space(
+    mut candidates: Vec<ConnectionCandidate>,
+    limit: Option<AddressSpace>,
+) -> Result<Vec<ConnectionCandidate>, ClientError> {
+    let Some(limit) = limit else {
+        return Ok(candidates);
+    };
+    let space = |candidate: &ConnectionCandidate| AddressSpace::of(candidate.addr.ip());
+    let refused = candidates.iter().map(space).filter(|&at| at > limit).min();
+    candidates.retain(|candidate| space(candidate) <= limit);
+    match refused {
+        Some(refused) if candidates.is_empty() => Err(ClientError::AddressSpaceBlocked(refused)),
+        _ => Ok(candidates),
+    }
+}
+
 fn hop_request_desc<'a>(
     desc: &'a RequestDescriptor,
     revalidation_headers: &[(String, String)],
@@ -3155,6 +3176,7 @@ fn deliver_cached_entry(load: &mut ActiveLoad, entry: &CachedResponse, now: u64)
         headers,
         protocol: NegotiatedProtocol::Http11,
         from_cache: true,
+        address_space: None,
     };
     let _ = load.event_tx.send(LoadEvent::Head { id: load.id, head });
     let offset = flush_cached_slice(load, &entry.body, 0);
@@ -3359,6 +3381,11 @@ impl NonBlockTransport {
         match self {
             Self::Plain(tcp) | Self::Tls(tcp, _) => tcp,
         }
+    }
+
+    fn address_space(&self) -> Option<AddressSpace> {
+        let (Self::Plain(tcp) | Self::Tls(tcp, _)) = self;
+        tcp.peer_addr().ok().map(|peer| AddressSpace::of(peer.ip()))
     }
 
     fn wants_write(&self) -> bool {
@@ -3671,6 +3698,7 @@ fn handle_304_revalidation(
         headers,
         protocol,
         from_cache: true,
+        address_space: None,
     };
     let _ = load.event_tx.send(LoadEvent::Head { id: load.id, head });
     Some(updated.body)
@@ -3786,6 +3814,7 @@ fn feed_h1(
             headers: resp_head.headers,
             protocol: NegotiatedProtocol::Http11,
             from_cache: false,
+            address_space: st.transport.address_space(),
         };
         st.head = Some(head.clone());
         st.body_queue = Some(body_queue);

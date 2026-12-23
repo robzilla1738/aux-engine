@@ -12,6 +12,8 @@
 
 mod load;
 mod reply;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -25,6 +27,7 @@ use ae_ipc::{IpcError, KernelChannel};
 use ae_ipc_schema::generated::loader as wire;
 use ae_ipc_schema::generated::types::LoadId as WireLoadId;
 use ae_ipc_schema::generated::wire::RawHandle;
+use ae_net::address::AddressSpace;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::service::{LoadId, NetworkService, RequestPriority};
 
@@ -49,12 +52,14 @@ const LOAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) fn open(
     network: Arc<NetworkService>,
     key: NetworkPartitionKey,
+    space: AddressSpace,
 ) -> Result<OwnedFd, IpcError> {
     let (ours, theirs) = UnixStream::pair()?;
     let endpoint = Endpoint {
         context: Arc::new(Context {
             network,
             key,
+            space,
             writer: Mutex::new(KernelChannel::from_stream(ours.try_clone()?)),
             active: Mutex::new(HashMap::new()),
             media: Mutex::new(HashSet::new()),
@@ -73,6 +78,8 @@ struct Context {
     network: Arc<NetworkService>,
     /// The document's origin, sites and storage partition.
     key: NetworkPartitionKey,
+    /// Where on the network the document came from.
+    space: AddressSpace,
     writer: Mutex<KernelChannel>,
     /// Loads in flight, by the renderer's id.
     active: Mutex<HashMap<u64, Arc<Control>>>,

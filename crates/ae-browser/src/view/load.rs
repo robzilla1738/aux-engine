@@ -411,7 +411,12 @@ impl View {
         else {
             return Ok(None);
         };
-        let endpoint = endpoint::open(Arc::clone(&self.host.network), key)
+        let space = self.host.address_spaces.of_document(
+            &key.origin,
+            &document.url,
+            document.address_space,
+        );
+        let endpoint = endpoint::open(Arc::clone(&self.host.network), key, space)
             .map_err(|err| failed(err.to_string()))?;
         Ok(Some(DocumentLoader {
             endpoint,

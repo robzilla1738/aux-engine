@@ -1,12 +1,16 @@
 //! Document loads. The browser fetches, and never parses, what it navigates to,
 //! through the same fetch the shells use ([`ae_page`]).
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, PoisonError};
 
+use ae_net::address::AddressSpace;
 use ae_page::load::net_loader::{
     DocumentRequest, NetworkPolicy, NetworkProfile, fetch_navigation, plain_text_document,
 };
-use ae_url::Url;
+use ae_url::{Origin, Url};
 
 use crate::contract::{EmbedError, NavigationRequest};
 
@@ -17,6 +21,8 @@ pub(crate) struct FetchedDocument {
     pub(crate) html: String,
     /// `Content-Security-Policy` header values joined with commas.
     pub(crate) policy: String,
+    /// Where the server that sent it is; `None` when no server was asked.
+    pub(crate) address_space: Option<AddressSpace>,
 }
 
 fn failed(message: impl Into<String>) -> EmbedError {
@@ -38,6 +44,7 @@ pub(crate) fn fetch_document(
             url: req.url.clone(),
             html,
             policy: String::new(),
+            address_space: None,
         })
     };
     if let Some(html) = &req.html_override {
@@ -84,6 +91,7 @@ fn fetch_http(
         url: document.final_url,
         html: document.html,
         policy: document.content_security_policy,
+        address_space: document.address_space,
     })
 }
 
@@ -103,6 +111,44 @@ fn data_document(url: &str) -> Result<String, EmbedError> {
         Some("text/plain") => Ok(plain_text_document(&text)),
         _ => Err(failed(format!("cannot show {content_type} content"))),
     }
+}
+
+/// Where on the network each origin's documents were last served from.
+#[derive(Debug, Default)]
+pub(crate) struct AddressSpaces(Mutex<HashMap<Origin, AddressSpace>>);
+
+impl AddressSpaces {
+    /// The space of a document of `origin` at `url`: that of the server that
+    /// just sent it, or of the one that last did. A document no server sent, as
+    /// one the embedder supplies, is where its URL says, and on the public
+    /// internet if the URL does not say.
+    pub(crate) fn of_document(
+        &self,
+        origin: &Origin,
+        url: &str,
+        seen: Option<AddressSpace>,
+    ) -> AddressSpace {
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(space) = seen {
+            known.insert(origin.clone(), space);
+            return space;
+        }
+        known
+            .get(origin)
+            .copied()
+            .or_else(|| named_space(url))
+            .unwrap_or(AddressSpace::Public)
+    }
+}
+
+/// The space a URL's host names by itself: an address literal or `localhost`.
+fn named_space(url: &str) -> Option<AddressSpace> {
+    let host = Url::parse(url).ok()?.hostname();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare == "localhost" || bare.ends_with(".localhost") {
+        return Some(AddressSpace::Loopback);
+    }
+    bare.parse::<IpAddr>().ok().map(AddressSpace::of)
 }
 
 #[cfg(test)]

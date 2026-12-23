@@ -107,6 +107,7 @@ impl NetworkServiceFetchHost {
             include_credentials,
             same_origin_credentials: false,
             mode: RequestMode::NoCors,
+            address_space_limit: None,
             is_top_level_navigation: false,
             client_origin: self.client_origin.clone(),
             ancestor_frame_sites: Vec::new(),

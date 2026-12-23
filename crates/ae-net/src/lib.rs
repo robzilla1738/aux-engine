@@ -63,6 +63,7 @@
 //!
 //! Spec: Aux Engine SPEC §6 (Networking, Security Policies, and Speculative Loading).
 
+pub mod address;
 pub mod cache;
 pub mod cache_disk;
 pub mod client;

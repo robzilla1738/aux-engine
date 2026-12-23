@@ -32,9 +32,9 @@ const MAX_LIVE_PIXELS: usize = 4 * MAX_SURFACE_PIXELS;
 /// Rows of one evaluation; a taller filter runs strip by strip.
 const STRIP_ROWS: f64 = 1024.0;
 /// Pixel operations one filtered group may take before it loses resolution.
-const MAX_GROUP_WORK: f64 = (1u64 << 32) as f64;
+const MAX_GROUP_WORK: f64 = (1u64 << 29) as f64;
 /// Pixel operations the filters of one lowered scene may take.
-const MAX_SCENE_WORK: f64 = (1u64 << 34) as f64;
+const MAX_SCENE_WORK: f64 = (1u64 << 32) as f64;
 /// Filtered pixels one lowered scene keeps, at four bytes each, when four
 /// times its own pixel count is less than this.
 const MIN_RETAINED_PIXELS: f64 = (1u64 << 26) as f64;

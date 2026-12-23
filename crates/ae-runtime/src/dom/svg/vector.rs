@@ -12,7 +12,9 @@ use ae_dom::DomError;
 use ae_layout::{
     ConstraintSpace, SvgDraw, SvgDrawStats, SvgSizing, ViewBox, collect_svg_node_draws_with_stats,
 };
-use ae_layout::{SVG_CSS_PREFIX, SVG_NATURAL_SIZE, SVG_TRANSFORM_PROPERTIES, run_nested};
+use ae_layout::{
+    SVG_CSS_PREFIX, SVG_NATURAL_SIZE, SVG_TRANSFORM_PROPERTIES, SVG_UNREPRODUCIBLE, run_nested,
+};
 use ae_style::computed::PropertyValue;
 use ae_style::properties::validate_declaration_value;
 use ae_style::{Element as StyleElement, ElementState, MatchingContext, matches_complex};
@@ -137,6 +139,8 @@ pub(super) struct SvgArena {
     omitted: usize,
     /// Characters and text nodes that may still be outlined.
     text_budget: usize,
+    /// Rendered `<text>` elements that could not be outlined.
+    unoutlined: Vec<NodeSlot>,
 }
 
 impl SvgArena {
@@ -145,6 +149,7 @@ impl SvgArena {
             nodes: Vec::new(),
             omitted: 0,
             text_budget: MAX_OUTLINED_TEXT,
+            unoutlined: Vec::new(),
         }
     }
 
@@ -1177,7 +1182,7 @@ impl VectorContext {
             if !internal_ids.contains(id.as_str())
                 && imported.insert(id.clone())
                 && let Some(&target) = view.ids.get(&(view.scope, id.as_str()))
-                && let Some(idx) = clone_dom_subtree(view, target, &mut arena, false)?
+                && let Some(idx) = clone_dom_subtree(view, target, &mut arena)?
             {
                 def_children.push(idx);
             }
@@ -1217,6 +1222,11 @@ impl VectorContext {
 
     /// Queues `node` with its full subtree, so a group filter, mask, or clip
     /// path composites the group as one paint unit.
+    /// The rendered texts the last [`Self::emit_group`] could not outline.
+    pub(super) fn take_unoutlined(&mut self) -> Vec<NodeSlot> {
+        std::mem::take(&mut self.arena.unoutlined)
+    }
+
     pub(super) fn emit_group(
         &mut self,
         view: &Viewport<'_>,
@@ -1225,7 +1235,9 @@ impl VectorContext {
         fills: &mut Vec<SvgDraw>,
         stats: &mut SvgDrawStats,
     ) -> Result<(), LayoutTreeError> {
-        let Some(subtree_idx) = clone_dom_subtree(view, node, &mut self.arena, false)? else {
+        // Definitions copied earlier are not rendered content.
+        self.arena.unoutlined.clear();
+        let Some(subtree_idx) = clone_dom_subtree(view, node, &mut self.arena)? else {
             return Ok(());
         };
         Ok(self.emit_wrapped(view, root, node, subtree_idx, fills, stats)?)
@@ -1325,7 +1337,7 @@ fn collect_local_defs(
             );
         if !is_def {
             pending.push(view.document.first_child(slot)?);
-        } else if let Some(idx) = clone_dom_subtree(view, slot, arena, false)? {
+        } else if let Some(idx) = clone_dom_subtree(view, slot, arena)? {
             def_children.push(idx);
         }
     }
@@ -1367,19 +1379,18 @@ fn clone_dom_subtree(
     view: &Viewport<'_>,
     node: NodeSlot,
     arena: &mut SvgArena,
-    in_clip_path: bool,
 ) -> Result<Option<usize>, LayoutTreeError> {
-    let Some(root) = clone_dom_element(view, node, arena, in_clip_path)? else {
+    let Some(root) = clone_dom_element(view, node, arena, Context::default())? else {
         return Ok(None);
     };
-    // Each entry is a copied element, its next child, and whether it is a
-    // `clipPath`.
+    // Each entry is a copied element, its next child, and what its children
+    // are inside.
     let mut open = Vec::new();
     open.extend(root.walk(view, node)?);
-    while let Some((parent, next, clip_path)) = open.pop() {
+    while let Some((parent, next, context)) = open.pop() {
         let Some(child) = next else { continue };
-        open.push((parent, view.document.next_sibling(child)?, clip_path));
-        if let Some(copy) = clone_dom_element(view, child, arena, clip_path)? {
+        open.push((parent, view.document.next_sibling(child)?, context));
+        if let Some(copy) = clone_dom_element(view, child, arena, context)? {
             arena.nodes[parent].children.push(copy.index);
             open.extend(copy.walk(view, child)?);
         }
@@ -1387,12 +1398,21 @@ fn clone_dom_subtree(
     Ok(Some(root.index))
 }
 
-/// A copied element and whether its children still need copying.
+/// The resources a copied element is inside.
+#[derive(Clone, Copy, Default)]
+struct Context {
+    /// Its parent is a `clipPath`.
+    clip_child: bool,
+    /// The nearest `clipPath` or `mask` around it.
+    resource: Option<usize>,
+}
+
+/// A copied element and, unless it is a `<text>` copied whole, what its
+/// children are inside.
 #[derive(Clone, Copy)]
 struct Copied {
     index: usize,
-    /// `None` for a `<text>`, which is copied whole.
-    clip_path: Option<bool>,
+    children: Option<Context>,
 }
 
 impl Copied {
@@ -1401,14 +1421,14 @@ impl Copied {
         self,
         view: &Viewport<'_>,
         node: NodeSlot,
-    ) -> Result<Option<(usize, Option<NodeSlot>, bool)>, DomError> {
-        let Some(clip_path) = self.clip_path else {
+    ) -> Result<Option<(usize, Option<NodeSlot>, Context)>, DomError> {
+        let Some(context) = self.children else {
             return Ok(None);
         };
         Ok(Some((
             self.index,
             view.document.first_child(node)?,
-            clip_path,
+            context,
         )))
     }
 }
@@ -1417,7 +1437,7 @@ fn clone_dom_element(
     view: &Viewport<'_>,
     node: NodeSlot,
     arena: &mut SvgArena,
-    in_clip_path: bool,
+    context: Context,
 ) -> Result<Option<Copied>, LayoutTreeError> {
     if view.document.node_type(node)? != 1
         || view.document.element_namespace_uri(node)? != Some(SVG_NAMESPACE_URI)
@@ -1427,15 +1447,33 @@ fn clone_dom_element(
     }
     let name = view.document.element_local_name(node)?;
     if name == "text" {
-        let copy = clone_text(view, node, arena, in_clip_path)?;
+        let copy = clone_text(view, node, arena, context.clip_child)?;
+        if copy.is_none() {
+            match context.resource {
+                // A clip or mask missing its text would hide the wrong area,
+                // so the walk leaves the whole effect out.
+                Some(resource) => arena.nodes[resource]
+                    .attrs
+                    .push((SVG_UNREPRODUCIBLE.to_owned(), String::new())),
+                None => arena.unoutlined.push(node),
+            }
+        }
         return Ok(copy.map(|index| Copied {
             index,
-            clip_path: None,
+            children: None,
         }));
     }
-    let clip_path = Some(name == "clipPath");
+    let clip_path = name == "clipPath";
     let index = arena.push_element(view, node)?;
-    Ok(Some(Copied { index, clip_path }))
+    Ok(Some(Copied {
+        index,
+        children: Some(Context {
+            clip_child: clip_path,
+            resource: (clip_path || name == "mask")
+                .then_some(index)
+                .or(context.resource),
+        }),
+    }))
 }
 
 /// Copies a `<text>` as paths of its glyph outlines, which take paint,

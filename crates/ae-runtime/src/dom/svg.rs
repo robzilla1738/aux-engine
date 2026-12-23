@@ -300,6 +300,9 @@ impl Viewport<'_> {
         Ok(())
     }
 
+    /// Draws `node` and its subtree through the vector walk. Text that has no
+    /// outlines still shows: it is painted as glyph runs, without the effects
+    /// and on top, unless a transform would misplace it.
     fn emit_subtree(
         &self,
         root: NodeSlot,
@@ -313,6 +316,21 @@ impl Viewport<'_> {
             None => vector_ctx.insert(VectorContext::build(self, root)?),
         };
         ctx.emit_group(self, root, node, fills, stats)?;
+        for text in ctx.take_unoutlined() {
+            if self.has_transform(text, false)? {
+                continue;
+            }
+            ctx.flush(self, fills, stats);
+            let mut budget = MAX_VISITED_NODES;
+            self.draw_text(
+                text,
+                self.inherited_presentation(text)?,
+                [0.0; 2],
+                &mut budget,
+                &mut text::TextSink::Runs(fills),
+                &mut stats.unsupported,
+            )?;
+        }
         Ok(())
     }
 

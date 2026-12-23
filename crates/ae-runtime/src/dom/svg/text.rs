@@ -286,7 +286,10 @@ impl<'a> Viewport<'a> {
     }
 
     /// The presentation `node` computes from its ancestors and itself.
-    fn inherited_presentation(&self, node: NodeSlot) -> Result<Presentation<'a>, DomError> {
+    pub(super) fn inherited_presentation(
+        &self,
+        node: NodeSlot,
+    ) -> Result<Presentation<'a>, DomError> {
         let mut chain = vec![node];
         let mut cursor = self.document.parent(node)?;
         while let Some(parent) = cursor {

@@ -37,6 +37,10 @@ use crate::{ConstraintSpace, PhysicalRect, SvgSizing};
 /// attribute names cannot hold a space.
 pub const SVG_NATURAL_SIZE: &str = "natural size";
 
+/// The attribute a caller adds to a `clipPath` or `mask` whose content it could
+/// not copy whole; the effect is then left out.
+pub const SVG_UNREPRODUCIBLE: &str = "not reproducible";
+
 // The limits bound work and memory, not nesting: they sit above what Chrome
 // finishes rendering.
 
@@ -1836,6 +1840,9 @@ fn resolve_svg_clip_path<'a>(
     site: &Site,
     ctx: &WalkCtx<'a>,
 ) -> Option<Arc<[SvgDraw]>> {
+    if clip.attribute(SVG_UNREPRODUCIBLE).is_some() {
+        return None;
+    }
     let viewport = site.viewport;
     let place = |node: &SvgNode<'_>, tx: [f64; 6]| {
         let bounding_box = |_| {
@@ -1915,7 +1922,7 @@ fn resolve_svg_mask<'a>(
     site: &Site,
     ctx: &WalkCtx<'a>,
 ) -> Option<Arc<[SvgDraw]>> {
-    if ctx.open_masks.get() >= MAX_OPEN_GROUPS {
+    if ctx.open_masks.get() >= MAX_OPEN_GROUPS || mask.attribute(SVG_UNREPRODUCIBLE).is_some() {
         return None;
     }
     let Some(bbox) = object_bounding_box(draws, site).ok()? else {

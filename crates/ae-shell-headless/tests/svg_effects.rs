@@ -1003,3 +1003,131 @@ fn output_past_the_budget_is_left_out_without_failing_the_page() -> TestResult {
     )?;
     sample(&ae_codec::decode_png(&page.png)?, 25, 5, [0, 128, 0])
 }
+
+#[test]
+fn a_filter_too_costly_for_its_area_runs_at_lower_resolution() -> TestResult {
+    // Sixteen chained 64x64 kernels over 480,000 pixels.
+    let kernel = "1 ".repeat(4096);
+    let chain = format!(r#"<feConvolveMatrix order="64" kernelMatrix="{kernel}"/>"#).repeat(16);
+    let page = render_html(
+        &format!(
+            r#"<!doctype html><style>body{{margin:0}} svg{{display:block}}</style>
+            <svg width="800" height="600"><filter id="f" x="0" y="0" width="1" height="1">{chain}
+            </filter><rect width="800" height="600" fill="green" filter="url(#f)"/></svg>"#
+        ),
+        &RenderOptions::new(800.0),
+    )?;
+    assert_eq!(page.diagnostics.unsupported_svg_elements, 0);
+    let image = ae_codec::decode_png(&page.png)?;
+    let centre = usize::try_from((300 * image.width() + 400) * 4)?;
+    // Drawn, not left blank.
+    assert!(
+        image.rgba()[centre] < 200,
+        "{:?}",
+        &image.rgba()[centre..centre + 4]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_tall_filter_has_no_seams_between_its_strips() -> TestResult {
+    let mut options = RenderOptions::new(40.0);
+    options.viewport_height = 3000.0;
+    let page = render_html(
+        r#"<!doctype html><style>body{margin:0} svg{display:block}</style>
+        <svg width="40" height="3000"><filter id="f" filterUnits="userSpaceOnUse"
+          x="0" y="0" width="40" height="3000" color-interpolation-filters="sRGB">
+          <feGaussianBlur stdDeviation="0 6"/></filter>
+        <g filter="url(#f)"><rect y="1024" width="40" height="1024"/>
+          <rect width="40" height="1" fill="none"/></g></svg>"#,
+        &options,
+    )?;
+    let image = ae_codec::decode_png(&page.png)?;
+    let at = |y: u32| image.rgba()[usize::try_from((y * 40 + 20) * 4).unwrap_or(0)];
+    // Each edge falls off the same way on both sides, whatever strip it is in.
+    for distance in 0..12 {
+        let (above, below) = (at(1023 - distance), at(1024 + distance));
+        assert!(
+            (i16::from(above) + i16::from(below) - 255).abs() <= 2,
+            "{distance}: {above} {below}"
+        );
+        assert!(at(2047 - distance).abs_diff(below) <= 2, "{distance}");
+    }
+    assert_eq!((at(1536), at(500)), (0, 255));
+    Ok(())
+}
+
+#[test]
+fn an_illustrator_style_export_draws_every_layer() -> TestResult {
+    let image = render(
+        r##"<svg version="1.1" id="Layer_1" xmlns="http://www.w3.org/2000/svg"
+          xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px" width="80px" height="40px"
+          viewBox="0 0 80 40" style="enable-background:new 0 0 80 40;" xml:space="preserve">
+        <style type="text/css">
+          .st0{clip-path:url(#SVGID_2_);} .st1{fill:url(#SVGID_3_);} .st2{opacity:0.5;fill:#000000;}
+          .st3{filter:url(#Adobe_OpacityMaskFilter);fill:#FFFFFF;} .st4{mask:url(#SVGID_4_);fill:#008000;}
+          .st5{font-family:sans-serif;font-size:10px;}
+        </style>
+        <g>
+          <defs><rect id="SVGID_1_" x="0" y="0" width="40" height="20"/></defs>
+          <clipPath id="SVGID_2_"><use xlink:href="#SVGID_1_" style="overflow:visible;"/></clipPath>
+          <g class="st0"><linearGradient id="SVGID_3_" gradientUnits="userSpaceOnUse" x1="0" y1="0"
+              x2="80" y2="0"><stop offset="0" style="stop-color:#008000"/>
+              <stop offset="1" style="stop-color:#008000"/></linearGradient>
+            <rect class="st1" width="80" height="40"/>
+            <text transform="matrix(1 0 0 1 2 12)" class="st5">Aa</text></g>
+        </g>
+        <rect x="50" y="0" class="st2" width="10" height="10"/>
+        <filter id="Adobe_OpacityMaskFilter" filterUnits="userSpaceOnUse" x="40" y="20" width="20" height="20">
+          <feColorMatrix type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0"/></filter>
+        <mask maskUnits="userSpaceOnUse" x="40" y="20" width="20" height="20" id="SVGID_4_">
+          <rect x="40" y="20" width="20" height="20" class="st3"/></mask>
+        <rect x="40" y="20" class="st4" width="20" height="20"/>
+        </svg>"##,
+    )?;
+    sample(&image, 30, 18, [0, 128, 0])?;
+    sample(&image, 45, 18, [255, 255, 255])?;
+    sample(&image, 55, 5, [128, 128, 128])?;
+    sample(&image, 50, 30, [0, 128, 0])?;
+    let ink = (4..13)
+        .flat_map(|y| (2..16).map(move |x| (x, y)))
+        .filter(|&(x, y)| image.rgba()[usize::try_from((y * 80 + x) * 4 + 1).unwrap_or(0)] < 80)
+        .count();
+    assert!(ink > 8, "the label is drawn: {ink}");
+    Ok(())
+}
+
+#[test]
+fn a_d3_style_chart_draws_its_axes_grid_labels_and_series() -> TestResult {
+    let mut series = String::from("M0,30");
+    for x in 1..=600 {
+        write!(series, "L{},{}", f64::from(x) / 10.0, 30 - x % 2)?;
+    }
+    let image = render(&format!(
+        r#"<svg width="80" height="40" viewBox="0 0 80 40" fill="none" font-size="10"
+          font-family="sans-serif" text-anchor="middle">
+        <clipPath id="plot"><rect width="60" height="32"/></clipPath>
+        <g transform="translate(16,2)">
+          <g class="x axis" transform="translate(0,32)"><path class="domain" stroke="currentColor"
+              d="M0.5,4V0.5H60.5V4"/></g>
+          <g class="grid" stroke="black" stroke-opacity="0.2" stroke-dasharray="2,2">
+            <line x2="60" y1="10.5" y2="10.5"/></g>
+          <g clip-path="url(#plot)">
+            <path fill="none" stroke="green" stroke-width="3" stroke-linejoin="round" d="{series}"/>
+            <path fill="steelblue" d="M70,0h8v8h-8z"/>
+          </g>
+          <text transform="translate(-8,16) rotate(-90)" fill="black">kg</text>
+        </g></svg>"#
+    ))?;
+    sample(&image, 40, 32, [0, 128, 0])?;
+    // The domain line, the grid dash, and the clipped bar.
+    sample(&image, 40, 34, [0, 0, 0])?;
+    sample(&image, 16, 12, [204, 204, 204])?;
+    sample(&image, 19, 12, [255, 255, 255])?;
+    let ink = (8..30)
+        .flat_map(|y| (0..14).map(move |x| (x, y)))
+        .filter(|&(x, y)| image.rgba()[usize::try_from((y * 80 + x) * 4 + 1).unwrap_or(0)] < 128)
+        .count();
+    assert!(ink > 8, "the rotated label is drawn: {ink}");
+    Ok(())
+}

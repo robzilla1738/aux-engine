@@ -989,6 +989,9 @@ fn shaping_language(face: &Face, query: &FontQuery) -> Option<Language> {
         .and_then(|tag| Language::from_str(tag).ok())
 }
 
+/// Shaper positions per font unit.
+const SHAPER_SUBUNITS: i32 = 64;
+
 fn shape_font_run(
     source: &ShaperText<'_>,
     instance: Instance<'_>,
@@ -1004,7 +1007,10 @@ fn shape_font_run(
     let face = instance.face;
     let font = face.instantiate(instance.variations);
     let mut shaper = ShaperFont::new(&font);
-    shaper.set_scale(i32::from(font.units_per_em()));
+    // Variation deltas are fractional. Shaping in subunits keeps them, so two
+    // ways of naming one instance (`avar` version 2 or the axes it drives)
+    // cannot differ by a whole font unit of rounding.
+    shaper.set_scale(i32::from(font.units_per_em()) * SHAPER_SUBUNITS);
     let mut buffer = Buffer::new();
     buffer.push_str(text);
     if style.preserve_ignorables {
@@ -1029,9 +1035,10 @@ fn shape_font_run(
         ShapeOptions::default().features(features),
     )
     .map_err(|err| TextError::Shape(err.to_string()))?;
-    let notdef = f64::from(font.glyph_metrics().h_advance(GlyphId::NOTDEF));
+    let subunits = f64::from(SHAPER_SUBUNITS);
+    let notdef = f64::from(font.glyph_metrics().h_advance(GlyphId::NOTDEF)) * subunits;
     let upem = f64::from(face.units_per_em().max(1));
-    let scale = size.glyph / upem;
+    let scale = size.glyph / (upem * subunits);
     let mut glyphs = Vec::new();
     for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
         let missing = info.glyph_id == MISSING_GLYPH;

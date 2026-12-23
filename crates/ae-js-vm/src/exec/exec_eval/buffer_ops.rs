@@ -261,28 +261,36 @@ impl<'gc> Interp<'gc> {
         let loaded = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
-            let buf_len = u64::try_from(store.len()).unwrap_or(0);
-            if idx >= exposed_elements(&view, buf_len) {
-                return Ok(Val::undef());
-            }
-            let at = usize::try_from(view.offset + idx * width as u64).unwrap_or(usize::MAX);
-            if matches!(view.kind, EL_UINT8 | EL_UINT8_CLAMPED) {
-                return Ok(store
-                    .get(at)
-                    .map_or_else(Val::undef, |&b| Val::number(f64::from(b))));
-            }
-            let end = at.saturating_add(width);
-            if end <= store.len() {
-                fixed[..width].copy_from_slice(&store[at..end]);
-                true
-            } else {
-                false
-            }
+            store.with_bytes(|bytes| {
+                let buf_len = u64::try_from(bytes.len()).unwrap_or(0);
+                if idx >= exposed_elements(&view, buf_len) {
+                    return None;
+                }
+                let at = usize::try_from(view.offset + idx * width as u64).unwrap_or(usize::MAX);
+                if matches!(view.kind, EL_UINT8 | EL_UINT8_CLAMPED) {
+                    return Some(bytes.get(at).map(|&b| Val::number(f64::from(b))));
+                }
+                let end = at.saturating_add(width);
+                if end <= bytes.len() {
+                    fixed[..width].copy_from_slice(&bytes[at..end]);
+                    Some(Some(Val::undef()))
+                } else {
+                    Some(None)
+                }
+            })
         };
-        if !loaded {
+        let Some(entry) = loaded else {
             return Ok(Val::undef());
+        };
+        let Some(marker) = entry else {
+            return Ok(Val::undef());
+        };
+        if !matches!(view.kind, EL_UINT8 | EL_UINT8_CLAMPED) {
+            let _ = marker;
+        } else {
+            return Ok(marker);
         }
         let bits = buffer::unpack_uint(&fixed[..width], true);
         if element_is_bigint(view.kind) {
@@ -344,7 +352,7 @@ impl<'gc> Interp<'gc> {
         let out_of_bounds = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
             let buf_len = u64::try_from(store.len()).unwrap_or(0);
             idx >= exposed_elements(&view, buf_len)
@@ -1396,10 +1404,7 @@ impl<'gc> Interp<'gc> {
                 bytes
             }
         };
-        let handle = self
-            .scope
-            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
-            .map_err(fail_gc)?;
+        let handle = self.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
         let proto = self.array_buffer_proto;
         let resizable = max.is_some();
         let max_n = max.unwrap_or(0) as f64;
@@ -1415,9 +1420,10 @@ impl<'gc> Interp<'gc> {
         }) {
             Ok(cell) => cell,
             Err(fail) => {
-                let _ = self
-                    .scope
-                    .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
+                let _ = self.scope.remove_external::<crate::buffer::DataBlock>(
+                    handle,
+                    ExternalTypeTag::BACKING_STORE,
+                );
                 return Err(fail);
             }
         };
@@ -3135,7 +3141,7 @@ impl<'gc> Interp<'gc> {
         let len = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
             u64::try_from(store.len()).unwrap_or(0)
         };
@@ -3230,7 +3236,18 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn is_detached(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id() == 0)
+        let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
+        if id == 0 {
+            return Ok(true);
+        }
+        let store = self
+            .scope
+            .external::<crate::buffer::DataBlock>(
+                ExternalHandle::from_raw(id),
+                ExternalTypeTag::BACKING_STORE,
+            )
+            .map_err(fail_gc)?;
+        Ok(store.is_detached())
     }
 
     fn require_attached(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
@@ -3280,15 +3297,17 @@ impl<'gc> Interp<'gc> {
         let in_range = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(info.handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(info.handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
-            let end = start.saturating_add(width);
-            if start <= store.len() && end <= store.len() {
-                fixed[..width].copy_from_slice(&store[start..end]);
-                true
-            } else {
-                false
-            }
+            store.with_bytes(|bytes| {
+                let end = start.saturating_add(width);
+                if start <= bytes.len() && end <= bytes.len() {
+                    fixed[..width].copy_from_slice(&bytes[start..end]);
+                    true
+                } else {
+                    false
+                }
+            })
         };
         if !in_range {
             return Err(self.range_error("ArrayBuffer access is out of range"));
@@ -3401,10 +3420,7 @@ impl<'gc> Interp<'gc> {
                 bytes
             }
         };
-        let handle = self
-            .scope
-            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
-            .map_err(fail_gc)?;
+        let handle = self.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
         let proto = self.shared_array_buffer_proto;
         let len_n = len as f64;
         let max_n = max.unwrap_or(len) as f64;
@@ -3420,9 +3436,10 @@ impl<'gc> Interp<'gc> {
         }) {
             Ok(cell) => cell,
             Err(fail) => {
-                let _ = self
-                    .scope
-                    .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
+                let _ = self.scope.remove_external::<crate::buffer::DataBlock>(
+                    handle,
+                    ExternalTypeTag::BACKING_STORE,
+                );
                 return Err(fail);
             }
         };
@@ -3974,14 +3991,16 @@ impl<'gc> Interp<'gc> {
         let copied = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
-            let end = start.saturating_add(len);
-            if start > store.len() || end > store.len() {
-                None
-            } else {
-                Some(store[start..end].to_vec())
-            }
+            store.with_bytes(|bytes| {
+                let end = start.saturating_add(len);
+                if start > bytes.len() || end > bytes.len() {
+                    None
+                } else {
+                    Some(bytes[start..end].to_vec())
+                }
+            })
         };
         copied.ok_or_else(|| self.range_error("ArrayBuffer access is out of range"))
     }
@@ -3996,15 +4015,17 @@ impl<'gc> Interp<'gc> {
         let wrote = {
             let store = self
                 .scope
-                .external_mut::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external_mut::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
-            let end = start.saturating_add(bytes.len());
-            if start > store.len() || end > store.len() {
-                false
-            } else {
-                store[start..end].copy_from_slice(bytes);
-                true
-            }
+            store.with_bytes_mut(|slice| {
+                let end = start.saturating_add(bytes.len());
+                if start > slice.len() || end > slice.len() {
+                    false
+                } else {
+                    slice[start..end].copy_from_slice(bytes);
+                    true
+                }
+            })
         };
         if wrote {
             Ok(())
@@ -4030,27 +4051,29 @@ impl<'gc> Interp<'gc> {
     fn resize_store(&mut self, handle: ExternalHandle, new_len: u64) -> Result<(), Fail<'gc>> {
         let new_len = usize::try_from(new_len)
             .map_err(|_| self.range_error("Invalid array buffer length"))?;
-        let reserved = {
-            let store = self
-                .scope
-                .external_mut::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
-                .map_err(fail_gc)?;
-            if new_len > store.len() {
-                let extra = new_len - store.len();
-                store.try_reserve_exact(extra).is_ok()
-            } else {
-                true
-            }
-        };
-        if !reserved {
+        let ok = self
+            .scope
+            .external_mut::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
+            .map_err(fail_gc)?
+            .try_resize(new_len);
+        if !ok {
             return Err(self.range_error("Array buffer allocation failed"));
         }
-        let store = self
-            .scope
-            .external_mut::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
-            .map_err(fail_gc)?;
-        store.resize(new_len, 0);
-        Ok(())
+        self.scope
+            .update_external_bytes(handle, ExternalTypeTag::BACKING_STORE, new_len)
+            .map_err(fail_gc)
+    }
+
+    /// Moves a backing store out of the heap and charges its bytes to the
+    /// collector, so that dead buffers create the pressure that frees them.
+    pub(crate) fn insert_data_block(
+        &mut self,
+        block: crate::buffer::DataBlock,
+    ) -> Result<ExternalHandle, Fail<'gc>> {
+        let len = block.len();
+        self.scope
+            .insert_external_sized(ExternalTypeTag::BACKING_STORE, block, len)
+            .map_err(fail_gc)
     }
 
     fn element_offset(&mut self, offset: Val<'gc>) -> Result<u64, Fail<'gc>> {

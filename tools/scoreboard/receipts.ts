@@ -1910,7 +1910,30 @@ function parseV2Receipt(path: string, hash: string, doc: JsonObject): ReceiptObs
   return [observation];
 }
 
+// A receipt may stamp its own gate id for a measurement the scoreboard
+// already tracks as a static gate. Normalizing here lets the newer receipt
+// feed that gate (observation preference still applies) instead of standing
+// beside it as a duplicate row: TRUTH-05's `conformance/wpt-full-suite`
+// receipt is the whole-corpus WPT measurement behind `wpt/full-corpus`.
+const GATE_ID_ALIASES = new Map<string, string>([
+  ["conformance/wpt-full-suite", "wpt/full-corpus"],
+]);
+
+function normalizeGateAliases(observations: ReceiptObservation[]): ReceiptObservation[] {
+  for (const observation of observations) {
+    const alias = GATE_ID_ALIASES.get(observation.gateId);
+    if (alias !== undefined) {
+      observation.gateId = alias;
+    }
+  }
+  return observations;
+}
+
 export function parseReceiptText(path: string, text: string): ReceiptObservation[] {
+  return normalizeGateAliases(classifyReceiptText(path, text));
+}
+
+function classifyReceiptText(path: string, text: string): ReceiptObservation[] {
   let parsed: JsonValue;
   try {
     parsed = parseJsonValue(text, path);

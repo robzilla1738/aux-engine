@@ -33,7 +33,7 @@ pub(crate) struct CrateAudit {
     pub(crate) max_unsafe: usize,
 }
 
-/// Summary row for a non-library scope (`apps/*`, tests, benches, examples, build scripts, fuzz, xtask).
+/// Summary row for a non-library scope (`apps/*`, tests, benches, examples, build scripts, fuzz, xtask, `tools/oracles/*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScopeAudit {
     pub(crate) path: String,
@@ -165,6 +165,17 @@ fn audit_non_library_scopes(
     let xtask_dir = root.join("xtask");
     if xtask_dir.is_dir() {
         discovered.insert("xtask".to_owned(), xtask_dir);
+    }
+
+    let oracles_dir = root.join("tools/oracles");
+    if oracles_dir.is_dir() {
+        let mut oracle_dirs = collect_immediate_dirs(&oracles_dir)?;
+        oracle_dirs.sort();
+        for dir in oracle_dirs {
+            if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                discovered.insert(format!("tools/oracles/{name}"), dir);
+            }
+        }
     }
 
     for (scope_path, fs_path) in &discovered {
@@ -1146,6 +1157,10 @@ mod tests {
             &root.join("fuzz/fuzz_targets/x.rs"),
             "// SAFETY: fuzz\nunsafe { }\n",
         )?;
+        write_fixture(
+            &root.join("tools/oracles/sample-oracle/src/main.rs"),
+            "// SAFETY: oracle\nunsafe { }\n",
+        )?;
         write_fixture(&root.join("evidence/ok.log"), "ok\n")?;
         write_fixture(
             &root.join("security/unsafe-ledger.toml"),
@@ -1178,6 +1193,12 @@ evidence = [
                 .any(|v| v.contains("crates/demo/build.rs"))
         );
         assert!(report.violations.iter().any(|v| v.contains("scope 'fuzz'")));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("scope 'tools/oracles/sample-oracle'"))
+        );
         assert!(
             report
                 .violations

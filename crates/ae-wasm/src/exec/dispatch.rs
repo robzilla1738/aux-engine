@@ -1,21 +1,130 @@
 use super::*;
 
+enum LinkStep {
+    Continue,
+    Yield(CallStep),
+}
+
+enum LinkKind {
+    Host,
+    HostSlot(u64),
+    Wasm(usize, usize),
+}
+
 impl StoreInner {
     /// Wasm frames live on `activations`, not the Rust call stack, so a deep
     /// guest recursion traps instead of aborting the process.
     pub(super) fn call(&mut self, index: u32, args: Vec<Value>) -> Result<Vec<Value>, Error> {
+        let step = self.start_session(index, args)?;
+        match step {
+            CallStep::Done(values) => Ok(values),
+            CallStep::Uncaught { .. } => Err(Trap::UncaughtException.into()),
+            CallStep::HostCall { .. } => Err(Error::broken("host slot requires stepped call")),
+        }
+    }
+
+    pub(super) fn start_session(
+        &mut self,
+        index: u32,
+        args: Vec<Value>,
+    ) -> Result<CallStep, Error> {
         let mut activations = Vec::new();
-        if let Some(done) = self.link(&mut activations, index, args)? {
-            return Ok(done);
+        let boundaries = Vec::new();
+        match self.link_step(&mut activations, &boundaries, index, args)? {
+            LinkStep::Yield(step) => Ok(step),
+            LinkStep::Continue => self.drive_session(CallSession {
+                activations,
+                boundaries,
+            }),
         }
-        /// One `resume` boundary: `base` is the activation count below the
-        /// continuation's frames, and `handlers` is the resume instruction's
-        /// `on` table snapshot.
-        struct Boundary {
-            base: usize,
-            handlers: Vec<crate::validate::ResumeHandler>,
+    }
+
+    pub(super) fn resume_session(
+        &mut self,
+        mut session: CallSession,
+        expected_results: &[ValType],
+        outcome: Result<Vec<Value>, HostAbort>,
+    ) -> Result<CallStep, Error> {
+        match outcome {
+            Ok(results) => {
+                if results.len() != expected_results.len()
+                    || results
+                        .iter()
+                        .zip(expected_results)
+                        .any(|(value, ty)| !fits(&[], *value, *ty))
+                {
+                    return Err(Trap::HostSignature.into());
+                }
+                match session.activations.last_mut() {
+                    None => Ok(CallStep::Done(results)),
+                    Some(frame) => {
+                        frame.stack.extend(results);
+                        self.drive_session(session)
+                    }
+                }
+            }
+            Err(HostAbort::Trap(trap)) => Err(trap.into()),
+            Err(HostAbort::Exception { tag, args }) => {
+                self.pending_exception = Some((tag, args, None));
+                if let Some(uncaught) =
+                    self.unwind_pending(&mut session.activations, &mut session.boundaries)?
+                {
+                    return Ok(uncaught);
+                }
+                self.drive_session(session)
+            }
         }
-        let mut boundaries: Vec<Boundary> = Vec::new();
+    }
+
+    fn unwind_pending(
+        &mut self,
+        activations: &mut Vec<Activation>,
+        boundaries: &mut Vec<ResumeBoundary>,
+    ) -> Result<Option<CallStep>, Error> {
+        loop {
+            let Some(parent) = activations.last_mut() else {
+                return match self.pending_exception.take() {
+                    Some((tag, args, exn_id)) => Ok(Some(CallStep::Uncaught { tag, args, exn_id })),
+                    None => Err(Trap::UncaughtException.into()),
+                };
+            };
+            let Some((tag, args, exn)) = self.pending_exception.take() else {
+                return Err(Trap::UncaughtException.into());
+            };
+            let penv = parent.env;
+            let pfunc = parent.func;
+            match self.dispatch_exception(
+                penv,
+                pfunc,
+                tag,
+                args,
+                exn,
+                &mut parent.pc,
+                &mut parent.stack,
+                &mut parent.ctrls,
+            ) {
+                Ok(()) => return Ok(None),
+                Err(Error::Trap(Trap::UncaughtException)) => {
+                    activations.pop();
+                    if boundaries
+                        .last()
+                        .is_some_and(|b| b.base == activations.len())
+                    {
+                        boundaries.pop();
+                    }
+                }
+                Err(other) => {
+                    self.pending_exception = None;
+                    return Err(other);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn drive_session(&mut self, session: CallSession) -> Result<CallStep, Error> {
+        let mut activations = session.activations;
+        let mut boundaries = session.boundaries;
         loop {
             if self.try_osr_step(&mut activations) {
                 continue;
@@ -36,58 +145,25 @@ impl StoreInner {
                     &mut frame.locals,
                 ) {
                     Ok(flow) => flow,
-                    Err(error) if matches!(error, Error::Trap(Trap::UncaughtException)) => {
-                        let mut uncaught = error;
-                        loop {
-                            activations.pop();
-                            // A continuation whose frames unwind below a
-                            // resume boundary is gone; its boundary must not
-                            // route later suspensions.
-                            if boundaries
-                                .last()
-                                .is_some_and(|b| b.base == activations.len())
-                            {
-                                boundaries.pop();
-                            }
-                            let Some(parent) = activations.last_mut() else {
-                                self.pending_exception = None;
-                                return Err(uncaught);
-                            };
-                            let Some((tag, args, exn)) = self.pending_exception.take() else {
-                                return Err(uncaught);
-                            };
-                            let penv = parent.env;
-                            let pfunc = parent.func;
-                            match self.dispatch_exception(
-                                penv,
-                                pfunc,
-                                tag,
-                                args,
-                                exn,
-                                &mut parent.pc,
-                                &mut parent.stack,
-                                &mut parent.ctrls,
-                            ) {
-                                Ok(()) => break Flow::Next,
-                                Err(again)
-                                    if matches!(again, Error::Trap(Trap::UncaughtException)) =>
-                                {
-                                    uncaught = again;
-                                }
-                                Err(other) => {
-                                    self.pending_exception = None;
-                                    return Err(other);
-                                }
-                            }
+                    Err(Error::Trap(Trap::UncaughtException)) => {
+                        activations.pop();
+                        if boundaries
+                            .last()
+                            .is_some_and(|b| b.base == activations.len())
+                        {
+                            boundaries.pop();
                         }
+                        if let Some(uncaught) =
+                            self.unwind_pending(&mut activations, &mut boundaries)?
+                        {
+                            return Ok(uncaught);
+                        }
+                        Flow::Next
                     }
                     Err(error) => return Err(error),
                 }
             };
             let tail = matches!(flow, Flow::ReturnCall(_, _));
-            // For `resume_throw` the tag is module-local and resolves against
-            // the resumer instance; for `resume_throw_ref` it is already a
-            // store-level identity carried by the exception object.
             let (throw_payload, throw_resolved) = match &flow {
                 Flow::ResumeThrow {
                     tag,
@@ -108,7 +184,7 @@ impl StoreInner {
                         boundaries.pop();
                     }
                     match activations.last_mut() {
-                        None => return Ok(values),
+                        None => return Ok(CallStep::Done(values)),
                         Some(parent) => parent.stack.extend(values),
                     }
                 }
@@ -116,8 +192,10 @@ impl StoreInner {
                     if tail {
                         activations.pop().ok_or(Error::broken("call"))?;
                     }
-                    if let Some(done) = self.link(&mut activations, callee, callee_args)? {
-                        return Ok(done);
+                    if let LinkStep::Yield(step) =
+                        self.link_step(&mut activations, &boundaries, callee, callee_args)?
+                    {
+                        return Ok(step);
                     }
                 }
                 Flow::Resume {
@@ -178,7 +256,7 @@ impl StoreInner {
                     let fresh = cont_obj.fresh.take();
                     let bound = std::mem::take(&mut cont_obj.bound);
                     let captured_boundaries = std::mem::take(&mut cont_obj.boundaries);
-                    boundaries.push(Boundary {
+                    boundaries.push(ResumeBoundary {
                         base: activations.len(),
                         handlers,
                     });
@@ -195,8 +273,10 @@ impl StoreInner {
                             all_args
                         };
                         let depth_before = activations.len();
-                        if let Some(done) = self.link(&mut activations, func_addr, all_args)? {
-                            return Ok(done);
+                        if let LinkStep::Yield(step) =
+                            self.link_step(&mut activations, &boundaries, func_addr, all_args)?
+                        {
+                            return Ok(step);
                         }
                         if activations.len() == depth_before {
                             // A host-function continuation completes
@@ -211,7 +291,7 @@ impl StoreInner {
                             activations.push(frame);
                         }
                         for (offset, handlers) in captured_boundaries {
-                            boundaries.push(Boundary {
+                            boundaries.push(ResumeBoundary {
                                 base: frame_base + offset,
                                 handlers,
                             });
@@ -421,8 +501,10 @@ impl StoreInner {
                     if let Some((func_addr, _)) = fresh {
                         let mut all_args = bound;
                         all_args.extend(switch_args);
-                        if let Some(done) = self.link(&mut activations, func_addr, all_args)? {
-                            return Ok(done);
+                        if let LinkStep::Yield(step) =
+                            self.link_step(&mut activations, &boundaries, func_addr, all_args)?
+                        {
+                            return Ok(step);
                         }
                     } else {
                         let frame_base = activations.len();
@@ -430,7 +512,7 @@ impl StoreInner {
                             activations.push(frame);
                         }
                         for (offset, handlers) in captured_boundaries {
-                            boundaries.push(Boundary {
+                            boundaries.push(ResumeBoundary {
                                 base: frame_base + offset,
                                 handlers,
                             });
@@ -447,43 +529,74 @@ impl StoreInner {
         }
     }
 
-    pub(super) fn link(
+    fn link_step(
         &mut self,
         activations: &mut Vec<Activation>,
+        boundaries: &[ResumeBoundary],
         index: u32,
         args: Vec<Value>,
-    ) -> Result<Option<Vec<Value>>, Error> {
+    ) -> Result<LinkStep, Error> {
         if activations.len() >= MAX_WASM_ACTIVATIONS {
             return Err(Error::resource("call depth"));
         }
         let at = to_index(index)?;
-        let wasm = match self.funcs.get(at).ok_or(Error::broken("function"))?.kind {
-            FuncInstKind::Host(_) => None,
-            FuncInstKind::Wasm { env, index } => Some((env, index)),
+        let kind = match self.funcs.get(at).ok_or(Error::broken("function"))?.kind {
+            FuncInstKind::Host(_) => LinkKind::Host,
+            FuncInstKind::HostSlot(slot) => LinkKind::HostSlot(slot),
+            FuncInstKind::Wasm { env, index } => LinkKind::Wasm(env, index),
         };
-        if let Some((env, wasm_index)) = wasm {
-            let mode = self.jit_mode;
-            if let Some(env_entry) = self.instances.get_mut(env)
-                && let Some(results) = env_entry.jit.try_call(mode, wasm_index, &args)
-            {
-                return match activations.last_mut() {
+        match kind {
+            LinkKind::Wasm(env, wasm_index) => {
+                let mode = self.jit_mode;
+                if let Some(env_entry) = self.instances.get_mut(env)
+                    && let Some(results) = env_entry.jit.try_call(mode, wasm_index, &args)
+                {
+                    return match activations.last_mut() {
+                        Some(frame) => {
+                            frame.stack.extend(results);
+                            Ok(LinkStep::Continue)
+                        }
+                        None => Ok(LinkStep::Yield(CallStep::Done(results))),
+                    };
+                }
+                activations.push(self.activation(env, wasm_index, args)?);
+                Ok(LinkStep::Continue)
+            }
+            LinkKind::HostSlot(slot) => {
+                let results = self
+                    .funcs
+                    .get(at)
+                    .ok_or(Error::broken("host"))?
+                    .ty
+                    .results
+                    .clone();
+                let saved_boundaries = boundaries
+                    .iter()
+                    .map(|b| ResumeBoundary {
+                        base: b.base,
+                        handlers: b.handlers.clone(),
+                    })
+                    .collect();
+                Ok(LinkStep::Yield(CallStep::HostCall {
+                    slot,
+                    args,
+                    results,
+                    session: CallSession {
+                        activations: std::mem::take(activations),
+                        boundaries: saved_boundaries,
+                    },
+                }))
+            }
+            LinkKind::Host => {
+                let results = self.call_host(at, &args)?;
+                match activations.last_mut() {
                     Some(frame) => {
                         frame.stack.extend(results);
-                        Ok(None)
+                        Ok(LinkStep::Continue)
                     }
-                    None => Ok(Some(results)),
-                };
+                    None => Ok(LinkStep::Yield(CallStep::Done(results))),
+                }
             }
-            activations.push(self.activation(env, wasm_index, args)?);
-            return Ok(None);
-        }
-        let results = self.call_host(at, &args)?;
-        match activations.last_mut() {
-            Some(frame) => {
-                frame.stack.extend(results);
-                Ok(None)
-            }
-            None => Ok(Some(results)),
         }
     }
 
@@ -575,7 +688,9 @@ impl StoreInner {
             .clone();
         let host = match &mut self.funcs.get_mut(index).ok_or(Error::broken("host"))?.kind {
             FuncInstKind::Host(host) => host,
-            FuncInstKind::Wasm { .. } => return Err(Error::broken("host")),
+            FuncInstKind::HostSlot(_) | FuncInstKind::Wasm { .. } => {
+                return Err(Error::broken("host"));
+            }
         };
         let results = (host.0)(args)?;
         // Host results have no owning instance whose types could resolve

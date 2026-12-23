@@ -3588,12 +3588,12 @@
       ],
       "wave": 1,
       "product_gate": "G3",
-      "status": "planned",
-      "owner": null,
-      "branch": null,
-      "base_commit": null,
+      "status": "active",
+      "owner": "js-lane",
+      "branch": "lane/js",
+      "base_commit": "c5b5f0f75",
       "receipt": null,
-      "blocker": null,
+      "blocker": "gate open: WPT /wasm/jsapi 924 of 1247 passing subtests against Chrome; host calls, shared memory, tags and exceptions are landed and independently checked",
       "old_nodes": [
         "N08",
         "N09"
@@ -3773,12 +3773,12 @@
       ],
       "wave": 1,
       "product_gate": "G2",
-      "status": "done",
+      "status": "verified",
       "owner": null,
       "branch": null,
       "base_commit": "22104d409",
-      "receipt": "3cd02338c landed alone; cargo xtask verify: linux-x86_64 21/21 (virtualized), macos-arm64 20/21 with oxlint skipped (not installed; no JS/TS changed); Test262 tier 0 oracle output byte-identical before and after on 52,336 cases; field privacy enforced by cell::tests::cell_fields_stay_private",
-      "blocker": "waiting on independent verification (files narrowed to cell.rs once the mechanical edits landed)",
+      "receipt": "3cd02338c landed alone; cargo xtask verify: linux-x86_64 21/21 (virtualized), macos-arm64 20/21 with oxlint skipped (not installed; no JS/TS changed); Test262 tier 0 oracle output byte-identical before and after on 52,336 cases; field privacy enforced by cell::tests::cell_fields_stay_private; independently verified: 5,495-case Test262 sample identical, callgrind top functions identical, full tier 0 oracle byte-identical; cargo xtask verify at cbb9f49de macos-arm64 21/21 and linux-x86_64 21/21 (virtualized)",
+      "blocker": null,
       "old_nodes": [
         "N08",
         "N09"

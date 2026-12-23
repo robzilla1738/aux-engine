@@ -623,9 +623,9 @@ impl Page {
     /// Returns [`PageError`] when the expression fails.
     pub(crate) fn focusables(&mut self) -> Result<Vec<FocusStop>, PageError> {
         let listed = self.evaluate(
-            "(function(){var out=[];var pos=[];var all=document.querySelectorAll('*');\
-             for(var i=0;i<all.length;i++){var n=all[i];\
-             if(!n.matches('a[href],button,input,select,textarea,[tabindex]'))continue;\
+            "(function(){var out=[];var pos=[];var nodes=document.querySelectorAll(\
+             'a[href],button,input,select,textarea,[tabindex]');\
+             for(var i=0;i<nodes.length;i++){var n=nodes[i];\
              if(n.disabled||n.hidden)continue;var ti=parseInt(n.getAttribute('tabindex'),10);\
              if(ti<0)continue;var r=n.getBoundingClientRect();\
              if(r.width<=0&&r.height<=0)continue;\
@@ -641,7 +641,8 @@ impl Page {
             .embed
             .document()
             .ok_or_else(|| PageError::new("page has no live document"))?;
-        let elements = element_slots(&doc).map_err(|err| PageError::new(err.to_string()))?;
+        // The same elements, in the same order, as the query above selected.
+        let candidates = focus_candidates(&doc).map_err(|err| PageError::new(err.to_string()))?;
         for line in listed.lines().filter(|line| !line.is_empty()) {
             if stops.len() >= MAX_FOCUS_STOPS {
                 break;
@@ -654,7 +655,7 @@ impl Page {
                 .unwrap_or(-1);
             let handle = usize::try_from(idx)
                 .ok()
-                .and_then(|idx| elements.get(idx))
+                .and_then(|idx| candidates.get(idx))
                 .copied()
                 .map_or(0, node_handle);
             let local =
@@ -1494,6 +1495,23 @@ pub(crate) struct TickReport {
 
 fn element_slot_at_index(document: &Document, target: usize) -> Result<Option<NodeSlot>, DomError> {
     Ok(element_slots(document)?.get(target).copied())
+}
+
+/// The elements `a[href],button,input,select,textarea,[tabindex]` selects, in
+/// document order.
+fn focus_candidates(document: &Document) -> Result<Vec<NodeSlot>, DomError> {
+    let mut candidates = Vec::new();
+    for slot in element_slots(document)? {
+        let selected = match document.element_local_name(slot)? {
+            "button" | "input" | "select" | "textarea" => true,
+            "a" if document.attribute(slot, "href")?.is_some() => true,
+            _ => document.attribute(slot, "tabindex")?.is_some(),
+        };
+        if selected {
+            candidates.push(slot);
+        }
+    }
+    Ok(candidates)
 }
 
 /// Every element of the document, in the order of `querySelectorAll('*')`.

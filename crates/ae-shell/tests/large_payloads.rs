@@ -6,6 +6,8 @@
 //! markup and typed text go down; script results, page text, form bodies,
 //! control values and selections come back.
 
+use std::fmt::Write as _;
+
 use ae_embed::sdk::HostSurface;
 use ae_shell::{
     ClickNavigation, InteractiveBrowser, ProcessLauncher, clipboard, locate_renderer_binary,
@@ -206,11 +208,9 @@ fn a_page_with_many_elements_is_reported_to_the_last_one() -> TestResult {
     html.push_str(&"<li>i</li>".repeat(items));
     html.push_str("</ul>");
     for index in 0..buttons {
-        html.push_str(&format!("<button id=b{index}>b</button>"));
+        write!(html, "<button id=b{index}>b</button>")?;
     }
-    html.push_str(&format!(
-        "<button id=long aria-label=\"{label}\">x</button>"
-    ));
+    write!(html, "<button id=long aria-label=\"{label}\">x</button>")?;
     let mut browser = open(&html)?;
 
     assert_eq!(browser.find_text_matches("needle")?.len(), matches);

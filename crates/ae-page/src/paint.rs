@@ -81,6 +81,26 @@ fn slot_hash_word(slot: NodeSlot) -> u64 {
     (u64::from(slot.generation()) << 32) | (slot.index() as u64)
 }
 
+/// The contents of a sheet's `@font-palette-values` and `@font-feature-values`
+/// rules: editing one changes which glyphs and colors the same display list
+/// draws.
+fn font_values_signature(sheet: &ae_css::stylesheet::Stylesheet) -> u64 {
+    let palettes = sheet
+        .font_palette_values
+        .iter()
+        .map(|rule| format!("{rule:?}"));
+    let features = sheet
+        .scoped_definitions
+        .iter()
+        .filter_map(|scoped| match &scoped.definition {
+            ae_css::stylesheet::NamedDefinition::FeatureValues(rule) => Some(format!("{rule:?}")),
+            _ => None,
+        });
+    palettes.chain(features).fold(0, |signature, rule| {
+        mix_fnv64(signature, hash_bytes_fnv64(rule.as_bytes()))
+    })
+}
+
 pub(crate) fn compute_resource_signature(
     cascade: &Cascade,
     fonts: &FontSet,
@@ -94,6 +114,7 @@ pub(crate) fn compute_resource_signature(
         sig = mix_fnv64(sig, sheet.style_rules.len() as u64);
         sig = mix_fnv64(sig, sheet.font_faces.len() as u64);
         sig = mix_fnv64(sig, sheet.keyframes.len() as u64);
+        sig = mix_fnv64(sig, font_values_signature(sheet));
     }
     let mut shadow_xor: u64 = 0;
     for (host, list) in &cascade.shadow_sheets {

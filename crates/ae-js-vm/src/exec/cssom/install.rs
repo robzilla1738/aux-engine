@@ -347,6 +347,7 @@ pub(crate) fn install_globals<'gc>(
         ("NAMESPACE_RULE", RULE_NAMESPACE),
         ("COUNTER_STYLE_RULE", RULE_COUNTER_STYLE),
         ("SUPPORTS_RULE", RULE_SUPPORTS),
+        ("FONT_FEATURE_VALUES_RULE", RULE_FONT_FEATURE_VALUES),
     ] {
         let bits = value::float_bits(f64::from(num));
         def_num(scope, rule_ctor, const_name, bits, false, true, false)?;
@@ -807,6 +808,8 @@ pub(crate) fn install_globals<'gc>(
         ("CSSImportRule", PROTO_IMPORT_RULE),
         ("CSSKeyframesRule", PROTO_KEYFRAMES_RULE),
         ("CSSCounterStyleRule", PROTO_COUNTER_STYLE_RULE),
+        ("CSSFontFeatureValuesRule", PROTO_FONT_FEATURE_VALUES_RULE),
+        ("CSSFontPaletteValuesRule", PROTO_FONT_PALETTE_VALUES_RULE),
     ] {
         let proto = new_proto(scope, rule_proto)?;
         let ctor = make_illegal_interface(scope, global_name, proto, fp, Some(rule_ctor))?;
@@ -1190,6 +1193,37 @@ pub(crate) fn call<'gc>(
     }
 }
 
+/// A `@font-feature-values` or `@font-palette-values` rule, or `None` when its
+/// prelude is invalid or it is nested in a style rule. The body is kept as
+/// written so serializing the sheet loses nothing.
+///
+/// Spec: CSS Fonts 4 §6.9 and §9.2.
+fn font_values_rule(at: &RawAtRule, mode: NestingMode) -> Option<ParsedCssomRule> {
+    if mode != NestingMode::TopLevel {
+        return None;
+    }
+    let block = at.block.as_deref()?;
+    let header = serialize_component_values(trim_whitespace_slice(&at.prelude));
+    let kind = if at.name.eq_ignore_ascii_case("font-feature-values") {
+        ae_css::FontFeatureValuesRule::parse(at)?;
+        RULE_FONT_FEATURE_VALUES
+    } else {
+        let parsed =
+            ae_css::stylesheet::Stylesheet::parse(&format!("@font-palette-values {header} {{}}"));
+        let Some(ae_css::stylesheet::CssRule::FontPaletteValues(_)) = parsed.rules.first() else {
+            return None;
+        };
+        RULE_FONT_PALETTE_VALUES
+    };
+    Some(ParsedCssomRule {
+        kind,
+        header,
+        decl_text: serialize_component_values(trim_whitespace_slice(block)),
+        aux: Vec::new(),
+        children: Vec::new(),
+    })
+}
+
 /// Escapes a CSS identifier per CSSOM §8.1 (`CSS.escape(ident)`).
 ///
 /// Spec: CSSOM §8.1 "serialize an identifier" / `CSS.escape`.
@@ -1494,6 +1528,8 @@ impl<'gc> Interp<'gc> {
             RULE_IMPORT => PROTO_IMPORT_RULE,
             RULE_KEYFRAMES => PROTO_KEYFRAMES_RULE,
             RULE_COUNTER_STYLE => PROTO_COUNTER_STYLE_RULE,
+            RULE_FONT_FEATURE_VALUES => PROTO_FONT_FEATURE_VALUES_RULE,
+            RULE_FONT_PALETTE_VALUES => PROTO_FONT_PALETTE_VALUES_RULE,
             RULE_NESTED_DECLARATIONS => PROTO_NESTED_DECLS,
             _ => PROTO_RULE,
         };
@@ -1799,6 +1835,7 @@ impl<'gc> Interp<'gc> {
                     children: Vec::new(),
                 }))
             }
+            "font-feature-values" | "font-palette-values" => Ok(font_values_rule(at, mode)),
             "namespace" => {
                 if mode != NestingMode::TopLevel || at.block.is_some() {
                     return Ok(None);

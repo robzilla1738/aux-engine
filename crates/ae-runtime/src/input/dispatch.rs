@@ -643,11 +643,9 @@ impl InputDispatcher {
 /// `target` and its ancestors along the event path, innermost first.
 ///
 /// Spec: WHATWG DOM §2.9 "get the parent": the assigned slot, else the parent,
-/// and the host above a shadow root. Only elements can receive a `click`.
-fn ancestors(doc: &RefCell<Document>, target: NodeSlot) -> Vec<NodeSlot> {
-    let Ok(document) = doc.try_borrow() else {
-        return Vec::new();
-    };
+/// and the host above a shadow root. Only elements are kept.
+#[must_use]
+pub fn event_path_elements(document: &Document, target: NodeSlot) -> Vec<NodeSlot> {
     let mut chain = Vec::new();
     let mut current = Some(target);
     while let Some(node) = current {
@@ -662,6 +660,12 @@ fn ancestors(doc: &RefCell<Document>, target: NodeSlot) -> Vec<NodeSlot> {
             .or_else(|| document.shadow_host(node).ok().flatten());
     }
     chain
+}
+
+fn ancestors(doc: &RefCell<Document>, target: NodeSlot) -> Vec<NodeSlot> {
+    doc.try_borrow()
+        .map(|document| event_path_elements(&document, target))
+        .unwrap_or_default()
 }
 
 /// Fires `beforeinput`, performs the edit at the caret, and fires `input`.

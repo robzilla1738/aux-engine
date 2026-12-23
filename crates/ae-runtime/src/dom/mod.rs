@@ -48,7 +48,7 @@
 //! into intrinsic sizes, and `<img>` resolves its used content-box size from the
 //! resource state, the dimension attributes, and the cascaded sizes.
 
-pub(crate) mod hit_test;
+mod hit_test;
 pub mod layout_tree;
 pub mod replaced;
 mod selectors;

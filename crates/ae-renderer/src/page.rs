@@ -27,6 +27,7 @@ use ae_ipc_schema::{
     PointerKind, SelectionOp, SelectionReport, ViewId,
 };
 use ae_js_vm::DomHostError;
+use ae_page::paint::element_painted_at;
 use ae_page::render::{
     LiveRenderCache, RenderOptions, layout_live_document_with_cssom,
     render_live_document_view_cached, resolve_live_document_styles_with_cssom,
@@ -38,7 +39,7 @@ use ae_runtime::input::{
     InputDispatcher, InputModifiers, NativeCompositionAction, NativeCompositionEvent,
     NativeKeyAction, NativeKeyEvent, NativePointerAction, NativePointerEvent, NativePointerType,
     NativeWheelDeltaMode, NativeWheelEvent, PointerSample, buttons_for, closest_link_slot,
-    collect_focusables, hit_test_fragment, link_box_at_point,
+    collect_focusables, event_path_elements,
 };
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
@@ -572,18 +573,18 @@ impl Page {
             return Err(PageError::new("page has no live document"));
         };
         let (styles, fragment) = self.live_layout(&document)?;
-        let direct = hit_test_fragment(&fragment, &document, &styles, f64::from(x), f64::from(y));
-        let mut link = direct.and_then(|hit| closest_link_slot(&document, hit));
-        if link.is_none() {
-            // A link whose subtree is CSS-transformed can miss the
-            // `elementFromPoint` walk; transform-aware box containment keeps it
-            // clickable (CSSOM View §6), matching real-browser hit testing.
-            link = link_box_at_point(&fragment, &document, &styles, f64::from(x), f64::from(y))
-                .and_then(|slot| closest_link_slot(&document, slot));
-        }
-        let Some(hit) = direct.or_else(|| link.as_ref().map(|(slot, _)| *slot)) else {
+        let hit = element_painted_at(
+            &document,
+            &styles,
+            fragment.clone(),
+            f64::from(x),
+            f64::from(y),
+        )
+        .map_err(|err| PageError::new(err.to_string()))?;
+        let Some(hit) = hit else {
             return Ok(None);
         };
+        let link = closest_link_slot(&document, hit);
         let target = link.as_ref().map_or(hit, |(slot, _)| *slot);
         let href = match link {
             Some((_, raw)) => resolve_href(&document, &raw),
@@ -678,11 +679,9 @@ impl Page {
         let hit_target = {
             let document = doc_ref.borrow();
             let (styles, fragment) = self.live_layout(&document)?;
-            let raw = hit_test_fragment(&fragment, &document, &styles, f64::from(x), f64::from(y))
-                .or_else(|| {
-                    link_box_at_point(&fragment, &document, &styles, f64::from(x), f64::from(y))
-                });
-            raw.or_else(|| document_fallback_target(&document))
+            element_painted_at(&document, &styles, fragment, f64::from(x), f64::from(y))
+                .map_err(|err| PageError::new(err.to_string()))?
+                .or_else(|| document_fallback_target(&document))
         };
         let mods = InputModifiers::from_bits(modifiers);
         self.clicked = None;
@@ -1727,20 +1726,13 @@ fn is_text_entry_control(document: &Document, element: NodeSlot) -> Result<bool,
 ///
 /// Spec: WHATWG DOM §2.9, the activation target of an event path.
 fn activation_element(document: &Document, target: NodeSlot) -> Result<NodeSlot, DomError> {
-    let mut current = Some(target);
-    while let Some(node) = current {
-        if document.node_type(node)? == 1 {
-            let name = document.element_local_name(node)?;
-            let activates = matches!(name, "button" | "input" | "label" | "summary")
-                || (matches!(name, "a" | "area") && document.attribute(node, "href")?.is_some());
-            if activates {
-                return Ok(node);
-            }
+    for node in event_path_elements(document, target) {
+        let name = document.element_local_name(node)?;
+        let activates = matches!(name, "button" | "input" | "label" | "summary")
+            || (matches!(name, "a" | "area") && document.attribute(node, "href")?.is_some());
+        if activates {
+            return Ok(node);
         }
-        current = match document.parent(node)? {
-            Some(parent) => Some(parent),
-            None => document.shadow_host(node)?,
-        };
     }
     Ok(target)
 }

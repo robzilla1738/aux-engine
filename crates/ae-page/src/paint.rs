@@ -990,6 +990,51 @@ struct KeyCtx<'a> {
     index: &'a mut u32,
 }
 
+/// The element painted topmost at the viewport point `(x, y)`, if any: CSS 2.2
+/// Appendix E paint order, so `z-index`, inline text, `visibility`,
+/// `pointer-events`, transforms, clips and element scroll offsets all count.
+/// `root` is the live layout of `document`.
+///
+/// Spec: CSSOM View §5.
+///
+/// # Errors
+/// Returns a DOM error for inconsistent tree links, or a paint error for
+/// coordinates or property trees that cannot be hit tested.
+pub fn element_painted_at(
+    document: &Document,
+    styles: &ae_render_tree::StyleMap,
+    root: Fragment,
+    x: f64,
+    y: f64,
+) -> Result<Option<NodeSlot>, RenderError> {
+    let mut tree = FragmentTree { root };
+    let (scroll_x, scroll_y) = document.scroll_offset();
+    if (scroll_x, scroll_y) != (0, 0) {
+        let (scroll_x, scroll_y) = (f64::from(scroll_x), f64::from(scroll_y));
+        tree.translate(-scroll_x, -scroll_y);
+        restore_fixed_fragments(&mut tree.root, styles, scroll_x, scroll_y);
+    }
+    let (paint_styles, _) = paint_styles(&tree, styles, document);
+    let mut builder = DisplayListBuilder::new(&tree, &paint_styles);
+    let offsets = document
+        .element_scroll_offsets()
+        .iter()
+        .map(|(&slot, &(x, y))| (slot, ae_raster::Point { x, y }))
+        .collect();
+    builder.set_element_scroll_offsets(offsets);
+    builder.set_tree_order(document_tree_order(document, styles).map_err(RenderError::Html)?);
+    let _ = builder.build();
+    let point = ae_raster::Point {
+        x: px(x).map_err(RenderError::Raster)?,
+        y: px(y).map_err(RenderError::Raster)?,
+    };
+    let region = builder
+        .hit_test_scene()
+        .hit_test_point(point)
+        .map_err(RenderError::Paint)?;
+    Ok(region.map(|region| region.dom_node))
+}
+
 /// WHATWG DOM node type of a `Text` node.
 const TEXT_NODE: u16 = 3;
 

@@ -14,7 +14,7 @@ use ae_runtime::input::{
     NativeCompositionEvent, NativeKeyAction, NativeKeyEvent, NativePointerAction,
     NativePointerEvent, NativePointerType, NativeTouchEvent, NativeTouchPoint,
     NativeWheelDeltaMode, NativeWheelEvent, PointerCaptureTable, PointerSample, closest_link_slot,
-    collect_focusables, hit_test_fragment,
+    collect_focusables,
 };
 
 #[derive(Debug, Default)]
@@ -432,21 +432,14 @@ fn key_and_ime_dispatch_edit_controls_without_eval() -> Result<(), String> {
 }
 
 #[test]
-fn pure_rust_hit_test_and_focusables_honor_scroll_pointer_events_and_tabindex() -> Result<(), String>
-{
+fn links_and_focusables_come_from_the_live_tree() -> Result<(), String> {
     let (doc_ref, link, input, btn) = sample_doc()?;
     {
         let mut doc = doc_ref.borrow_mut();
-        doc.set_attribute(link, "style", "display:block;width:80px;height:20px")
-            .map_err(|e| e.to_string())?;
-        doc.set_attribute(input, "style", "display:block;width:80px;height:20px")
-            .map_err(|e| e.to_string())?;
-        doc.set_attribute(
-            btn,
-            "style",
-            "display:block;width:80px;height:20px;pointer-events:none",
-        )
-        .map_err(|e| e.to_string())?;
+        for slot in [link, input, btn] {
+            doc.set_attribute(slot, "style", "display:block;width:80px;height:20px")
+                .map_err(|e| e.to_string())?;
+        }
         doc.set_attribute(btn, "tabindex", "1")
             .map_err(|e| e.to_string())?;
     }
@@ -459,15 +452,10 @@ fn pure_rust_hit_test_and_focusables_honor_scroll_pointer_events_and_tabindex() 
         .map_err(|e| e.to_string())?;
     let root = &laid.fragment_tree.root;
 
-    let hit_link = hit_test_fragment(root, &doc, &styles, 20.0, 10.0);
-    assert_eq!(hit_link, Some(link));
     assert_eq!(
         closest_link_slot(&doc, link).map(|(_, h)| h),
         Some("/next".to_owned())
     );
-    // `pointer-events: none` skips `btn` (even though its box sits at y=40..60).
-    let hit_btn = hit_test_fragment(root, &doc, &styles, 20.0, 50.0);
-    assert_ne!(hit_btn, Some(btn));
 
     // Focusables place positive `tabindex=1` (`btn`) before `0` (`link`, `input`).
     let stops = collect_focusables(root, &doc, 16);

@@ -397,3 +397,58 @@ fn a_script_value_write_moves_the_caret_only_when_the_value_changes() -> TestRes
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn a_click_on_inline_content_targets_the_inline_element() -> TestResult {
+    let mut browser = open(
+        "<p style='margin:0;font:16px/40px sans-serif'><span id=s>word</span> \
+         and <a id=l href=/inline style='display:inline;width:auto;height:auto;margin:0'>\
+         <em id=e>the link</em></a></p>",
+    )?;
+    for (id, expected) in [("s", "s"), ("e", "e")] {
+        let at = eval(
+            &mut browser,
+            &format!(
+                "var r=document.getElementById('{id}').getBoundingClientRect();\
+                 (r.left+r.width/2)+' '+(r.top+r.height/2)"
+            ),
+        )?;
+        let (x, y) = at.split_once(' ').ok_or("no rect")?;
+        let (x, y) = (x.parse::<f32>()?, y.parse::<f32>()?);
+        let _ = browser.pointer_down(x, y, 1)?;
+        let _ = browser.pointer_up(x, y)?;
+        let seen = log(&mut browser)?;
+        assert!(seen.ends_with(&format!("click@{expected}")), "{id}: {seen}");
+    }
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn the_topmost_painted_element_takes_the_pointer() -> TestResult {
+    let mut browser = open(
+        "<div id=bar style='position:fixed;left:0;top:0;width:200px;height:40px;z-index:2'>bar</div>\
+         <div id=over style='position:fixed;left:0;top:50px;width:200px;height:40px;z-index:3;\
+         pointer-events:none'>over</div>\
+         <div id=first class=row>first</div><div id=under class=row>under</div>\
+         <div id=third class=row>third</div><div style='height:2000px'></div>",
+    )?;
+    // The earlier, higher-`z-index` bar beats the later in-flow row.
+    let _ = gesture(&mut browser, 0, 0)?;
+    let seen = log(&mut browser)?;
+    assert!(seen.ends_with("click@bar"), "{seen}");
+    // `pointer-events: none` lets the row below take the pointer.
+    let _ = gesture(&mut browser, 1, 1)?;
+    let seen = log(&mut browser)?;
+    assert!(seen.ends_with("click@under"), "{seen}");
+    // Scrolled by one row: the fixed bar stays, the rows move up.
+    browser.scroll_to(0, 50)?;
+    let _ = gesture(&mut browser, 0, 0)?;
+    let seen = log(&mut browser)?;
+    assert!(seen.ends_with("click@bar"), "{seen}");
+    let _ = gesture(&mut browser, 1, 1)?;
+    let seen = log(&mut browser)?;
+    assert!(seen.ends_with("click@third"), "{seen}");
+    browser.shutdown()?;
+    Ok(())
+}

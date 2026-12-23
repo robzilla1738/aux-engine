@@ -102,6 +102,7 @@ fn decoration(
         color: color((0, 128, 0, 255))?,
         thickness,
         offset,
+        origin: None,
     })
 }
 

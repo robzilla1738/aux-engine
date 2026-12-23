@@ -1547,8 +1547,9 @@ fn lower_fragment_tree_to_units(
     let has_canvases = !image_store.canvas.is_empty();
     let retain_chunks = !animated_candidates.is_empty() || has_canvases;
 
-    let paint_styles = build_paint_styles(fragment_tree, styles, document);
+    let (paint_styles, decorators) = build_paint_styles(fragment_tree, styles, document);
     let mut builder = DisplayListBuilder::with_images(fragment_tree, &paint_styles, image_store);
+    builder.set_text_decorators(decorators);
     if !force_nodes.is_empty() {
         builder.set_force_property_nodes(force_nodes);
     }
@@ -4931,8 +4932,9 @@ fn build_paint_styles(
     tree: &FragmentTree,
     cascade: &StyleMap,
     document: &Document,
-) -> ae_paint::StyleMap {
+) -> (ae_paint::StyleMap, ae_paint::TextDecorators) {
     let mut styles = ae_paint::StyleMap::new();
+    let mut decorators = ae_paint::TextDecorators::default();
     let mut index = 0u32;
     let propagated_overflow = viewport_overflow_source(document, cascade);
     key_fragment(
@@ -4943,7 +4945,50 @@ fn build_paint_styles(
         &mut styles,
         &mut index,
     );
-    styles
+    decorate_text(&tree.root, &styles, cascade, document, &mut decorators);
+    (styles, decorators)
+}
+
+/// Records the boxes whose text decorations reach each text fragment, walking
+/// the fragments in the same pre-order as the style keys.
+///
+/// Spec: CSS Text Decoration 4 §2.1.
+fn decorate_text(
+    root: &Fragment,
+    styles: &ae_paint::StyleMap,
+    cascade: &StyleMap,
+    document: &Document,
+    decorators: &mut ae_paint::TextDecorators,
+) {
+    let mut index = 0u32;
+    let slots = std::cell::OnceCell::new();
+    let mut stack = vec![(root, None)];
+    while let Some((fragment, inherited)) = stack.pop() {
+        let slot = fragment_slot(index);
+        index = index.saturating_add(1);
+        let element = fragment.node.or(inherited);
+        if matches!(fragment.kind, FragmentKind::Text)
+            && let Some((element, style)) = element.zip(styles.get(&slot))
+        {
+            decorators.reach(
+                ae_paint::DecoratedRun {
+                    fragment: slot,
+                    element,
+                    pseudo: fragment
+                        .is_outside_marker()
+                        .then_some(ae_style::computed::BoxPseudo::Marker)
+                        .or(fragment.box_pseudo),
+                    style,
+                },
+                // A stale node has no ancestors to decorate it.
+                |node| document.flat_tree_parent(node, &slots).ok().flatten(),
+                |node| cascade.style(node).cloned(),
+            );
+        }
+        for child in fragment.children.iter().rev() {
+            stack.push((child, element));
+        }
+    }
 }
 
 fn key_fragment(
@@ -5388,6 +5433,31 @@ mod tests {
             "typing into input must only repaint a small dirty region, painted {} px",
             renderer.last_stats().dirty_pixels
         );
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1: the viewport path propagates an
+    /// ancestor's underline like the reference render, which `ae-page` checks.
+    #[test]
+    fn propagated_underline_matches_reference_pixels() -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = Document::new()?;
+        doc.set_document_html(
+            "<!doctype html><body><u><span style=\"background: red\">MMMM</span></u></body>",
+        )?;
+        let mut opts = RenderOptions::new(120.0);
+        opts.viewport_height = 60.0;
+        opts.system_fonts = false;
+        let frame = ViewportRenderer::new().render_document_view(&doc, &opts)?;
+        let want = render_live_document_view(&doc, &opts)?;
+        for y in 0..want.image.height {
+            for x in 0..want.image.width {
+                assert_eq!(
+                    frame.image.pixel(x, y),
+                    want.image.pixel(x, y),
+                    "({x}, {y})"
+                );
+            }
+        }
         Ok(())
     }
 

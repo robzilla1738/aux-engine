@@ -570,6 +570,10 @@ fn lower_text_shadow(
             .filter(|d| !matches!(d.line, TextDecorationLine::LineThrough))
             .map(|d| TextDecoration {
                 color: shadow.color,
+                origin: d.origin.clone().map(|mut origin| {
+                    origin.baseline += shadow.offset_y;
+                    origin
+                }),
                 ..d.clone()
             })
             .collect(),
@@ -864,21 +868,35 @@ fn lower_decorations(
     if run.decorations.is_empty() {
         return Ok(());
     }
-    let Some(metrics) = text.decoration_metrics(face_key, run.face.size_px) else {
-        return Err(PaintError::Unsupported(format!(
-            "no decoration metrics for {} at {} px",
-            face_description(&run.face),
-            run.face.size_px
-        )));
-    };
     for decoration in &run.decorations {
-        lower_decoration(run, decoration, &metrics, paint, transform, clip, commands)?;
+        // Spec: CSS Text Decoration 4 §2 — a propagated line is measured from
+        // its decorating box's face and baseline, not the text it crosses.
+        let (face, baseline) = decoration
+            .origin
+            .as_ref()
+            .map_or((&run.face, run.baseline), |origin| {
+                (&origin.face, origin.baseline)
+            });
+        let key = text.face_key(face).unwrap_or(face_key);
+        let Some(metrics) = text.decoration_metrics(key, face.size_px) else {
+            return Err(PaintError::Unsupported(format!(
+                "no decoration metrics for {} at {} px",
+                face_description(face),
+                face.size_px
+            )));
+        };
+        let span = Rect {
+            y0: baseline,
+            ..run.bounds
+        };
+        lower_decoration(span, decoration, &metrics, paint, transform, clip, commands)?;
     }
     Ok(())
 }
 
 fn lower_decoration(
-    run: &GlyphRun,
+    // The run's horizontal extent; `y0` is the baseline to measure from.
+    span: Rect,
     decoration: &TextDecoration,
     metrics: &DecorationMetrics,
     paint: DirectPaint<'_>,
@@ -902,10 +920,10 @@ fn lower_decoration(
         )));
     }
     let local = Rect {
-        x0: run.bounds.x0,
-        y0: run.baseline + offset,
-        x1: run.bounds.x1,
-        y1: run.baseline + offset + thickness,
+        x0: span.x0,
+        y0: span.y0 + offset,
+        x1: span.x1,
+        y1: span.y0 + offset + thickness,
     };
     // Spec: CSS Text Decoration 4 §2.4 — thickness floors at one device pixel.
     // Patterns derive from the device thickness so dashes and dots stay

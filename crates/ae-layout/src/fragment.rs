@@ -273,6 +273,13 @@ impl Fragment {
         self.line_ascent
     }
 
+    /// Whether this is the text of a marker outside its list item. It has no
+    /// node or pseudo-element of its own to tell it from the item's text.
+    #[must_use]
+    pub fn is_outside_marker(&self) -> bool {
+        self.outside_marker
+    }
+
     /// Whether this fragment contains a shaped outside marker. Its ink
     /// replaces the list-style-type shape, including custom styles named disc.
     #[must_use]

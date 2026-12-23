@@ -55,9 +55,12 @@
 //! `ae_text::DecorationMetrics` positive-down convention.
 //!
 //! Painting order inside the item follows CSS Text Decoration 4 §5.1: underlines
-//! and overlines paint below the glyphs, line-throughs above them. Decoration
-//! continuity across several fragments of one decorating box is not averaged
-//! here; each fragment carries the segment its own computed style produces.
+//! and overlines paint below the glyphs, line-throughs above them.
+//!
+//! A run also carries the lines of every decorating box above it
+//! ([`super::decorators::TextDecorators`]), outermost first, with that box's
+//! color, style, thickness, face metrics, and baseline
+//! ([`DecorationOrigin`]). Each fragment draws the segment across its own box.
 //!
 //! # Remaining gaps
 //!
@@ -89,6 +92,7 @@ use ae_raster::{Color, LinearColor, Rect};
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
+use super::decorators::Decorating;
 use crate::display::{DisplayItem, DisplayItemKind};
 use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
 
@@ -190,6 +194,21 @@ pub struct TextDecoration {
     pub thickness: DecorationMetric,
     /// Offset from the baseline, positive downward.
     pub offset: DecorationMetric,
+    /// The decorating box, when it is an ancestor of the run. `None` places
+    /// the line from the run's own face and baseline.
+    pub origin: Option<DecorationOrigin>,
+}
+
+/// Where an ancestor's decoration line is placed from.
+///
+/// Spec: CSS Text Decoration 4 §2: a decorating box keeps the position of its
+/// lines across descendants of other sizes and alignments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecorationOrigin {
+    /// The decorating box's face, whose metrics `auto` values use.
+    pub face: FontFaceId,
+    /// The decorating box's baseline, `y` down.
+    pub baseline: f32,
 }
 
 /// One resolved CSS `text-shadow` layer.
@@ -330,6 +349,7 @@ pub(super) fn emit_text(
     in_math: bool,
     selected: bool,
     skip_inline_background: bool,
+    ancestry: Ancestry<'_>,
     diagnostics: &mut TextDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
@@ -411,12 +431,25 @@ pub(super) fn emit_text(
     }
     let baseline = glyphs.first().map_or(0.0, |first| first.y);
     diagnostics.missing_glyphs += glyphs.iter().filter(|glyph| glyph.missing).count();
-    let decorations = if let Ok(resolved) = decorations(style, fill_color, face.size_px) {
-        resolved
-    } else {
-        diagnostics.unresolved_decorations += 1;
-        Vec::new()
-    };
+    let mut decorations = ancestor_decorations(
+        ancestry,
+        style,
+        &face,
+        face_indices.first().copied().flatten(),
+        baseline,
+        diagnostics,
+    );
+    // CSS Display 3 §2.6: a `display: contents` element has no box to decorate.
+    let boxless = matches!(
+        style.get("display"),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("contents")
+    );
+    if !boxless {
+        match self::decorations(style, fill_color, face.size_px) {
+            Ok(own) => decorations.extend(own),
+            Err(Unresolved) => diagnostics.unresolved_decorations += 1,
+        }
+    }
     diagnostics.decoration_lines += decorations.len();
     let shadows = resolve_text_shadows(style, color, face.size_px);
     // CSS Backgrounds 3 §3.2, CSS 2.2 §9.4.2, and CSS 2.2 §10.6.1. A non-replaced
@@ -461,6 +494,67 @@ pub(super) fn emit_text(
         diagnostics,
         items,
     );
+}
+
+/// What lies above a text run: its decorating boxes, outermost first, and the
+/// baseline of its line box.
+#[derive(Clone, Copy)]
+pub(super) struct Ancestry<'a> {
+    pub(super) boxes: &'a [Decorating],
+    pub(super) line_baseline: Option<f32>,
+}
+
+/// The lines the run's ancestors draw across it.
+///
+/// Each line takes its color and stroke from its decorating box and its face
+/// from [`Decorating::metrics`]. A run shifted off its line's baseline by its
+/// own `vertical-align` leaves those lines on the line's baseline.
+///
+/// Spec: CSS Text Decoration 4 §2 and §5.1.
+fn ancestor_decorations(
+    ancestry: Ancestry<'_>,
+    style: &ComputedStyle,
+    run_face: &FontFaceId,
+    run_face_index: Option<usize>,
+    run_baseline: f32,
+    diagnostics: &mut TextDiagnostics,
+) -> Vec<TextDecoration> {
+    let aligned = match style.get("vertical-align") {
+        None => true,
+        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("baseline"),
+        Some(_) => false,
+    };
+    let baseline = match ancestry.line_baseline {
+        Some(line) if !aligned => line,
+        _ => run_baseline,
+    };
+    let mut lines = Vec::new();
+    for decorating in ancestry.boxes {
+        let style = &decorating.style;
+        let resolved = face_id(&decorating.metrics).and_then(|mut face| {
+            let color = text_fill_color(style, text_color(style)?)?;
+            let resolved = decorations(style, color, face_id(style)?.size_px)?;
+            // The same font as the run's needs no second lookup.
+            if face.families == run_face.families
+                && face.weight == run_face.weight
+                && face.italic == run_face.italic
+            {
+                face.face_index = run_face_index;
+            }
+            Ok((face, resolved))
+        });
+        match resolved {
+            Ok((face, resolved)) => lines.extend(resolved.into_iter().map(|line| TextDecoration {
+                origin: Some(DecorationOrigin {
+                    face: face.clone(),
+                    baseline,
+                }),
+                ..line
+            })),
+            Err(Unresolved) => diagnostics.unresolved_decorations += 1,
+        }
+    }
+    lines
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -916,6 +1010,7 @@ fn decorations(
                     DecorationMetric::Auto
                 }
             },
+            origin: None,
         })
         .collect())
 }
@@ -1227,7 +1322,7 @@ fn linear(rgba: Rgba) -> Result<LinearColor, Unresolved> {
 
 /// Narrows an `f64` layout value into the `f32` render space.
 #[allow(clippy::cast_possible_truncation)]
-fn narrow(value: f64) -> Option<f32> {
+pub(super) fn narrow(value: f64) -> Option<f32> {
     let narrowed = value as f32;
     narrowed.is_finite().then_some(narrowed)
 }

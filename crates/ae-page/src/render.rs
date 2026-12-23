@@ -1970,6 +1970,92 @@ mod tests {
         decode(&render_html(&html, &options(200.0))?)
     }
 
+    /// Spec: CSS Text Decoration 4 §2.1 and §5.1.
+    #[test]
+    fn an_ancestors_underline_paints_over_a_descendants_background() -> TestResult {
+        let page = decorated_page(
+            "u { text-decoration-color: rgb(0, 128, 0); text-decoration-thickness: 2px;\
+                 text-underline-offset: 1px }\
+             span { background: red; color: blue }",
+            "<u><span>MMMM</span></u>",
+        )?;
+        // Baseline 16.8 px plus the 1 px offset is rows 18..=19, inside the
+        // span's background.
+        assert_eq!(page.pixel(9, 18), [0, 128, 0, 255]);
+        assert_eq!(page.pixel(9, 5), [255, 0, 0, 255]);
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2: the decorating box keeps the position of
+    /// its line, and each ancestor contributes its own.
+    #[test]
+    fn descendants_do_not_move_or_replace_an_ancestors_lines() -> TestResult {
+        let geometry = "text-decoration-thickness: 2px; text-underline-offset: 3px;";
+        let rules = format!(
+            "p {{ margin: 0; text-decoration: underline; {geometry} }}\
+             s {{ text-decoration-color: rgb(0, 128, 0); text-decoration-thickness: 2px }}\
+             i {{ font-style: normal; vertical-align: super; font-size: 8px }}"
+        );
+        let page = decorated_page(&rules, "<p><s><i>MMMM</i></s></p>")?;
+        assert_eq!(page.pixel(2, 20), [0, 0, 0, 255], "the block's underline");
+        // The `s` box sits on the line's baseline, though its text is raised.
+        assert!(
+            (10..13).any(|y| page.pixel(2, y) == [0, 128, 0, 255]),
+            "the line-through stays half an ascent above the line's baseline"
+        );
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1 and CSS Lists 3 §3.3: an inside marker
+    /// is decorated with its list item's content, an outside one is not.
+    #[test]
+    fn inside_markers_are_decorated_and_outside_markers_are_not() -> TestResult {
+        for (position, decorated) in [("inside", true), ("outside", false)] {
+            let rules = format!(
+                "ul {{ margin: 0; padding-left: 40px; list-style-position: {position} }}\
+                 li {{ list-style-type: \"M \" }}"
+            );
+            let body = "<ul><li></li></ul>";
+            let plain = decorated_page(&rules, body)?;
+            let underlined = decorated_page(
+                &format!("{rules} ul {{ text-decoration: underline }}"),
+                body,
+            )?;
+            assert_ne!(plain.same_pixels(&underlined), decorated, "{position}");
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1: a block's decorations reach text
+    /// through an anonymous inline box, placed with the text's block's font.
+    #[test]
+    fn a_blocks_underline_is_placed_with_the_font_of_the_lines_block() -> TestResult {
+        let body = "<div><p>MMMM</p></div>";
+        let rules = "div { font-size: 64px } p { font-size: 16px; margin: 0 }";
+        let outer = decorated_page(
+            &format!("{rules} div {{ text-decoration: underline }}"),
+            body,
+        )?;
+        let inner = decorated_page(&format!("{rules} p {{ text-decoration: underline }}"), body)?;
+        assert!(outer.same_pixels(&inner));
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1: no propagation into floats,
+    /// out-of-flow boxes, or atomic inlines.
+    #[test]
+    fn decorations_stop_at_floats_out_of_flow_boxes_and_atomic_inlines() -> TestResult {
+        for boundary in ["display: inline-block", "float: left", "position: absolute"] {
+            let body = "<p><span>MMMM</span></p>";
+            let rules = format!("p {{ margin: 0 }} span {{ {boundary} }}");
+            let plain = decorated_page(&rules, body)?;
+            let underlined =
+                decorated_page(&format!("{rules} p {{ text-decoration: underline }}"), body)?;
+            assert!(plain.same_pixels(&underlined), "{boundary}");
+        }
+        Ok(())
+    }
+
     /// Spec: CSS Fragmentation 3 §5.4: every fragment of a cloned inline has
     /// its own edges, and the line has room for them.
     #[test]

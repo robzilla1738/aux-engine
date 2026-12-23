@@ -174,6 +174,15 @@ pub enum ValueNode {
     Map(Vec<(NodeId, NodeId)>),
     /// A `Set`, in insertion order.
     Set(Vec<NodeId>),
+    /// A `Blob`, or a `File` when `file` is present.
+    Blob {
+        /// Contents.
+        bytes: Vec<u8>,
+        /// `type`.
+        mime: String,
+        /// A `File`'s `name` and `lastModified` (IEEE-754 bits).
+        file: Option<(String, u64)>,
+    },
     /// An `ArrayBuffer`.
     ArrayBuffer {
         /// Buffer bytes. Empty when detached.
@@ -359,6 +368,7 @@ impl Cloner<'_> {
             ValueNode::Object(properties) => self.clone_object(properties)?,
             ValueNode::Map(entries) => self.clone_map(entries)?,
             ValueNode::Set(values) => self.clone_set(values)?,
+            ValueNode::Blob { bytes, mime, file } => ValueNode::Blob { bytes, mime, file },
             ValueNode::ArrayBuffer { bytes, detached } => {
                 if detached {
                     return Err(CloneError::DataClone);
@@ -538,6 +548,7 @@ const TYPED_ARRAY: u8 = 19;
 const DATA_VIEW: u8 = 20;
 const BACKREF: u8 = 21;
 const HOLE: u8 = 22;
+const BLOB: u8 = 23;
 
 /// Serializes `root` for an `IndexedDB` record.
 ///
@@ -641,6 +652,7 @@ fn write_value(
         ValueNode::Object(properties) => write_object(out, graph, &properties, seen, next)?,
         ValueNode::Map(entries) => write_map(out, graph, &entries, seen, next)?,
         ValueNode::Set(values) => write_set(out, graph, &values, seen, next)?,
+        ValueNode::Blob { bytes, mime, file } => write_blob(out, &bytes, &mime, file.as_ref())?,
         ValueNode::ArrayBuffer { bytes, detached } => {
             if detached {
                 return Err(CloneError::DataClone);
@@ -675,6 +687,34 @@ fn write_value(
         _ => return Err(CloneError::DataClone),
     }
     Ok(())
+}
+
+fn write_blob(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    mime: &str,
+    file: Option<&(String, u64)>,
+) -> Result<(), CloneError> {
+    out.push(BLOB);
+    write_bytes(out, bytes)?;
+    write_text(out, mime)?;
+    out.push(u8::from(file.is_some()));
+    if let Some((name, last_modified)) = file {
+        write_text(out, name)?;
+        write_u64(out, *last_modified);
+    }
+    Ok(())
+}
+
+fn read_blob(cursor: &mut Cursor<'_>) -> Result<ValueNode, CloneError> {
+    let bytes = cursor.blob()?;
+    let mime = cursor.text()?;
+    let file = match cursor.byte()? {
+        0 => None,
+        1 => Some((cursor.text()?, cursor.u64()?)),
+        _ => return Err(CloneError::Corrupt),
+    };
+    Ok(ValueNode::Blob { bytes, mime, file })
 }
 
 fn write_array(
@@ -845,6 +885,7 @@ fn read_value(
             }
         }
         ARRAY | OBJECT | MAP | SET => read_collection(tag, cursor, graph, objects)?,
+        BLOB => read_blob(cursor)?,
         ARRAY_BUFFER => {
             let bytes = cursor.blob()?;
             ValueNode::ArrayBuffer {

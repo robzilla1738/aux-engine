@@ -311,6 +311,7 @@ impl IdbKeyPath {
                 match target {
                     Resolved::Node(node_id) => convert_value_to_key(graph, node_id).map(Some),
                     Resolved::Length(len) => length_to_key(len).map(Some),
+                    Resolved::Key(key) => Ok(Some(key)),
                 }
             }
             Self::Sequence(paths) => {
@@ -322,6 +323,7 @@ impl IdbKeyPath {
                     let key = match target {
                         Resolved::Node(node_id) => convert_value_to_key(graph, node_id)?,
                         Resolved::Length(len) => length_to_key(len)?,
+                        Resolved::Key(key) => key,
                     };
                     keys.push(key);
                 }
@@ -348,6 +350,7 @@ impl IdbKeyPath {
                 match target {
                     Resolved::Node(node_id) => convert_value_to_multi_entry_keys(graph, node_id),
                     Resolved::Length(len) => Ok(vec![length_to_key(len)?]),
+                    Resolved::Key(key) => Ok(vec![key]),
                 }
             }
             Self::Sequence(_) => match self.evaluate(graph, root)? {
@@ -470,6 +473,8 @@ pub fn convert_value_to_multi_entry_keys(
 enum Resolved {
     Node(NodeId),
     Length(usize),
+    /// A `Blob` or `File` attribute, which has no node of its own.
+    Key(IdbKey),
 }
 
 fn resolve_segments(graph: &Graph, root: NodeId, segs: &[String]) -> Option<Resolved> {
@@ -490,10 +495,31 @@ fn resolve_segments(graph: &Graph, root: NodeId, segs: &[String]) -> Option<Reso
             ValueNode::Array(items) if is_last && seg == "length" => {
                 return Some(Resolved::Length(items.len()));
             }
+            ValueNode::Blob { bytes, mime, file } if is_last => {
+                return blob_attribute(bytes.len(), mime, file.as_ref(), seg).map(Resolved::Key);
+            }
             _ => return None,
         }
     }
     Some(Resolved::Node(current))
+}
+
+/// The attributes a key path may read from a `Blob` or `File`.
+///
+/// Spec: W3C `IndexedDB` 3.0 §7.1 ("evaluate a key path on a value").
+fn blob_attribute(
+    size: usize,
+    mime: &str,
+    file: Option<&(String, u64)>,
+    name: &str,
+) -> Option<IdbKey> {
+    match (name, file) {
+        ("size", _) => length_to_key(size).ok(),
+        ("type", _) => Some(IdbKey::text(mime)),
+        ("name", Some((file_name, _))) => Some(IdbKey::text(file_name)),
+        ("lastModified", Some((_, bits))) => IdbKey::number(f64::from_bits(*bits)).ok(),
+        _ => None,
+    }
 }
 
 fn convert_node(

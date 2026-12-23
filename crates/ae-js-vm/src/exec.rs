@@ -2837,6 +2837,8 @@ pub(crate) struct Interp<'gc> {
     pub(crate) performance: perf_api::PerformanceClock,
     pub(crate) canvas2d: std::collections::BTreeMap<u64, canvas2d::Canvas2dState>,
     pub(crate) idb: indexeddb::IdbState,
+    /// Event-loop tasks page script has queued in this epoch.
+    pub(crate) script_tasks: u64,
     /// Listener exceptions seen in this epoch.
     pub(crate) listener_errors: u64,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,

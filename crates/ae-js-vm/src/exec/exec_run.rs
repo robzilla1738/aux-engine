@@ -635,6 +635,7 @@ impl<'gc> Interp<'gc> {
             canvas2d: std::collections::BTreeMap::new(),
             idb: super::indexeddb::IdbState::default(),
             listener_errors: 0,
+            script_tasks: 0,
             web_storage_host: None,
             fetch_host: None,
             pending_fetches: super::fetch_api::PendingFetches::default(),

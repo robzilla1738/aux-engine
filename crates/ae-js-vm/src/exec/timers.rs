@@ -228,7 +228,10 @@ impl<'gc> Interp<'gc> {
         callback: Val<'gc>,
         delay_ms: i64,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.enqueue_task_record(callback, &[], delay_ms, 0, 0)
+        let queued = self.script_tasks;
+        let id = self.enqueue_task_record(callback, &[], delay_ms, 0, 0);
+        self.script_tasks = queued;
+        id
     }
 
     fn enqueue_task_record(
@@ -239,6 +242,7 @@ impl<'gc> Interp<'gc> {
         interval: i64,
         nesting: u32,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.script_tasks += 1;
         self.with_native_roots(|vm| {
             let callback = vm.root_native(callback);
             let extra: Vec<_> = extra.iter().map(|value| vm.root_native(*value)).collect();

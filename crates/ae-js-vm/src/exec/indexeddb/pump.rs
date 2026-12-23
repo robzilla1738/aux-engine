@@ -124,11 +124,17 @@ fn deliver_slice<'gc>(vm: &mut Interp<'gc>) -> Result<(), Fail<'gc>> {
         if !vm.idb.inbox.is_empty() {
             vm.idb_schedule(1)?;
         }
+        let queued = vm.script_tasks;
         match next {
             Incoming::Server(event) => deliver(vm, event)?,
             Incoming::Aborted(txn) => finish_abort(vm, txn)?,
         }
         vm.idb.flush();
+        // Each event is a task of its own: what its listeners queued runs
+        // before the next one.
+        if vm.script_tasks != queued {
+            break;
+        }
         vm.idb.receive(Duration::ZERO);
     }
     Ok(())
@@ -189,7 +195,6 @@ fn roll_back<'gc>(
         connection.version = upgrade.old_version;
         connection.stores.clone_from(&upgrade.old_stores);
         connection.close_pending = true;
-        connection.upgrade = None;
     }
     if let Some((name, message)) = error {
         let object = transaction_object(vm, txn)?;
@@ -249,6 +254,15 @@ fn retire<'gc>(vm: &mut Interp<'gc>, txn: u64) -> Result<(), Fail<'gc>> {
         return Ok(());
     };
     if let Some(upgrade) = found.upgrade {
+        let names = vm
+            .idb
+            .connections
+            .get(&found.connection)
+            .map(|c| c.stores.iter().map(|s| s.schema.name.clone()).collect())
+            .unwrap_or_default();
+        let object = cache_get(vm, &found.key)?;
+        let names = super::store::string_list(vm, names)?;
+        vm.set_str(object, "\0idb.scope", names, true)?;
         if let Some(connection) = vm.idb.connections.get_mut(&found.connection) {
             connection.upgrade = None;
         }
@@ -355,7 +369,6 @@ fn cursor_result<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let object = vm.get_str(request, "\0idb.cursorObject")?;
     let Some(record) = record else {
-        vm.idb.cursors.remove(&id);
         for slot in ["\0idb.key", "\0idb.primaryKey", "\0idb.value"] {
             vm.set_str(object, slot, Val::undef(), true)?;
         }
@@ -442,7 +455,12 @@ fn settle<'gc>(
         Some(_) => fire(vm, "error", ERROR, &path)?,
     };
     set_active(vm, txn, false);
-    if dispatched.threw {
+    let committing = vm
+        .idb
+        .transactions
+        .get(&txn)
+        .is_some_and(|found| found.committing);
+    if dispatched.threw && !committing {
         let message = "A request listener threw an exception.".to_owned();
         abort_transaction(vm, txn, Some(("AbortError", message)))?;
     } else if let Some(error) = failed
@@ -453,12 +471,8 @@ fn settle<'gc>(
     } else {
         vm.idb.maybe_commit(txn);
     }
-    // A cursor keeps its request for the next step; anything else is done.
-    let reused = match request.kind {
-        RequestKind::Cursor { cursor } => vm.idb.cursors.contains_key(&cursor),
-        _ => false,
-    };
-    if !reused {
+    // A cursor keeps its request until its transaction ends.
+    if !matches!(request.kind, RequestKind::Cursor { .. }) {
         release(vm, &request.key)?;
     }
     Ok(())

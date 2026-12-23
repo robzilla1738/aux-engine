@@ -336,6 +336,11 @@ fn serialize_val<'gc>(
     if let Some(&existing) = memo.get(&raw) {
         return Ok(existing);
     }
+    if vm.is_blob_value(val)? {
+        let id = blob_node(vm, val, graph)?;
+        memo.insert(raw, id);
+        return Ok(id);
+    }
     match vm.kind(cell)? {
         KIND_ORDINARY | KIND_ARGUMENTS => {
             let id = graph.push(ValueNode::Object(Vec::new()));
@@ -567,6 +572,23 @@ fn serialize_val<'gc>(
     }
 }
 
+fn blob_node<'gc>(
+    vm: &mut Interp<'gc>,
+    val: Val<'gc>,
+    graph: &mut Graph,
+) -> Result<NodeId, Fail<'gc>> {
+    let (bytes, mime) = vm.blob_bytes_and_type(val)?;
+    let file = if vm.is_file_value(val)? {
+        let name = vm.get_str(val, "\0name")?;
+        let name = vm.to_string(name)?;
+        let modified = vm.get_str(val, "\0lastModified")?;
+        Some((name, vm.to_number(modified)?.to_bits()))
+    } else {
+        None
+    };
+    Ok(graph.push(ValueNode::Blob { bytes, mime, file }))
+}
+
 /// Deserializes an [`ae_storage::Graph`] back into live JS values.
 pub(super) fn graph_to_js<'gc>(
     vm: &mut Interp<'gc>,
@@ -740,6 +762,16 @@ fn deserialize_node<'gc>(
                 }
             }
             Ok(out)
+        }
+        ValueNode::Blob { bytes, mime, file } => {
+            let value = match file {
+                Some((name, modified)) => {
+                    vm.alloc_file_object(bytes.clone(), name, mime, f64::from_bits(*modified))?
+                }
+                None => vm.alloc_blob_object(bytes.clone(), mime)?,
+            };
+            memo.insert(id, value);
+            Ok(value)
         }
         ValueNode::ArrayBuffer { bytes, .. } => {
             let cell = vm.alloc_buffer(

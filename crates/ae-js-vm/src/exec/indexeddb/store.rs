@@ -70,7 +70,7 @@ pub(super) fn call<'gc>(
             open_cursor(vm, this, handle, args, false)
         }
         N_IDB_STORE_CREATE_INDEX => create_index(vm, this, handle, args),
-        N_IDB_STORE_DELETE_INDEX => delete_index(vm, handle, args),
+        N_IDB_STORE_DELETE_INDEX => delete_index(vm, this, handle, args),
         N_IDB_STORE_INDEX => index(vm, this, handle, args),
         _ => Err(host("unknown IndexedDB store id")),
     }
@@ -633,13 +633,15 @@ fn open_cursor<'gc>(
 // ---------- Schema ----------
 
 /// The transaction of a handle, when it is an upgrade that takes requests.
-fn require_upgrade<'gc>(vm: &mut Interp<'gc>, handle: Handle) -> Result<(), Fail<'gc>> {
-    let upgrade = vm
-        .idb
-        .transactions
-        .get(&handle.txn)
-        .is_some_and(|found| found.mode == Mode::VersionChange);
-    if !upgrade {
+fn require_upgrade<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    handle: Handle,
+) -> Result<(), Fail<'gc>> {
+    // The mode is read from the transaction object, which outlives the record.
+    let txn_object = vm.get_str(this, "\0idb.tx")?;
+    let mode = vm.get_str(txn_object, "\0idb.mode")?;
+    if vm.to_string(mode)? != "versionchange" {
         return Err(vm.dom_exception(
             "InvalidStateError",
             "Only an upgrade transaction can change the schema.",
@@ -701,7 +703,7 @@ fn create_index<'gc>(
         let value = vm.get_str(options, "unique")?;
         unique = vm.to_boolean(value)?;
     }
-    require_upgrade(vm, handle)?;
+    require_upgrade(vm, this, handle)?;
     let exists = existing(&vm.idb, handle)
         .is_some_and(|(store, _)| store.indexes.iter().any(|i| i.schema.name == name));
     if exists {
@@ -741,6 +743,7 @@ fn create_index<'gc>(
 
 fn delete_index<'gc>(
     vm: &mut Interp<'gc>,
+    this: Val<'gc>,
     handle: Handle,
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
@@ -748,7 +751,7 @@ fn delete_index<'gc>(
         return Err(vm.type_error("1 argument required, but only 0 present"));
     };
     let name = vm.string_units(name)?;
-    require_upgrade(vm, handle)?;
+    require_upgrade(vm, this, handle)?;
     let store = source(vm, handle)?.store;
     let removed = store_of(&mut vm.idb, handle).and_then(|found| {
         let at = found.indexes.iter().position(|i| i.schema.name == name)?;
@@ -772,7 +775,12 @@ fn index<'gc>(
     };
     let name = vm.string_units(name)?;
     source(vm, handle)?;
-    if !vm.idb.transactions.contains_key(&handle.txn) {
+    let finished = vm
+        .idb
+        .transactions
+        .get(&handle.txn)
+        .is_none_or(|found| found.aborted);
+    if finished {
         return Err(vm.dom_exception("InvalidStateError", "The transaction has finished."));
     }
     let uid = existing(&vm.idb, handle)
@@ -793,8 +801,7 @@ fn rename<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let value = args.first().copied().unwrap_or_else(Val::undef);
     let to = vm.string_units(value)?;
-    source(vm, handle)?;
-    require_upgrade(vm, handle)?;
+    require_upgrade(vm, this, handle)?;
     let current = source(vm, handle)?;
     let from = current
         .index

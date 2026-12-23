@@ -509,7 +509,7 @@ fn object_store<'gc>(
         return Err(vm.type_error("1 argument required, but only 0 present"));
     };
     let name = vm.string_units(name)?;
-    let Some(found) = vm.idb.transactions.get(&txn) else {
+    let Some(found) = vm.idb.transactions.get(&txn).filter(|found| !found.aborted) else {
         return Err(vm.dom_exception("InvalidStateError", "The transaction has finished."));
     };
     let upgrade = found.mode == Mode::VersionChange;

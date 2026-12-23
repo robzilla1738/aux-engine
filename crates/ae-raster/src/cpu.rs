@@ -332,6 +332,16 @@ fn draw_command(
         DisplayCommand::SolidRect { rect, color, clip } => {
             draw_solid_rect(framebuffer, width, height, *rect, *color, *clip, blender);
         }
+        DisplayCommand::StackedRect {
+            rect,
+            color,
+            clip,
+            layers,
+        } => {
+            for _ in 0..*layers {
+                draw_solid_rect(framebuffer, width, height, *rect, *color, *clip, blender);
+            }
+        }
         DisplayCommand::LinearGradientRect {
             rect,
             gradient,

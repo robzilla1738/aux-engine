@@ -11,9 +11,9 @@ use std::sync::Arc;
 use ae_base::SlotAllocator;
 use ae_paint::{
     DecorationGeometry, DecorationMetric, DecorationMetrics, DisplayItem, DisplayItemKind,
-    DisplayList, FontFaceId, GlyphRun, PaintError, PaintPropertyTrees, ShapedGlyph, TextDecoration,
-    TextDecorationLine, TextDecorationStyle, TextProvider, lower_display_list,
-    lower_display_list_with_text, lower_display_list_with_text_scaled,
+    DisplayList, FontFaceId, GlyphRun, PaintError, PaintPropertyTrees, PropagatedDecorations,
+    ShapedGlyph, TextDecoration, TextDecorationLine, TextDecorationStyle, TextProvider,
+    lower_display_list, lower_display_list_with_text, lower_display_list_with_text_scaled,
 };
 use ae_raster::{
     AffineTransform, Color, CpuRasterizer, DisplayCommand, GlyphMask, LinearColor, Path, Rect,
@@ -85,6 +85,7 @@ fn run(glyphs: Vec<ShapedGlyph>, decorations: Vec<TextDecoration>) -> Result<Gly
         baseline: BASELINE,
         glyphs,
         decorations,
+        propagated: None,
         shadows: Vec::new(),
         emphasis: None,
     })
@@ -102,7 +103,7 @@ fn decoration(
         color: color((0, 128, 0, 255))?,
         thickness,
         offset,
-        origin: None,
+        face: None,
     })
 }
 
@@ -279,7 +280,7 @@ fn glyph_run_lowers_to_placed_masks() -> TestResult {
 }
 
 #[test]
-fn decorated_run_lowers_glyphs_then_rects_at_the_exact_offsets() -> TestResult {
+fn decorated_run_paints_lines_around_the_glyphs_at_the_exact_offsets() -> TestResult {
     let decorations = vec![
         decoration(
             TextDecorationLine::Underline,
@@ -303,8 +304,8 @@ fn decorated_run_lowers_glyphs_then_rects_at_the_exact_offsets() -> TestResult {
     let list = display_list(run(vec![glyph(3, 0.0, BASELINE)], decorations)?)?;
     let scene = lower_with(&list, &mut Provider::new())?;
 
-    // Glyphs first, then each decoration line in payload order, so the lines paint
-    // over the ink exactly as CSS Text Decoration 4 §5.1 orders them.
+    // CSS Text Decoration 4 §5.1: underline and overline below the glyphs,
+    // line-through above them.
     let glyph_index = scene
         .commands
         .iter()
@@ -312,7 +313,7 @@ fn decorated_run_lowers_glyphs_then_rects_at_the_exact_offsets() -> TestResult {
         .ok_or("no glyph command")?;
     let rects = solid_rects(&scene);
     assert_eq!(rects.len(), 3, "one rect per decoration line");
-    assert!(glyph_index < 1, "glyphs paint first");
+    assert_eq!(glyph_index, 2, "two lines below the glyphs, one above");
     // Underline: computed 3 px offset, computed 2 px thickness, run width.
     assert_eq!(
         rects[0],
@@ -328,6 +329,37 @@ fn decorated_run_lowers_glyphs_then_rects_at_the_exact_offsets() -> TestResult {
         rects[2],
         Rect::new(RUN_X0, 14.0, RUN_X1, 15.0).map_err(|e| e.to_string())?
     );
+    Ok(())
+}
+
+#[test]
+fn coincident_lines_stack_into_one_command() -> TestResult {
+    let line = decoration(
+        TextDecorationLine::Underline,
+        TextDecorationStyle::Solid,
+        DecorationMetric::Px(2.0),
+        DecorationMetric::Px(3.0),
+    )?;
+    let mut nested = run(vec![glyph(3, 0.0, BASELINE)], Vec::new())?;
+    nested.propagated = Some(PropagatedDecorations {
+        lines: vec![line; 100].into(),
+        baseline: BASELINE,
+    });
+    let scene = lower_with(&display_list(nested)?, &mut Provider::new())?;
+    let stacked: Vec<u32> = scene
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            DisplayCommand::StackedRect { layers, .. } => Some(*layers),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stacked,
+        [100],
+        "no line is dropped and none has its own command"
+    );
+    assert_eq!(solid_rects(&scene), [] as [Rect; 0]);
     Ok(())
 }
 

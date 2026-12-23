@@ -3,6 +3,7 @@
 //! Spec: Aux Engine SPEC §13 (`PaintNG` display lists and property trees);
 //! CSS Transforms 1 §5 (2D matrices); Compositing and Blending 1 §5.1.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -445,6 +446,15 @@ fn lower_glyph_run(
         )?;
     }
 
+    // Spec: CSS Text Decoration 4 §5.1 — underlines and overlines paint below
+    // the glyphs, line-throughs above them.
+    let below = DecorationPass {
+        under: true,
+        color: None,
+        offset: (0.0, 0.0),
+    };
+    lower_decorations(run, face_key, below, paint, transform, clip, text, commands)?;
+
     // Glyph masks are rasterized upright at one size, so only a uniform,
     // axis-aligned, positive scale can place them exactly. Every other
     // transform (rotation, skew, flip, anisotropic scale) fills the face's
@@ -468,7 +478,11 @@ fn lower_glyph_run(
         lower_glyph_outlines(run, face_key, paint, transform, clip, text, commands)?;
     }
 
-    lower_decorations(run, face_key, paint, transform, clip, text, commands)?;
+    let above = DecorationPass {
+        under: false,
+        ..below
+    };
+    lower_decorations(run, face_key, above, paint, transform, clip, text, commands)?;
     if let Some(emphasis) = run.emphasis.as_ref() {
         lower_text_emphasis(run, emphasis, paint, transform, clip, commands);
     }
@@ -564,19 +578,8 @@ fn lower_text_shadow(
                 })
                 .collect()
         },
-        decorations: run
-            .decorations
-            .iter()
-            .filter(|d| !matches!(d.line, TextDecorationLine::LineThrough))
-            .map(|d| TextDecoration {
-                color: shadow.color,
-                origin: d.origin.clone().map(|mut origin| {
-                    origin.baseline += shadow.offset_y;
-                    origin
-                }),
-                ..d.clone()
-            })
-            .collect(),
+        decorations: Vec::new(),
+        propagated: None,
         shadows: Vec::new(),
         emphasis: None,
     };
@@ -603,15 +606,13 @@ fn lower_text_shadow(
             commands,
         )?;
     }
-    lower_decorations(
-        &shifted_run,
-        face_key,
-        paint,
-        transform,
-        clip,
-        text,
-        commands,
-    )?;
+    // A shadow repeats the lines below the glyphs, in its own color.
+    let pass = DecorationPass {
+        under: true,
+        color: Some(shadow.color),
+        offset: (shadow.offset_x, shadow.offset_y),
+    };
+    lower_decorations(run, face_key, pass, paint, transform, clip, text, commands)?;
     if blurred {
         commands.push(DisplayCommand::EndLayer {
             opacity: 1.0,
@@ -852,46 +853,94 @@ fn lower_glyph_outlines(
     Ok(())
 }
 
-/// Lowers the run's decoration lines into device rects or transformed quads.
+/// Which decoration lines of a run one call lowers, and how.
+#[derive(Clone, Copy)]
+struct DecorationPass {
+    /// Underlines and overlines, or else line-throughs.
+    under: bool,
+    /// Replaces each line's color, for a text shadow.
+    color: Option<LinearColor>,
+    offset: (f32, f32),
+}
+
+/// Lowers the run's decoration lines into device rects or transformed quads,
+/// its ancestors' lines before its own.
 ///
 /// Spec: CSS Text Decoration 4 §2.4 (thickness floored at one device pixel),
 /// §5.1 (underline and overline paint below the glyphs, line-through above).
+#[allow(clippy::too_many_arguments)]
 fn lower_decorations(
     run: &GlyphRun,
     face_key: u32,
+    pass: DecorationPass,
     paint: DirectPaint<'_>,
     transform: AffineTransform,
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
-    if run.decorations.is_empty() {
-        return Ok(());
-    }
-    for decoration in &run.decorations {
+    let propagated = run.propagated.iter().flat_map(|above| {
+        let baseline = above.baseline;
+        above.lines.iter().map(move |line| (line, baseline))
+    });
+    let own = run.decorations.iter().map(|line| (line, run.baseline));
+    // Neighboring lines mostly share one face, so its metrics are looked up once.
+    let mut measured: Option<(&FontFaceId, DecorationMetrics)> = None;
+    for (decoration, baseline) in propagated.chain(own) {
+        if matches!(decoration.line, TextDecorationLine::LineThrough) == pass.under {
+            continue;
+        }
         // Spec: CSS Text Decoration 4 §2 — a propagated line is measured from
         // its decorating box's face and baseline, not the text it crosses.
-        let (face, baseline) = decoration
-            .origin
-            .as_ref()
-            .map_or((&run.face, run.baseline), |origin| {
-                (&origin.face, origin.baseline)
-            });
-        let key = text.face_key(face).unwrap_or(face_key);
-        let Some(metrics) = text.decoration_metrics(key, face.size_px) else {
-            return Err(PaintError::Unsupported(format!(
-                "no decoration metrics for {} at {} px",
-                face_description(face),
-                face.size_px
-            )));
+        let face = decoration.face.as_deref().unwrap_or(&run.face);
+        let metrics = match measured {
+            Some((known, metrics)) if std::ptr::eq(known, face) => metrics,
+            _ => {
+                let metrics = decoration_face_metrics(run, face_key, face, text)?;
+                measured = Some((face, metrics));
+                metrics
+            }
         };
         let span = Rect {
-            y0: baseline,
-            ..run.bounds
+            x0: run.bounds.x0 + pass.offset.0,
+            y0: baseline + pass.offset.1,
+            x1: run.bounds.x1 + pass.offset.0,
+            y1: run.bounds.y1 + pass.offset.1,
         };
-        lower_decoration(span, decoration, &metrics, paint, transform, clip, commands)?;
+        let line = match pass.color {
+            None => Cow::Borrowed(decoration),
+            Some(color) => Cow::Owned(TextDecoration {
+                color,
+                ..decoration.clone()
+            }),
+        };
+        lower_decoration(span, &line, &metrics, paint, transform, clip, commands)?;
     }
     Ok(())
+}
+
+fn decoration_face_metrics(
+    run: &GlyphRun,
+    face_key: u32,
+    face: &FontFaceId,
+    text: &mut dyn TextProvider,
+) -> Result<DecorationMetrics, PaintError> {
+    // The run's own font is already resolved, to the face that shaped it.
+    let same = face.families == run.face.families
+        && face.weight == run.face.weight
+        && face.italic == run.face.italic;
+    let key = if same {
+        face_key
+    } else {
+        text.face_key(face).unwrap_or(face_key)
+    };
+    text.decoration_metrics(key, face.size_px).ok_or_else(|| {
+        PaintError::Unsupported(format!(
+            "no decoration metrics for {} at {} px",
+            face_description(face),
+            face.size_px
+        ))
+    })
 }
 
 fn lower_decoration(
@@ -1074,11 +1123,37 @@ fn push_decoration_rect(
     if device.x1 <= device.x0 {
         return;
     }
-    commands.push(DisplayCommand::SolidRect {
-        rect: device,
-        color,
-        clip,
-    });
+    push_stacked_rect(device, color, clip, commands);
+}
+
+/// Appends a solid rect. Nested boxes declaring the same line draw coincident
+/// rects, which stay one command that composites as often.
+fn push_stacked_rect(
+    rect: Rect,
+    color: LinearColor,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+) {
+    let single = DisplayCommand::SolidRect { rect, color, clip };
+    match commands.last_mut() {
+        Some(DisplayCommand::StackedRect {
+            rect: below,
+            color: under,
+            clip: within,
+            layers,
+        }) if (*below, *under, *within) == (rect, color, clip) => {
+            *layers = layers.saturating_add(1);
+        }
+        Some(last) if *last == single => {
+            *last = DisplayCommand::StackedRect {
+                rect,
+                color,
+                clip,
+                layers: 2,
+            };
+        }
+        _ => commands.push(single),
+    }
 }
 
 /// Emits a run of dash rects along a decoration line.
@@ -1770,6 +1845,7 @@ fn lower_clipped_text_background(
     let mut alpha_mask = mask.clone();
     alpha_mask.color = LinearColor::WHITE;
     alpha_mask.decorations.clear();
+    alpha_mask.propagated = None;
     lower_glyph_run(
         &alpha_mask,
         DirectPaint {

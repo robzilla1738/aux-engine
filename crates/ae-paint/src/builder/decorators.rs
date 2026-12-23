@@ -24,18 +24,34 @@ use ae_style::computed::{BoxPseudo, PropertyValue};
 /// rather than an owned pointer keeps deep documents off the call stack.
 #[derive(Debug, Clone)]
 struct Link {
-    node: NodeSlot,
     style: Arc<ComputedStyle>,
     outer: Option<usize>,
+    /// Distance of the box from the top of its chain.
+    depth: usize,
+    /// Depth of the nearest box at or above it that specifies a color.
+    color_depth: Option<usize>,
 }
 
 /// What one element passes down to the text below it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Reaching {
     /// Innermost decorating link at or above the element.
     link: Option<usize>,
-    /// Style of the nearest block container at or above the element.
-    block: Option<Arc<ComputedStyle>>,
+    /// Index of the style of the nearest block container at or above it.
+    block: Option<usize>,
+    depth: usize,
+    color_depth: Option<usize>,
+}
+
+/// Everything that decides the lines a run takes from its ancestors. Runs with
+/// equal keys share one list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct LineKey {
+    link: usize,
+    block: Option<usize>,
+    /// Depth of the block whose `::first-line` the run is on, and the bits of
+    /// that line's color.
+    first_line: Option<(usize, [u32; 4])>,
 }
 
 /// One decorating box as it applies to a text run.
@@ -64,9 +80,11 @@ pub struct DecoratedRun<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct TextDecorators {
     links: Vec<Link>,
+    /// Styles of the block containers above decorated runs.
+    blocks: Vec<Arc<ComputedStyle>>,
     /// What each element already visited passes down.
     elements: HashMap<NodeSlot, Reaching>,
-    runs: HashMap<NodeSlot, Reaching>,
+    runs: HashMap<NodeSlot, (usize, Option<usize>)>,
     first_line: HashMap<NodeSlot, (NodeSlot, Rgba)>,
 }
 
@@ -106,47 +124,71 @@ impl TextDecorators {
             return;
         }
         if let Some(node) = start {
-            let mut reaching = self.reaching(node, &parent, &style);
-            if run.pseudo.is_none() && is_block(run.style) {
-                reaching.block = Some(Arc::new(run.style.clone()));
-            }
-            if reaching.link.is_some() {
-                self.runs.insert(run.fragment, reaching);
-            }
+            let reaching = self.reaching(node, &parent, &style);
+            let Some(link) = reaching.link else {
+                return;
+            };
+            // Text directly in a block is in that block's formatting context.
+            let block = if run.pseudo.is_none() && is_block(run.style) {
+                self.reaching(run.element, &parent, &style).block
+            } else {
+                reaching.block
+            };
+            self.runs.insert(run.fragment, (link, block));
         }
     }
 
     /// Records that `fragment` is on the first formatted line of `originating`,
-    /// whose decorations there take the `::first-line` color.
+    /// where `originating` and the decorating boxes below it that specify no
+    /// color of their own take the `::first-line` color.
     ///
-    /// Spec: CSS Pseudo-Elements 4 §2.1.
+    /// Spec: CSS Pseudo-Elements 4 §2.1: the first line's fragment of each
+    /// inline box inherits from `::first-line`.
     pub fn set_first_line_color(&mut self, fragment: NodeSlot, originating: NodeSlot, color: Rgba) {
         self.first_line.insert(fragment, (originating, color));
     }
 
-    /// The boxes decorating `fragment`, outermost first, which is the order
-    /// their lines paint in.
+    /// The key of the lines `fragment` takes from its ancestors, if any.
+    pub(super) fn key(&self, fragment: NodeSlot) -> Option<LineKey> {
+        let &(link, block) = self.runs.get(&fragment)?;
+        let first_line = self.first_line.get(&fragment).and_then(|(node, color)| {
+            let depth = self.elements.get(node)?.depth;
+            Some((
+                depth,
+                [color.r, color.g, color.b, color.a].map(f32::to_bits),
+            ))
+        });
+        Some(LineKey {
+            link,
+            block,
+            first_line,
+        })
+    }
+
+    /// The boxes of `key`, outermost first, which is the order their lines
+    /// paint in.
     ///
     /// Spec: CSS Text Decoration 4 §5.1.
-    pub(super) fn of(&self, fragment: NodeSlot) -> Vec<Decorating> {
-        let recolor = self.first_line.get(&fragment);
+    pub(super) fn boxes(&self, key: LineKey) -> Vec<Decorating> {
+        let block = key.block.and_then(|index| self.blocks.get(index));
         let mut boxes = Vec::new();
-        let reaching = self.runs.get(&fragment).cloned().unwrap_or_default();
-        let mut next = reaching.link;
+        let mut next = Some(key.link);
         while let Some(link) = next.and_then(|index| self.links.get(index)) {
-            let style = match recolor {
-                Some(&(node, color)) if node == link.node => {
+            let style = match key.first_line {
+                Some((origin, bits))
+                    if link.depth >= origin
+                        && link.color_depth.is_none_or(|depth| depth <= origin) =>
+                {
+                    let [r, g, b, a] = bits.map(f32::from_bits);
                     let mut style = (*link.style).clone();
                     style
                         .properties
-                        .insert("color", PropertyValue::Color(color));
+                        .insert("color", PropertyValue::Color(Rgba { r, g, b, a }));
                     Arc::new(style)
                 }
                 _ => Arc::clone(&link.style),
             };
-            let metrics = reaching
-                .block
-                .as_ref()
+            let metrics = block
                 .filter(|_| is_block(&link.style))
                 .map_or_else(|| Arc::clone(&style), Arc::clone);
             boxes.push(Decorating { style, metrics });
@@ -169,7 +211,7 @@ impl TextDecorators {
         let mut outer = Reaching::default();
         while let Some(node) = current {
             if let Some(known) = self.elements.get(&node) {
-                outer = known.clone();
+                outer = *known;
                 break;
             }
             let computed = style(node);
@@ -181,20 +223,26 @@ impl TextDecorators {
             current = if stops { None } else { above };
         }
         while let Some((node, computed)) = pending.pop() {
+            outer.depth += 1;
             if let Some(style) = computed {
+                if style.specifies_concrete_color() {
+                    outer.color_depth = Some(outer.depth);
+                }
                 if is_block(&style) {
-                    outer.block = Some(Arc::clone(&style));
+                    self.blocks.push(Arc::clone(&style));
+                    outer.block = Some(self.blocks.len() - 1);
                 }
                 if decorates(&style) {
                     self.links.push(Link {
-                        node,
                         style,
                         outer: outer.link,
+                        depth: outer.depth,
+                        color_depth: outer.color_depth,
                     });
                     outer.link = Some(self.links.len() - 1);
                 }
             }
-            self.elements.insert(node, outer.clone());
+            self.elements.insert(node, outer);
         }
         outer
     }
@@ -283,7 +331,9 @@ mod tests {
             |node| node.raw_index().checked_sub(1).map(slot),
             |node| styles.get(node.index()).cloned(),
         );
-        decorators.of(fragment).len()
+        decorators
+            .key(fragment)
+            .map_or(0, |key| decorators.boxes(key).len())
     }
 
     #[test]

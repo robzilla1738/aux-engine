@@ -3940,6 +3940,7 @@ fn command_blur_pad(cmd: &DisplayCommand) -> u32 {
 fn command_bounds(cmd: &DisplayCommand) -> Option<Rect> {
     match cmd {
         DisplayCommand::SolidRect { rect, clip, .. }
+        | DisplayCommand::StackedRect { rect, clip, .. }
         | DisplayCommand::LinearGradientRect { rect, clip, .. }
         | DisplayCommand::BackdropFilter { rect, clip, .. }
         | DisplayCommand::Image { rect, clip, .. }

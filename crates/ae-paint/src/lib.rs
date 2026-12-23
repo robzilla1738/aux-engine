@@ -20,7 +20,7 @@ pub mod properties;
 pub use builder::decorators::{DecoratedRun, TextDecorators};
 pub use builder::effects::{AnimatedPropertyHandles, resolve_animated_property_values};
 pub use builder::text::{
-    DecorationMetric, DecorationOrigin, FontFaceId, GlyphRun, ShapedGlyph, TextDecoration,
+    DecorationMetric, FontFaceId, GlyphRun, PropagatedDecorations, ShapedGlyph, TextDecoration,
     TextDecorationLine, TextDecorationStyle, TextDiagnostics, TextEmphasis, TextEmphasisFill,
     TextEmphasisMark, TextEmphasisShape, TextShadow,
 };

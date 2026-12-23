@@ -2126,6 +2126,21 @@ mod tests {
         Ok(())
     }
 
+    /// Spec: CSS Pseudo-Elements 4 §2.1: on the first line an inline box that
+    /// sets no color inherits the first-line color, and so do its lines.
+    #[test]
+    fn inline_decorating_boxes_take_the_first_line_color() -> TestResult {
+        let body = "<u>MM <b>MM</b> MM</u> <u><b>M</b></u> \
+                    <u style=\"color: blue\"><b>M</b></u>";
+        let split = decorated_page(
+            "div { color: red } div::first-line { color: green }",
+            &format!("<div>{body}</div>"),
+        )?;
+        let whole = decorated_page("div { color: green }", &format!("<div>{body}</div>"))?;
+        assert!(split.same_pixels(&whole));
+        Ok(())
+    }
+
     /// Spec: CSS Pseudo-Elements 4 §2.1: `currentcolor` in an inline box's
     /// filter is the first-line color on the first line only.
     #[test]

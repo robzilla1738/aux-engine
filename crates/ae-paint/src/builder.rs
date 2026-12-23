@@ -387,6 +387,7 @@ impl<'a> DisplayListBuilder<'a> {
             current_box_origin: None,
             inline_line_spans,
             decorators: &self.decorators,
+            ancestor_lines: HashMap::new(),
             current_line: None,
             next_line: 0,
         };
@@ -613,6 +614,8 @@ struct Recorder<'a> {
     inline_line_spans: HashMap<(NodeSlot, Option<ae_style::computed::BoxPseudo>), (u32, u32)>,
     /// See [`DisplayListBuilder::set_text_decorators`].
     decorators: &'a decorators::TextDecorators,
+    /// Resolved ancestor lines, built once per chain of decorating boxes.
+    ancestor_lines: HashMap<decorators::LineKey, Arc<[text::TextDecoration]>>,
     /// Pre-order index and baseline of the enclosing `FragmentKind::Line`
     /// during `walk`.
     current_line: Option<(u32, f32)>,
@@ -1369,6 +1372,14 @@ impl Recorder<'_> {
                         &mut self.items,
                     )
             });
+        let above = self.decorators.key(slot).map(|key| {
+            let (decorators, diagnostics) = (self.decorators, &mut self.text);
+            Arc::clone(
+                self.ancestor_lines
+                    .entry(key)
+                    .or_insert_with(|| text::ancestor_lines(&decorators.boxes(key), diagnostics)),
+            )
+        });
         text::emit_text(
             fragment,
             slot,
@@ -1377,7 +1388,7 @@ impl Recorder<'_> {
             self.selection.contains(&slot),
             inline_box_painted,
             text::Ancestry {
-                boxes: &self.decorators.of(slot),
+                lines: above.as_ref(),
                 line_baseline: self.current_line.map(|(_, baseline)| baseline),
             },
             &mut self.text,

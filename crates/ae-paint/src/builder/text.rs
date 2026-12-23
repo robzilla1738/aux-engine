@@ -59,8 +59,9 @@
 //!
 //! A run also carries the lines of every decorating box above it
 //! ([`super::decorators::TextDecorators`]), outermost first, with that box's
-//! color, style, thickness, face metrics, and baseline
-//! ([`DecorationOrigin`]). Each fragment draws the segment across its own box.
+//! color, style, thickness, face metrics, and baseline. Runs under the same
+//! boxes share one list ([`PropagatedDecorations`]). Each fragment draws the
+//! segment across its own box.
 //!
 //! # Remaining gaps
 //!
@@ -81,6 +82,8 @@
 //! CSS Fonts 4 §2.2–§2.4 and §5.2 (weight, stretch, style, absolute sizes),
 //! CSS Color 4 §3.1 and §4.4 (initial color, `currentcolor`), CSS 2.2 §11.2
 //! (`visibility`), and Aux Engine SPEC §13.
+
+use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_css::color::Rgba;
@@ -194,20 +197,20 @@ pub struct TextDecoration {
     pub thickness: DecorationMetric,
     /// Offset from the baseline, positive downward.
     pub offset: DecorationMetric,
-    /// The decorating box, when it is an ancestor of the run. `None` places
-    /// the line from the run's own face and baseline.
-    pub origin: Option<DecorationOrigin>,
+    /// The decorating box's face, whose metrics `auto` values use, when it is
+    /// an ancestor of the run. `None` is the run's own face.
+    pub face: Option<Arc<FontFaceId>>,
 }
 
-/// Where an ancestor's decoration line is placed from.
+/// The lines a run's ancestors draw across it.
 ///
 /// Spec: CSS Text Decoration 4 §2: a decorating box keeps the position of its
 /// lines across descendants of other sizes and alignments.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DecorationOrigin {
-    /// The decorating box's face, whose metrics `auto` values use.
-    pub face: FontFaceId,
-    /// The decorating box's baseline, `y` down.
+pub struct PropagatedDecorations {
+    /// Outermost box first. Shared by every run under the same boxes.
+    pub lines: Arc<[TextDecoration]>,
+    /// The baseline the lines are measured from, `y` down.
     pub baseline: f32,
 }
 
@@ -294,8 +297,10 @@ pub struct GlyphRun {
     pub baseline: f32,
     /// Glyphs in visual order, exactly as laid out.
     pub glyphs: Vec<ShapedGlyph>,
-    /// Decoration lines for this run, painted per CSS Text Decoration 4 §5.1.
+    /// The run's own decoration lines, painted per CSS Text Decoration 4 §5.1.
     pub decorations: Vec<TextDecoration>,
+    /// Lines of the decorating boxes above the run, which paint first.
+    pub propagated: Option<PropagatedDecorations>,
     /// Text shadows in CSS declaration order (painted last-to-first behind glyphs).
     pub shadows: Vec<TextShadow>,
     /// Emphasis marks for this run, when `text-emphasis-style` is not `none`.
@@ -431,25 +436,22 @@ pub(super) fn emit_text(
     }
     let baseline = glyphs.first().map_or(0.0, |first| first.y);
     diagnostics.missing_glyphs += glyphs.iter().filter(|glyph| glyph.missing).count();
-    let mut decorations = ancestor_decorations(
-        ancestry,
-        style,
-        &face,
-        face_indices.first().copied().flatten(),
-        baseline,
-        diagnostics,
-    );
+    let propagated = propagated_decorations(ancestry, style, baseline);
+    diagnostics.decoration_lines += propagated.as_ref().map_or(0, |above| above.lines.len());
     // CSS Display 3 §2.6: a `display: contents` element has no box to decorate.
     let boxless = matches!(
         style.get("display"),
         Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("contents")
     );
-    if !boxless {
-        match self::decorations(style, fill_color, face.size_px) {
-            Ok(own) => decorations.extend(own),
-            Err(Unresolved) => diagnostics.unresolved_decorations += 1,
-        }
-    }
+    let own = if boxless {
+        Ok(Vec::new())
+    } else {
+        self::decorations(style, fill_color, face.size_px)
+    };
+    let decorations = own.unwrap_or_else(|Unresolved| {
+        diagnostics.unresolved_decorations += 1;
+        Vec::new()
+    });
     diagnostics.decoration_lines += decorations.len();
     let shadows = resolve_text_shadows(style, color, face.size_px);
     // CSS Backgrounds 3 §3.2, CSS 2.2 §9.4.2, and CSS 2.2 §10.6.1. A non-replaced
@@ -489,6 +491,7 @@ pub(super) fn emit_text(
         &glyphs,
         &face_indices,
         &decorations,
+        propagated.as_ref(),
         &shadows,
         emphasis.as_ref(),
         diagnostics,
@@ -496,29 +499,24 @@ pub(super) fn emit_text(
     );
 }
 
-/// What lies above a text run: its decorating boxes, outermost first, and the
+/// What lies above a text run: the lines of its decorating boxes and the
 /// baseline of its line box.
 #[derive(Clone, Copy)]
 pub(super) struct Ancestry<'a> {
-    pub(super) boxes: &'a [Decorating],
+    pub(super) lines: Option<&'a Arc<[TextDecoration]>>,
     pub(super) line_baseline: Option<f32>,
 }
 
-/// The lines the run's ancestors draw across it.
+/// Places the ancestors' lines for one run. A run shifted off its line's
+/// baseline by its own `vertical-align` leaves them on the line's baseline.
 ///
-/// Each line takes its color and stroke from its decorating box and its face
-/// from [`Decorating::metrics`]. A run shifted off its line's baseline by its
-/// own `vertical-align` leaves those lines on the line's baseline.
-///
-/// Spec: CSS Text Decoration 4 §2 and §5.1.
-fn ancestor_decorations(
+/// Spec: CSS Text Decoration 4 §2.
+fn propagated_decorations(
     ancestry: Ancestry<'_>,
     style: &ComputedStyle,
-    run_face: &FontFaceId,
-    run_face_index: Option<usize>,
     run_baseline: f32,
-    diagnostics: &mut TextDiagnostics,
-) -> Vec<TextDecoration> {
+) -> Option<PropagatedDecorations> {
+    let lines = ancestry.lines.filter(|lines| !lines.is_empty())?;
     let aligned = match style.get("vertical-align") {
         None => true,
         Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("baseline"),
@@ -528,33 +526,38 @@ fn ancestor_decorations(
         Some(line) if !aligned => line,
         _ => run_baseline,
     };
+    Some(PropagatedDecorations {
+        lines: Arc::clone(lines),
+        baseline,
+    })
+}
+
+/// Resolves the lines of the decorating boxes `boxes`, outermost first. Each
+/// takes its color and stroke from its box and its face from
+/// [`Decorating::metrics`].
+///
+/// Spec: CSS Text Decoration 4 §2 and §5.1.
+pub(super) fn ancestor_lines(
+    boxes: &[Decorating],
+    diagnostics: &mut TextDiagnostics,
+) -> Arc<[TextDecoration]> {
     let mut lines = Vec::new();
-    for decorating in ancestry.boxes {
+    for decorating in boxes {
         let style = &decorating.style;
-        let resolved = face_id(&decorating.metrics).and_then(|mut face| {
+        let resolved = face_id(&decorating.metrics).and_then(|face| {
             let color = text_fill_color(style, text_color(style)?)?;
             let resolved = decorations(style, color, face_id(style)?.size_px)?;
-            // The same font as the run's needs no second lookup.
-            if face.families == run_face.families
-                && face.weight == run_face.weight
-                && face.italic == run_face.italic
-            {
-                face.face_index = run_face_index;
-            }
-            Ok((face, resolved))
+            Ok((Arc::new(face), resolved))
         });
         match resolved {
             Ok((face, resolved)) => lines.extend(resolved.into_iter().map(|line| TextDecoration {
-                origin: Some(DecorationOrigin {
-                    face: face.clone(),
-                    baseline,
-                }),
+                face: Some(Arc::clone(&face)),
                 ..line
             })),
             Err(Unresolved) => diagnostics.unresolved_decorations += 1,
         }
     }
-    lines
+    lines.into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -567,6 +570,7 @@ fn push_face_runs(
     glyphs: &[ShapedGlyph],
     face_indices: &[Option<usize>],
     decorations: &[TextDecoration],
+    propagated: Option<&PropagatedDecorations>,
     shadows: &[TextShadow],
     emphasis: Option<&TextEmphasis>,
     diagnostics: &mut TextDiagnostics,
@@ -586,6 +590,11 @@ fn push_face_runs(
         } else {
             Vec::new()
         };
+        let run_propagated = if start == 0 {
+            propagated.cloned()
+        } else {
+            None
+        };
         let run_emphasis = if start == 0 { emphasis.cloned() } else { None };
         items.push(DisplayItem {
             node: slot,
@@ -596,6 +605,7 @@ fn push_face_runs(
                 baseline,
                 glyphs: glyphs[start..end].to_vec(),
                 decorations: run_decorations,
+                propagated: run_propagated,
                 shadows: shadows.to_vec(),
                 emphasis: run_emphasis,
             }),
@@ -1010,7 +1020,7 @@ fn decorations(
                     DecorationMetric::Auto
                 }
             },
-            origin: None,
+            face: None,
         })
         .collect())
 }
@@ -1349,6 +1359,8 @@ mod tests {
 
     use std::sync::Arc;
 
+    use crate::{DecoratedRun, TextDecorators};
+
     use ae_base::NodeSlot;
     use ae_css::color::Rgba;
     use ae_css::parse_component_values_str;
@@ -1526,6 +1538,54 @@ mod tests {
             return Err(format!("expected exactly one item, got {}", items.len()));
         };
         run_of(item)
+    }
+
+    /// Spec: CSS Text Decoration 4 §2. The lines of one chain of boxes are
+    /// resolved once, however many runs it decorates.
+    #[test]
+    fn runs_under_the_same_boxes_share_one_list_of_lines() -> TestResult {
+        let text = styles(&[]);
+        let outer = Arc::new(styles(&[("text-decoration-line", "underline")]));
+        let tree = layout_document(
+            &text,
+            vec![Node::Element(element(
+                &text,
+                vec![
+                    Node::Text("ab"),
+                    Node::Element(element(&text, vec![Node::Text("cd")])),
+                ],
+            ))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, fragment| {
+            (fragment.kind == FragmentKind::Text).then(|| text.clone())
+        })?;
+        let mut decorators = TextDecorators::default();
+        for index in text_indices(&all) {
+            let fragment = fragment_slot(u32::try_from(index).map_err(|err| err.to_string())?);
+            decorators.reach(
+                DecoratedRun {
+                    fragment,
+                    element: NodeSlot::new(1, 0),
+                    pseudo: None,
+                    style: &text,
+                },
+                |node| (node.raw_index() == 1).then(|| NodeSlot::new(0, 0)),
+                |node| (node.raw_index() == 0).then(|| Arc::clone(&outer)),
+            );
+        }
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        builder.set_text_decorators(decorators);
+        let list = builder.build();
+        let [first, second] = runs(&list.items)[..] else {
+            return Err("expected two runs".into());
+        };
+        let (Some(first), Some(second)) = (&first.propagated, &second.propagated) else {
+            return Err("both runs are decorated".into());
+        };
+        assert_eq!(first.lines.len(), 1);
+        assert!(Arc::ptr_eq(&first.lines, &second.lines));
+        Ok(())
     }
 
     #[test]
@@ -2181,6 +2241,7 @@ mod tests {
             &glyphs,
             &[Some(0), Some(7)],
             &[],
+            None,
             &[],
             None,
             &mut diagnostics,

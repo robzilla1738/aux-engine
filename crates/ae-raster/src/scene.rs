@@ -234,6 +234,19 @@ pub enum DisplayCommand {
         /// Optional axis-aligned clip rectangle.
         clip: Option<Rect>,
     },
+    /// One solid rectangle composited `layers` times over itself, as the
+    /// coincident lines of nested text decorations are. It draws exactly what
+    /// that many [`Self::SolidRect`] commands draw.
+    StackedRect {
+        /// Rectangle in device pixels.
+        rect: Rect,
+        /// Linear-light straight-alpha color.
+        color: LinearColor,
+        /// Optional axis-aligned clip rectangle.
+        clip: Option<Rect>,
+        /// Number of times the rectangle is composited.
+        layers: u32,
+    },
     /// Axis-aligned rectangle filled with a two-color linear gradient.
     LinearGradientRect {
         /// Rectangle in device pixels.
@@ -512,6 +525,7 @@ impl DisplayCommand {
     pub const fn clip(&self) -> Option<Rect> {
         match self {
             Self::SolidRect { clip, .. }
+            | Self::StackedRect { clip, .. }
             | Self::LinearGradientRect { clip, .. }
             | Self::FillPath { clip, .. }
             | Self::FillGradient { clip, .. }
@@ -591,7 +605,8 @@ impl DisplayScene {
 
 fn validate_command(command: &DisplayCommand) -> Result<(), RasterError> {
     match command {
-        DisplayCommand::SolidRect { rect, clip, .. } => {
+        DisplayCommand::SolidRect { rect, clip, .. }
+        | DisplayCommand::StackedRect { rect, clip, .. } => {
             validate_rect(*rect, "solid rect")?;
             if let Some(clip) = clip {
                 validate_rect(*clip, "solid rect clip")?;

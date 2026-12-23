@@ -1283,6 +1283,29 @@ impl HybridRasterizer {
         // Top of stack helper: `None` means writing directly into `target.buffer`.
         for (idx, command) in scene.commands.iter().enumerate() {
             match command {
+                DisplayCommand::StackedRect {
+                    rect,
+                    color,
+                    clip,
+                    layers,
+                } => {
+                    if active_bounds(&stack, root_bounds).is_some()
+                        && let Some(c) = effective_clip(*clip, scene)
+                        && rect.pixel_snap().intersection(c).is_some()
+                    {
+                        for _ in 0..*layers {
+                            rect_batch.push(QuadInstanceData::solid(*rect, *color, c));
+                            if rect_batch.len() >= MAX_RECT_BATCH {
+                                self.flush_rects(
+                                    &mut target.buffer,
+                                    &mut stack,
+                                    root_bounds,
+                                    &mut rect_batch,
+                                )?;
+                            }
+                        }
+                    }
+                }
                 DisplayCommand::SolidRect { rect, color, clip } => {
                     let active_b = active_bounds(&stack, root_bounds);
                     if let Some(ab) = active_b
@@ -1660,6 +1683,20 @@ impl HybridRasterizer {
         let mut batch = Vec::new();
         for command in &scene.commands {
             match command {
+                DisplayCommand::StackedRect {
+                    rect,
+                    color,
+                    clip,
+                    layers,
+                } => {
+                    if let Some(c) = effective_clip(*clip, scene)
+                        && rect.pixel_snap().intersection(c).is_some()
+                    {
+                        for _ in 0..*layers {
+                            batch.push(QuadInstanceData::solid(*rect, *color, c));
+                        }
+                    }
+                }
                 DisplayCommand::SolidRect { rect, color, clip } => {
                     if let Some(c) = effective_clip(*clip, scene)
                         && rect.pixel_snap().intersection(c).is_some()
@@ -3515,7 +3552,10 @@ fn compute_layer_bounds(
             other => {
                 if let Some(top) = stack.last_mut() {
                     let (b, is_bf) = match other {
-                        DisplayCommand::SolidRect { rect, color, clip } => (
+                        DisplayCommand::SolidRect { rect, color, clip }
+                        | DisplayCommand::StackedRect {
+                            rect, color, clip, ..
+                        } => (
                             (color.a > 0.0)
                                 .then(|| effective_rect_bounds(*rect, *clip, width, height))
                                 .flatten(),

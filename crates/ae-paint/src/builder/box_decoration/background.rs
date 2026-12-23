@@ -397,7 +397,7 @@ pub(in crate::builder) fn emit_svg(
                     false,
                     false,
                     super::text::Ancestry {
-                        boxes: &[],
+                        lines: None,
                         line_baseline: None,
                     },
                     text,

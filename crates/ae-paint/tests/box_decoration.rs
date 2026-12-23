@@ -135,6 +135,7 @@ fn fill_color(item: &DisplayItem) -> Option<LinearColor> {
         | DisplayItemKind::ClippedTextBackground { .. }
         | DisplayItemKind::AlphaMaskedGroup { .. }
         | DisplayItemKind::RepeatedImage { .. }
+        | DisplayItemKind::Filtered(_)
         | DisplayItemKind::Image(_) => None,
     }
 }
@@ -155,6 +156,7 @@ fn fill_bounds(item: &DisplayItem) -> Option<Rect> {
             let _ = run;
             None
         }
+        DisplayItemKind::Filtered(_) => None,
     }
 }
 

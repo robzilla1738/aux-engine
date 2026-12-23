@@ -93,6 +93,10 @@ pub enum DisplayItemKind {
     /// Group of display items modulated by an alpha mask (`mask="url(#id)"`).
     ///
     /// Spec: CSS Masking 1 §7 (SVG `<mask>`).
+    /// Content that a filter processes at the resolution it is shown.
+    ///
+    /// Spec: Filter Effects 1 §5.
+    Filtered(std::sync::Arc<crate::FilteredContent>),
     AlphaMaskedGroup {
         /// Content items rendered into an isolated layer.
         layers: Vec<DisplayItemKind>,
@@ -115,6 +119,7 @@ impl DisplayItemKind {
             Self::FillPath { path, .. } | Self::FillGradient { path, .. } => path.control_bounds(),
             Self::GlyphRun(run) | Self::ClippedTextBackground { mask: run, .. } => Some(run.bounds),
             Self::AlphaMaskedGroup { bounds, .. } => Some(*bounds),
+            Self::Filtered(content) => content.bounds(),
             Self::Image(tile) => Some(tile.rect),
         }
     }
@@ -693,6 +698,7 @@ pub fn hit_test(
             DisplayItemKind::GlyphRun(_)
             | DisplayItemKind::ClippedTextBackground { .. }
             | DisplayItemKind::AlphaMaskedGroup { .. }
+            | DisplayItemKind::Filtered(_)
             | DisplayItemKind::BackdropFilter { .. } => false,
         };
         if hit {

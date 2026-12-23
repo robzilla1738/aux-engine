@@ -162,27 +162,30 @@ fn gradients_and_filters_resolve_in_their_own_shadow_tree() -> TestResult {
 
 #[test]
 fn unsupported_effects_are_counted_only_for_referenced_resources() -> TestResult {
-    // `feDiffuseLighting` without a light source cannot be evaluated, so the
-    // referencing rect is refused (never approximated) and counted once. The
-    // radial gradient and the unused filter are fully supported.
+    // A `FillPaint` input cannot be evaluated: the referencing rect stays
+    // visible without its filter and is counted once. Lighting without a light
+    // source outputs nothing, which is not a refusal. The radial gradient and
+    // the unused filter are fully supported.
     let page = render_html(
         r#"<!doctype html><style>body{margin:0}svg{display:block}</style>
-    <svg width="20" height="10">
+    <svg width="30" height="10">
       <defs>
-        <filter id="unused"><feGaussianBlur/></filter>
-        <filter id="bad"><feFlood/><feDiffuseLighting/></filter>
+        <filter id="unused"><feGaussianBlur in="FillPaint"/></filter>
+        <filter id="bad"><feFlood/><feOffset in="FillPaint"/></filter>
+        <filter id="dark"><feFlood/><feDiffuseLighting/></filter>
         <radialGradient id="radial"><stop stop-color="red"/></radialGradient>
       </defs>
       <rect width="10" height="10" filter="url(#bad)"/>
       <rect x="10" width="10" height="10" fill="url(#radial)"/>
+      <rect x="20" width="10" height="10" filter="url(#dark)"/>
     </svg>"#,
         &RenderOptions::new(80.0),
     )?;
     assert_eq!(page.diagnostics.unsupported_svg_elements, 1);
     let image = ae_codec::decode_png(&page.png)?;
-    // The refused filtered rect paints nothing; the radial-filled rect paints.
-    sample(&image, 2, 5, [255, 255, 255])?;
+    sample(&image, 2, 5, [0, 0, 0])?;
     sample(&image, 15, 5, [255, 0, 0])?;
+    sample(&image, 25, 5, [255, 255, 255])?;
     Ok(())
 }
 
@@ -818,4 +821,103 @@ fn the_outermost_svg_transforms_its_box_once() -> TestResult {
     sample(&image, 15, 5, [0, 128, 0])?;
     sample(&image, 5, 5, [255, 255, 255])?;
     sample(&image, 25, 5, [255, 255, 255])
+}
+
+#[test]
+fn filters_run_at_the_resolution_they_are_shown_at() -> TestResult {
+    let mut options = RenderOptions::new(40.0);
+    options.device_scale = 2.0;
+    let page = render_html(
+        r#"<!doctype html><style>body{margin:0} svg{display:block}</style>
+        <svg width="40" height="20"><filter id="f"><feOffset/></filter>
+        <rect x="10.5" width="10" height="20" fill="green" filter="url(#f)"/></svg>"#,
+        &options,
+    )?;
+    let image = ae_codec::decode_png(&page.png)?;
+    // The edge at 10.5 px falls between two device pixels.
+    sample(&image, 20, 10, [255, 255, 255])?;
+    sample(&image, 21, 10, [0, 128, 0])
+}
+
+#[test]
+fn every_filtered_card_of_a_long_document_is_drawn() -> TestResult {
+    // Together the cards cover 16.8 million pixels.
+    let mut cards = String::new();
+    for _ in 0..139 {
+        cards.push_str(r#"<rect width="400" height="300" fill="red" filter="url(#f)"/>"#);
+    }
+    let page = render_html(
+        &format!(
+            r#"<!doctype html><style>body{{margin:0}} svg{{display:block}}</style>
+            <svg width="400" height="300"><filter id="f" x="0" y="0" width="1" height="1">
+            <feOffset/></filter>{cards}
+            <rect width="400" height="300" fill="green" filter="url(#f)"/></svg>"#
+        ),
+        &RenderOptions::new(400.0),
+    )?;
+    assert_eq!(page.diagnostics.unsupported_svg_elements, 0);
+    sample(&ae_codec::decode_png(&page.png)?, 200, 150, [0, 128, 0])
+}
+
+#[test]
+fn element_opacity_applies_to_the_filter_result() -> TestResult {
+    let image = render(
+        r#"<svg width="40" height="10">
+        <filter id="f" x="0" y="0" width="1" height="1"><feFlood flood-color="black"/></filter>
+        <rect width="10" height="10" opacity="0.5" filter="url(#f)"/>
+        <g style="opacity:0.5" filter="url(#f)"><rect x="20" width="10" height="10"/></g>
+        </svg>"#,
+    )?;
+    sample(&image, 5, 5, [128, 128, 128])?;
+    sample(&image, 25, 5, [128, 128, 128])
+}
+
+#[test]
+fn a_figma_style_frame_clips_its_shapes_and_text() -> TestResult {
+    let image = render(
+        r##"<svg width="80" height="40" viewBox="0 0 80 40" fill="none">
+        <g clip-path="url(#clip0_1_2)">
+          <rect width="80" height="40" fill="white"/>
+          <rect x="4" y="4" width="100" height="10" rx="2" fill="#008000"/>
+          <text fill="black" xml:space="preserve" style="white-space: pre" font-size="12"
+            letter-spacing="0em"><tspan x="4" y="30">Label</tspan></text>
+          <g filter="url(#filter0_d)"><rect x="60" y="20" width="10" height="10" fill="#008000"/></g>
+        </g>
+        <defs><clipPath id="clip0_1_2"><rect width="80" height="40" fill="white"/></clipPath>
+          <filter id="filter0_d" x="56" y="16" width="18" height="18" filterUnits="userSpaceOnUse"
+            color-interpolation-filters="sRGB">
+            <feFlood flood-opacity="0" result="BackgroundImageFix"/>
+            <feColorMatrix in="SourceAlpha" type="matrix"
+              values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+            <feOffset dy="2"/><feGaussianBlur stdDeviation="2"/>
+            <feComposite in2="hardAlpha" operator="out"/>
+            <feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0"/>
+            <feBlend mode="normal" in2="BackgroundImageFix" result="effect1_dropShadow"/>
+            <feBlend mode="normal" in="SourceGraphic" in2="effect1_dropShadow" result="shape"/>
+          </filter></defs>
+        </svg>"##,
+    )?;
+    sample(&image, 40, 8, [0, 128, 0])?;
+    sample(&image, 65, 25, [0, 128, 0])?;
+    let dark = (20..36)
+        .flat_map(|y| (2..40).map(move |x| (x, y)))
+        .filter(|&(x, y)| image.rgba()[usize::try_from((y * 80 + x) * 4).unwrap_or(0)] < 80)
+        .count();
+    assert!(dark > 30, "the label is drawn: {dark}");
+    Ok(())
+}
+
+#[test]
+fn a_missing_clip_or_mask_reference_leaves_the_group_drawn() -> TestResult {
+    let image = render(
+        r#"<svg width="40" height="20">
+        <g clip-path="url(#none)"><rect width="10" height="10" fill="green"/>
+          <text x="0" y="18" font-size="8">a</text></g>
+        <g mask="url(#none)"><rect x="20" width="10" height="10" fill="green"/></g>
+        <g filter="url(#none)"><rect x="30" width="10" height="10" fill="green"/></g>
+        </svg>"#,
+    )?;
+    sample(&image, 5, 5, [0, 128, 0])?;
+    sample(&image, 25, 5, [0, 128, 0])?;
+    sample(&image, 35, 5, [0, 128, 0])
 }

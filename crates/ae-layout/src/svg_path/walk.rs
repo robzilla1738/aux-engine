@@ -527,6 +527,8 @@ struct GroupEffects<'a> {
     mask: Option<&'a SvgNode<'a>>,
     /// The clip of a nested viewport.
     viewport: Option<Arc<[SvgDraw]>>,
+    /// The element's own `opacity`, which applies to the composited result.
+    opacity: f64,
     site: Site,
 }
 
@@ -537,6 +539,7 @@ impl GroupEffects<'_> {
             clip: None,
             mask: None,
             viewport: Some(clip),
+            opacity: 1.0,
             site,
         }
     }
@@ -620,6 +623,8 @@ impl<'a> Walker<'_, 'a> {
     }
 
     /// Starts collecting into a group that [`Step::CloseGroup`] composites.
+    /// `false`, counted, past the nesting the painter can hold; the content is
+    /// then drawn without the effects.
     fn open_group(&mut self, effects: GroupEffects<'a>) -> bool {
         if self.ctx.open_groups.get() >= MAX_OPEN_GROUPS {
             self.ctx.refuse();
@@ -645,6 +650,7 @@ impl<'a> Walker<'_, 'a> {
             clip,
             mask,
             viewport,
+            opacity,
             site,
         } = effects;
         let mut masks: Vec<Arc<[SvgDraw]>> = viewport.into_iter().collect();
@@ -656,10 +662,9 @@ impl<'a> Walker<'_, 'a> {
             match resolve(node, &draws, &site, self.ctx) {
                 Some(shapes) if shapes.is_empty() => return,
                 Some(shapes) => masks.push(shapes),
-                None => {
-                    self.ctx.refuse();
-                    return;
-                }
+                // An effect that cannot be reproduced is left out, so the
+                // content stays visible.
+                None => self.ctx.refuse(),
             }
         }
         let mut graphs = Vec::new();
@@ -667,10 +672,7 @@ impl<'a> Walker<'_, 'a> {
             match resolve_filter(&filter, &draws, &site, self.ctx) {
                 FilterResolution::Ignored => {}
                 FilterResolution::Graphs(resolved) => graphs = resolved,
-                FilterResolution::Refused => {
-                    self.ctx.refuse();
-                    return;
-                }
+                FilterResolution::Refused => self.ctx.refuse(),
                 FilterResolution::Empty => return,
             }
         }
@@ -678,7 +680,7 @@ impl<'a> Walker<'_, 'a> {
             if draws.is_empty() {
                 return;
             }
-            if masks.is_empty() {
+            if masks.is_empty() && opacity >= 1.0 {
                 if let Some(layer) = self.layers.last_mut() {
                     layer.append(&mut draws);
                 }
@@ -690,6 +692,7 @@ impl<'a> Walker<'_, 'a> {
                 && inner.filter.is_empty()
             {
                 inner.masks.append(&mut masks);
+                inner.opacity *= opacity;
                 self.emit(draws.remove(0));
                 return;
             }
@@ -698,6 +701,7 @@ impl<'a> Walker<'_, 'a> {
             draws,
             filter: graphs,
             masks,
+            opacity,
         })));
     }
 
@@ -718,7 +722,7 @@ impl<'a> Walker<'_, 'a> {
             };
             tx = mul_svg_affine(tx, local);
         }
-        let site = Site {
+        let mut site = Site {
             state,
             tx,
             viewport: parent.viewport,
@@ -731,8 +735,8 @@ impl<'a> Walker<'_, 'a> {
             return;
         };
         self.open_element(node);
-        if !measured && !self.open_effects(node, &site) {
-            return;
+        if !measured {
+            self.open_effects(node, &mut site, parent.state.opacity);
         }
         match graphic {
             Graphic::Shape(ops) => self.visit_shape(node, ops, &site),
@@ -774,12 +778,13 @@ impl<'a> Walker<'_, 'a> {
         }
     }
 
-    /// Opens the group for `filter`, `mask`, and `clip-path`. Returns `false`
-    /// when the element is refused.
+    /// Opens the group for `filter`, `mask`, and `clip-path`. A reference
+    /// that names nothing is ignored.
     ///
     /// Spec: Filter Effects 1 §5 and CSS Masking 1 §2 — the filter applies
-    /// first, then clipping, then masking.
-    fn open_effects(&mut self, node: &'a SvgNode<'a>, site: &Site) -> bool {
+    /// first, then clipping, then masking, then `opacity`, which the content
+    /// therefore does not inherit.
+    fn open_effects(&mut self, node: &'a SvgNode<'a>, site: &mut Site, outer_opacity: f64) {
         // A value outside the grammar is an invalid declaration: no filter.
         let filter = svg_prop(node, "filter")
             .and_then(|raw| parse_filter_value_list(&parse_component_values_str(raw)))
@@ -789,14 +794,27 @@ impl<'a> Walker<'_, 'a> {
                 .and_then(extract_url_fragment_id)
                 .and_then(|id| self.ctx.definition(&id, name))
         };
-        let effects = GroupEffects {
+        let mut effects = GroupEffects {
             filter,
             clip: resource("clip-path", "clipPath"),
             mask: resource("mask", "mask"),
             viewport: None,
+            opacity: svg_prop(node, "opacity")
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+                .map_or(1.0, |opacity| opacity.clamp(0.0, 1.0)),
             site: site.clone(),
         };
-        !effects.measures_content() || self.open_group(effects)
+        if !effects.measures_content() {
+            return;
+        }
+        let inner = Rc::new(DrawState {
+            opacity: outer_opacity,
+            ..(*site.state).clone()
+        });
+        effects.site.state = Rc::clone(&inner);
+        if self.open_group(effects) {
+            site.state = inner;
+        }
     }
 
     /// Opens the viewport an `svg` or `symbol` establishes and pushes its
@@ -817,13 +835,11 @@ impl<'a> Walker<'_, 'a> {
             return;
         }
         let positioned = mul_svg_affine(site.tx, [1.0, 0.0, 0.0, 1.0, x, y]);
-        if clips_overflow(node)
-            && !self.open_group(GroupEffects::viewport_clip(
+        if clips_overflow(node) {
+            self.open_group(GroupEffects::viewport_clip(
                 viewport_clip_mask(positioned, width, height),
                 site.clone(),
-            ))
-        {
-            return;
+            ));
         }
         let (tx, viewport) = apply_viewport_box(node, positioned, width, height);
         self.push_children(
@@ -1922,6 +1938,7 @@ fn resolve_svg_mask<'a>(
                 draws: shapes,
                 filter: vec![luminance_mask_graph([rx, ry, rw, rh])],
                 masks: Vec::new(),
+                opacity: 1.0,
             }))];
         }
     }
@@ -1942,6 +1959,7 @@ fn resolve_svg_mask<'a>(
         draws: shapes,
         filter: Vec::new(),
         masks: vec![Arc::from(vec![clip])],
+        opacity: 1.0,
     }))]))
 }
 

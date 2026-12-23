@@ -9,12 +9,12 @@ use ae_layout::{
 };
 use ae_raster::scene::Image;
 use ae_raster::{
-    CpuRasterizer, DisplayScene, FillRule, GradientKind, GradientSpace, GradientStop, LinearColor,
-    Path, PathBuilder,
+    AffineTransform, CpuRasterizer, DisplayScene, FillRule, GradientKind, GradientSpace,
+    GradientStop, LinearColor, Path, PathBuilder,
 };
 
 use super::svg_dash::{DashStroke, Dashing, for_each_dash};
-use super::svg_filter::FilteredGroup;
+use super::svg_filter::FilterPass;
 use super::{BoxRect, BuildDiagnostics, DisplayItemKind, linear_color};
 use crate::display::ImageTile;
 
@@ -23,9 +23,6 @@ pub(super) const MAX_SURFACE_PIXELS: usize = 16 * 1024 * 1024;
 
 /// Pixel budget for the filters of one standalone SVG image. Filtered groups
 /// stay in memory until the image is rasterized.
-const MAX_IMAGE_FILTER_PIXELS: usize = MAX_PAGE_FILTER_PIXELS;
-/// Filter pixels one page's display list holds as tiles, at four bytes each.
-pub(super) const MAX_PAGE_FILTER_PIXELS: usize = 16 * MAX_SURFACE_PIXELS;
 /// Pixels the nested layers of one viewport may hold at the same time.
 const MAX_NESTED_LAYER_PIXELS: f64 = (1u32 << 29) as f64;
 
@@ -61,13 +58,11 @@ impl Frame {
 /// Turns SVG draws into display item kinds.
 pub(super) struct SvgPainter<'a> {
     pub(super) images: ImageLookup<'a>,
-    /// Limit for `diagnostics.svg_surface_pixels`.
-    pub(super) surface_limit: usize,
     pub(super) diagnostics: &'a mut BuildDiagnostics,
 }
 
 /// How deeply groups, their masks, and their `feImage` content nest.
-fn nesting(draws: &[SvgDraw]) -> usize {
+pub(super) fn nesting(draws: &[SvgDraw]) -> usize {
     let mut deepest = 0;
     let mut pending = vec![(draws, 0)];
     while let Some((draws, depth)) = pending.pop() {
@@ -158,17 +153,23 @@ impl SvgPainter<'_> {
         };
         let mut content = Vec::new();
         let mut overflows = false;
+        #[allow(clippy::cast_possible_truncation)]
+        let opacity = (group.opacity as f32).clamp(0.0, 1.0);
         if group.filter.is_empty() {
             overflows = self.collect(frame, &group.draws, &mut content);
-        } else {
-            match self.filtered_group(frame, group) {
-                FilteredGroup::Tile(tile) => {
-                    overflows = true;
-                    content.push(DisplayItemKind::Image(tile));
-                }
-                FilteredGroup::Empty => {}
-                FilteredGroup::Refused => self.diagnostics.unsupported_svg_surfaces += 1,
+            if opacity < 1.0 && !content.is_empty() {
+                let Some(veil) = dest_fill_kind(bounds, opacity) else {
+                    return overflows;
+                };
+                content = vec![DisplayItemKind::AlphaMaskedGroup {
+                    layers: content,
+                    mask_layers: vec![veil],
+                    bounds,
+                }];
             }
+        } else if let Some(filtered) = self.filtered_group(frame, group, opacity) {
+            overflows = true;
+            content.push(DisplayItemKind::Filtered(Arc::new(filtered)));
         }
         for mask in &group.masks {
             if content.is_empty() {
@@ -543,20 +544,16 @@ fn apply_spread(stops: Vec<GradientStop>, spread: SvgSpread) -> (Vec<GradientSto
 /// Rasterizes a standalone list of [`SvgDraw`] primitives into an RGBA [`Image`].
 #[must_use]
 pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option<Image> {
-    rasterize_svg_draws_with_images(width, height, draws, &|_| None, &mut 0)
+    rasterize_svg_draws_with_images(width, height, draws, &|_| None)
 }
 
 /// [`rasterize_svg_draws`] with pre-decoded pixels for `<image>` references.
-///
-/// `filter_pixels` counts the pixels filters have used. Pass the same counter
-/// for every image one document draws, so they share one budget.
 #[must_use]
 pub fn rasterize_svg_draws_with_images(
     width: u32,
     height: u32,
     draws: &[SvgDraw],
     images: &(dyn Fn(&SvgImageDraw) -> Option<Arc<Image>> + Sync),
-    filter_pixels: &mut usize,
 ) -> Option<Image> {
     let pixels = usize::try_from(width)
         .ok()?
@@ -564,14 +561,10 @@ pub fn rasterize_svg_draws_with_images(
     if pixels == 0 || pixels > MAX_SURFACE_PIXELS {
         return None;
     }
-    let mut diagnostics = BuildDiagnostics {
-        svg_surface_pixels: *filter_pixels,
-        ..BuildDiagnostics::default()
-    };
+    let mut diagnostics = BuildDiagnostics::default();
     let mut kinds = Vec::new();
     let mut painter = SvgPainter {
         images,
-        surface_limit: MAX_IMAGE_FILTER_PIXELS,
         diagnostics: &mut diagnostics,
     };
     let frame = Frame::viewport(BoxRect {
@@ -590,13 +583,14 @@ pub fn rasterize_svg_draws_with_images(
         painter.collect(frame, draws, &mut kinds);
         image = rasterize_kinds(width, height, &kinds);
     });
-    *filter_pixels = diagnostics.svg_surface_pixels;
     image
 }
 
 /// Rasterizes display item kinds over transparent black.
-pub(super) fn rasterize_kinds(width: u32, height: u32, kinds: &[DisplayItemKind]) -> Option<Image> {
-    let commands = crate::lower::lower_kinds(kinds).ok()?;
+fn rasterize_kinds(width: u32, height: u32, kinds: &[DisplayItemKind]) -> Option<Image> {
+    let mut filters = FilterPass::new(width, height);
+    let commands =
+        crate::lower::lower_kinds(kinds, AffineTransform::IDENTITY, &mut filters).ok()?;
     let scene = DisplayScene::new(width, height, LinearColor::TRANSPARENT, commands).ok()?;
     CpuRasterizer::new().rasterize(&scene).ok()
 }
@@ -1054,47 +1048,6 @@ fn emit_poly_ring(ring: &[[f64; 2]], builder: &mut PathBuilder) -> Option<()> {
 mod tests {
     use super::*;
     use ae_layout::{SvgNode, collect_svg_node_draws};
-
-    #[test]
-    fn filtered_groups_share_the_filter_pixel_budget() -> Result<(), String> {
-        let flood = [SvgNode::new("feFlood", &[("flood-color", "green")], &[])];
-        let nodes = [
-            SvgNode::new(
-                "filter",
-                &[
-                    ("id", "f"),
-                    ("x", "0"),
-                    ("y", "0"),
-                    ("width", "1"),
-                    ("height", "1"),
-                ],
-                &flood,
-            ),
-            SvgNode::new(
-                "rect",
-                &[("width", "10"), ("height", "10"), ("filter", "url(#f)")],
-                &[],
-            ),
-        ];
-        let svg = SvgNode::new("svg", &[], &nodes);
-        let draws = collect_svg_node_draws(&svg, 10.0, 10.0, Rgba::BLACK);
-        // Each draw of the 100 pixel region charges the counter it is given.
-        for (spent, alpha, after) in [
-            (0, 255, 100),
-            (MAX_IMAGE_FILTER_PIXELS - 100, 255, MAX_IMAGE_FILTER_PIXELS),
-            (
-                MAX_IMAGE_FILTER_PIXELS - 99,
-                0,
-                MAX_IMAGE_FILTER_PIXELS - 99,
-            ),
-        ] {
-            let mut used = spent;
-            let image = rasterize_svg_draws_with_images(10, 10, &draws, &|_| None, &mut used)
-                .ok_or("raster")?;
-            assert_eq!((image.pixels[3], used), (alpha, after), "{spent}");
-        }
-        Ok(())
-    }
 
     #[test]
     fn rasterize_svg_alpha_mask_modulates_content_alpha() -> Result<(), String> {

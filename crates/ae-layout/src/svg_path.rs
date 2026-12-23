@@ -181,6 +181,9 @@ pub struct SvgGroupDraw {
     /// Masks, clip paths, and viewport clips whose alpha multiplies the
     /// content. Elements sharing one resource share the allocation.
     pub masks: Vec<Arc<[SvgDraw]>>,
+    /// The `opacity` of the element, applied after the filter, clips, and
+    /// masks (Filter Effects 1 §5). The content does not include it.
+    pub opacity: f64,
 }
 
 /// One filled and/or stroked vector path inside an SVG viewport.

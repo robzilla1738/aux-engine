@@ -59,6 +59,105 @@ pub struct SvgFilterPrimitive {
     pub input2: SvgFilterInput,
 }
 
+impl SvgFilterGraph {
+    /// The graph in a coordinate system `scale` times as fine and moved by
+    /// `offset`, as when it runs at device resolution. Kernel matrices stay in
+    /// pixels; noise keeps its place in the content.
+    #[must_use]
+    pub fn mapped(&self, scale: f64, offset: [f64; 2]) -> Self {
+        let rect = |[x, y, width, height]: [f64; 4]| {
+            [
+                x * scale + offset[0],
+                y * scale + offset[1],
+                width * scale,
+                height * scale,
+            ]
+        };
+        let point = |[x, y, z]: [f64; 3]| [x * scale + offset[0], y * scale + offset[1], z * scale];
+        let primitives = self.primitives.iter().map(|primitive| {
+            let mut primitive = primitive.clone();
+            primitive.subregion = primitive.subregion.map(rect);
+            primitive.kind.scale_by(scale, &point);
+            primitive
+        });
+        Self {
+            region: rect(self.region),
+            primitives: primitives.collect(),
+            linear_rgb: self.linear_rgb,
+        }
+    }
+}
+
+impl SvgFilterKind {
+    /// Scales every length, and moves every position with `point`.
+    fn scale_by(&mut self, scale: f64, point: &dyn Fn([f64; 3]) -> [f64; 3]) {
+        match self {
+            Self::GaussianBlur { std_x, std_y } => {
+                *std_x *= scale;
+                *std_y *= scale;
+            }
+            Self::Offset { dx, dy } => {
+                *dx *= scale;
+                *dy *= scale;
+            }
+            Self::DropShadow {
+                dx,
+                dy,
+                std_x,
+                std_y,
+                ..
+            } => {
+                for length in [dx, dy, std_x, std_y] {
+                    *length *= scale;
+                }
+            }
+            Self::Morphology {
+                radius_x, radius_y, ..
+            } => {
+                *radius_x *= scale;
+                *radius_y *= scale;
+            }
+            Self::DisplacementMap { scale: reach, .. } => *reach *= scale,
+            Self::Turbulence { base_frequency, .. } => {
+                *base_frequency = base_frequency.map(|frequency| frequency / scale);
+            }
+            Self::DiffuseLighting {
+                surface_scale,
+                light,
+                ..
+            }
+            | Self::SpecularLighting {
+                surface_scale,
+                light,
+                ..
+            } => {
+                *surface_scale *= scale;
+                match light {
+                    SvgLightSource::Point { position } => *position = point(*position),
+                    SvgLightSource::Spot {
+                        position,
+                        points_at,
+                        ..
+                    } => {
+                        *position = point(*position);
+                        *points_at = point(*points_at);
+                    }
+                    SvgLightSource::Distant { .. } => {}
+                }
+            }
+            Self::Image { .. }
+            | Self::Flood { .. }
+            | Self::Merge { .. }
+            | Self::Composite { .. }
+            | Self::ColorMatrix { .. }
+            | Self::Blend { .. }
+            | Self::Tile
+            | Self::ComponentTransfer { .. }
+            | Self::ConvolveMatrix { .. } => {}
+        }
+    }
+}
+
 impl SvgFilterPrimitive {
     /// The inputs this primitive reads.
     #[must_use]
@@ -646,6 +745,20 @@ fn parse_primitive(
     earlier: &Earlier<'_>,
 ) -> Option<SvgFilterKind> {
     match node.name {
+        // Spec: Filter Effects 1 §9 — a lighting primitive needs a light source
+        // and otherwise outputs transparent black.
+        "feDiffuseLighting" | "feSpecularLighting"
+            if !node.children.iter().any(|child| {
+                matches!(
+                    child.name,
+                    "fePointLight" | "feDistantLight" | "feSpotLight"
+                )
+            }) =>
+        {
+            Some(SvgFilterKind::Flood {
+                color: Rgba::new(0.0, 0.0, 0.0, 0.0),
+            })
+        }
         "feFlood" => Some(SvgFilterKind::Flood {
             color: flood_color(node, current_color),
         }),

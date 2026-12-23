@@ -92,6 +92,8 @@ mod tests;
 
 pub(super) use mask::build_group_mask;
 pub use svg::{rasterize_svg_draws, rasterize_svg_draws_with_images};
+pub use svg_filter::FilteredContent;
+pub(crate) use svg_filter::{FilterPass, lower_filtered};
 
 use std::collections::HashSet;
 

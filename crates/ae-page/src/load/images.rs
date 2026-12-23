@@ -369,7 +369,6 @@ fn decode_asset_on_worker(
 #[derive(Default)]
 struct SvgBudget {
     draws: ae_layout::SvgDrawStats,
-    filter_pixels: usize,
 }
 
 /// The `<image>` references in `draws`, masks included, each with whether it
@@ -447,19 +446,14 @@ fn decode_svg_asset(
             }
         }
     }
-    let image = ae_paint::rasterize_svg_draws_with_images(
-        full_w,
-        full_h,
-        &render.draws,
-        &|draw| {
+    let image =
+        ae_paint::rasterize_svg_draws_with_images(full_w, full_h, &render.draws, &|draw| {
             let unrotated = draw
                 .stored_arrangement
                 .then(|| stored.get(&draw.href))
                 .flatten();
             unrotated.or_else(|| nested.get(&draw.href)).cloned()
-        },
-        &mut budget.filter_pixels,
-    )?;
+        })?;
     let image = match render.crop {
         Some(crop) => crop_image(&image, crop)?,
         None => image,

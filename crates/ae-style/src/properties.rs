@@ -13,7 +13,6 @@
 //! only non-emptiness and cascade-wide keywords; they are never misreported as fully
 //! validated — see [`GrammarCoverage`].
 
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use ae_css::color::parse_color_from_values;
@@ -89,39 +88,7 @@ fn is_non_negative_length_percentage(values: &[ComponentValue]) -> bool {
     }
 }
 
-/// Spec: CSS Fonts 4 §6.12 and §7.2. Tags are exactly four printable
-/// ASCII bytes, case-sensitive. The last setting for each feature wins.
-#[must_use]
-pub fn font_feature_settings(values: &[ComponentValue]) -> Option<BTreeMap<[u8; 4], u32>> {
-    use ComponentValue::PreservedToken as T;
-    let mut features = BTreeMap::new();
-    if is_single_ident_in(values, &["normal"]) {
-        return Some(features);
-    }
-    for entry in values.split(|value| matches!(value, T(Token::Comma))) {
-        let [T(Token::String(name)), rest @ ..] = trim_whitespace_slice(entry) else {
-            return None;
-        };
-        let tag: [u8; 4] = name.as_bytes().try_into().ok()?;
-        if !tag.iter().all(|byte| (0x20..=0x7e).contains(byte)) {
-            return None;
-        }
-        let value = match trim_whitespace_slice(rest) {
-            [] => 1,
-            [T(Token::Ident(value))] if value.eq_ignore_ascii_case("on") => 1,
-            [T(Token::Ident(value))] if value.eq_ignore_ascii_case("off") => 0,
-            [
-                T(Token::Number {
-                    int_value: Some(number),
-                    ..
-                }),
-            ] if *number >= 0 => u32::try_from(*number).unwrap_or(u32::MAX),
-            _ => return None,
-        };
-        features.insert(tag, value);
-    }
-    Some(features)
-}
+pub use ae_css::font_face::font_feature_settings;
 
 fn is_resolvable_number_calc(values: &[ComponentValue]) -> bool {
     resolve_math_number_or_percentage(trim_whitespace_slice(values))
@@ -488,7 +455,6 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         "font-style" => (FontStyle, full),
         // Spec: CSS Fonts 4 §2.3 — keywords or `<percentage [0,inf]>`.
         "font-stretch" | "font-width" => (FontStretch, full),
-        "font-variant" => (Keywords(&["normal", "small-caps", "none"]), full),
         "font-variant-caps" => (
             Keywords(&[
                 "normal",
@@ -952,6 +918,20 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
                 || is_single_ident_in(trimmed, &["normal"])
         }
         "isolation" => is_single_ident_in(trimmed, &["auto", "isolate"]),
+        // Spec: CSS Fonts 4 §6.6 and §6.4 — exactly one keyword each.
+        "font-variant-caps" => is_single_ident_in(
+            trimmed,
+            &[
+                "normal",
+                "small-caps",
+                "all-small-caps",
+                "petite-caps",
+                "all-petite-caps",
+                "unicase",
+                "titling-caps",
+            ],
+        ),
+        "font-kerning" => is_single_ident_in(trimmed, &["auto", "normal", "none"]),
         "display" => validate_display(trimmed),
         "reading-order" => is_integer(trimmed) || is_resolvable_integer_calc(trimmed),
         "display-visibility" => is_single_ident_in(trimmed, &["normal", "none"]),
@@ -1705,16 +1685,26 @@ const EFFECTFUL_PROPERTIES: &[&str] = &[
     "font-family",
     "font-feature-settings",
     "font-kerning",
+    "font-language-override",
+    "font-optical-sizing",
+    "font-palette",
     "font-size",
+    "font-size-adjust",
     "font-stretch",
     "font-style",
     "font-synthesis",
+    "font-synthesis-position",
+    "font-synthesis-small-caps",
     "font-synthesis-style",
     "font-synthesis-weight",
     "font-variant",
+    "font-variant-alternates",
     "font-variant-caps",
+    "font-variant-east-asian",
+    "font-variant-emoji",
     "font-variant-ligatures",
     "font-variant-numeric",
+    "font-variant-position",
     "font-variation-settings",
     "font-weight",
     "gap",
@@ -2265,7 +2255,7 @@ mod features {
             "preserve-3d"
         ));
         assert!(!crate::supports_declaration_text("accent-color", "red"));
-        assert!(!crate::supports_declaration_text(
+        assert!(crate::supports_declaration_text(
             "font-optical-sizing",
             "none"
         ));

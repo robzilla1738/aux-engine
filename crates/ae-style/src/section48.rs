@@ -327,6 +327,10 @@ fn is_font_size_adjust(trimmed: &[ComponentValue]) -> bool {
                 v,
                 ComponentValue::PreservedToken(Token::Number { value, .. }) if *value >= 0.0
             )
+            || matches!(
+                ae_css::values::resolve_math_number_or_percentage(std::slice::from_ref(v)),
+                Some((_, false))
+            )
     };
     match items.as_slice() {
         [val] => check_num_or_from(val),

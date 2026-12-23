@@ -78,7 +78,13 @@ pub const CSSOM_COMPUTED_PROPERTIES: &[&str] = &[
     "font-size",
     "font-stretch",
     "font-style",
-    "font-variant",
+    "font-variant-alternates",
+    "font-variant-caps",
+    "font-variant-east-asian",
+    "font-variant-emoji",
+    "font-variant-ligatures",
+    "font-variant-numeric",
+    "font-variant-position",
     "font-weight",
     "grid-auto-columns",
     "grid-auto-flow",
@@ -297,6 +303,15 @@ fn cssom_fallback_initial(name: &str) -> Option<&'static str> {
         "color-scheme"
         | "container-type"
         | "font-feature-settings"
+        | "font-language-override"
+        | "font-variant-alternates"
+        | "font-variant-caps"
+        | "font-variant-east-asian"
+        | "font-variant-emoji"
+        | "font-variant-ligatures"
+        | "font-variant-numeric"
+        | "font-variant-position"
+        | "font-variation-settings"
         | "overflow-wrap"
         | "word-break" => "normal",
         "column-count"
@@ -406,6 +421,11 @@ impl ComputedStyle {
 
         // Common 4-side & 2-axis shorthands (CSSOM §6.7.2).
         match name {
+            "font-variant" => {
+                let values = crate::font_variant::FONT_VARIANT_LONGHANDS
+                    .map(|name| self.cssom_property_value(name, root_font_px, viewport));
+                return crate::font_variant::serialize_font_variant(&values);
+            }
             "margin" => {
                 return box_four([
                     self.cssom_property_value("margin-top", root_font_px, viewport),

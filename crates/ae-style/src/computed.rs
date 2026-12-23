@@ -31,6 +31,10 @@ use crate::generated_properties::{
 
 /// Number of `u64` words required to hold one bit per generated [`PropertyId`].
 const PROPERTY_BITSET_WORDS: usize = PROPERTY_SPECS.len().div_ceil(64);
+/// Internal inherited custom property that carries an element's content language
+/// (the `lang` attribute) from the cascade to shaping. It never reaches CSSOM.
+pub const CONTENT_LANGUAGE_PROPERTY: &str = "--ae-content-language";
+
 /// Cap on distinct hash buckets retained by the process-wide weak style-group interner.
 const MAX_INTERNER_BUCKETS: usize = 65_536;
 /// Bitmask with every [`StyleGroupKind`] marked canonical/interned.
@@ -1025,7 +1029,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "visibility" => "visible",
         "vertical-align" => "baseline",
         "z-index" => "auto",
-        "font-style" | "font-variant" | "font-stretch" => "normal",
+        "font-style" | "font-stretch" => "normal",
         "font-weight" => "normal",
         "line-height" => "normal",
         "text-align" => "start",
@@ -2212,6 +2216,9 @@ fn compute_math_numeric_value(name: &str, trimmed: &[ComponentValue]) -> Option<
         // Spec: CSS Values 4 §10.7 & §10.9 — `<number>` math functions (such as
         // Tailwind v4 `line-height: calc(2.5 / 2.25)`, `flex-grow`, `flex-shrink`,
         // `font-weight`) evaluate to a scalar number and clamp to valid range.
+        // Spec: CSS Fonts 5 §2.6 — `[ <metric> ]? [ from-font | <number> ]`,
+        // where the number may be a math function, clamped at zero.
+        "font-size-adjust" => compute_font_size_adjust(trimmed),
         "line-height" | "flex-grow" | "flex-shrink" | "font-weight" => {
             let (value, is_percentage) = resolve_math_number_or_percentage(trimmed)?;
             if !is_percentage {
@@ -2226,6 +2233,38 @@ fn compute_math_numeric_value(name: &str, trimmed: &[ComponentValue]) -> Option<
         }
         _ => None,
     }
+}
+
+/// `font-size-adjust` with every math function replaced by its number, or
+/// `None` when the value holds no math function.
+fn compute_font_size_adjust(trimmed: &[ComponentValue]) -> Option<PropertyValue> {
+    let is_math = |value: &ComponentValue| matches!(value, ComponentValue::Function { .. });
+    if !trimmed.iter().any(is_math) {
+        return None;
+    }
+    let tokens = trimmed
+        .iter()
+        .map(|value| {
+            if !is_math(value) {
+                return Some(value.clone());
+            }
+            let (number, false) = resolve_math_number_or_percentage(std::slice::from_ref(value))?
+            else {
+                return None;
+            };
+            Some(ComponentValue::PreservedToken(Token::Number {
+                value: number.max(0.0),
+                int_value: None,
+                has_sign: false,
+            }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(match tokens.as_slice() {
+        [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
+            PropertyValue::Number(*value)
+        }
+        _ => PropertyValue::Tokens(tokens),
+    })
 }
 
 /// Resolves a single post-substitution token stream into a typed computed value.

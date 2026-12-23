@@ -234,6 +234,8 @@ pub enum NamedDefinition {
     Counter(Arc<crate::CounterStyleRule>),
     /// CSS Animations 1 §3 keyframes.
     Animation(KeyframesRule),
+    /// CSS Fonts 4 §6.9 `@font-feature-values`.
+    FeatureValues(Arc<crate::FontFeatureValuesRule>),
 }
 
 /// Explicitly preserved unknown/unsupported at-rule.
@@ -301,6 +303,8 @@ pub enum CssRule {
     FontFace(FontFaceRule),
     /// `@font-palette-values`.
     FontPaletteValues(FontPaletteValuesRule),
+    /// `@font-feature-values`.
+    FontFeatureValues(Arc<crate::FontFeatureValuesRule>),
     /// `@property`.
     Property(PropertyRule),
     /// `@keyframes` including standard vendor aliases.
@@ -913,6 +917,22 @@ impl StylesheetBuilder {
                 };
                 self.font_palette_values.push(rule.clone());
                 Some(CssRule::FontPaletteValues(rule))
+            }
+            "font-feature-values" => {
+                let Some(rule) = crate::FontFeatureValuesRule::parse(at) else {
+                    self.diagnostic(
+                        "invalid @font-feature-values prelude",
+                        serialize_component_values(&at.prelude),
+                    );
+                    return None;
+                };
+                let rule = Arc::new(rule);
+                self.scoped_definitions.push(ScopedDefinition {
+                    layer_path: context.layer_path.clone(),
+                    conditions: context.conditions.clone(),
+                    definition: NamedDefinition::FeatureValues(Arc::clone(&rule)),
+                });
+                Some(CssRule::FontFeatureValues(rule))
             }
             "property" => self.build_property_rule(at, context),
             "keyframes" | "-webkit-keyframes" | "-moz-keyframes" | "-o-keyframes" => {

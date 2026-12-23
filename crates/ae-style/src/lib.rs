@@ -13,6 +13,7 @@ pub mod container;
 pub mod cssom;
 pub mod dark_mode;
 pub mod element;
+mod font_variant;
 pub mod generated_properties;
 pub mod invalidation;
 pub mod logical;

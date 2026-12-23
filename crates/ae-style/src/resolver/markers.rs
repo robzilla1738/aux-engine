@@ -5,10 +5,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ae_css::CounterStyleRule;
 use ae_css::parser::{ComponentValue, split_top_level_commas, trim_whitespace_slice};
 use ae_css::stylesheet::NamedDefinition;
 use ae_css::tokenizer::Token;
+use ae_css::{CounterStyleRule, FontFeatureValuesRule};
 
 use super::{
     CascadeOrigin, CascadedProperty, ComputedStyle, Element, StyleResolver, conditions_active,
@@ -24,6 +24,8 @@ pub(super) struct MarkerScope {
     counters: HashMap<String, Arc<CounterStyleRule>>,
     animations: HashMap<String, MarkerAnimation>,
     font_families: HashMap<String, String>,
+    /// Active `@font-feature-values` rules, lowest precedence first.
+    feature_values: Vec<Arc<FontFeatureValuesRule>>,
 }
 
 impl MarkerScope {
@@ -72,6 +74,9 @@ impl MarkerScope {
                         .counters
                         .insert(marker_counter::canonical_name(&rule.name), Arc::clone(rule));
                 }
+                NamedDefinition::FeatureValues(rule) => {
+                    scope.feature_values.push(Arc::clone(rule));
+                }
                 NamedDefinition::Animation(rule) => {
                     if let Some((name, animation)) = MarkerAnimation::parse(rule) {
                         scope.animations.insert(name, animation);
@@ -80,6 +85,10 @@ impl MarkerScope {
             }
         }
         scope
+    }
+
+    pub(super) fn feature_values(&self) -> &[Arc<FontFeatureValuesRule>] {
+        &self.feature_values
     }
 
     fn ancestors(&self) -> impl Iterator<Item = &Self> {

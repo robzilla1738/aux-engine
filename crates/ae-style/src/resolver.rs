@@ -572,6 +572,32 @@ pub struct RegisteredProperty {
     pub initial_value: Option<Vec<ComponentValue>>,
 }
 
+/// Active `@font-feature-values` rules of author `sheets`, lowest precedence
+/// first: by cascade layer, then source order.
+///
+/// Spec: CSS Fonts 4 §6.9; CSS Cascade 5 §6.4.
+#[must_use]
+pub fn feature_value_rules(
+    sheets: &[Arc<Stylesheet>],
+    media: &MediaEnvironment,
+) -> Vec<Arc<ae_css::FontFeatureValuesRule>> {
+    let defines = |sheet: &Arc<Stylesheet>| {
+        sheet.scoped_definitions.iter().any(|scoped| {
+            matches!(
+                scoped.definition,
+                ae_css::stylesheet::NamedDefinition::FeatureValues(_)
+            )
+        })
+    };
+    if !sheets.iter().any(defines) {
+        return Vec::new();
+    }
+    StyleResolver::new(sheets, media.clone())
+        .markers
+        .feature_values()
+        .to_vec()
+}
+
 impl StyleResolver {
     /// Creates a resolver with the UA sheet plus author sheets in document order.
     #[must_use]

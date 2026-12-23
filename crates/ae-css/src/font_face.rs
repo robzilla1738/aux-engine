@@ -11,6 +11,8 @@
 //! (`font-display`); §2.1.1 defines `<font-family-name>`, §11.1–§11.2 define the `<font-tech>` and
 //! `<font-format>` grammars.
 
+use std::collections::BTreeMap;
+
 use crate::parser::{
     ComponentValue, RawDeclaration, split_top_level_commas, trim_whitespace_slice,
 };
@@ -360,6 +362,18 @@ pub struct FontFaceDescriptors {
     /// tag with the last declared value winning (CSS Fonts 4 §4.3). Empty
     /// means `normal`.
     pub variation_settings: Vec<(String, f32)>,
+    /// `font-feature-settings`; empty means `normal` (CSS Fonts 4 §4.7).
+    pub feature_settings: BTreeMap<[u8; 4], u32>,
+    /// `font-language-override` string; `None` means `normal`.
+    pub language_override: Option<String>,
+    /// `size-adjust` as a factor (CSS Fonts 5 §2.2).
+    pub size_adjust: Option<f64>,
+    /// `ascent-override` over the used font size (CSS Fonts 5 §2.1).
+    pub ascent_override: Option<f64>,
+    /// `descent-override` over the used font size.
+    pub descent_override: Option<f64>,
+    /// `line-gap-override` over the used font size.
+    pub line_gap_override: Option<f64>,
     /// Parse errors for invalid descriptor declarations, in parse order.
     pub diagnostics: Vec<FontFaceDiagnostic>,
 }
@@ -375,6 +389,12 @@ impl Default for FontFaceDescriptors {
             unicode_ranges: Vec::new(),
             display: FontFaceDisplay::Auto,
             variation_settings: Vec::new(),
+            feature_settings: BTreeMap::new(),
+            language_override: None,
+            size_adjust: None,
+            ascent_override: None,
+            descent_override: None,
+            line_gap_override: None,
             diagnostics: Vec::new(),
         }
     }
@@ -488,7 +508,111 @@ pub fn parse_font_face_descriptors(descriptors: &[RawDeclaration]) -> FontFaceDe
             Err(message) => out.diagnostic("font-variation-settings", message),
         }
     }
+    parse_shaping_descriptors(&selected, &mut out);
     out
+}
+
+/// Descriptors that change how the face shapes and measures.
+fn parse_shaping_descriptors(selected: &SelectedDescriptors<'_>, out: &mut FontFaceDescriptors) {
+    if let Some(declaration) = selected.feature_settings {
+        match font_feature_settings(&declaration.value) {
+            Some(features) => out.feature_settings = features,
+            None => out.diagnostic("font-feature-settings", "invalid feature list"),
+        }
+    }
+    if let Some(declaration) = selected.language_override {
+        match significant(&declaration.value).as_slice() {
+            [ComponentValue::PreservedToken(Token::String(tag))] => {
+                out.language_override = Some(tag.clone());
+            }
+            [value] if ident_of(value).is_some_and(|kw| kw.eq_ignore_ascii_case("normal")) => {}
+            _ => out.diagnostic("font-language-override", "expected 'normal' or a string"),
+        }
+    }
+    let ratios = [
+        (selected.size_adjust, "size-adjust", &mut out.size_adjust),
+        (
+            selected.ascent_override,
+            "ascent-override",
+            &mut out.ascent_override,
+        ),
+        (
+            selected.descent_override,
+            "descent-override",
+            &mut out.descent_override,
+        ),
+        (
+            selected.line_gap_override,
+            "line-gap-override",
+            &mut out.line_gap_override,
+        ),
+    ];
+    let mut invalid = Vec::new();
+    for (declaration, name, slot) in ratios {
+        let Some(declaration) = declaration else {
+            continue;
+        };
+        match significant(&declaration.value).as_slice() {
+            // Spec: CSS Fonts 5 §2.1 and §2.2 — `<percentage [0,∞]>`, plus
+            // `normal` for the overrides.
+            [value] if percentage_of(value).is_some_and(|percent| percent >= 0.0) => {
+                *slot = percentage_of(value).map(|percent| percent / 100.0);
+            }
+            [value]
+                if name != "size-adjust"
+                    && ident_of(value).is_some_and(|kw| kw.eq_ignore_ascii_case("normal")) => {}
+            _ => invalid.push(name),
+        }
+    }
+    for name in invalid {
+        out.diagnostic(name, "expected a non-negative percentage");
+    }
+}
+
+/// Parses a comma-separated list of non-generic family names.
+pub(crate) fn parse_family_list(values: &[ComponentValue]) -> Option<Vec<String>> {
+    // An empty entry, or an empty list, is not a family name.
+    values
+        .split(|value| matches!(value, ComponentValue::PreservedToken(Token::Comma)))
+        .map(|group| parse_family_name(group, true).ok())
+        .collect()
+}
+
+/// Spec: CSS Fonts 4 §6.12 and §7.2. Tags are exactly four printable
+/// ASCII bytes, case-sensitive. The last setting for each feature wins.
+#[must_use]
+pub fn font_feature_settings(values: &[ComponentValue]) -> Option<BTreeMap<[u8; 4], u32>> {
+    use ComponentValue::PreservedToken as T;
+    let mut features = BTreeMap::new();
+    if matches!(
+        significant(values).as_slice(),
+        [value] if ident_of(value).is_some_and(|kw| kw.eq_ignore_ascii_case("normal"))
+    ) {
+        return Some(features);
+    }
+    for entry in values.split(|value| matches!(value, T(Token::Comma))) {
+        let [T(Token::String(name)), rest @ ..] = trim_whitespace_slice(entry) else {
+            return None;
+        };
+        let tag: [u8; 4] = name.as_bytes().try_into().ok()?;
+        if !tag.iter().all(|byte| (0x20..=0x7e).contains(byte)) {
+            return None;
+        }
+        let value = match trim_whitespace_slice(rest) {
+            [] => 1,
+            [T(Token::Ident(value))] if value.eq_ignore_ascii_case("on") => 1,
+            [T(Token::Ident(value))] if value.eq_ignore_ascii_case("off") => 0,
+            [
+                T(Token::Number {
+                    int_value: Some(number),
+                    ..
+                }),
+            ] if *number >= 0 => u32::try_from(*number).unwrap_or(u32::MAX),
+            _ => return None,
+        };
+        features.insert(tag, value);
+    }
+    Some(features)
 }
 
 /// Parses the `font-variation-settings` descriptor.
@@ -552,6 +676,12 @@ struct SelectedDescriptors<'a> {
     unicode_range: Option<&'a RawDeclaration>,
     display: Option<&'a RawDeclaration>,
     variation_settings: Option<&'a RawDeclaration>,
+    feature_settings: Option<&'a RawDeclaration>,
+    language_override: Option<&'a RawDeclaration>,
+    size_adjust: Option<&'a RawDeclaration>,
+    ascent_override: Option<&'a RawDeclaration>,
+    descent_override: Option<&'a RawDeclaration>,
+    line_gap_override: Option<&'a RawDeclaration>,
 }
 
 /// Selects the last declaration of each supported descriptor.
@@ -571,6 +701,12 @@ fn select_descriptors(descriptors: &[RawDeclaration]) -> SelectedDescriptors<'_>
             "unicode-range" => selected.unicode_range = Some(declaration),
             "font-display" => selected.display = Some(declaration),
             "font-variation-settings" => selected.variation_settings = Some(declaration),
+            "font-feature-settings" => selected.feature_settings = Some(declaration),
+            "font-language-override" => selected.language_override = Some(declaration),
+            "size-adjust" => selected.size_adjust = Some(declaration),
+            "ascent-override" => selected.ascent_override = Some(declaration),
+            "descent-override" => selected.descent_override = Some(declaration),
+            "line-gap-override" => selected.line_gap_override = Some(declaration),
             _ => {}
         }
     }

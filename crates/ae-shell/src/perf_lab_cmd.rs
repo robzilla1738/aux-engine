@@ -21,9 +21,11 @@
 //! - `grow` calls the page's own `window.__aePerfLabGrow` hook inside every
 //!   tab's renderer (the lab fixture builds its article content there, since
 //!   document markup over IPC is capped), answered by
-//!   `perf-lab grown tabs=<n> built_bytes=<sum> laid_out_px=<h> repainted=<r>`,
-//!   where `h` is the smallest height the built content was laid out at in any
-//!   tab and `r` counts the tabs whose pixels the content changed.
+//!   `perf-lab grown tabs=<n> built_bytes=<sum> laid_out_px=<h> repainted=<r>
+//!   last_painted=<l>`, where `h` is the smallest height the built content was
+//!   laid out at in any tab, `r` counts the tabs whose pixels the content
+//!   changed and `l` those whose frame showed its last paragraph when the page
+//!   scrolled there.
 //! - `leak` retains one extra copy of the live document inside every tab
 //!   (the lab's checked-in negative control; never on any page-driven path),
 //!   answered by `perf-lab leaked tabs=<n> retained_bytes=<sum>`.
@@ -64,6 +66,18 @@ const GROW_CONTENT_JS: &str = "(window.__aePerfLabGrow ? String(window.__aePerfL
 /// Reads the height the built content is laid out at, forcing layout.
 const LAID_OUT_HEIGHT_JS: &str =
     "String(window.__aePerfLabStore ? window.__aePerfLabStore.offsetHeight : 0)";
+
+/// Colours the text of the built content's last paragraph and reads where it
+/// ends in the document. Text, not a background: its lines differ in width, so
+/// a repaint has to report many bands of damage, as real content does.
+const TINT_LAST_JS: &str =
+    "String(window.__aePerfLabTintLast ? window.__aePerfLabTintLast() : '0')";
+
+/// Undoes [`TINT_LAST_JS`].
+const UNTINT_JS: &str = "String(window.__aePerfLabUntint ? window.__aePerfLabUntint() : '0')";
+
+/// The tint, as it reaches a frame.
+const LAST_PARAGRAPH_RGBA: [u8; 4] = [0x01, 0x80, 0xff, 0xff];
 
 /// Reads how much content the page wants built in total.
 const GROW_TARGET_JS: &str = "String(window.__aePerfLabTarget || 0)";
@@ -250,18 +264,52 @@ fn grow_tabs(tabs: &mut [InteractiveBrowser]) -> Result<String, String> {
     let mut built: u64 = 0;
     let mut laid_out: Option<u64> = None;
     let mut repainted = 0_usize;
+    let mut last_painted = 0_usize;
     for browser in tabs.iter_mut() {
         let before = root_pixels(browser)?;
         built = built.saturating_add(grow_tab_content(browser)?);
         let height = eval_u64(browser, LAID_OUT_HEIGHT_JS, "content height")?;
         laid_out = Some(laid_out.map_or(height, |least| least.min(height)));
         repainted += usize::from(root_pixels(browser)? != before);
+        last_painted += usize::from(last_paragraph_painted(browser)?);
     }
     Ok(format!(
-        "perf-lab grown tabs={} built_bytes={built} laid_out_px={} repainted={repainted}",
+        "perf-lab grown tabs={} built_bytes={built} laid_out_px={} repainted={repainted} \
+         last_painted={last_painted}",
         tabs.len(),
         laid_out.unwrap_or(0)
     ))
+}
+
+/// Whether the frame the window holds shows the text of the last built
+/// paragraph, down to its last lines, once the user has scrolled to it.
+fn last_paragraph_painted(browser: &mut InteractiveBrowser) -> Result<bool, String> {
+    let bottom = eval_u64(browser, TINT_LAST_JS, "tint the last paragraph")?;
+    if bottom == 0 {
+        return Ok(false);
+    }
+    let bottom = i32::try_from(bottom).map_err(|_| format!("paragraph ends at {bottom} px"))?;
+    let view = i32::try_from(LAB_VIEWPORT.1).map_err(|_| "viewport height".to_owned())?;
+    scroll_root(browser, bottom.saturating_sub(view))?;
+    let pixels = root_pixels(browser)?;
+    let bottom_quarter = &pixels[pixels.len() / 4 * 3..];
+    let tinted = bottom_quarter
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| **pixel == LAST_PARAGRAPH_RGBA)
+        .count();
+    scroll_root(browser, 0)?;
+    eval_u64(browser, UNTINT_JS, "remove the tint")?;
+    // A few lines of glyphs; an unpainted region has none.
+    Ok(tinted > 1000)
+}
+
+/// Scrolls the page as the window's scrollbar does.
+fn scroll_root(browser: &mut InteractiveBrowser, y: i32) -> Result<(), String> {
+    browser
+        .scroll_to(0, y)
+        .map_err(|err| format!("scroll to {y}: {err}"))
 }
 
 /// The root frame's pixels as the window shows them.

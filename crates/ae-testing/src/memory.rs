@@ -150,6 +150,16 @@ pub fn fixture_page_html(target_bytes: usize) -> String {
            window.__aePerfLabBuilt += words.length;\
          }}\
          return String(window.__aePerfLabBuilt);\
+         }};\
+         window.__aePerfLabTintLast = function () {{\
+         var last = window.__aePerfLabStore.lastChild;\
+         if (!last) {{ return '0'; }}\
+         last.style.color = '#0180ff';\
+         return String(Math.round(window.scrollY + last.getBoundingClientRect().bottom));\
+         }};\
+         window.__aePerfLabUntint = function () {{\
+         window.__aePerfLabStore.lastChild.style.color = '';\
+         return '1';\
          }};"
     );
     html.push_str("</script></body></html>");
@@ -671,6 +681,8 @@ pub struct GrowReport {
     pub laid_out_px: u64,
     /// Tabs whose pixels the built content changed.
     pub repainted: u64,
+    /// Tabs whose frame showed the last paragraph once scrolled to it.
+    pub last_painted: u64,
 }
 
 impl GrowReport {
@@ -683,6 +695,7 @@ impl GrowReport {
             built_bytes: field("built_bytes=")?,
             laid_out_px: field("laid_out_px=")?,
             repainted: field("repainted=")?,
+            last_painted: field("last_painted=")?,
         })
     }
 }
@@ -805,7 +818,8 @@ impl AuxTabsSession {
         if report.built_bytes == 0 {
             return Err(harness("fixture page built zero content bytes"));
         }
-        if report.laid_out_px == 0 || report.repainted != self.tabs as u64 {
+        let tabs = self.tabs as u64;
+        if report.laid_out_px == 0 || report.repainted != tabs || report.last_painted != tabs {
             return Err(harness(format!(
                 "content was not laid out and painted in every tab: {line:?}"
             )));
@@ -1644,6 +1658,7 @@ mod tests {
         // Built content is on the page, not held in a detached element.
         assert!(report.laid_out_px > 768, "{report:?}");
         assert_eq!(report.repainted, 2);
+        assert_eq!(report.last_painted, 2);
         let grown = settle_tree_pss(session.shell_pid, &settle)?;
         // The renderers hold the content, so a sampler that sees only the
         // root process cannot account for it.

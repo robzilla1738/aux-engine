@@ -1486,7 +1486,7 @@ impl<'gc> Interp<'gc> {
             ActivationTarget::FormSubmit { submitter } => {
                 if accepted
                     && self.is_connected_to_document(submitter)?
-                    && !self.dom_host_call(|h| h.control_disabled(submitter))?
+                    && !self.dom_host_call(|h| h.disabled_control(submitter))?
                     && let Some(form) = self.dom_host_call(|h| h.form_owner(submitter))?
                     && self.is_connected_to_document(form)?
                 {
@@ -1498,7 +1498,7 @@ impl<'gc> Interp<'gc> {
             ActivationTarget::FormReset { control } => {
                 if accepted
                     && self.is_connected_to_document(control)?
-                    && !self.dom_host_call(|h| h.control_disabled(control))?
+                    && !self.dom_host_call(|h| h.disabled_control(control))?
                     && let Some(form) = self.dom_host_call(|h| h.form_owner(control))?
                     && self.is_connected_to_document(form)?
                 {

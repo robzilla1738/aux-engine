@@ -190,6 +190,21 @@ impl Document {
         self.stored_value(node)
     }
 
+    /// The value after the input type's value sanitization algorithm; other
+    /// controls report [`Self::control_value`].
+    ///
+    /// Spec: WHATWG HTML §4.10.5.1.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a control.
+    pub fn sanitized_value(&mut self, node: NodeSlot) -> Result<String, DomError> {
+        self.ensure(node)?;
+        if self.is_html(node, "input")? {
+            return self.sanitized_input_value(node);
+        }
+        self.control_value(node)
+    }
+
     /// Sets IDL checkedness. Checking a named radio clears the rest of its group.
     ///
     /// # Errors

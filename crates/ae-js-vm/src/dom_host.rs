@@ -1322,6 +1322,11 @@ pub trait DomHost {
         Ok(self.get_attribute(handle, "disabled")?.is_some())
     }
 
+    /// A control's value after value sanitization (WHATWG HTML §4.10.5.1).
+    fn sanitized_control_value(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.control_value(handle)
+    }
+
     /// Whether `handle` is a form control disabled by its own attribute or a
     /// `fieldset` (WHATWG HTML §4.10.18.5).
     fn disabled_control(&mut self, _handle: u64) -> Result<bool, DomHostError> {

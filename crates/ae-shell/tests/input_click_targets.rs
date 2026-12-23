@@ -369,3 +369,31 @@ fn an_inert_dialog_takes_no_focus() -> TestResult {
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn a_disabled_fieldset_stops_script_clicks_from_submitting() -> TestResult {
+    let mut browser = open(
+        "<form id=f><fieldset disabled><button id=s>s</button></fieldset></form>\
+         <script>window.sent=0;document.getElementById('f').addEventListener('submit',\
+         function(e){sent+=1;e.preventDefault();});</script>",
+    )?;
+    let seen = eval(
+        &mut browser,
+        "var s=document.getElementById('s');s.click();\
+         s.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));String(sent)",
+    )?;
+    assert_eq!(seen, "0");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn a_script_value_write_moves_the_caret_only_when_the_value_changes() -> TestResult {
+    let mut browser = open("<input id=t value=hello>")?;
+    let script = "var t=document.getElementById('t');t.value='hello';\
+         t.setSelectionRange(1,3);t.value='he\\nllo';var kept=t.selectionStart;\
+         t.value='other';kept+':'+t.selectionStart";
+    assert_eq!(eval(&mut browser, script)?, "1:5");
+    browser.shutdown()?;
+    Ok(())
+}

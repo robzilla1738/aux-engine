@@ -888,7 +888,10 @@ impl Document {
     /// Whether `element` or an ancestor carries `inert`.
     ///
     /// Spec: WHATWG HTML §6.4: an inert node is not a focusable area.
-    fn in_inert_subtree(&self, element: NodeSlot) -> Result<bool, DomError> {
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale node.
+    pub fn in_inert_subtree(&self, element: NodeSlot) -> Result<bool, DomError> {
         let mut current = Some(element);
         while let Some(node) = current {
             if self.columns.kind[self.must(node)?] == NodeKind::Element

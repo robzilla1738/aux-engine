@@ -1240,6 +1240,10 @@ impl DomHost for RuntimeDomHost {
         let index = unpack(handle).0;
         self.with_at_no_layout(index, |document| document.control_value(slot_of(handle)))
     }
+    fn sanitized_control_value(&mut self, handle: u64) -> Result<String, DomHostError> {
+        let index = unpack(handle).0;
+        self.with_at_no_layout(index, |document| document.sanitized_value(slot_of(handle)))
+    }
     fn set_control_value(&mut self, handle: u64, value: &str) -> Result<(), DomHostError> {
         let index = unpack(handle).0;
         self.with_at(index, |document| {

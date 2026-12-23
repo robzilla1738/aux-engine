@@ -1370,13 +1370,13 @@ pub(super) fn element_child(
 /// shadow-including connectivity: an element can take focus only while it is in
 /// the document, including inside an open or closed shadow tree. The
 /// remaining clauses are the click-focusable element set, any element carrying a
-/// `tabindex` attribute, and the disabled/`input type=hidden` exclusions. A stale
-/// slot is not focusable; focus is a no-op rather than an error.
+/// `tabindex` attribute, and the disabled/`input type=hidden`/inert exclusions. A
+/// stale slot is not focusable; focus is a no-op rather than an error.
 pub(super) fn is_focusable(document: &Document, slot: NodeSlot) -> Result<bool, DomError> {
     let Ok(node_type) = document.node_type(slot) else {
         return Ok(false);
     };
-    if node_type != 1 || !document.is_connected(slot)? {
+    if node_type != 1 || !document.is_connected(slot)? || document.in_inert_subtree(slot)? {
         return Ok(false);
     }
     if document.element_namespace(slot)? != Namespace::Html

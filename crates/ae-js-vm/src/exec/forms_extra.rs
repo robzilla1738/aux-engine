@@ -728,11 +728,11 @@ impl<'gc> Interp<'gc> {
         if self.forms_selection_cached(handle)?.is_none() {
             return self.dom_host_call(|host| host.set_control_value(handle, text));
         }
-        let before = self.dom_host_call(|host| host.control_value(handle))?;
+        let before = self.dom_host_call(|host| host.sanitized_control_value(handle))?;
         self.dom_host_call(|host| host.set_control_value(handle, text))?;
-        let after = self.forms_control_utf16(handle)?;
-        if before.encode_utf16().ne(after.iter().copied()) {
-            let end = u32::try_from(after.len()).unwrap_or(u32::MAX);
+        let after = self.dom_host_call(|host| host.sanitized_control_value(handle))?;
+        if before != after {
+            let end = u32::try_from(self.forms_control_utf16(handle)?.len()).unwrap_or(u32::MAX);
             self.forms_store_selection(handle, end, end, "none")?;
         }
         Ok(())

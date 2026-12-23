@@ -20,8 +20,6 @@ use crate::exec::{CallMode, PKey};
 
 /// How long one delivery task runs before it yields to other tasks.
 const SLICE: Duration = Duration::from_millis(4);
-/// How long a delivery task waits for a reply that is on its way.
-const REPLY_WAIT: Duration = Duration::from_millis(2);
 
 impl IdbState {
     /// Sends `Commit` once a transaction is inactive with nothing left to
@@ -88,16 +86,24 @@ impl<'gc> Interp<'gc> {
     }
 }
 
-/// The delivery task.
+/// The delivery task: hands out events until the slice is used, waiting within
+/// it for replies that are on their way.
 pub(super) fn run<'gc>(vm: &mut Interp<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     vm.idb.pump_scheduled = false;
     vm.idb_checkpoint()?;
     vm.idb.receive(Duration::ZERO);
-    if vm.idb.inbox.is_empty() && vm.idb.awaiting_reply() {
-        vm.idb.receive(REPLY_WAIT);
-    }
     let started = Instant::now();
-    while let Some(next) = vm.idb.inbox.pop_front() {
+    loop {
+        if vm.idb.inbox.is_empty() {
+            let left = SLICE.saturating_sub(started.elapsed());
+            if left.is_zero() || !vm.idb.awaiting_reply() {
+                break;
+            }
+            vm.idb.receive(left);
+        }
+        let Some(next) = vm.idb.inbox.pop_front() else {
+            break;
+        };
         // Queued first, so that a task cut short cannot strand the rest.
         if !vm.idb.inbox.is_empty() {
             vm.idb_schedule(1)?;
@@ -401,7 +407,12 @@ fn settle<'gc>(
     if found.aborted {
         return Ok(());
     }
-    found.requests.retain(|one| *one != id);
+    // Results come back in the order the requests were placed.
+    if found.requests.front() == Some(&id) {
+        found.requests.pop_front();
+    } else {
+        found.requests.retain(|one| *one != id);
+    }
     let Some(request) = vm.idb.requests.remove(&id) else {
         return Ok(());
     };

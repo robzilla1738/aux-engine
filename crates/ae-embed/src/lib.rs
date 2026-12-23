@@ -13,6 +13,7 @@
 //!
 //! Absent: a headed OS window (see `ae-shell` and `HostSurface`).
 
+pub mod async_sdk;
 pub mod host;
 #[cfg(test)]
 mod json;

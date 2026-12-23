@@ -40,6 +40,20 @@ name = "ae-base"
 version = "0.1.0"
 
 [[package]]
+name = "ae-browser"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-embed",
+ "ae-ipc-schema",
+ "ae-kernel",
+ "ae-net",
+ "ae-url",
+ "rustls",
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "ae-codec"
 version = "0.1.0"
 dependencies = [

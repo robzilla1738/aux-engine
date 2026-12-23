@@ -172,6 +172,63 @@ fn stored_strings_keep_lone_surrogates() -> TestResult {
     Ok(())
 }
 
+/// Stores values that are not plain objects under generated in-line keys, then
+/// reads them back by key and through an index on the key path.
+const GENERATED_KEYS: &str = r"
+    var log = [], sources;
+    var open = indexedDB.open('keys');
+    open.onupgradeneeded = () => {
+        open.result.createObjectStore('s', {keyPath: 'id', autoIncrement: true})
+            .createIndex('byId', 'id');
+        open.result.createObjectStore('deep', {keyPath: 'a.b.id', autoIncrement: true});
+    };
+    open.onsuccess = () => {
+        var bytes = new Uint8Array([5, 6, 7]);
+        var shared = new ArrayBuffer(2);
+        var list = [1, 2];
+        sources = [new Blob(['hello'], {type: 'text/plain'}),
+            new File(['abc'], 'a.txt', {type: 't/x'}), bytes, list, new Date(0),
+            {view: new Uint8Array(shared), a: 1}];
+        var db = open.result, t = db.transaction(['s', 'deep'], 'readwrite');
+        var store = t.objectStore('s');
+        for (var value of sources) store.put(value).onsuccess = e => log.push('key' + e.target.result);
+        t.objectStore('deep').put({a: new Blob(['x'])});
+        try { store.put('text'); } catch (e) { log.push(e.name); }
+        t.onabort = () => log.push('abort ' + (t.error && t.error.name));
+        t.oncomplete = () => {
+            log.push('source' + bytes.id + list.id);
+            var all = db.transaction(['s', 'deep']).objectStore('s').getAll();
+            all.onsuccess = () => {
+                var [blob, file, view, array, date] = all.result;
+                log.push([blob instanceof Blob, blob.size, blob.type, blob.id].join());
+                log.push([file instanceof File, file.name, file.id].join());
+                log.push([view instanceof Uint8Array, Array.from(view).join(''), view.id].join());
+                log.push([Array.isArray(array), array.join(''), array.id].join());
+                log.push([date instanceof Date, date.getTime(), date.id].join());
+                var index = db.transaction('s').objectStore('s').index('byId').get(3);
+                index.onsuccess = () => log.push('index' + index.result.id + index.result.length);
+                var deep = db.transaction('deep').objectStore('deep').get(1);
+                deep.onsuccess = () => log.push('deep' + deep.result.a.size + deep.result.a.b.id);
+                var again = db.transaction('s', 'readwrite').objectStore('s').put(blob);
+                again.onsuccess = () => log.push('again' + again.result);
+            };
+        };
+    };
+";
+
+#[test]
+fn a_generated_key_is_written_into_blobs_files_typed_arrays_and_arrays() -> TestResult {
+    let mut page = idb_page()?;
+    page.eval(GENERATED_KEYS)?;
+    settle(&mut page)?;
+    assert_eq!(
+        page.eval("log.join(';')")?.value,
+        "DataError;key1;key2;key3;key4;key5;key6;sourceundefinedundefined;\
+         true,5,text/plain,1;true,a.txt,2;true,567,3;true,12,4;true,0,5;index33;deep11;again7"
+    );
+    Ok(())
+}
+
 #[test]
 fn indexed_db_blocks_opaque_origin_with_security_error() -> TestResult {
     let mut page = WindowProxy::new()?;

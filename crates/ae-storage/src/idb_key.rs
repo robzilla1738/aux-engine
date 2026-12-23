@@ -374,15 +374,15 @@ impl IdbKeyPath {
         };
         let mut cursor = root;
         for segment in parents {
-            let Some(ValueNode::Object(props)) = graph.get(cursor) else {
+            if !is_object_node(graph, cursor) {
                 return false;
-            };
-            match props.iter().find(|(name, _)| name == segment) {
-                Some((_, child)) => cursor = *child,
+            }
+            match own_property(graph, cursor, segment) {
+                Some(child) => cursor = child,
                 None => return true,
             }
         }
-        matches!(graph.get(cursor), Some(ValueNode::Object(_)))
+        is_object_node(graph, cursor)
     }
 
     /// Injects a generated key into `graph` at `root` along a single non-empty key path.
@@ -407,16 +407,10 @@ impl IdbKeyPath {
         let key_node = push_key_node(graph, key);
         let mut cursor = root;
         for seg in &segs[..segs.len() - 1] {
-            let next = match graph.get(cursor) {
-                Some(ValueNode::Object(props)) => {
-                    props.iter().find(|(k, _)| k == seg).map(|(_, id)| *id)
-                }
-                _ => return Err(StorageError::DataClone),
-            };
-            if let Some(child) = next {
-                if !matches!(graph.get(child), Some(ValueNode::Object(_))) {
-                    return Err(StorageError::DataClone);
-                }
+            if !is_object_node(graph, cursor) {
+                return Err(StorageError::DataClone);
+            }
+            if let Some(child) = own_property(graph, cursor, seg) {
                 cursor = child;
             } else {
                 let fresh = graph.push(ValueNode::Object(Vec::new()));
@@ -425,6 +419,9 @@ impl IdbKeyPath {
             }
         }
         let last = &segs[segs.len() - 1];
+        if !is_object_node(graph, cursor) {
+            return Err(StorageError::DataClone);
+        }
         set_object_prop(graph, cursor, last, key_node)
     }
 }
@@ -452,7 +449,7 @@ pub fn convert_value_to_multi_entry_keys(
     graph: &Graph,
     root: NodeId,
 ) -> Result<Vec<IdbKey>, StorageError> {
-    let Some(ValueNode::Array(entries)) = graph.get(root) else {
+    let Some(ValueNode::Array(entries)) = graph.base(root) else {
         return Ok(vec![convert_value_to_key(graph, root)?]);
     };
     let mut out = Vec::new();
@@ -484,11 +481,11 @@ fn resolve_segments(graph: &Graph, root: NodeId, segs: &[String]) -> Option<Reso
     let mut current = root;
     for (idx, seg) in segs.iter().enumerate() {
         let is_last = idx + 1 == segs.len();
-        match graph.get(current)? {
-            ValueNode::Object(props) => {
-                let (_, child) = props.iter().find(|(k, _)| k == seg)?;
-                current = *child;
-            }
+        if let Some(child) = own_property(graph, current, seg) {
+            current = child;
+            continue;
+        }
+        match graph.base(current)? {
             ValueNode::String(s) | ValueNode::StringObject(s) if is_last && seg == "length" => {
                 return Some(Resolved::Length(s.encode_utf16().count()));
             }
@@ -559,7 +556,7 @@ fn convert_node(
             byte_offset,
             byte_length,
         } => {
-            let Some(ValueNode::ArrayBuffer { bytes, detached }) = graph.get(*buffer) else {
+            let Some(ValueNode::ArrayBuffer { bytes, detached }) = graph.base(*buffer) else {
                 return Err(StorageError::InvalidKeyRange);
             };
             if *detached {
@@ -573,6 +570,7 @@ fn convert_node(
             let slice = bytes.get(start..end).ok_or(StorageError::InvalidKeyRange)?;
             Ok(IdbKey::Binary(slice.to_vec()))
         }
+        ValueNode::Expando { base, .. } => convert_node(graph, *base, depth, visiting),
         ValueNode::Array(entries) => {
             visiting.push(id);
             let mut items = Vec::with_capacity(entries.len());
@@ -618,27 +616,60 @@ fn push_key_node(graph: &mut Graph, key: &IdbKey) -> NodeId {
     }
 }
 
+/// Whether `id` is an object: what a key can be written into.
+fn is_object_node(graph: &Graph, id: NodeId) -> bool {
+    !matches!(
+        graph.get(id),
+        None | Some(
+            ValueNode::Undefined
+                | ValueNode::Null
+                | ValueNode::Boolean(_)
+                | ValueNode::Number(_)
+                | ValueNode::BigInt(_)
+                | ValueNode::String(_)
+                | ValueNode::Utf16(_)
+        )
+    )
+}
+
+/// The property `name` that the clone at `id` itself carries.
+fn own_property(graph: &Graph, id: NodeId, name: &str) -> Option<NodeId> {
+    let (ValueNode::Object(props) | ValueNode::Expando { props, .. }) = graph.get(id)? else {
+        return None;
+    };
+    props
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, child)| *child)
+}
+
 fn set_object_prop(
     graph: &mut Graph,
     obj_id: NodeId,
     name: &str,
     value_id: NodeId,
 ) -> Result<(), StorageError> {
-    let Some(ValueNode::Object(props)) = graph.get(obj_id) else {
+    let corrupt = |error| match error {
+        CloneError::DataClone => StorageError::DataClone,
+        CloneError::Corrupt => StorageError::Corrupt,
+    };
+    let mut node = graph.get(obj_id).ok_or(StorageError::DataClone)?.clone();
+    // Anything but a plain object keeps what it is, under the added property.
+    if !matches!(node, ValueNode::Object(_) | ValueNode::Expando { .. }) {
+        node = ValueNode::Expando {
+            base: graph.push(node),
+            props: Vec::new(),
+        };
+    }
+    let (ValueNode::Object(props) | ValueNode::Expando { props, .. }) = &mut node else {
         return Err(StorageError::DataClone);
     };
-    let mut updated = props.clone();
-    if let Some((_, existing)) = updated.iter_mut().find(|(k, _)| k == name) {
+    if let Some((_, existing)) = props.iter_mut().find(|(key, _)| key == name) {
         *existing = value_id;
     } else {
-        updated.push((name.to_owned(), value_id));
+        props.push((name.to_owned(), value_id));
     }
-    graph
-        .set(obj_id, ValueNode::Object(updated))
-        .map_err(|err| match err {
-            CloneError::DataClone => StorageError::DataClone,
-            CloneError::Corrupt => StorageError::Corrupt,
-        })
+    graph.set(obj_id, node).map_err(corrupt)
 }
 
 const fn type_rank(key: &IdbKey) -> u8 {

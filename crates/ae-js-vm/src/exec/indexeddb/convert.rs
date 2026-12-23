@@ -767,6 +767,15 @@ fn deserialize_node<'gc>(
             }
             Ok(out)
         }
+        ValueNode::Expando { base, props } => {
+            let value = deserialize_node(vm, graph, *base, memo)?;
+            memo.insert(id, value);
+            for (key, child_id) in props {
+                let property = deserialize_node(vm, graph, *child_id, memo)?;
+                vm.create_data_property_or_throw(value, &parse_key(key), property)?;
+            }
+            Ok(value)
+        }
         ValueNode::Blob { bytes, mime, file } => {
             let value = match file {
                 Some((name, modified)) => {

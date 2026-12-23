@@ -176,6 +176,15 @@ pub enum ValueNode {
     Map(Vec<(NodeId, NodeId)>),
     /// A `Set`, in insertion order.
     Set(Vec<NodeId>),
+    /// An object that is not a plain one, with own properties added to it: what
+    /// writing a generated key into a `Blob` or a typed array leaves. A
+    /// structured clone never makes one.
+    Expando {
+        /// The object itself.
+        base: NodeId,
+        /// The added properties.
+        props: Vec<(String, NodeId)>,
+    },
     /// A `Blob`, or a `File` when `file` is present.
     Blob {
         /// Contents.
@@ -240,6 +249,15 @@ impl Graph {
     #[must_use]
     pub fn get(&self, id: NodeId) -> Option<&ValueNode> {
         self.nodes.get(usize::try_from(id).ok()?)
+    }
+
+    /// The object at `id` without the properties added to it.
+    #[must_use]
+    pub fn base(&self, id: NodeId) -> Option<&ValueNode> {
+        match self.get(id)? {
+            ValueNode::Expando { base, .. } => self.get(*base),
+            node => Some(node),
+        }
     }
 
     fn get_mut(&mut self, id: NodeId) -> Option<&mut ValueNode> {
@@ -512,7 +530,7 @@ fn require_view(
     let Some(ValueNode::ArrayBuffer {
         bytes,
         detached: false,
-    }) = graph.get(buffer)
+    }) = graph.base(buffer)
     else {
         return Err(CloneError::DataClone);
     };
@@ -553,6 +571,7 @@ const BACKREF: u8 = 21;
 const HOLE: u8 = 22;
 const BLOB: u8 = 23;
 const UTF16: u8 = 24;
+const EXPANDO: u8 = 25;
 
 /// Serializes `root` for an `IndexedDB` record.
 ///
@@ -643,22 +662,16 @@ fn write_value(
             name,
             message,
             cause,
-        } => {
-            out.push(ERROR);
-            write_text(out, &name)?;
-            write_text(out, &message)?;
-            match cause {
-                None => out.push(0),
-                Some(cause) => {
-                    out.push(1);
-                    write_value(out, graph, cause, seen, next)?;
-                }
-            }
-        }
+        } => write_error(out, graph, [&name, &message], cause, seen, next)?,
         ValueNode::Array(entries) => write_array(out, graph, &entries, seen, next)?,
         ValueNode::Object(properties) => write_object(out, graph, &properties, seen, next)?,
         ValueNode::Map(entries) => write_map(out, graph, &entries, seen, next)?,
         ValueNode::Set(values) => write_set(out, graph, &values, seen, next)?,
+        ValueNode::Expando { base, props } => {
+            out.push(EXPANDO);
+            write_value(out, graph, base, seen, next)?;
+            write_properties(out, graph, &props, seen, next)?;
+        }
         ValueNode::Blob { bytes, mime, file } => write_blob(out, &bytes, &mime, file.as_ref())?,
         ValueNode::ArrayBuffer { bytes, detached } => {
             if detached {
@@ -694,6 +707,25 @@ fn write_value(
         _ => return Err(CloneError::DataClone),
     }
     Ok(())
+}
+
+fn write_error(
+    out: &mut Vec<u8>,
+    graph: &Graph,
+    name_and_message: [&str; 2],
+    cause: Option<NodeId>,
+    seen: &mut HashMap<NodeId, u32>,
+    next: &mut u32,
+) -> Result<(), CloneError> {
+    out.push(ERROR);
+    for text in name_and_message {
+        write_text(out, text)?;
+    }
+    out.push(u8::from(cause.is_some()));
+    match cause {
+        None => Ok(()),
+        Some(cause) => write_value(out, graph, cause, seen, next),
+    }
 }
 
 fn write_blob(
@@ -765,6 +797,16 @@ fn write_object(
     next: &mut u32,
 ) -> Result<(), CloneError> {
     out.push(OBJECT);
+    write_properties(out, graph, properties, seen, next)
+}
+
+fn write_properties(
+    out: &mut Vec<u8>,
+    graph: &Graph,
+    properties: &[(String, NodeId)],
+    seen: &mut HashMap<NodeId, u32>,
+    next: &mut u32,
+) -> Result<(), CloneError> {
     write_u32(
         out,
         u32::try_from(properties.len()).map_err(|_| CloneError::DataClone)?,
@@ -911,6 +953,7 @@ fn read_value(
             }
         }
         ARRAY | OBJECT | MAP | SET => read_collection(tag, cursor, graph, objects)?,
+        EXPANDO => read_expando(cursor, graph, objects)?,
         BLOB => read_blob(cursor)?,
         ARRAY_BUFFER => {
             let bytes = cursor.blob()?;
@@ -951,6 +994,38 @@ fn read_value(
     Ok(id)
 }
 
+fn read_properties(
+    len: u32,
+    cursor: &mut Cursor<'_>,
+    graph: &mut Graph,
+    objects: &mut Vec<NodeId>,
+) -> Result<Vec<(String, NodeId)>, CloneError> {
+    let mut properties = Vec::new();
+    for _ in 0..len {
+        properties.push((cursor.text()?, read_value(cursor, graph, objects)?));
+    }
+    Ok(properties)
+}
+
+fn read_expando(
+    cursor: &mut Cursor<'_>,
+    graph: &mut Graph,
+    objects: &mut Vec<NodeId>,
+) -> Result<ValueNode, CloneError> {
+    let base = read_value(cursor, graph, objects)?;
+    // Properties go onto an object, and only once.
+    if !graph.get(base).is_some_and(is_object)
+        || matches!(graph.get(base), Some(ValueNode::Expando { .. }))
+    {
+        return Err(CloneError::Corrupt);
+    }
+    let len = cursor.u32()?;
+    Ok(ValueNode::Expando {
+        base,
+        props: read_properties(len, cursor, graph, objects)?,
+    })
+}
+
 fn read_collection(
     tag: u8,
     cursor: &mut Cursor<'_>,
@@ -970,13 +1045,7 @@ fn read_collection(
             }
             ValueNode::Array(entries)
         }
-        OBJECT => {
-            let mut properties = Vec::new();
-            for _ in 0..len {
-                properties.push((cursor.text()?, read_value(cursor, graph, objects)?));
-            }
-            ValueNode::Object(properties)
-        }
+        OBJECT => ValueNode::Object(read_properties(len, cursor, graph, objects)?),
         MAP => {
             let mut entries = Vec::new();
             for _ in 0..len {
@@ -1060,6 +1129,39 @@ mod tests {
         ArrayEntry, CloneError, Graph, TypedArrayKind, UncloneableKind, ValueNode, deserialize,
         serialize, structured_clone,
     };
+
+    #[test]
+    fn a_key_written_into_a_viewed_buffer_leaves_the_view_readable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut graph = Graph::new();
+        let buffer = graph.push(ValueNode::ArrayBuffer {
+            bytes: vec![7, 8],
+            detached: false,
+        });
+        let view = graph.push(ValueNode::TypedArray {
+            kind: TypedArrayKind::Uint8,
+            buffer,
+            byte_offset: 0,
+            byte_length: 2,
+        });
+        let root = graph.push(ValueNode::Object(vec![
+            ("b".to_owned(), buffer),
+            ("v".to_owned(), view),
+        ]));
+        let path = crate::IdbKeyPath::parse_single("b.id")?;
+        assert!(path.can_inject(&graph, root));
+        path.inject(&mut graph, root, &crate::IdbKey::number(1.0)?)?;
+        let bytes = serialize(&graph, root).map_err(|error| format!("{error:?}"))?;
+        let (read, root) = deserialize(&bytes).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            path.evaluate(&read, root)?,
+            Some(crate::IdbKey::number(1.0)?)
+        );
+        // Only an object takes properties, and only once.
+        let forged = [super::VERSION, super::EXPANDO, super::NULL, 0, 0, 0, 0];
+        assert_eq!(deserialize(&forged), Err(CloneError::Corrupt));
+        Ok(())
+    }
 
     #[test]
     fn nesting_deeper_than_the_stack_is_refused_not_overflowed() {

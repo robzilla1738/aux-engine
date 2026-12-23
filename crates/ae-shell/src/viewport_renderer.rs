@@ -31,11 +31,11 @@ use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentKind, FragmentTree};
 use ae_paint::{
-    AnimatedPropertyHandles, ClipNodeId, DecorationGeometry, DecorationMetrics, DisplayItemKind,
-    DisplayList, DisplayListBuilder, EffectNodeId, FilterEffect, FontFaceId, HitTestRegion,
-    HitTestScene, ImagePaintStore, PaintError, PaintPropertyTrees, ScrollContainerInfo,
-    TextProvider, fragment_slot, lower_display_list_with_text_scaled,
-    resolve_animated_property_values,
+    AnimatedPropertyHandles, ClipNodeId, DecorationCache, DecorationGeometry, DecorationMetrics,
+    DisplayItemKind, DisplayList, DisplayListBuilder, EffectNodeId, FilterEffect, FontFaceId,
+    HitTestRegion, HitTestScene, ImagePaintStore, PaintError, PaintPropertyTrees,
+    ScrollContainerInfo, TextProvider, fragment_slot, lower_display_list_sharing_lines,
+    lower_display_list_with_text_scaled, resolve_animated_property_values,
 };
 use ae_raster::{
     AffineTransform, DisplayCommand, DisplayScene, FaceId, FastCpuRasterizer, FillRule, GlyphAtlas,
@@ -1258,6 +1258,8 @@ struct RetainedPaintScene {
     canvas_nodes: HashMap<NodeSlot, RetainedCanvasNode>,
     sprite_cache: Option<CachedCompositorSprite>,
     stale_unit_chunks: Vec<usize>,
+    /// Decoration lines the chunks share, however often one is lowered again.
+    decoration_cache: DecorationCache,
 }
 
 struct CachedViewport {
@@ -1640,6 +1642,7 @@ fn build_retained_paint_scene(
     glyph_text: &mut ShellGlyphText,
 ) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>), String> {
     let chunk_ranges = partition_display_list_chunks(&display_list, &properties);
+    let mut decoration_cache = DecorationCache::default();
     let mut chunks = Vec::with_capacity(chunk_ranges.len());
     let mut item_to_chunk = vec![0usize; display_list.items.len()];
     for (chunk_idx, (item_start, item_end)) in chunk_ranges.into_iter().enumerate() {
@@ -1654,6 +1657,7 @@ fn build_retained_paint_scene(
             dpr,
             background,
             glyph_text,
+            &mut decoration_cache,
         )?;
         chunks.push(LoweredChunk {
             item_start,
@@ -1710,6 +1714,7 @@ fn build_retained_paint_scene(
         canvas_nodes,
         sprite_cache: None,
         stale_unit_chunks: Vec::new(),
+        decoration_cache,
     };
     Ok((doc_units, Some(retained)))
 }
@@ -1953,6 +1958,7 @@ fn partition_display_list_chunks(
     ranges
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_item_slice_to_units(
     items: &[ae_paint::DisplayItem],
     properties: &PaintPropertyTrees,
@@ -1961,11 +1967,12 @@ fn lower_item_slice_to_units(
     dpr: f64,
     background: LinearColor,
     glyph_text: &mut ShellGlyphText,
+    decoration_cache: &mut DecorationCache,
 ) -> Result<Vec<SceneUnit>, String> {
     let slice_list = DisplayList {
         items: items.to_vec(),
     };
-    let lowered = lower_display_list_with_text_scaled(
+    let lowered = lower_display_list_sharing_lines(
         css_w,
         css_h,
         dpr,
@@ -1973,6 +1980,7 @@ fn lower_item_slice_to_units(
         &slice_list,
         properties,
         glyph_text,
+        decoration_cache,
     )
     .map_err(|err| err.to_string())?;
     let mut optimized_cmds = Vec::with_capacity(lowered.commands.len());
@@ -2402,6 +2410,7 @@ fn build_sprite_surface_for_chunk(
         dpr,
         background,
         glyph_text,
+        &mut retained.decoration_cache,
     );
 
     // Always restore the current frame's transform & opacity before checking errors.
@@ -2956,6 +2965,7 @@ fn relower_dirty_chunks(
             dpr,
             background,
             glyph_text,
+            &mut retained.decoration_cache,
         )?;
         let old_units = std::mem::replace(&mut chunk.units, replacement);
         diffs.push(DirtyChunkDiff {
@@ -3876,7 +3886,7 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
                     depth = depth.saturating_sub(1);
                 }
                 other @ (DisplayCommand::SolidRect { .. }
-                | DisplayCommand::StackedRect { .. }
+                | DisplayCommand::TextLines { .. }
                 | DisplayCommand::LinearGradientRect { .. }
                 | DisplayCommand::FillPath { .. }
                 | DisplayCommand::FillGradient { .. }
@@ -3942,7 +3952,7 @@ fn command_blur_pad(cmd: &DisplayCommand) -> u32 {
             filter_blur_pad(*filter)
         }
         DisplayCommand::SolidRect { .. }
-        | DisplayCommand::StackedRect { .. }
+        | DisplayCommand::TextLines { .. }
         | DisplayCommand::LinearGradientRect { .. }
         | DisplayCommand::FillPath { .. }
         | DisplayCommand::FillGradient { .. }
@@ -3959,8 +3969,10 @@ fn command_blur_pad(cmd: &DisplayCommand) -> u32 {
 
 fn command_bounds(cmd: &DisplayCommand) -> Option<Rect> {
     match cmd {
+        DisplayCommand::TextLines { lines, span, clip } => lines
+            .bounds(span)
+            .and_then(|r| intersect_opt_rect(r, *clip)),
         DisplayCommand::SolidRect { rect, clip, .. }
-        | DisplayCommand::StackedRect { rect, clip, .. }
         | DisplayCommand::LinearGradientRect { rect, clip, .. }
         | DisplayCommand::BackdropFilter { rect, clip, .. }
         | DisplayCommand::Image { rect, clip, .. }
@@ -4086,16 +4098,10 @@ fn translate_command(cmd: &DisplayCommand, dx: f32, dy: f32) -> DisplayCommand {
             space: *space,
             clip: shift_clip(*clip),
         },
-        DisplayCommand::StackedRect {
-            rect,
-            color,
-            clip,
-            layers,
-        } => DisplayCommand::StackedRect {
-            rect: shift_rect_by(*rect, dx, dy),
-            color: *color,
+        DisplayCommand::TextLines { lines, span, clip } => DisplayCommand::TextLines {
+            lines: Arc::clone(lines),
+            span: span.translated(dx, dy),
             clip: shift_clip(*clip),
-            layers: *layers,
         },
         DisplayCommand::BackdropFilter {
             rect,

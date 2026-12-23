@@ -11,12 +11,14 @@ use std::sync::Arc;
 use ae_base::SlotAllocator;
 use ae_paint::{
     DecorationGeometry, DecorationMetric, DecorationMetrics, DisplayItem, DisplayItemKind,
-    DisplayList, FontFaceId, GlyphRun, PaintError, PaintPropertyTrees, PropagatedDecorations,
-    ShapedGlyph, TextDecoration, TextDecorationLine, TextDecorationStyle, TextProvider,
-    lower_display_list, lower_display_list_with_text, lower_display_list_with_text_scaled,
+    DisplayList, FontFaceId, GlyphRun, LineOrientation, PaintError, PaintPropertyTrees,
+    PropagatedDecorations, ShapedGlyph, TextDecoration, TextDecorationLine, TextDecorationStyle,
+    TextProvider, lower_display_list, lower_display_list_with_text,
+    lower_display_list_with_text_scaled,
 };
 use ae_raster::{
-    AffineTransform, Color, CpuRasterizer, DisplayCommand, GlyphMask, LinearColor, Path, Rect,
+    AffineTransform, Color, CpuRasterizer, DisplayCommand, GlyphMask, LineGeometry, LinePaint,
+    LinearColor, Path, Rect,
 };
 
 type TestResult = Result<(), String>;
@@ -88,7 +90,7 @@ fn run(glyphs: Vec<ShapedGlyph>, decorations: Vec<TextDecoration>) -> Result<Gly
         propagated: None,
         shadows: Vec::new(),
         emphasis: None,
-        vertical: false,
+        orientation: LineOrientation::Horizontal,
     })
 }
 
@@ -249,15 +251,34 @@ fn glyph_commands(scene: &ae_raster::DisplayScene) -> Vec<&DisplayCommand> {
         .collect()
 }
 
-fn solid_rects(scene: &ae_raster::DisplayScene) -> Vec<Rect> {
-    scene
-        .commands
-        .iter()
-        .filter_map(|command| match command {
-            DisplayCommand::SolidRect { rect, .. } => Some(*rect),
-            _ => None,
+/// The geometry and paints of every decoration line command in `scene`, as a
+/// rasterizer expands them over the whole surface.
+fn line_pieces(
+    scene: &ae_raster::DisplayScene,
+) -> Result<Vec<(LineGeometry, Vec<LinePaint>)>, String> {
+    let mut pieces = Vec::new();
+    for command in &scene.commands {
+        let DisplayCommand::TextLines { lines, span, clip } = command else {
+            continue;
+        };
+        lines.draw(span, *clip, scene.bounds(), |geometry, paints| {
+            pieces.push((geometry.clone(), paints.to_vec()));
+            Ok::<(), String>(())
+        })?;
+    }
+    Ok(pieces)
+}
+
+/// The rectangles the decoration lines of `scene` fill, in paint order.
+fn solid_rects(scene: &ae_raster::DisplayScene) -> Result<Vec<Rect>, String> {
+    Ok(line_pieces(scene)?
+        .into_iter()
+        .filter_map(|(geometry, _)| match geometry {
+            LineGeometry::Rects(rects) => Some(rects),
+            LineGeometry::Paths(_) => None,
         })
-        .collect()
+        .flatten()
+        .collect())
 }
 
 #[test]
@@ -312,9 +333,10 @@ fn decorated_run_paints_lines_around_the_glyphs_at_the_exact_offsets() -> TestRe
         .iter()
         .position(|command| matches!(command, DisplayCommand::GlyphRun { .. }))
         .ok_or("no glyph command")?;
-    let rects = solid_rects(&scene);
+    let rects = solid_rects(&scene)?;
     assert_eq!(rects.len(), 3, "one rect per decoration line");
-    assert_eq!(glyph_index, 2, "two lines below the glyphs, one above");
+    assert_eq!(glyph_index, 1, "one command below the glyphs, one above");
+    assert_eq!(scene.commands.len(), 3);
     // Underline: computed 3 px offset, computed 2 px thickness, run width.
     assert_eq!(
         rects[0],
@@ -333,34 +355,66 @@ fn decorated_run_paints_lines_around_the_glyphs_at_the_exact_offsets() -> TestRe
     Ok(())
 }
 
-#[test]
-fn coincident_lines_stack_into_one_command() -> TestResult {
-    let line = decoration(
-        TextDecorationLine::Underline,
-        TextDecorationStyle::Solid,
-        DecorationMetric::Px(2.0),
-        DecorationMetric::Px(3.0),
-    )?;
-    let mut nested = run(vec![glyph(3, 0.0, BASELINE)], Vec::new())?;
-    nested.propagated = Some(PropagatedDecorations {
-        lines: vec![line; 100].into(),
+/// A run that takes `depth` lines from its ancestors.
+fn run_under(line: TextDecoration, depth: usize) -> Result<GlyphRun, String> {
+    let mut run = run(vec![glyph(3, 0.0, BASELINE)], Vec::new())?;
+    run.propagated = Some(PropagatedDecorations {
+        lines: vec![line; depth].into(),
         baseline: BASELINE,
     });
-    let scene = lower_with(&display_list(nested)?, &mut Provider::new())?;
-    let stacked: Vec<u32> = scene
-        .commands
-        .iter()
-        .filter_map(|command| match command {
-            DisplayCommand::StackedRect { layers, .. } => Some(*layers),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        stacked,
-        [100],
-        "no line is dropped and none has its own command"
-    );
-    assert_eq!(solid_rects(&scene), [] as [Rect; 0]);
+    Ok(run)
+}
+
+/// A scene grows with its runs, not with the number of boxes above them or the
+/// dashes their lines break into, and every run under the same boxes shares one
+/// set of lines.
+#[test]
+fn nested_lines_stay_one_shared_command_per_run() -> TestResult {
+    const RUNS: usize = 40;
+    for style in [
+        TextDecorationStyle::Solid,
+        TextDecorationStyle::Double,
+        TextDecorationStyle::Dotted,
+        TextDecorationStyle::Wavy,
+    ] {
+        let line = decoration(
+            TextDecorationLine::Underline,
+            style,
+            DecorationMetric::Px(2.0),
+            DecorationMetric::Px(3.0),
+        )?;
+        let under = run_under(line, 500)?;
+        let item = display_list(under)?;
+        let list = DisplayList {
+            items: item.items.iter().cloned().cycle().take(RUNS).collect(),
+        };
+        let scene = lower_with(&list, &mut Provider::new())?;
+        let sets: Vec<_> = scene
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::TextLines { lines, .. } => Some(lines),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), RUNS, "{style:?}: one line command per run");
+        assert_eq!(scene.commands.len(), 2 * RUNS, "{style:?}: and its glyphs");
+        assert!(
+            sets.iter().all(|set| Arc::ptr_eq(set, sets[0])),
+            "{style:?}: the runs share one set"
+        );
+        // No line is dropped: translucent ones composite once for each box.
+        let paints = &line_pieces(&scene)?[0].1;
+        assert_eq!(
+            paints.iter().map(|paint| paint.count).sum::<u32>(),
+            if style == TextDecorationStyle::Wavy {
+                500
+            } else {
+                1
+            },
+            "{style:?}: an opaque line on whole pixels needs drawing once"
+        );
+    }
     Ok(())
 }
 
@@ -383,16 +437,50 @@ fn vertical_runs_carry_their_lines_down_the_column() -> TestResult {
             line(TextDecorationLine::Overline)?,
         ],
     )?;
-    upright.vertical = true;
+    upright.orientation = LineOrientation::ColumnUnderLeft;
     let column = upright.bounds;
     let em = upright.face.size_px;
     let scene = lower_with(&display_list(upright)?, &mut Provider::new())?;
     let rect = |x0, x1| Rect::new(x0, column.y0, x1, column.y1).map_err(|e| e.to_string());
     assert_eq!(
-        solid_rects(&scene),
+        solid_rects(&scene)?,
         [
             rect(column.x0 - 2.0, column.x0)?,
             rect(column.x0 + em, column.x0 + em + 2.0)?,
+        ]
+    );
+    Ok(())
+}
+
+/// Spec: CSS Writing Modes 4 §4.1 and §6. `sideways-lr` turns its text so that
+/// the under side is on the right.
+#[test]
+fn sideways_lr_runs_put_the_underline_on_the_right() -> TestResult {
+    let line = |kind| {
+        decoration(
+            kind,
+            TextDecorationStyle::Solid,
+            DecorationMetric::Px(2.0),
+            DecorationMetric::Auto,
+        )
+    };
+    let mut turned = run(
+        vec![glyph(3, 0.0, BASELINE)],
+        vec![
+            line(TextDecorationLine::Underline)?,
+            line(TextDecorationLine::Overline)?,
+        ],
+    )?;
+    turned.orientation = LineOrientation::ColumnUnderRight;
+    let column = turned.bounds;
+    let em = turned.face.size_px;
+    let scene = lower_with(&display_list(turned)?, &mut Provider::new())?;
+    let rect = |x0, x1| Rect::new(x0, column.y0, x1, column.y1).map_err(|e| e.to_string());
+    assert_eq!(
+        solid_rects(&scene)?,
+        [
+            rect(column.x0 + em, column.x0 + em + 2.0)?,
+            rect(column.x0 - 2.0, column.x0)?,
         ]
     );
     Ok(())
@@ -429,14 +517,11 @@ fn decoration_colors_carry_the_run_alpha() -> TestResult {
     )
     .map_err(|err| err.to_string())?;
     let expected = color((0, 128, 0, 255))?;
-    let found = scene
-        .commands
-        .iter()
-        .find_map(|command| match command {
-            DisplayCommand::SolidRect { color, .. } => Some(*color),
-            _ => None,
-        })
-        .ok_or("no decoration rect")?;
+    let found = line_pieces(&scene)?
+        .first()
+        .and_then(|(_, paints)| paints.first())
+        .map(|paint| paint.color)
+        .ok_or("no decoration line")?;
     assert!(
         (found.a - expected.a * 0.5).abs() <= 1.0e-6,
         "decoration alpha {} must be the run opacity times the color alpha {}",
@@ -550,13 +635,9 @@ fn non_solid_decorations_lower_to_patterns_not_a_solid_rect() -> TestResult {
     )?];
     let list = display_list(run(vec![glyph(3, 0.0, BASELINE)], decorations)?)?;
     let scene = lower_with(&list, &mut Provider::new())?;
-    let dash_widths: Vec<f32> = scene
-        .commands
+    let dash_widths: Vec<f32> = solid_rects(&scene)?
         .iter()
-        .filter_map(|command| match command {
-            ae_raster::DisplayCommand::SolidRect { rect, .. } => Some(rect.x1 - rect.x0),
-            _ => None,
-        })
+        .map(|rect| rect.x1 - rect.x0)
         .collect();
     // A dashed underline is several short strokes, not one bar across the run.
     let strokes = dash_widths.iter().filter(|width| **width <= 3.0).count();
@@ -680,7 +761,7 @@ fn rotated_decorations_lower_to_quads_not_device_rects() -> TestResult {
     )
     .map_err(|err| err.to_string())?;
     assert!(
-        solid_rects(&scene).is_empty(),
+        solid_rects(&scene)?.is_empty(),
         "a rotated underline is not an axis-aligned rect"
     );
     let fills = scene
@@ -688,7 +769,11 @@ fn rotated_decorations_lower_to_quads_not_device_rects() -> TestResult {
         .iter()
         .filter(|command| matches!(command, DisplayCommand::FillPath { .. }))
         .count();
-    assert_eq!(fills, 2, "one glyph outline plus one underline quad");
+    assert_eq!(fills, 1, "the glyph outline");
+    assert!(
+        matches!(&line_pieces(&scene)?[..], [(LineGeometry::Paths(quads), _)] if quads.len() == 1),
+        "and one underline quad"
+    );
     Ok(())
 }
 

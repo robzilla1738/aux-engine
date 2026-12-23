@@ -1970,6 +1970,30 @@ mod tests {
         decode(&render_html(&html, &options(200.0))?)
     }
 
+    /// A page's commands grow with its text runs, not with the boxes decorating
+    /// them or the dashes their lines break into.
+    #[test]
+    fn deeply_nested_decorations_add_no_commands() -> TestResult {
+        let commands = |style: &str, depth: usize| -> Result<usize, Box<dyn Error>> {
+            let html = format!(
+                "<!doctype html><style>u {{ text-decoration-style: {style} }}</style>{}{}{}",
+                "<u>".repeat(depth),
+                "<span>word </span>".repeat(40),
+                "</u>".repeat(depth)
+            );
+            Ok(render_html(&html, &options(200.0))?
+                .diagnostics
+                .scene_commands)
+        };
+        for style in ["solid", "double", "dotted", "wavy"] {
+            let shallow = commands(style, 1)?;
+            // A line command and a glyph command for each word.
+            assert_eq!(shallow, 80, "{style}");
+            assert_eq!(commands(style, 60)?, shallow, "{style}");
+        }
+        Ok(())
+    }
+
     /// Spec: CSS Text Decoration 4 §2.1 and §5.1.
     #[test]
     fn an_ancestors_underline_paints_over_a_descendants_background() -> TestResult {

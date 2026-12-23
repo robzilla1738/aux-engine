@@ -33,6 +33,7 @@ use ae_gpu::{
 use crate::RasterError;
 use crate::color::{ColorSpace, LinearColor, quantize_u8};
 use crate::cpu::{REFERENCE_FLATTEN_TOLERANCE, REFERENCE_SAMPLES_PER_AXIS};
+use crate::decoration::{LineGeometry, LineSet, LineSpan};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::glyph::GlyphMask;
 use crate::path::{FillRule, LineSegment, Path};
@@ -1283,27 +1284,73 @@ impl HybridRasterizer {
         // Top of stack helper: `None` means writing directly into `target.buffer`.
         for (idx, command) in scene.commands.iter().enumerate() {
             match command {
-                DisplayCommand::StackedRect {
-                    rect,
-                    color,
-                    clip,
-                    layers,
-                } => {
-                    if active_bounds(&stack, root_bounds).is_some()
+                DisplayCommand::TextLines { lines, span, clip } => {
+                    if let Some(ab) = active_bounds(&stack, root_bounds)
                         && let Some(c) = effective_clip(*clip, scene)
-                        && rect.pixel_snap().intersection(c).is_some()
                     {
-                        for _ in 0..*layers {
-                            rect_batch.push(QuadInstanceData::solid(*rect, *color, c));
-                            if rect_batch.len() >= MAX_RECT_BATCH {
-                                self.flush_rects(
-                                    &mut target.buffer,
-                                    &mut stack,
-                                    root_bounds,
-                                    &mut rect_batch,
-                                )?;
+                        lines.draw(span, *clip, ab.to_rect(), |geometry, paints| {
+                            for paint in paints {
+                                for _ in 0..paint.count {
+                                    match geometry {
+                                        LineGeometry::Rects(rects) => {
+                                            for rect in rects {
+                                                if rect.pixel_snap().intersection(c).is_none() {
+                                                    continue;
+                                                }
+                                                rect_batch.push(QuadInstanceData::solid(
+                                                    *rect,
+                                                    paint.color,
+                                                    c,
+                                                ));
+                                                if rect_batch.len() >= MAX_RECT_BATCH {
+                                                    self.flush_rects(
+                                                        &mut target.buffer,
+                                                        &mut stack,
+                                                        root_bounds,
+                                                        &mut rect_batch,
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                        LineGeometry::Paths(paths) => {
+                                            self.flush_rects(
+                                                &mut target.buffer,
+                                                &mut stack,
+                                                root_bounds,
+                                                &mut rect_batch,
+                                            )?;
+                                            for path in paths {
+                                                let strips = build_path_strips(
+                                                    path,
+                                                    FillRule::NonZero,
+                                                    *clip,
+                                                    scene.width,
+                                                    scene.height,
+                                                    ab,
+                                                )?;
+                                                if strips.is_empty() {
+                                                    continue;
+                                                }
+                                                let buf = active_buffer_mut(
+                                                    &mut target.buffer,
+                                                    &mut stack,
+                                                )?;
+                                                self.dispatch_strips(
+                                                    buf,
+                                                    ab,
+                                                    &strips,
+                                                    0,
+                                                    paint.color,
+                                                    &self.dummy_buf,
+                                                    ab,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        }
+                            Ok::<(), RasterError>(())
+                        })?;
                     }
                 }
                 DisplayCommand::SolidRect { rect, color, clip } => {
@@ -1674,27 +1721,49 @@ impl HybridRasterizer {
         self.device
             .write_texture(target, &clear_bytes)
             .map_err(RasterError::Gpu)?;
-        let root_bounds = PixelBounds {
-            x0: 0,
-            y0: 0,
-            x1: scene.width,
-            y1: scene.height,
-        };
         let mut batch = Vec::new();
         for command in &scene.commands {
             match command {
-                DisplayCommand::StackedRect {
-                    rect,
-                    color,
-                    clip,
-                    layers,
-                } => {
-                    if let Some(c) = effective_clip(*clip, scene)
-                        && rect.pixel_snap().intersection(c).is_some()
-                    {
-                        for _ in 0..*layers {
-                            batch.push(QuadInstanceData::solid(*rect, *color, c));
-                        }
+                DisplayCommand::TextLines { lines, span, clip } => {
+                    if let Some(c) = effective_clip(*clip, scene) {
+                        lines.draw(span, *clip, scene.bounds(), |geometry, paints| {
+                            for paint in paints {
+                                for _ in 0..paint.count {
+                                    match geometry {
+                                        LineGeometry::Rects(rects) => batch.extend(
+                                            rects
+                                                .iter()
+                                                .filter(|rect| {
+                                                    rect.pixel_snap().intersection(c).is_some()
+                                                })
+                                                .map(|rect| {
+                                                    QuadInstanceData::solid(*rect, paint.color, c)
+                                                }),
+                                        ),
+                                        LineGeometry::Paths(paths) => {
+                                            self.flush_render_pass_quads(
+                                                quad_pipeline,
+                                                scene,
+                                                target,
+                                                &mut batch,
+                                            )?;
+                                            for path in paths {
+                                                self.render_pass_path(
+                                                    strip_pipeline,
+                                                    scene,
+                                                    target,
+                                                    path,
+                                                    FillRule::NonZero,
+                                                    paint.color,
+                                                    *clip,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok::<(), RasterError>(())
+                        })?;
                     }
                 }
                 DisplayCommand::SolidRect { rect, color, clip } => {
@@ -1723,67 +1792,15 @@ impl HybridRasterizer {
                     clip,
                 } => {
                     self.flush_render_pass_quads(quad_pipeline, scene, target, &mut batch)?;
-                    let strips = build_path_strips(
+                    self.render_pass_path(
+                        strip_pipeline,
+                        scene,
+                        target,
                         path,
                         *fill_rule,
+                        *color,
                         *clip,
-                        scene.width,
-                        scene.height,
-                        root_bounds,
                     )?;
-                    if !strips.is_empty() {
-                        let strip_bytes = encode_strips(&strips);
-                        let strip_buf = self
-                            .device
-                            .create_buffer_with_data(&strip_bytes, BufferUsage::STORAGE_READ)
-                            .map_err(RasterError::Gpu)?;
-                        let mut pbytes = Vec::with_capacity(32);
-                        for v in [
-                            exact_u32_to_f32(scene.width),
-                            exact_u32_to_f32(scene.height),
-                            0.0,
-                            0.0,
-                            color.r,
-                            color.g,
-                            color.b,
-                            color.a,
-                        ] {
-                            push_f32(&mut pbytes, v);
-                        }
-                        let pbuf = self
-                            .device
-                            .create_buffer_with_data(&pbytes, BufferUsage::STORAGE_READ)
-                            .map_err(RasterError::Gpu)?;
-                        let count = u32::try_from(strips.len()).map_err(|_| {
-                            RasterError::Validation("too many strips for one draw".into())
-                        })?;
-                        let bindings = [
-                            BufferBinding {
-                                buffer: &strip_buf,
-                                offset: 0,
-                                index: 0,
-                            },
-                            BufferBinding {
-                                buffer: &pbuf,
-                                offset: 0,
-                                index: 1,
-                            },
-                        ];
-                        self.device
-                            .execute_render_pass(RenderPassDesc {
-                                pipeline: strip_pipeline,
-                                target,
-                                clear_color: None,
-                                vertex_buffers: &bindings,
-                                draw: DrawCommand {
-                                    topology: PrimitiveTopology::TriangleList,
-                                    first_vertex: 0,
-                                    vertex_count: 6,
-                                    instance_count: count,
-                                },
-                            })
-                            .map_err(RasterError::Gpu)?;
-                    }
                 }
                 DisplayCommand::FillGradient { .. }
                 | DisplayCommand::BackdropFilter { .. }
@@ -1805,6 +1822,87 @@ impl HybridRasterizer {
             }
         }
         self.flush_render_pass_quads(quad_pipeline, scene, target, &mut batch)
+    }
+
+    /// Fills one path on the render-pass target as instanced strips.
+    #[allow(clippy::too_many_arguments)]
+    fn render_pass_path(
+        &self,
+        strip_pipeline: &RenderPipeline,
+        scene: &DisplayScene,
+        target: &mut Texture,
+        path: &Path,
+        fill_rule: FillRule,
+        color: LinearColor,
+        clip: Option<Rect>,
+    ) -> Result<(), RasterError> {
+        let root_bounds = PixelBounds {
+            x0: 0,
+            y0: 0,
+            x1: scene.width,
+            y1: scene.height,
+        };
+        let strips = build_path_strips(
+            path,
+            fill_rule,
+            clip,
+            scene.width,
+            scene.height,
+            root_bounds,
+        )?;
+        if !strips.is_empty() {
+            let strip_bytes = encode_strips(&strips);
+            let strip_buf = self
+                .device
+                .create_buffer_with_data(&strip_bytes, BufferUsage::STORAGE_READ)
+                .map_err(RasterError::Gpu)?;
+            let mut pbytes = Vec::with_capacity(32);
+            for v in [
+                exact_u32_to_f32(scene.width),
+                exact_u32_to_f32(scene.height),
+                0.0,
+                0.0,
+                color.r,
+                color.g,
+                color.b,
+                color.a,
+            ] {
+                push_f32(&mut pbytes, v);
+            }
+            let pbuf = self
+                .device
+                .create_buffer_with_data(&pbytes, BufferUsage::STORAGE_READ)
+                .map_err(RasterError::Gpu)?;
+            let count = u32::try_from(strips.len())
+                .map_err(|_| RasterError::Validation("too many strips for one draw".into()))?;
+            let bindings = [
+                BufferBinding {
+                    buffer: &strip_buf,
+                    offset: 0,
+                    index: 0,
+                },
+                BufferBinding {
+                    buffer: &pbuf,
+                    offset: 0,
+                    index: 1,
+                },
+            ];
+            self.device
+                .execute_render_pass(RenderPassDesc {
+                    pipeline: strip_pipeline,
+                    target,
+                    clear_color: None,
+                    vertex_buffers: &bindings,
+                    draw: DrawCommand {
+                        topology: PrimitiveTopology::TriangleList,
+                        first_vertex: 0,
+                        vertex_count: 6,
+                        instance_count: count,
+                    },
+                })
+                .map_err(RasterError::Gpu)?;
+        }
+        Ok(())
     }
 
     fn flush_render_pass_quads(
@@ -2947,6 +3045,16 @@ impl PixelBounds {
         self.x1.saturating_sub(self.x0)
     }
 
+    /// The same pixels as a rectangle.
+    fn to_rect(self) -> Rect {
+        Rect {
+            x0: exact_u32_to_f32(self.x0),
+            y0: exact_u32_to_f32(self.y0),
+            x1: exact_u32_to_f32(self.x1),
+            y1: exact_u32_to_f32(self.y1),
+        }
+    }
+
     const fn height(self) -> u32 {
         self.y1.saturating_sub(self.y0)
     }
@@ -3370,6 +3478,25 @@ fn effective_rect_bounds(
     PixelBounds::new(x0, y0, x1, y1)
 }
 
+/// Pixels decoration lines can touch, with a pixel around them for
+/// anti-aliased edges.
+fn text_line_bounds(
+    lines: &LineSet,
+    span: &LineSpan,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<PixelBounds> {
+    let bounds = lines.bounds(span)?;
+    let padded = Rect {
+        x0: bounds.x0 - 1.0,
+        y0: bounds.y0 - 1.0,
+        x1: bounds.x1 + 1.0,
+        y1: bounds.y1 + 1.0,
+    };
+    effective_rect_bounds(padded, clip, width, height)
+}
+
 fn path_pixel_bounds(
     path: &Path,
     clip: Option<Rect>,
@@ -3561,7 +3688,7 @@ fn compute_layer_bounds(
                 result[top.begin_idx] = top.drawn;
             }
             other @ (DisplayCommand::SolidRect { .. }
-            | DisplayCommand::StackedRect { .. }
+            | DisplayCommand::TextLines { .. }
             | DisplayCommand::LinearGradientRect { .. }
             | DisplayCommand::FillPath { .. }
             | DisplayCommand::FillGradient { .. }
@@ -3571,15 +3698,15 @@ fn compute_layer_bounds(
             | DisplayCommand::RepeatedImage { .. }) => {
                 if let Some(top) = stack.last_mut() {
                     let (b, is_bf) = match other {
-                        DisplayCommand::SolidRect { rect, color, clip }
-                        | DisplayCommand::StackedRect {
-                            rect, color, clip, ..
-                        } => (
+                        DisplayCommand::SolidRect { rect, color, clip } => (
                             (color.a > 0.0)
                                 .then(|| effective_rect_bounds(*rect, *clip, width, height))
                                 .flatten(),
                             false,
                         ),
+                        DisplayCommand::TextLines { lines, span, clip } => {
+                            (text_line_bounds(lines, span, *clip, width, height), false)
+                        }
                         DisplayCommand::LinearGradientRect { rect, clip, .. } => {
                             (effective_rect_bounds(*rect, *clip, width, height), false)
                         }

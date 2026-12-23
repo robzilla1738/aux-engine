@@ -202,6 +202,21 @@ pub struct TextDecoration {
     pub face: Option<Arc<FontFaceId>>,
 }
 
+/// Which way a run's decoration lines lie.
+///
+/// Spec: CSS Writing Modes 4 §4.1 and §6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LineOrientation {
+    /// Across the page, under the text's baseline.
+    #[default]
+    Horizontal,
+    /// Down the column, with the under side on the left.
+    ColumnUnderLeft,
+    /// Down the column, with the under side on the right, as `sideways-lr`
+    /// turns its text.
+    ColumnUnderRight,
+}
+
 /// The lines a run's ancestors draw across it.
 ///
 /// Spec: CSS Text Decoration 4 §2: a decorating box keeps the position of its
@@ -305,9 +320,8 @@ pub struct GlyphRun {
     pub shadows: Vec<TextShadow>,
     /// Emphasis marks for this run, when `text-emphasis-style` is not `none`.
     pub emphasis: Option<TextEmphasis>,
-    /// The run is set in a vertical writing mode, so its lines run down its
-    /// column.
-    pub vertical: bool,
+    /// Which way the run's decoration lines lie.
+    pub orientation: LineOrientation,
 }
 
 /// Coverage counters for text painting.
@@ -418,10 +432,8 @@ pub(super) fn emit_text(
         diagnostics.invalid_geometry += 1;
         return;
     }
-    let vertical = matches!(
-        style.get("writing-mode"),
-        Some(PropertyValue::Keyword(keyword)) if !keyword.eq_ignore_ascii_case("horizontal-tb")
-    );
+    let orientation = line_orientation(style);
+    let vertical = orientation != LineOrientation::Horizontal;
     if vertical {
         let ascent = narrow(fragment.line_ascent()).unwrap_or(0.0);
         let column_left = bounds.x0;
@@ -493,7 +505,7 @@ pub(super) fn emit_text(
         baseline,
         &glyphs,
         &face_indices,
-        vertical,
+        orientation,
         &decorations,
         propagated.as_ref(),
         &shadows,
@@ -501,6 +513,20 @@ pub(super) fn emit_text(
         diagnostics,
         items,
     );
+}
+
+/// The orientation of the lines of text set in `style`'s writing mode.
+fn line_orientation(style: &ComputedStyle) -> LineOrientation {
+    match style.get("writing-mode") {
+        Some(PropertyValue::Keyword(keyword)) if !keyword.eq_ignore_ascii_case("horizontal-tb") => {
+            if keyword.eq_ignore_ascii_case("sideways-lr") {
+                LineOrientation::ColumnUnderRight
+            } else {
+                LineOrientation::ColumnUnderLeft
+            }
+        }
+        _ => LineOrientation::Horizontal,
+    }
 }
 
 /// What lies above a text run: the lines of its decorating boxes and the
@@ -573,7 +599,7 @@ fn push_face_runs(
     baseline: f32,
     glyphs: &[ShapedGlyph],
     face_indices: &[Option<usize>],
-    vertical: bool,
+    orientation: LineOrientation,
     decorations: &[TextDecoration],
     propagated: Option<&PropagatedDecorations>,
     shadows: &[TextShadow],
@@ -613,7 +639,7 @@ fn push_face_runs(
                 propagated: run_propagated,
                 shadows: shadows.to_vec(),
                 emphasis: run_emphasis,
-                vertical,
+                orientation,
             }),
             transform: TransformNodeId::ROOT,
             clip: None,
@@ -1378,7 +1404,8 @@ mod tests {
     use ae_text::{FontSet, builtin_face};
 
     use super::{
-        DecorationMetric, GlyphRun, TextDecorationLine, TextDecorationStyle, TextDiagnostics,
+        DecorationMetric, GlyphRun, LineOrientation, TextDecorationLine, TextDecorationStyle,
+        TextDiagnostics,
     };
     use crate::builder::{DisplayListBuilder, StyleMap, build_display_list, fragment_slot};
     use crate::display::{DisplayItem, DisplayItemKind};
@@ -2246,7 +2273,7 @@ mod tests {
             12.0,
             &glyphs,
             &[Some(0), Some(7)],
-            false,
+            LineOrientation::Horizontal,
             &[],
             None,
             &[],

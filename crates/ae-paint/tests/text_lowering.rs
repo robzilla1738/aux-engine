@@ -88,6 +88,7 @@ fn run(glyphs: Vec<ShapedGlyph>, decorations: Vec<TextDecoration>) -> Result<Gly
         propagated: None,
         shadows: Vec::new(),
         emphasis: None,
+        vertical: false,
     })
 }
 
@@ -360,6 +361,40 @@ fn coincident_lines_stack_into_one_command() -> TestResult {
         "no line is dropped and none has its own command"
     );
     assert_eq!(solid_rects(&scene), [] as [Rect; 0]);
+    Ok(())
+}
+
+/// Spec: CSS Writing Modes 4 §4.1. A vertical run's lines run down its column,
+/// the underline on the left of the glyphs and the overline on the right.
+#[test]
+fn vertical_runs_carry_their_lines_down_the_column() -> TestResult {
+    let line = |kind| {
+        decoration(
+            kind,
+            TextDecorationStyle::Solid,
+            DecorationMetric::Px(2.0),
+            DecorationMetric::Auto,
+        )
+    };
+    let mut upright = run(
+        vec![glyph(3, 0.0, BASELINE)],
+        vec![
+            line(TextDecorationLine::Underline)?,
+            line(TextDecorationLine::Overline)?,
+        ],
+    )?;
+    upright.vertical = true;
+    let column = upright.bounds;
+    let em = upright.face.size_px;
+    let scene = lower_with(&display_list(upright)?, &mut Provider::new())?;
+    let rect = |x0, x1| Rect::new(x0, column.y0, x1, column.y1).map_err(|e| e.to_string());
+    assert_eq!(
+        solid_rects(&scene),
+        [
+            rect(column.x0 - 2.0, column.x0)?,
+            rect(column.x0 + em, column.x0 + em + 2.0)?,
+        ]
+    );
     Ok(())
 }
 

@@ -305,6 +305,9 @@ pub struct GlyphRun {
     pub shadows: Vec<TextShadow>,
     /// Emphasis marks for this run, when `text-emphasis-style` is not `none`.
     pub emphasis: Option<TextEmphasis>,
+    /// The run is set in a vertical writing mode, so its lines run down its
+    /// column.
+    pub vertical: bool,
 }
 
 /// Coverage counters for text painting.
@@ -490,6 +493,7 @@ pub(super) fn emit_text(
         baseline,
         &glyphs,
         &face_indices,
+        vertical,
         &decorations,
         propagated.as_ref(),
         &shadows,
@@ -569,6 +573,7 @@ fn push_face_runs(
     baseline: f32,
     glyphs: &[ShapedGlyph],
     face_indices: &[Option<usize>],
+    vertical: bool,
     decorations: &[TextDecoration],
     propagated: Option<&PropagatedDecorations>,
     shadows: &[TextShadow],
@@ -608,6 +613,7 @@ fn push_face_runs(
                 propagated: run_propagated,
                 shadows: shadows.to_vec(),
                 emphasis: run_emphasis,
+                vertical,
             }),
             transform: TransformNodeId::ROOT,
             clip: None,
@@ -2240,6 +2246,7 @@ mod tests {
             12.0,
             &glyphs,
             &[Some(0), Some(7)],
+            false,
             &[],
             None,
             &[],

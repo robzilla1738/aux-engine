@@ -582,6 +582,7 @@ fn lower_text_shadow(
         propagated: None,
         shadows: Vec::new(),
         emphasis: None,
+        vertical: run.vertical,
     };
     if plain {
         emit_plain_glyph_run(
@@ -901,11 +902,22 @@ fn lower_decorations(
                 metrics
             }
         };
-        let span = Rect {
-            x0: run.bounds.x0 + pass.offset.0,
-            y0: baseline + pass.offset.1,
-            x1: run.bounds.x1 + pass.offset.0,
-            y1: run.bounds.y1 + pass.offset.1,
+        let span = if run.vertical {
+            // Along the column, in the transposed space `lower_decoration`
+            // maps back: x is the page's y, and y is the page's x.
+            Rect {
+                x0: run.bounds.y0 + pass.offset.1,
+                y0: run.bounds.x0 + pass.offset.0,
+                x1: run.bounds.y1 + pass.offset.1,
+                y1: run.bounds.x1 + pass.offset.0,
+            }
+        } else {
+            Rect {
+                x0: run.bounds.x0 + pass.offset.0,
+                y0: baseline + pass.offset.1,
+                x1: run.bounds.x1 + pass.offset.0,
+                y1: run.bounds.y1 + pass.offset.1,
+            }
         };
         let line = match pass.color {
             None => Cow::Borrowed(decoration),
@@ -914,7 +926,8 @@ fn lower_decorations(
                 ..decoration.clone()
             }),
         };
-        lower_decoration(span, &line, &metrics, paint, transform, clip, commands)?;
+        let em = run.vertical.then_some(face.size_px);
+        lower_decoration(span, em, &line, &metrics, paint, transform, clip, commands)?;
     }
     Ok(())
 }
@@ -943,9 +956,14 @@ fn decoration_face_metrics(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_decoration(
-    // The run's horizontal extent; `y0` is the baseline to measure from.
+    // The run's inline extent; `y0` is the baseline to measure from, or for a
+    // vertical run the near side of its column.
     span: Rect,
+    // The em size of a vertical run, whose glyphs stand between `y0` and
+    // `y0 + em` of the transposed `span`.
+    vertical_em: Option<f32>,
     decoration: &TextDecoration,
     metrics: &DecorationMetrics,
     paint: DirectPaint<'_>,
@@ -968,11 +986,31 @@ fn lower_decoration(
             decoration.line
         )));
     }
+    // Spec: CSS Writing Modes 4 §4.1 — in a vertical line the under side of
+    // upright text is its left and the over side its right.
+    let top = match (vertical_em, decoration.line) {
+        (None, _) => span.y0 + offset,
+        (Some(_), TextDecorationLine::Underline) => match decoration.offset {
+            crate::DecorationMetric::Px(value) => span.y0 - value - thickness,
+            crate::DecorationMetric::Auto => span.y0 - thickness,
+        },
+        (Some(em), TextDecorationLine::Overline) => span.y0 + em,
+        (Some(em), TextDecorationLine::LineThrough) => span.y0 + (em - thickness) * 0.5,
+    };
     let local = Rect {
         x0: span.x0,
-        y0: span.y0 + offset,
+        y0: top,
         x1: span.x1,
-        y1: span.y0 + offset + thickness,
+        y1: top + thickness,
+    };
+    // Vertical lines are built as horizontal ones with x and y exchanged.
+    let exchange = AffineTransform {
+        a: 0.0,
+        b: 1.0,
+        c: 1.0,
+        d: 0.0,
+        e: 0.0,
+        f: 0.0,
     };
     // Spec: CSS Text Decoration 4 §2.4 — thickness floors at one device pixel.
     // Patterns derive from the device thickness so dashes and dots stay
@@ -980,9 +1018,21 @@ fn lower_decoration(
     let color = tone(decoration.color, paint);
     // An axis-aligned rect lowers to a device rect exactly; a rotated or
     // skewed run needs the quad itself. Spec: CSS Transforms 1 §5.
+    let upright = is_axis_aligned(transform);
+    let transform = match vertical_em {
+        None => transform,
+        Some(_) => transform.multiply(exchange),
+    };
     let rotated = !is_axis_aligned(transform);
     let mut rect = |part: Rect| {
-        if rotated {
+        if vertical_em.is_some() && upright {
+            // Still a device rect once mapped back.
+            let mut device = transform.transform_rect_bounds(part);
+            device.x1 = device.x1.max(device.x0 + 1.0);
+            if device.y1 > device.y0 {
+                push_stacked_rect(device, color, clip, commands);
+            }
+        } else if rotated {
             push_decoration_quad(part, color, transform, clip, commands);
         } else {
             push_decoration_rect(part, color, transform, clip, commands);

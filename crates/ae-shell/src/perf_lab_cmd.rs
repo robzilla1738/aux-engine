@@ -224,8 +224,10 @@ impl LabSession {
     }
 }
 
-/// Fetches `url` through the shared network profile and opens one kernel tab,
-/// returning after its first frame has been composited and presented.
+/// Fetches `url` through the shared network profile and opens one kernel tab
+/// the way the window does, host system fonts attached where the platform can
+/// list them, returning after its first frame has been composited and
+/// presented.
 fn open_lab_tab(
     url: &str,
     launcher: &ProcessLauncher,
@@ -240,7 +242,7 @@ fn open_lab_tab(
         width: LAB_VIEWPORT.0,
         height: LAB_VIEWPORT.1,
     };
-    InteractiveBrowser::open_with_kernel(
+    InteractiveBrowser::open_for_window_with_kernel(
         surface,
         launcher.clone(),
         Arc::clone(kernel),
@@ -248,6 +250,7 @@ fn open_lab_tab(
         &fetched.final_url,
         &fetched.html,
         None,
+        LAB_VIEWPORT,
     )
     .map_err(|err| format!("open tab for {url}: {err}"))
 }

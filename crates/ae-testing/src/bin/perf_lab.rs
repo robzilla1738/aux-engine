@@ -43,9 +43,9 @@ use ae_testing::frame::{
 };
 use ae_testing::memory::{
     AUX_PER_TAB_PSS_BUDGET_BYTES, AuxBrowserConfig, ChromeConfig, FIXTURE_PAGE_BYTES,
-    FixtureServer, MEMORY_TAB_COUNTS, MemoryError, MemoryGateVerdict, MemoryRow, SettleConfig,
-    evaluate_memory_gate, fixture_page_html, locate_workspace_binary, measure_aux_tabs,
-    measure_chrome_tabs,
+    FixtureServer, LAB_TABS_PER_PARTITION, MEMORY_LAB_WORKAROUNDS, MEMORY_TAB_COUNTS, MemoryError,
+    MemoryGateVerdict, MemoryRow, SettleConfig, evaluate_memory_gate, fixture_page_html,
+    locate_workspace_binary, measure_aux_tabs, measure_chrome_tabs,
 };
 use ae_testing::perf::{PerfReport, PerfRunOptions, local_workload, run_workload};
 use ae_testing::receipt::{
@@ -772,7 +772,7 @@ fn emit_lab_receipt(
             corpus: CorpusInfo::named("perf-lab-local"),
             selection: SelectionInfo {
                 kind: SelectionKind::Full,
-                expression: None,
+                expression: selection_label(inputs),
                 inventory_count: Some(counts.total),
             },
             counts,
@@ -867,6 +867,17 @@ fn lab_json(parsed: &LabArgs, report: &PerfReport, inputs: &LabInputs, gates: &[
         JsonValue::Bool(parsed.exit_policy == ExitPolicy::Enforce),
     );
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
+}
+
+/// Labels the receipt with the engine limits the memory lab works around, so
+/// that a reader of the receipt alone knows what its figures were taken under.
+fn selection_label(inputs: &LabInputs) -> Option<String> {
+    inputs.memory.as_ref().map(|_| {
+        format!(
+            "memory lab workarounds: {}",
+            MEMORY_LAB_WORKAROUNDS.join("; ")
+        )
+    })
 }
 
 fn startup_lab_json(inputs: &LabInputs) -> JsonValue {
@@ -1016,6 +1027,19 @@ fn memory_lab_json(inputs: &LabInputs) -> JsonValue {
         ("measured".to_owned(), JsonValue::Bool(true)),
         ("page_bytes".to_owned(), usize_number(FIXTURE_PAGE_BYTES)),
         (
+            "tabs_per_partition".to_owned(),
+            usize_number(LAB_TABS_PER_PARTITION),
+        ),
+        (
+            "workarounds".to_owned(),
+            JsonValue::Array(
+                MEMORY_LAB_WORKAROUNDS
+                    .iter()
+                    .map(|text| JsonValue::String((*text).to_owned()))
+                    .collect(),
+            ),
+        ),
+        (
             "page_path".to_owned(),
             JsonValue::String(MEMORY_PAGE_PATH.to_owned()),
         ),
@@ -1042,51 +1066,61 @@ fn memory_lab_json(inputs: &LabInputs) -> JsonValue {
         ("red".to_owned(), JsonValue::Bool(memory.verdict.red)),
     ]);
     if let Some(rows) = &memory.chrome_rows {
-        object.insert(
-            "chrome_rows".to_owned(),
-            JsonValue::Array(rows.iter().map(memory_row_json).collect()),
-        );
-        object.insert(
-            "chrome_marginal_per_tab_bytes".to_owned(),
-            memory
-                .verdict
-                .chrome_marginal_per_tab
-                .map_or(JsonValue::Null, number_u64),
-        );
-        object.insert(
-            "within_ratio".to_owned(),
-            memory
-                .verdict
-                .within_ratio
-                .map_or(JsonValue::Null, JsonValue::Bool),
-        );
-        object.insert(
-            "chrome_flags".to_owned(),
-            JsonValue::Array(
-                memory
-                    .chrome_flags
-                    .iter()
-                    .map(|flag| JsonValue::String(flag.clone()))
-                    .collect(),
-            ),
-        );
-        object.insert(
-            "chrome_version".to_owned(),
-            memory
-                .chrome_version
-                .clone()
-                .map_or(JsonValue::Null, JsonValue::String),
-        );
-        object.insert(
-            "claim".to_owned(),
-            JsonValue::String(if is_virtualized(&inputs.host) {
-                "refused-virtualized-host".to_owned()
-            } else {
-                "bare-metal".to_owned()
-            }),
-        );
+        chrome_json(&mut object, memory, rows, is_virtualized(&inputs.host));
     }
     JsonValue::Object(object)
+}
+
+/// Adds the Chrome comparison to the memory lab's object.
+fn chrome_json(
+    object: &mut BTreeMap<String, JsonValue>,
+    memory: &MemoryLabOutcome,
+    rows: &[MemoryRow],
+    virtualized: bool,
+) {
+    object.insert(
+        "chrome_rows".to_owned(),
+        JsonValue::Array(rows.iter().map(memory_row_json).collect()),
+    );
+    object.insert(
+        "chrome_marginal_per_tab_bytes".to_owned(),
+        memory
+            .verdict
+            .chrome_marginal_per_tab
+            .map_or(JsonValue::Null, number_u64),
+    );
+    object.insert(
+        "within_ratio".to_owned(),
+        memory
+            .verdict
+            .within_ratio
+            .map_or(JsonValue::Null, JsonValue::Bool),
+    );
+    object.insert(
+        "chrome_flags".to_owned(),
+        JsonValue::Array(
+            memory
+                .chrome_flags
+                .iter()
+                .map(|flag| JsonValue::String(flag.clone()))
+                .collect(),
+        ),
+    );
+    object.insert(
+        "chrome_version".to_owned(),
+        memory
+            .chrome_version
+            .clone()
+            .map_or(JsonValue::Null, JsonValue::String),
+    );
+    object.insert(
+        "claim".to_owned(),
+        JsonValue::String(if virtualized {
+            "refused-virtualized-host".to_owned()
+        } else {
+            "bare-metal".to_owned()
+        }),
+    );
 }
 
 fn memory_row_json(row: &MemoryRow) -> JsonValue {
@@ -1442,6 +1476,36 @@ mod tests {
             energy: Vec::new(),
             host: probe_host(),
         }
+    }
+
+    #[test]
+    fn report_and_receipt_name_the_memory_workarounds() -> Result<(), String> {
+        let mut measured = inputs(false, None);
+        assert_eq!(selection_label(&measured), None);
+        measured.memory = Some(MemoryLabOutcome {
+            aux_rows: Vec::new(),
+            chrome_rows: None,
+            chrome_flags: Vec::new(),
+            chrome_version: None,
+            chrome_sha256: None,
+            verdict: MemoryGateVerdict {
+                aux_marginal_per_tab: 1,
+                chrome_marginal_per_tab: None,
+                within_budget: true,
+                within_ratio: None,
+                red: false,
+            },
+            leaked: false,
+        });
+        let label = selection_label(&measured).ok_or("no receipt label")?;
+        let report = to_json_string_pretty(&memory_lab_json(&measured));
+        assert_eq!(LAB_TABS_PER_PARTITION, 12);
+        for workaround in MEMORY_LAB_WORKAROUNDS {
+            assert!(label.contains(workaround), "{label}");
+            assert!(report.contains(workaround), "{report}");
+        }
+        assert!(report.contains("\"tabs_per_partition\": 12"), "{report}");
+        Ok(())
     }
 
     #[test]

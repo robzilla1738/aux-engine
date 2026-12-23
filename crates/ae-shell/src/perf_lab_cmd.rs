@@ -13,11 +13,17 @@
 //! - `perf-lab tab-ready index=<i> renderer_pid=<p|unknown>` per tab.
 //! - `perf-lab ready tabs=<n> shell_pid=<pid>` once every tab presented.
 //!
+//! `--tabs-per-partition <n>` gives every `n` tabs their own storage
+//! partition, and so their own renderer process; without it all tabs share
+//! one.
+//!
 //! With `--hold`, stdin then accepts one command per line:
 //! - `grow` calls the page's own `window.__aePerfLabGrow` hook inside every
 //!   tab's renderer (the lab fixture builds its article content there, since
 //!   document markup over IPC is capped), answered by
-//!   `perf-lab grown tabs=<n> built_bytes=<sum>`.
+//!   `perf-lab grown tabs=<n> built_bytes=<sum> laid_out_px=<h> repainted=<r>`,
+//!   where `h` is the smallest height the built content was laid out at in any
+//!   tab and `r` counts the tabs whose pixels the content changed.
 //! - `leak` retains one extra copy of the live document inside every tab
 //!   (the lab's checked-in negative control; never on any page-driven path),
 //!   answered by `perf-lab leaked tabs=<n> retained_bytes=<sum>`.
@@ -37,12 +43,6 @@ use ae_shell_headless::net_loader::{NetworkPolicy, NetworkProfile, fetch_documen
 /// Viewport of every lab tab, device pixels.
 const LAB_VIEWPORT: (u32, u32) = (1024, 768);
 
-/// Same-site tabs sharing one storage partition, and so one renderer
-/// process. One renderer holds at most `ae_ipc_schema::MAX_LIVE_VIEWS` (16)
-/// live views today, so the lab spreads tabs over partitions in groups of
-/// twelve, the way a profile spreads load across site processes.
-const TABS_PER_PARTITION: usize = 12;
-
 /// Retains one extra copy of the live document (its element tree plus its
 /// held content and one fresh serialization of both) inside the tab's
 /// renderer. The copy is pinned on `window` so the GC keeps it for the life
@@ -51,10 +51,6 @@ const TABS_PER_PARTITION: usize = 12;
 const LEAK_ONE_DOCUMENT_JS: &str = "(function () { \
      var copy = document.documentElement.cloneNode(true); \
      var retained = document.documentElement.outerHTML; \
-     if (window.__aePerfLabStore) { \
-       copy.appendChild(window.__aePerfLabStore.cloneNode(true)); \
-       retained += window.__aePerfLabStore.textContent; \
-     } \
      window.__perfLabRetained = (window.__perfLabRetained || []); \
      window.__perfLabRetained.push(copy, retained); \
      return String(retained.length); \
@@ -65,12 +61,17 @@ const LEAK_ONE_DOCUMENT_JS: &str = "(function () { \
 /// stays inside the kernel's request deadline.
 const GROW_CONTENT_JS: &str = "(window.__aePerfLabGrow ? String(window.__aePerfLabGrow()) : '0')";
 
+/// Reads the height the built content is laid out at, forcing layout.
+const LAID_OUT_HEIGHT_JS: &str =
+    "String(window.__aePerfLabStore ? window.__aePerfLabStore.offsetHeight : 0)";
+
 /// Reads how much content the page wants built in total.
 const GROW_TARGET_JS: &str = "String(window.__aePerfLabTarget || 0)";
 
 struct LabArgs {
     url: String,
     tabs: usize,
+    tabs_per_partition: Option<std::num::NonZeroUsize>,
     renderer: Option<PathBuf>,
     hold: bool,
 }
@@ -78,6 +79,7 @@ struct LabArgs {
 fn parse_lab_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<LabArgs, String> {
     let mut url = None;
     let mut tabs = 1_usize;
+    let mut tabs_per_partition = None;
     let mut renderer = None;
     let mut hold = false;
     let mut iter = args.into_iter();
@@ -98,6 +100,12 @@ fn parse_lab_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
                     return Err("--tabs must be at least 1".to_owned());
                 }
             }
+            "--tabs-per-partition" => {
+                let value = next_string(&mut iter, "--tabs-per-partition")?;
+                tabs_per_partition = Some(value.parse().map_err(|_| {
+                    format!("--tabs-per-partition must be a positive integer, got {value:?}")
+                })?);
+            }
             "--renderer" => {
                 renderer = Some(PathBuf::from(next_string(&mut iter, "--renderer")?));
             }
@@ -110,6 +118,7 @@ fn parse_lab_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
     Ok(LabArgs {
         url: url.ok_or("perf-lab needs --url <http(s) url>")?,
         tabs,
+        tabs_per_partition,
         renderer,
         hold,
     })
@@ -147,8 +156,11 @@ pub(crate) fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
         // builds its content builds distinct bytes per tab.
         let separator = if parsed.url.contains('?') { '&' } else { '?' };
         let tab_url = format!("{}{separator}seed={}", parsed.url, 1_000_003 * (index + 1));
-        let group = u64::try_from(index / TABS_PER_PARTITION)
-            .map_err(|_| "tab index overflows the partition id".to_owned())?;
+        let group = parsed
+            .tabs_per_partition
+            .map_or(0, |size| index / size.get());
+        let group =
+            u64::try_from(group).map_err(|_| "tab index overflows the partition id".to_owned())?;
         let partition = StoragePartitionId::new(1 + group);
         let browser = open_lab_tab(&tab_url, &launcher, &kernel, partition, &profile)?;
         if index == 0 {
@@ -216,16 +228,7 @@ fn hold_loop(tabs: &mut [InteractiveBrowser]) -> Result<(), String> {
         let line = line.map_err(|err| format!("perf-lab stdin: {err}"))?;
         match line.trim() {
             "exit" => return Ok(()),
-            "grow" => {
-                let mut built: u64 = 0;
-                for browser in tabs.iter_mut() {
-                    built = built.saturating_add(grow_tab_content(browser)?);
-                }
-                emit(&format!(
-                    "perf-lab grown tabs={} built_bytes={built}",
-                    tabs.len()
-                ))?;
-            }
+            "grow" => emit(&grow_tabs(tabs)?)?,
             "leak" => {
                 let retained = eval_sum_in_tabs(tabs, LEAK_ONE_DOCUMENT_JS, "leak")?;
                 emit(&format!(
@@ -239,6 +242,35 @@ fn hold_loop(tabs: &mut [InteractiveBrowser]) -> Result<(), String> {
     }
     // Stdin closed without `exit`: the lab died; shut down cleanly anyway.
     Ok(())
+}
+
+/// Builds every tab's content and reports, from the pixels and layout of the
+/// renderers, that it is really on the page.
+fn grow_tabs(tabs: &mut [InteractiveBrowser]) -> Result<String, String> {
+    let mut built: u64 = 0;
+    let mut laid_out: Option<u64> = None;
+    let mut repainted = 0_usize;
+    for browser in tabs.iter_mut() {
+        let before = root_pixels(browser)?;
+        built = built.saturating_add(grow_tab_content(browser)?);
+        let height = eval_u64(browser, LAID_OUT_HEIGHT_JS, "content height")?;
+        laid_out = Some(laid_out.map_or(height, |least| least.min(height)));
+        repainted += usize::from(root_pixels(browser)? != before);
+    }
+    Ok(format!(
+        "perf-lab grown tabs={} built_bytes={built} laid_out_px={} repainted={repainted}",
+        tabs.len(),
+        laid_out.unwrap_or(0)
+    ))
+}
+
+/// The root frame's pixels as the window shows them.
+fn root_pixels(browser: &mut InteractiveBrowser) -> Result<Vec<u8>, String> {
+    let root = browser.root_frame();
+    browser
+        .frame_raster(root)
+        .map(|raster| raster.pixels)
+        .map_err(|err| format!("read frame pixels: {err}"))
 }
 
 /// Builds the page's whole content target in one tab, slice by slice.
@@ -318,6 +350,17 @@ mod tests {
         assert_eq!(parsed.url, "http://127.0.0.1:9/page");
         assert_eq!(parsed.tabs, 10);
         assert!(parsed.hold);
+        assert_eq!(parsed.tabs_per_partition, None);
+        let spread = parse_lab_args(
+            ["--url", "http://h/p", "--tabs-per-partition", "12"].map(std::ffi::OsString::from),
+        )?;
+        assert_eq!(
+            spread.tabs_per_partition.map(std::num::NonZeroUsize::get),
+            Some(12)
+        );
+        assert!(
+            parse_lab_args(["--tabs-per-partition", "0"].map(std::ffi::OsString::from)).is_err()
+        );
         assert!(parse_lab_args([std::ffi::OsString::from("--tabs"), "0".into()]).is_err());
         assert!(parse_lab_args([std::ffi::OsString::from("--bogus")]).is_err());
         assert!(parse_lab_args(std::iter::empty()).is_err());

@@ -51,6 +51,19 @@ pub const FIXTURE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// with the measurement attached, never part of an engine change.
 pub const AUX_PER_TAB_PSS_BUDGET_BYTES: u64 = 60 * 1024 * 1024;
 
+/// Same-site tabs the lab puts in one storage partition, and so in one
+/// renderer process.
+///
+/// A workaround: one renderer holds at most 16 live views.
+pub const LAB_TABS_PER_PARTITION: usize = 12;
+
+/// Engine limits the memory lab works around, written into the report and the
+/// receipt. Delete an entry together with its workaround.
+pub const MEMORY_LAB_WORKAROUNDS: [&str; 2] = [
+    "tabs are spread 12 to a storage partition: one renderer holds at most 16 live views",
+    "page content is built by script after load: large document markup cannot be loaded",
+];
+
 /// Memory lab failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryError {
@@ -81,11 +94,11 @@ fn harness(message: impl Into<String>) -> MemoryError {
 
 /// Builds the deterministic article fixture page.
 ///
-/// The markup itself stays small (today's renderer IPC carries at most
-/// `MAX_HTML_BYTES` of document markup, and the history serialization answer
-/// is capped lower still), so the page carries a `window.__aePerfLabGrow`
-/// hook that builds roughly `target_bytes` of article DOM inside the tab's
-/// own renderer when the lab sends `grow`. The build is seeded from the
+/// The markup itself stays small (see [`MEMORY_LAB_WORKAROUNDS`]), so the
+/// page carries a `window.__aePerfLabGrow` hook that builds roughly
+/// `target_bytes` of article DOM inside the tab's own renderer when the lab
+/// sends `grow`. The content is attached at the top of the article, so it is
+/// laid out and painted like any page content. The build is seeded from the
 /// tab's `seed` query parameter and deterministic, so each tab holds its own
 /// distinct content and both browsers hold identical per-tab bytes.
 #[must_use]
@@ -106,10 +119,7 @@ pub fn fixture_page_html(target_bytes: usize) -> String {
     html.push_str("</article><script>");
     // One `__aePerfLabGrow()` call builds at most one slice, so each renderer
     // evaluation stays far inside the kernel's request deadline; the lab
-    // calls it until `__aePerfLabBuilt` reaches `__aePerfLabTarget`. The
-    // article grows inside a detached element kept on `window` (the page is
-    // an SPA holding its content tree), so a slice never forces a full
-    // re-present of the growing document.
+    // calls it until `__aePerfLabBuilt` reaches `__aePerfLabTarget`.
     let _ = write!(
         html,
         "window.__aePerfLabTarget = {target_bytes};\
@@ -121,6 +131,8 @@ pub fn fixture_page_html(target_bytes: usize) -> String {
            return seed > 0 ? seed : 1234567;\
          }})();\
          window.__aePerfLabStore = document.createElement('div');\
+         document.getElementById('content').insertBefore(\
+           window.__aePerfLabStore, document.getElementById('content').firstChild);\
          window.__aePerfLabGrow = function () {{\
          var slice = 0;\
          var store = window.__aePerfLabStore;\
@@ -628,6 +640,33 @@ pub struct AuxTabsSession {
     pub shell_pid: u32,
     /// Tabs reported ready.
     pub tabs: usize,
+    /// Renderer process of each tab, as far as the browser named them.
+    pub renderer_pids: Vec<u32>,
+}
+
+/// What the browser reported after building every tab's content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrowReport {
+    /// Content bytes built over all tabs.
+    pub built_bytes: u64,
+    /// Smallest height the built content was laid out at in any tab.
+    pub laid_out_px: u64,
+    /// Tabs whose pixels the built content changed.
+    pub repainted: u64,
+}
+
+impl GrowReport {
+    fn parse(line: &str) -> Option<Self> {
+        let field = |name: &str| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix(name)?.parse::<u64>().ok())
+        };
+        Some(Self {
+            built_bytes: field("built_bytes=")?,
+            laid_out_px: field("laid_out_px=")?,
+            repainted: field("repainted=")?,
+        })
+    }
 }
 
 /// Longest wait for one protocol line from the browser under test. A cap,
@@ -649,6 +688,8 @@ impl AuxTabsSession {
             .arg(tabs.to_string())
             .arg("--renderer")
             .arg(&config.renderer_bin)
+            .arg("--tabs-per-partition")
+            .arg(LAB_TABS_PER_PARTITION.to_string())
             .arg("--hold")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -667,8 +708,19 @@ impl AuxTabsSession {
             lines,
             shell_pid,
             tabs: 0,
+            renderer_pids: Vec::with_capacity(tabs),
         };
-        session.await_line_with("perf-lab ready ")?;
+        loop {
+            let line = session.await_line_with("perf-lab ")?;
+            if line.starts_with("perf-lab ready ") {
+                break;
+            }
+            if let Some((_, pid)) = line.rsplit_once("renderer_pid=")
+                && let Ok(pid) = pid.trim().parse::<u32>()
+            {
+                session.renderer_pids.push(pid);
+            }
+        }
         session.tabs = tabs;
         Ok(session)
     }
@@ -722,16 +774,25 @@ impl AuxTabsSession {
     }
 
     /// Builds the fixture article inside every tab's renderer through the
-    /// page's `__aePerfLabGrow` hook, returning the built byte total.
+    /// page's `__aePerfLabGrow` hook.
     ///
     /// # Errors
-    /// Returns [`MemoryError::Harness`] on protocol failure.
-    pub fn grow_content(&mut self) -> Result<u64, MemoryError> {
+    /// Returns [`MemoryError::Harness`] on protocol failure, or when any tab
+    /// built the content without laying it out and painting it.
+    pub fn grow_content(&mut self) -> Result<GrowReport, MemoryError> {
         self.send("grow")?;
         let line = self.await_line_with("perf-lab grown ")?;
-        line.rsplit_once("built_bytes=")
-            .and_then(|(_, bytes)| bytes.trim().parse::<u64>().ok())
-            .ok_or_else(|| harness(format!("unparsable grow answer {line:?}")))
+        let report = GrowReport::parse(&line)
+            .ok_or_else(|| harness(format!("unparsable grow answer {line:?}")))?;
+        if report.built_bytes == 0 {
+            return Err(harness("fixture page built zero content bytes"));
+        }
+        if report.laid_out_px == 0 || report.repainted != self.tabs as u64 {
+            return Err(harness(format!(
+                "content was not laid out and painted in every tab: {line:?}"
+            )));
+        }
+        Ok(report)
     }
 
     /// Retains one extra copy of the live document in every tab (the gate's
@@ -961,7 +1022,7 @@ impl ChromeTabsSession {
             let now =
                 self.execute_u64("return window.__aePerfLabGrow ? window.__aePerfLabGrow() : '0'")?;
             if now >= target {
-                return Ok(());
+                break;
             }
             if now <= built {
                 return Err(harness(format!(
@@ -970,6 +1031,14 @@ impl ChromeTabsSession {
             }
             built = now;
         }
+        // Force the same layout the Aux side reports.
+        let height = self.execute_u64(
+            "return String(window.__aePerfLabStore ? window.__aePerfLabStore.offsetHeight : 0)",
+        )?;
+        if height == 0 {
+            return Err(harness("chrome tab built content it never laid out"));
+        }
+        Ok(())
     }
 
     /// Runs a synchronous script returning a numeric string.
@@ -1241,10 +1310,7 @@ pub fn measure_aux_tabs(
 ) -> Result<MemoryRow, MemoryError> {
     let steal_before = host_steal_ticks();
     let mut session = AuxTabsSession::launch(config, url, tabs)?;
-    let built = session.grow_content()?;
-    if built == 0 {
-        return Err(harness("fixture page built zero content bytes"));
-    }
+    session.grow_content()?;
     if leak_one_document_per_tab {
         let retained = session.leak_one_document_per_tab()?;
         if retained == 0 {
@@ -1520,10 +1586,29 @@ mod tests {
         };
         let two_tabs_content = 2 * 1024 * 1024_u64;
         let mut session = AuxTabsSession::launch(&config, &url, 2)?;
+        // The measured tree holds the renderer of every tab.
+        assert_eq!(session.renderer_pids.len(), 2);
+        let tree = process_tree_pids(session.shell_pid)?;
+        for pid in &session.renderer_pids {
+            assert_ne!(*pid, session.shell_pid);
+            assert!(tree.contains(pid), "renderer {pid} missing from {tree:?}");
+        }
         let baseline = settle_tree_pss(session.shell_pid, &settle)?;
-        let built = session.grow_content()?;
+        let report = session.grow_content()?;
+        let built = report.built_bytes;
         assert!(built >= two_tabs_content);
+        // Built content is on the page, not held in a detached element.
+        assert!(report.laid_out_px > 768, "{report:?}");
+        assert_eq!(report.repainted, 2);
         let grown = settle_tree_pss(session.shell_pid, &settle)?;
+        // The renderers hold the content, so a sampler that sees only the
+        // root process cannot account for it.
+        let root_only = process_pss_bytes(session.shell_pid)?.unwrap_or(0);
+        assert!(
+            grown.bytes >= root_only.saturating_add(built),
+            "tree PSS {} is not {built} bytes above the root process's {root_only}",
+            grown.bytes
+        );
         let retained = session.leak_one_document_per_tab()?;
         assert!(retained >= two_tabs_content / 2);
         let leaked = settle_tree_pss(session.shell_pid, &settle)?;

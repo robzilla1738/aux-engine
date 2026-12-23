@@ -475,6 +475,10 @@ pub enum Event {
         /// Transaction id.
         txn: u64,
     },
+    /// The server this page was talking to is gone, with everything it held for
+    /// the page: connections, transactions, and queued requests. Raised by the
+    /// transport; the server itself never sends it.
+    Lost,
     /// The transaction was rolled back.
     Aborted {
         /// Transaction id.

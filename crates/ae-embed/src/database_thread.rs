@@ -25,6 +25,8 @@ struct Reply {
     events: Vec<Event>,
     /// Answered a batch of commands rather than a poll.
     batch: bool,
+    /// How often the storage process had been restarted.
+    generation: u64,
 }
 
 /// What one page is owed.
@@ -34,6 +36,10 @@ struct Page {
     batches: usize,
     polling: bool,
     polled: Option<Instant>,
+    /// The process generation that knows this page.
+    generation: Option<u64>,
+    /// The page sent `Disconnect`; nothing more is owed to it.
+    gone: bool,
 }
 
 #[derive(Debug)]
@@ -79,6 +85,7 @@ impl DatabaseThread {
         commands: Vec<Command>,
     ) {
         let batch = !commands.is_empty();
+        let gone = commands.contains(&Command::Disconnect);
         let job = Job {
             key: key.clone(),
             page,
@@ -86,6 +93,7 @@ impl DatabaseThread {
         };
         let sent = self.worker(client).map(|worker| worker.jobs.send(job));
         let state = self.pages.entry(page).or_default();
+        state.gone |= gone;
         match sent {
             Some(Ok(())) if batch => state.batches += 1,
             Some(Ok(())) => {
@@ -104,6 +112,19 @@ impl DatabaseThread {
         } else {
             state.polling = false;
         }
+        if state.gone && state.batches == 0 {
+            self.pages.remove(&reply.page);
+            return;
+        }
+        // A restarted process has forgotten the page: tell it once, ahead of
+        // whatever the new process answered.
+        if state
+            .generation
+            .is_some_and(|known| known != reply.generation)
+        {
+            state.events.push(Event::Lost);
+        }
+        state.generation = Some(reply.generation);
         state.events.extend(reply.events);
     }
 
@@ -166,10 +187,12 @@ impl Drop for DatabaseThread {
 fn serve(client: &Mutex<StorageProcessClient>, jobs: &Receiver<Job>, replies: &Sender<Reply>) {
     for job in jobs {
         let events = exchange(client, &job).unwrap_or_else(|| failures(&job.commands));
+        let generation = client.lock().map_or(0, |client| client.restart_count());
         let reply = Reply {
             page: job.page,
             events,
             batch: !job.commands.is_empty(),
+            generation,
         };
         // The receiver goes away first when the partition is dropped; queued
         // writes are still carried out.

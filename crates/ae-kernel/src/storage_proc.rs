@@ -282,10 +282,9 @@ impl StorageProcessClient {
         commands: Vec<u8>,
     ) -> Result<Vec<Vec<u8>>, KernelError> {
         let result = self.idb_round_trips(scope, page, commands);
-        if matches!(
-            result,
-            Err(KernelError::Ipc(IpcError::Closed | IpcError::Io(_)))
-        ) {
+        // Whatever broke the exchange, the channel cannot be trusted to be in
+        // step: start over.
+        if matches!(result, Err(KernelError::Ipc(_))) {
             self.restart()?;
         }
         result
@@ -646,6 +645,9 @@ impl StorageServer {
             }
         };
         let slot = (key.clone(), page);
+        if commands.contains(&idb::Command::Disconnect) {
+            self.unsent.remove(&slot);
+        }
         let mut events = self.unsent.remove(&slot).unwrap_or_default();
         events.extend(self.service.idb(key, page, commands));
         let (bytes, taken) = idb_wire::encode_events_within(&mut events, MAX_IDB_BATCH_BYTES);

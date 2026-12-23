@@ -396,6 +396,7 @@ wire_enum!(Event:
     7 => Done { txn, request, result },
     8 => Committed { txn },
     9 => Aborted { txn, error },
+    10 => Lost {},
 );
 
 impl Wire for Output {

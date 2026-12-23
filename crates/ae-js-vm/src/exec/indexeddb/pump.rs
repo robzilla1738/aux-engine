@@ -287,8 +287,54 @@ fn retire<'gc>(vm: &mut Interp<'gc>, txn: u64) -> Result<(), Fail<'gc>> {
     release(vm, &found.key)
 }
 
+/// The server is gone with everything it held for this page: what was waiting
+/// fails, and the connections close.
+///
+/// Spec: W3C `IndexedDB` 3.0 §5.2 (close a connection, forced).
+fn lost<'gc>(vm: &mut Interp<'gc>) -> Result<(), Fail<'gc>> {
+    // Taken before any listener runs: what a listener starts goes to the new
+    // server and is not lost.
+    let transactions: Vec<u64> = vm.idb.transactions.keys().copied().collect();
+    let waiting: Vec<u64> = vm
+        .idb
+        .requests
+        .iter()
+        .filter(|(_, request)| {
+            matches!(
+                request.kind,
+                RequestKind::Open { .. } | RequestKind::Delete | RequestKind::Databases
+            )
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let open: Vec<String> = vm
+        .idb
+        .connections
+        .values_mut()
+        .filter(|connection| !connection.close_pending)
+        .map(|connection| {
+            connection.close_pending = true;
+            connection.key.clone()
+        })
+        .collect();
+    for txn in transactions {
+        let error = Some(("UnknownError", "The storage process was lost.".to_owned()));
+        if roll_back(vm, txn, error)? {
+            finish_abort(vm, txn)?;
+        }
+    }
+    for request in waiting {
+        failed(vm, request, ErrorKind::Unknown)?;
+    }
+    for key in open {
+        fire(vm, "close", PLAIN, &[key])?;
+    }
+    Ok(())
+}
+
 fn deliver<'gc>(vm: &mut Interp<'gc>, event: Event) -> Result<(), Fail<'gc>> {
     match event {
+        Event::Lost => lost(vm),
         Event::Done {
             txn,
             request,

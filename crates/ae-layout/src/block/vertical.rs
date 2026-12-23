@@ -12,6 +12,7 @@ use crate::fragment::PhysicalRect;
 use crate::fragment::SideEdges;
 use crate::tree::ElementNode;
 use crate::tree::Node;
+use crate::used::CENTRAL_BASELINE;
 use crate::used::UsedStyle;
 use crate::used::margin_px;
 use crate::used::resolve;
@@ -353,6 +354,19 @@ fn transposed_style(
     direction: Direction,
 ) -> ComputedStyle {
     let mut out = style.clone();
+    // The transposed box is laid out as horizontal text, so it has to be told
+    // which baseline its lines align on.
+    let sideways = matches!(mode, WritingMode::SidewaysRl | WritingMode::SidewaysLr)
+        || matches!(
+            style.get("text-orientation"),
+            Some(PropertyValue::Keyword(value)) if value.eq_ignore_ascii_case("sideways")
+        );
+    if !sideways {
+        out.custom_properties.insert(
+            CENTRAL_BASELINE.to_owned(),
+            ae_css::parser::parse_component_values_str("1"),
+        );
+    }
     let sides = side_map(mode, direction);
     for (transposed, physical) in [
         ("top", sides.top),

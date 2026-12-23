@@ -393,6 +393,9 @@ pub(crate) struct UsedStyle {
     pub block_ellipsis: BlockEllipsis,
     pub emphasis_skip: (bool, bool, bool, bool),
     pub is_vertical: bool,
+    /// Whether lines align on the central baseline: vertical text that is not
+    /// sideways (CSS Writing Modes 3 §4.1).
+    pub central_baseline: bool,
 }
 
 pub(crate) fn resolve_cached(
@@ -587,6 +590,7 @@ pub(crate) fn resolve_with_fonts(
         block_ellipsis: block_ellipsis_of(style),
         emphasis_skip: emphasis_skip_of(style),
         is_vertical: is_vertical_writing_mode(style),
+        central_baseline: style.custom_properties.get(CENTRAL_BASELINE).is_some(),
         font,
         features: or_fallback_with(crate::font_tuning::features(style), BTreeMap::new)?,
         font_size,
@@ -2102,6 +2106,10 @@ fn finite_u16(value: f64, min: u16, max: u16) -> Option<u16> {
     }
     format!("{rounded:.0}").parse().ok()
 }
+
+/// Set on the transposed style of a box in vertical text that is not
+/// `sideways`, whose dominant baseline is central (CSS Writing Modes 3 §4.1).
+pub(crate) const CENTRAL_BASELINE: &str = "--ae-central-baseline";
 
 fn is_vertical_writing_mode(style: &ComputedStyle) -> bool {
     matches!(

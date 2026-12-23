@@ -1425,6 +1425,7 @@ struct Strut {
     height: f64,
     font_size: f64,
     fixed_line_height: bool,
+    central_baseline: bool,
 }
 
 fn strut(ctx: &LineContext<'_>) -> Strut {
@@ -1441,6 +1442,7 @@ fn strut(ctx: &LineContext<'_>) -> Strut {
         height,
         font_size: ctx.block.font_size,
         fixed_line_height: ctx.block.line_height.is_some(),
+        central_baseline: ctx.block.central_baseline,
     }
 }
 
@@ -1728,12 +1730,20 @@ fn fit_line_with_hyphens(
     // to the lowest bottom, and the strut is one of those boxes.
     let ascent = line.ascent.max(strut.ascent);
     let descent = line.descent.max(strut.descent);
+    // On a central baseline every box is centred on it (CSS Writing Modes 3
+    // §4.1), so the line is as deep as the deepest box, however its ascent and
+    // descent divide the box when drawn sideways.
+    let height = if strut.central_baseline {
+        (line.ascent + line.descent).max(strut.height)
+    } else {
+        ascent + descent
+    };
     Fit {
         end: line.end,
         content_end: line.content_end,
         ink: line.ink,
         ascent,
-        height: (ascent + descent).max(line.detached_height),
+        height: height.max(line.detached_height),
         stuck: false,
         is_hyphen: broke_hyphen.is_some(),
         hyphen_run: broke_hyphen.map_or(0, |b| b.hyphen_run),

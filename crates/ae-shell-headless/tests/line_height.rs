@@ -46,6 +46,43 @@ fn a_line_box_adds_the_largest_ascent_to_the_largest_descent() -> TestResult {
     Ok(())
 }
 
+/// The block size of a vertical green block holding an empty inline-block 30px
+/// wide on a line of 20px Ahem.
+fn vertical_line_width(writing_mode: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    let fonts = PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt/fonts");
+    let mut options = RenderOptions::with_resource_dirs(200.0, Some(fonts), None);
+    options.viewport_height = 100.0;
+    let page = render_html(
+        &format!(
+            "<!doctype html><style>@font-face {{ font-family: Ahem; src: url('Ahem.ttf') }} \
+             body {{ margin: 0; background: white }} \
+             div {{ height: 40px; background: rgb(0, 128, 0); font: 20px/1 Ahem; \
+             writing-mode: {writing_mode} }} \
+             span {{ display: inline-block; width: 30px; height: 20px }}</style>\
+             <div><span></span></div>"
+        ),
+        &options,
+    )?;
+    let image = ae_codec::decode_png(&page.png)?;
+    let width = usize::try_from(image.width())?;
+    let (pixels, _) = image.rgba().as_chunks::<4>();
+    Ok(pixels
+        .iter()
+        .take(width)
+        .filter(|pixel| **pixel == [0, 128, 0, 255])
+        .count())
+}
+
+/// Spec: CSS Writing Modes 3 §4.1 — upright and mixed vertical text is centred
+/// on the central baseline, so a box deeper than the strut has no room beside
+/// it; sideways text keeps the alphabetic baseline and the strut's descent.
+#[test]
+fn a_vertical_line_box_follows_its_dominant_baseline() -> TestResult {
+    assert_eq!(vertical_line_width("vertical-rl")?, 30);
+    assert_eq!(vertical_line_width("sideways-rl")?, 34);
+    Ok(())
+}
+
 /// A `line-height` below the content height gives boxes a negative descent,
 /// which is not the same as none.
 #[test]

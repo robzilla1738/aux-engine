@@ -4,6 +4,8 @@
 A page is recorded once through a standard HTTP forward proxy and replayed
 byte-for-byte under a fixed network profile, so a load measured against the
 replay proxy sees the same bytes and the same shaped network every time.
+https sites are recorded and replayed by ending TLS in the proxy under a
+certificate authority made for that run alone.
 
 Archives are private (owner decision O6): never commit a recorded third-party
 page. Only `summary.json` (names, digests, totals) is committable; the
@@ -17,49 +19,44 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import http.client
-import http.server
+import html.parser
 import json
-import socket
+import subprocess
 import sys
-import threading
+import tempfile
 import time
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
-EVIDENCE_DIR = REPO_ROOT / "tools" / "evidence"
-if str(EVIDENCE_DIR) not in sys.path:
-    sys.path.insert(0, str(EVIDENCE_DIR))
+for _directory in (HERE, REPO_ROOT / "tools" / "evidence"):
+    if str(_directory) not in sys.path:
+        sys.path.insert(0, str(_directory))
 
 import receipt as receipt_v2  # noqa: E402
+from authority import AuthorityError, LocalAuthority  # noqa: E402
+from proxies import (  # noqa: E402
+    HOP_BY_HOP,
+    ProxyServer,
+    Response,
+    proxied_request,
+    recording_proxy,
+    replay_proxy,
+    request_key,
+)
 
-MANIFEST_SCHEMA = "aux-engine/page-archive/1"
+MANIFEST_SCHEMA = "aux-engine/page-archive/2"
 SUMMARY_SCHEMA = "aux-engine/page-archive-summary/1"
 CHECK_SCHEMA = "aux-engine/page-archive-check/1"
 
-#: Hop-by-hop fields are a property of one connection, never of the recorded
-#: page, so they are stripped on record and synthesized on replay (RFC 9110
-#: section 7.6.1).
-HOP_BY_HOP = frozenset(
-    {
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailers",
-        "transfer-encoding",
-        "upgrade",
-    }
-)
+#: Longest redirect chain the recorder follows.
+MAX_REDIRECTS = 20
+REDIRECTS = (301, 302, 303, 307, 308)
 
-#: Throttle pacing tick in seconds.
-THROTTLE_TICK_S = 0.05
+#: Longest wait for a driven browser to load one page.
+BROWSER_TIMEOUT_S = 120
 
 
 class ArchiveError(Exception):
@@ -93,7 +90,7 @@ def load_profiles(path: Path | None = None) -> dict[str, dict[str, float]]:
 
 @dataclass
 class ArchiveEntry:
-    """One recorded response."""
+    """One recorded exchange."""
 
     seq: int
     method: str
@@ -103,9 +100,28 @@ class ArchiveEntry:
     headers: list[list[str]]
     body_sha256: str
     body_bytes: int
+    request_range: str | None = None
+    request_body_sha256: str | None = None
+    truncated: bool = False
+    declared_length: int | None = None
 
-    def key(self) -> tuple[str, str]:
-        return (self.method.upper(), self.url)
+    def key(self) -> tuple[str, str, str, str]:
+        return (
+            self.method,
+            self.url,
+            self.request_range or "",
+            self.request_body_sha256 or "",
+        )
+
+    def response(self, body: bytes) -> Response:
+        return Response(
+            status=self.status,
+            reason=self.reason,
+            headers=[(name, value) for name, value in self.headers],
+            body=body,
+            truncated=self.truncated,
+            declared_length=self.declared_length,
+        )
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -117,6 +133,10 @@ class ArchiveEntry:
             "headers": self.headers,
             "bodySha256": self.body_sha256,
             "bodyBytes": self.body_bytes,
+            "requestRange": self.request_range,
+            "requestBodySha256": self.request_body_sha256,
+            "truncated": self.truncated,
+            "declaredLength": self.declared_length,
         }
 
     @staticmethod
@@ -125,6 +145,7 @@ class ArchiveEntry:
             raise ArchiveError("manifest entry is not an object")
         try:
             headers = [[str(k), str(v)] for k, v in raw["headers"]]
+            declared = raw["declaredLength"]
             return ArchiveEntry(
                 seq=int(raw["seq"]),
                 method=str(raw["method"]),
@@ -134,6 +155,10 @@ class ArchiveEntry:
                 headers=headers,
                 body_sha256=str(raw["bodySha256"]),
                 body_bytes=int(raw["bodyBytes"]),
+                request_range=raw["requestRange"],
+                request_body_sha256=raw["requestBodySha256"],
+                truncated=bool(raw["truncated"]),
+                declared_length=None if declared is None else int(declared),
             )
         except (KeyError, TypeError, ValueError) as error:
             raise ArchiveError(f"malformed manifest entry: {error}") from error
@@ -163,33 +188,44 @@ class PageArchive:
     def body_path(self, body_sha256: str) -> Path:
         return self.directory / "bodies" / body_sha256
 
-    def add_response(
+    def _store(self, data: bytes) -> str:
+        digest = sha256_bytes(data)
+        path = self.body_path(digest)
+        if not path.exists():
+            path.write_bytes(data)
+        return digest
+
+    def add_exchange(
         self,
         method: str,
         url: str,
-        status: int,
-        reason: str,
-        headers: list[tuple[str, str]],
-        body: bytes,
+        byte_range: str | None,
+        request_body: bytes,
+        response: Response,
     ) -> ArchiveEntry:
-        digest = sha256_bytes(body)
-        path = self.body_path(digest)
-        if not path.exists():
-            path.write_bytes(body)
         entry = ArchiveEntry(
             seq=len(self.entries),
             method=method.upper(),
             url=url,
-            status=status,
-            reason=reason,
+            status=response.status,
+            reason=response.reason,
             headers=[
-                [k, v] for k, v in headers if k.lower() not in HOP_BY_HOP
+                [k, v] for k, v in response.headers if k.lower() not in HOP_BY_HOP
             ],
-            body_sha256=digest,
-            body_bytes=len(body),
+            body_sha256=self._store(response.body),
+            body_bytes=len(response.body),
+            request_range=byte_range,
+            request_body_sha256=self._store(request_body) if request_body else None,
+            truncated=response.truncated,
+            declared_length=response.declared_length,
         )
         self.entries.append(entry)
         return entry
+
+    def request_body(self, entry: ArchiveEntry) -> bytes:
+        if entry.request_body_sha256 is None:
+            return b""
+        return self.body_path(entry.request_body_sha256).read_bytes()
 
     def manifest(self) -> dict[str, object]:
         body = {
@@ -214,6 +250,7 @@ class PageArchive:
             "page": self.page,
             "recordedAt": self.recorded_at,
             "totals": manifest["totals"],
+            "truncated": sum(entry.truncated for entry in self.entries),
             "manifestDigest": manifest["manifestDigest"],
             "bodyDigests": sorted({entry.body_sha256 for entry in self.entries}),
         }
@@ -257,6 +294,11 @@ class PageArchive:
         """Returns one problem line per missing or tampered body."""
         problems = []
         for entry in self.entries:
+            sent = entry.request_body_sha256
+            if sent is not None:
+                stored = self.body_path(sent)
+                if not stored.is_file() or sha256_bytes(stored.read_bytes()) != sent:
+                    problems.append(f"entry {entry.seq}: request body damaged")
             path = self.body_path(entry.body_sha256)
             if not path.is_file():
                 problems.append(f"entry {entry.seq}: body file missing")
@@ -279,250 +321,11 @@ class PageArchive:
 
 
 # ---------------------------------------------------------------------------
-# Recording proxy
+# Recording
 # ---------------------------------------------------------------------------
 
 
-class _RecordingState:
-    def __init__(self, archive: PageArchive) -> None:
-        self.archive = archive
-        self.lock = threading.Lock()
-        self.refused_connects = 0
-        self.failures: list[str] = []
-
-
-class _RecordingHandler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    state: _RecordingState
-
-    def log_message(self, fmt: str, *args: object) -> None:  # noqa: A002
-        return
-
-    def do_CONNECT(self) -> None:  # noqa: N802
-        # TLS interception needs the lab's private CA on a lab machine; this
-        # recorder never pretends it captured what it only tunneled.
-        with self.state.lock:
-            self.state.refused_connects += 1
-        self.send_error(501, "this recorder does not intercept TLS")
-
-    def do_GET(self) -> None:  # noqa: N802
-        self._record_and_relay()
-
-    def do_HEAD(self) -> None:  # noqa: N802
-        self._record_and_relay()
-
-    def do_POST(self) -> None:  # noqa: N802
-        self._record_and_relay()
-
-    def _record_and_relay(self) -> None:
-        url = self.path
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "http" or not parsed.netloc:
-            self.send_error(400, "recording proxy needs absolute-form http:// targets")
-            return
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        request_body = self.rfile.read(length) if length else b""
-        try:
-            status, reason, headers, body = _origin_round_trip(
-                self.command, parsed, self.headers.items(), request_body
-            )
-        except OSError as error:
-            with self.state.lock:
-                self.state.failures.append(f"{self.command} {url}: {error}")
-            self.send_error(502, "origin fetch failed")
-            return
-        with self.state.lock:
-            self.state.archive.add_response(
-                self.command, url, status, reason, headers, body
-            )
-        self._send_stored(status, reason, headers, body)
-
-    def _send_stored(
-        self,
-        status: int,
-        reason: str,
-        headers: list[tuple[str, str]],
-        body: bytes,
-    ) -> None:
-        self.send_response(status, reason)
-        for key, value in headers:
-            if key.lower() in HOP_BY_HOP or key.lower() == "content-length":
-                continue
-            self.send_header(key, value)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
-        self.close_connection = True
-
-
-def _origin_round_trip(
-    method: str,
-    parsed: urllib.parse.SplitResult,
-    request_headers: list[tuple[str, str]],
-    body: bytes,
-) -> tuple[int, str, list[tuple[str, str]], bytes]:
-    connection = http.client.HTTPConnection(parsed.netloc, timeout=30)
-    try:
-        target = urllib.parse.urlunsplit(
-            ("", "", parsed.path or "/", parsed.query, "")
-        )
-        headers = {
-            key: value
-            for key, value in request_headers
-            if key.lower() not in HOP_BY_HOP and key.lower() != "content-length"
-        }
-        connection.request(method, target, body=body if body else None, headers=headers)
-        answer = connection.getresponse()
-        payload = answer.read()
-        return answer.status, answer.reason, list(answer.getheaders()), payload
-    finally:
-        connection.close()
-
-
-# ---------------------------------------------------------------------------
-# Replay proxy with throttle
-# ---------------------------------------------------------------------------
-
-
-class _ReplayState:
-    def __init__(self, archive: PageArchive, profile: dict[str, float]) -> None:
-        self.archive = archive
-        self.profile = profile
-        self.lock = threading.Lock()
-        self.misses: list[str] = []
-        self.tampered: list[str] = []
-        self.served = 0
-        # Duplicate requests replay in recorded order, then repeat the last.
-        self.queues: dict[tuple[str, str], list[ArchiveEntry]] = {}
-        for entry in archive.entries:
-            self.queues.setdefault(entry.key(), []).append(entry)
-
-
-class _ReplayHandler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    state: _ReplayState
-
-    def log_message(self, fmt: str, *args: object) -> None:  # noqa: A002
-        return
-
-    def do_CONNECT(self) -> None:  # noqa: N802
-        self.send_error(501, "replay archives hold plain http responses only")
-
-    def do_GET(self) -> None:  # noqa: N802
-        self._replay()
-
-    def do_HEAD(self) -> None:  # noqa: N802
-        self._replay()
-
-    def do_POST(self) -> None:  # noqa: N802
-        self._replay()
-
-    def _replay(self) -> None:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        if length:
-            self.rfile.read(length)
-        key = (self.command.upper(), self.path)
-        with self.state.lock:
-            queue = self.state.queues.get(key)
-            if not queue:
-                self.state.misses.append(f"{key[0]} {key[1]}")
-                entry = None
-            else:
-                entry = queue.pop(0) if len(queue) > 1 else queue[0]
-        if entry is None:
-            self.send_error(504, "not in the recorded archive")
-            return
-        try:
-            body = self.state.archive.read_body(entry)
-        except (ArchiveError, OSError) as error:
-            with self.state.lock:
-                self.state.tampered.append(f"entry {entry.seq}: {error}")
-            self.send_error(502, "archived body failed verification")
-            return
-        with self.state.lock:
-            self.state.served += 1
-        self._send_throttled(entry, body)
-
-    def _send_throttled(self, entry: ArchiveEntry, body: bytes) -> None:
-        latency_s = float(self.state.profile["latency_ms"]) / 1000.0
-        if latency_s > 0:
-            time.sleep(latency_s)
-        self.send_response(entry.status, entry.reason)
-        for key, value in entry.headers:
-            if key.lower() == "content-length":
-                continue
-            self.send_header(key, value)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command == "HEAD":
-            self.close_connection = True
-            return
-        kbps = float(self.state.profile["download_kbps"])
-        if kbps <= 0:
-            self.wfile.write(body)
-        else:
-            chunk = max(1, int(kbps * 1024.0 / 8.0 * THROTTLE_TICK_S))
-            for offset in range(0, len(body), chunk):
-                self.wfile.write(body[offset : offset + chunk])
-                self.wfile.flush()
-                if offset + chunk < len(body):
-                    time.sleep(THROTTLE_TICK_S)
-        self.close_connection = True
-
-
-class ProxyServer:
-    """A recording or replaying proxy bound to an ephemeral loopback port."""
-
-    def __init__(self, handler: type, state: object) -> None:
-        bound = type("BoundHandler", (handler,), {"state": state})
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), bound)
-        self.state = state
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-
-    @property
-    def port(self) -> int:
-        return self.server.server_address[1]
-
-    def __enter__(self) -> "ProxyServer":
-        self.thread.start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=10)
-
-
-def recording_proxy(archive: PageArchive) -> ProxyServer:
-    return ProxyServer(_RecordingHandler, _RecordingState(archive))
-
-
-def replay_proxy(archive: PageArchive, profile: dict[str, float]) -> ProxyServer:
-    return ProxyServer(_ReplayHandler, _ReplayState(archive, profile))
-
-
-def fetch_via_proxy(url: str, proxy_port: int, timeout: float = 60.0) -> tuple[int, bytes]:
-    """Fetches `url` through the loopback proxy, returning status and bytes."""
-    handler = urllib.request.ProxyHandler(
-        {"http": f"http://127.0.0.1:{proxy_port}"}
-    )
-    opener = urllib.request.build_opener(handler)
-    try:
-        with opener.open(url, timeout=timeout) as answer:
-            return answer.status, answer.read()
-    except urllib.error.HTTPError as error:
-        return error.code, error.read()
-
-
-# ---------------------------------------------------------------------------
-# Subresource discovery for direct `record --url` runs
-# ---------------------------------------------------------------------------
-
-
-class _SubresourceParser(__import__("html.parser", fromlist=["HTMLParser"]).HTMLParser):
+class _SubresourceParser(html.parser.HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.references: list[str] = []
@@ -538,81 +341,225 @@ class _SubresourceParser(__import__("html.parser", fromlist=["HTMLParser"]).HTML
 
 
 def discover_subresources(base_url: str, document: bytes) -> list[str]:
-    """Same-scheme subresource URLs referenced by `document`, in order."""
+    """http(s) subresource URLs referenced by `document`, in order."""
     parser = _SubresourceParser()
     parser.feed(document.decode("utf-8", errors="replace"))
     resolved = []
     for reference in parser.references:
-        absolute = urllib.parse.urljoin(base_url, reference)
-        if absolute.startswith("http://"):
+        absolute = urllib.parse.urldefrag(urllib.parse.urljoin(base_url, reference))[0]
+        if absolute.startswith(("http://", "https://")):
             resolved.append(absolute)
     return resolved
 
 
-def record_page(url: str, out_dir: Path, page: str) -> PageArchive:
-    """Records `url` and its discovered subresources through the proxy."""
+def _redirect_target(url: str, status: int, headers) -> str | None:
+    if status not in REDIRECTS:
+        return None
+    for name, value in headers:
+        if name.lower() == "location":
+            return urllib.parse.urldefrag(urllib.parse.urljoin(url, value))[0]
+    return None
+
+
+def _follow(url: str, proxy: ProxyServer) -> tuple[str, Response]:
+    """Fetches `url` through the proxy, following redirects as a browser does."""
+    context = proxy.state.authority.client_context()
+    response = Response()
+    for _ in range(MAX_REDIRECTS):
+        response = proxied_request(proxy.port, url, context=context)
+        target = _redirect_target(url, response.status, response.headers)
+        if target is None:
+            break
+        url = target
+    return url, response
+
+
+def browser_command(
+    browser: Path, profile: str, proxy_port: int, pins: list[str], url: str
+) -> list[str]:
+    """Loads `url` once in a throwaway profile. The recording authority is
+    trusted by its key pins, for this profile alone."""
+    return [
+        str(browser),
+        "--headless=new",
+        f"--user-data-dir={profile}",
+        f"--proxy-server=http://127.0.0.1:{proxy_port}",
+        "--proxy-bypass-list=<-loopback>",
+        f"--ignore-certificate-errors-spki-list={','.join(pins)}",
+        # Only the page's own requests belong in the archive, and nothing else
+        # should leave the machine.
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--no-pings",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-domain-reliability",
+        "--disable-extensions",
+        "--disable-client-side-phishing-detection",
+        "--disable-quic",
+        "--disable-sync",
+        "--allow-browser-signin=false",
+        "--disable-features=AimEnabled,AimServerEligibilityEnabled,"
+        "NetworkTimeServiceQuerying,OptimizationHints,MediaRouter,"
+        "Translate,AutofillServerCommunication",
+        "--dump-dom",
+        url,
+    ]
+
+
+def _drive_browser(browser: Path, url: str, proxy: ProxyServer) -> None:
+    pins = proxy.state.authority.spki_sha256()
+    with tempfile.TemporaryDirectory(prefix="aux-archive-profile-") as profile:
+        try:
+            subprocess.run(
+                browser_command(browser, profile, proxy.port, pins, url),
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=BROWSER_TIMEOUT_S,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ArchiveError(f"the recording browser failed: {error}") from error
+
+
+def _require_document(archive: PageArchive, url: str) -> None:
+    """A recording without its document, whole and successful, is no page."""
+    status = 0
+    for _ in range(MAX_REDIRECTS):
+        entry = next((e for e in archive.entries if e.url == url), None)
+        if entry is None:
+            break
+        status = entry.status
+        target = _redirect_target(url, status, entry.headers)
+        if target is None:
+            if status == 200 and not entry.truncated:
+                return
+            break
+        url = target
+    raise ArchiveError(f"the document was not recorded: it answered {status}")
+
+
+def record_page(
+    url: str,
+    out_dir: Path,
+    page: str,
+    origin_ca: Path | None = None,
+    browser: Path | None = None,
+) -> PageArchive:
+    """Records `url` through the proxy: with `browser`, what it loads;
+    without, the document and the subresources its markup names."""
+    url = urllib.parse.urldefrag(url)[0]
+    if urllib.parse.urlsplit(url).path == "":
+        url += "/"
     archive = PageArchive.create(out_dir, page, url)
-    with recording_proxy(archive) as proxy:
-        status, document = fetch_via_proxy(url, proxy.port)
-        if status != 200:
-            raise ArchiveError(f"document fetch answered {status}")
-        for subresource in discover_subresources(url, document):
-            fetch_via_proxy(subresource, proxy.port)
+    with recording_proxy(archive, origin_ca=origin_ca) as proxy:
+        if browser is not None:
+            _drive_browser(browser, url, proxy)
+        else:
+            final, response = _follow(url, proxy)
+            if response.status == 200 and not response.truncated:
+                for subresource in discover_subresources(final, response.body):
+                    _follow(subresource, proxy)
+    _require_document(archive, url)
     archive.save()
     return archive
+
+
+def fetch_via_proxy(url: str, proxy_port: int, timeout: float = 60.0) -> tuple[int, bytes]:
+    """Fetches plain-http `url` through the loopback proxy."""
+    response = proxied_request(proxy_port, url, timeout=timeout)
+    return response.status, response.body
 
 
 # ---------------------------------------------------------------------------
 # Determinism check (the gate) and CLI
 # ---------------------------------------------------------------------------
 
+#: What a replayed answer is compared on.
+COMPARED = ("status", "headers", "body", "completeness")
+
+
+def _recorded(entry: ArchiveEntry) -> tuple:
+    """The answer `entry` must replay as, in `COMPARED` order."""
+    response = entry.response(b"")
+    bodiless = response.bodiless(entry.method)
+    headers = [
+        (name, value)
+        for name, value in response.headers
+        if bodiless or name.lower() != "content-length"
+    ]
+    if entry.status and not bodiless:
+        length = entry.body_bytes
+        if entry.truncated:
+            declared = entry.declared_length or 0
+            length = declared if declared > length else length + 1
+        headers.append(("Content-Length", str(length)))
+    return entry.status, headers, entry.body_sha256, entry.truncated
+
+
+def _observed(response: Response) -> tuple:
+    headers = [(n, v) for n, v in response.headers if n.lower() != "connection"]
+    return response.status, headers, sha256_bytes(response.body), response.truncated
+
 
 def replay_once(
-    archive: PageArchive, profile: dict[str, float]
-) -> tuple[list[str], list[str], list[str]]:
-    """Replays every recorded entry once; returns (digests, misses, tampered)."""
-    digests = []
-    with replay_proxy(archive, profile) as proxy:
+    archive: PageArchive, profile: dict[str, float], authority: LocalAuthority
+) -> tuple[list[tuple], list[str], list[str]]:
+    """Replays every recorded request once; returns (answers, misses,
+    tampered)."""
+    context = authority.client_context()
+    answers = []
+    with replay_proxy(archive, profile, authority) as proxy:
         for entry in archive.entries:
-            if entry.method != "GET":
-                digests.append(entry.body_sha256)
-                continue
-            status, body = fetch_via_proxy(entry.url, proxy.port)
-            if status != entry.status:
-                digests.append(f"status-mismatch:{status}")
-            else:
-                digests.append(sha256_bytes(body))
+            sent = archive.request_body(entry)
+            headers = [("Range", entry.request_range)] if entry.request_range else []
+            response = proxied_request(
+                proxy.port, entry.url, entry.method, sent, headers, context
+            )
+            answers.append(_observed(response))
         state = proxy.state
-        return digests, list(state.misses), list(state.tampered)
+        return answers, list(state.misses), list(state.tampered)
+
+
+def _differences(archive: PageArchive, answers: list[tuple], replay: str) -> list[str]:
+    problems = []
+    for entry, got in zip(archive.entries, answers):
+        differing = [
+            part
+            for part, want, have in zip(COMPARED, _recorded(entry), got)
+            if want != have
+        ]
+        if differing:
+            problems.append(
+                f"{replay} replay: entry {entry.seq} ({entry.method}) differs from "
+                f"the recording in {', '.join(differing)}"
+            )
+    return problems
 
 
 def check_archive(
     archive_dir: Path, profile: dict[str, float]
 ) -> dict[str, object]:
-    """Verifies bodies, then replays twice: identical bytes both times."""
+    """Verifies bodies, then replays twice: the recorded answers both times."""
     archive = PageArchive.load(archive_dir)
     problems = archive.verify_bodies()
-    first, misses_a, tampered_a = ([], [], [])
-    second, misses_b, tampered_b = ([], [], [])
     if not problems:
-        first, misses_a, tampered_a = replay_once(archive, profile)
-        second, misses_b, tampered_b = replay_once(archive, profile)
-        expected = [entry.body_sha256 for entry in archive.entries]
-        if first != expected:
-            problems.append("first replay bytes differ from the recorded bodies")
-        if second != expected:
-            problems.append("second replay bytes differ from the recorded bodies")
+        with LocalAuthority() as authority:
+            first, misses_a, tampered_a = replay_once(archive, profile, authority)
+            second, misses_b, tampered_b = replay_once(archive, profile, authority)
+        problems += _differences(archive, first, "first")
+        problems += _differences(archive, second, "second")
         if first != second:
             problems.append("the two replays differ from each other")
-        for miss in misses_a + misses_b:
-            problems.append(f"replay miss: {miss}")
+        if misses_a or misses_b:
+            problems.append(f"{len(misses_a) + len(misses_b)} recorded requests missed")
         for tampered in tampered_a + tampered_b:
             problems.append(f"tampered body served: {tampered}")
-    entries = len(archive.entries)
     return {
         "schema": CHECK_SCHEMA,
         "page": archive.page,
-        "entries": entries,
+        "entries": len(archive.entries),
         "profile": profile,
         "problems": problems,
         "red": bool(problems),
@@ -668,6 +615,18 @@ def main(argv: list[str]) -> int:
     record.add_argument("--url", required=True)
     record.add_argument("--out", required=True, type=Path)
     record.add_argument("--page", required=True)
+    record.add_argument(
+        "--browser",
+        type=Path,
+        default=None,
+        help="a Chromium to load the page with, in a throwaway profile",
+    )
+    record.add_argument(
+        "--origin-ca",
+        type=Path,
+        default=None,
+        help="a further root the site's certificate may chain to",
+    )
 
     replay = commands.add_parser("replay", help="serve an archive on a throttled proxy")
     replay.add_argument("--archive", required=True, type=Path)
@@ -691,7 +650,9 @@ def main(argv: list[str]) -> int:
         print("page-archive: virtualized host: smoke run, no performance claim")
 
     if args.command == "record":
-        archive = record_page(args.url, args.out, args.page)
+        archive = record_page(
+            args.url, args.out, args.page, args.origin_ca, args.browser
+        )
         manifest = archive.manifest()
         print(
             f"page-archive: recorded {manifest['totals']['entries']} entries, "
@@ -713,7 +674,10 @@ def main(argv: list[str]) -> int:
                 print(f"page-archive: {problem}", file=sys.stderr)
             return 1
         with replay_proxy(archive, profile) as proxy:
+            authority = proxy.state.authority
             print(f"page-archive: replaying {archive.page} on 127.0.0.1:{proxy.port}")
+            print(f"page-archive: https clients must trust {authority.ca_path}")
+            print(f"page-archive: or pin {','.join(authority.spki_sha256())}")
             print("page-archive: press Ctrl-C to stop")
             try:
                 while True:
@@ -755,5 +719,13 @@ def main(argv: list[str]) -> int:
     return 2
 
 
+def _run(argv: list[str]) -> int:
+    try:
+        return main(argv)
+    except (ArchiveError, AuthorityError) as error:
+        print(f"page-archive: {error}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(_run(sys.argv[1:]))

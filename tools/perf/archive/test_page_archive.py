@@ -10,7 +10,6 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.request
 from pathlib import Path
 
 import page_archive as pa
@@ -161,20 +160,6 @@ class PageArchiveTests(unittest.TestCase):
         )
         with self.assertRaises(pa.ArchiveError):
             pa.PageArchive.load(self.dir / "arch")
-
-    def test_connect_is_refused_and_counted(self) -> None:
-        archive = pa.PageArchive.create(self.dir / "c", "connect-test", "http://x/")
-        with pa.recording_proxy(archive) as proxy:
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{proxy.port}/", method="CONNECT"
-            )
-            request.set_proxy(f"127.0.0.1:{proxy.port}", "http")
-            try:
-                urllib.request.urlopen(request, timeout=10)
-            except urllib.error.HTTPError as error:
-                self.assertEqual(error.code, 501)
-            refused = proxy.state.refused_connects
-        self.assertEqual(refused, 1)
 
     def test_profiles_file_is_valid(self) -> None:
         profiles = pa.load_profiles()

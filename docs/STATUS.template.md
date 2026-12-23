@@ -22,19 +22,36 @@ Detailed historical narratives remain in [MOONSHOT-05-STATUS.md](MOONSHOT-05-STA
 
 ## Changes since these receipts
 
-This section is written by hand in the template. It lists what landed in `main` on December 22, 2026 (UTC), after the receipts above were recorded. None of the receipts has been re-run on these changes, so none of the numbers above should be read as measuring them.
+This section is written by hand in the template. It lists what landed in `main` on December 22 and 23, 2026, after most of the receipts above were recorded. Apart from the perf-lab and page-archive evidence, no receipt has been re-run on these changes, so the numbers above should not be read as measuring them.
 
-- **Page loading** ([#1](https://github.com/robzilla1738/aux-engine/pull/1), `1dc3587d`): style and layout results are reused between passes, imported modules are fetched a level at a time, and a load that ran out of script time says so in its report.
-- **Script speed** ([#2](https://github.com/robzilla1738/aux-engine/pull/2), `69d468fe`): minor garbage collections visit only the old objects that writes have recorded instead of scanning the whole old space, and property access does less work.
-- **Stack limits** ([#3](https://github.com/robzilla1738/aux-engine/pull/3), `3bd5f0a4`): runaway script recursion throws a catchable `RangeError` instead of ending the process.
+### Landed
 
-The first two were timed only on local pages made by [`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py). Those timings show the direction of the change on generated pages. They are not live-site results, and the live-page, replay and 100-site gates above still stand as recorded.
+- **Sandboxed renderer** (`3988bfd07`, R03): fonts reach the renderer through the browser process, HTML travels in shared memory, and CSSOM, element scrolling and frames work in live documents.
+- **JavaScript engine**: heap cells are reached only through accessors (`3cd02338c`, JS-12a). Tier 2 keeps the registers that a function still needs after a compiled region ends (`y = x++` could leave `y` undefined), deeply nested source takes about a fifth of the stack, and hundreds of nested blocks no longer take seconds to compile (`a1d4717e1`).
+- **WebAssembly** (`8fccccaab`, JS-02): JavaScript and Wasm share one backing store, with host calls, tags, exceptions and streaming. `/wasm/jsapi` passes 924 of the 1,247 subtests that Chrome passes.
+- **Garbage collection**: dead `ArrayBuffer` stores are freed while a script runs and count toward the heap budget (`38f9ba8b6`).{{GC_LINE}}
+- **Window**: one tiled rasterizer with exact coverage draws the window (`145c82c9f`), and Stop drops a page before layout and paint (`74379055e`).{{MEMORY_LINE}}
+- **Performance lab** (`0604cb7eb`): the memory lab opens real tabs whose content is laid out and painted, startup counts every launch from process start, and recorded pages replay over one shared, throttled link.
+- **Verification**: `cargo xtask verify` passes on macOS arm64 and Linux x86-64 again. Timing tests judge many samples and leave out only time that the host took away, and the fetch tests check what the server sees.
 
-Still open after these changes:
+Earlier the same day, pull requests [#1](https://github.com/robzilla1738/aux-engine/pull/1) (page loading), [#2](https://github.com/robzilla1738/aux-engine/pull/2) (script speed) and [#3](https://github.com/robzilla1738/aux-engine/pull/3) (stack limits) landed. They were timed only on local pages made by [`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py).
 
-- Extremely deep markup can exhaust the native stack and end the process. HTML and CSS parsing, SVG, XSLT, layout and paint recurse without the stack check that script execution now has. The same is true of very deep module graphs.
+### Measured by the new lab
+
+On a virtualized Linux host, so not a claim against the targets: warm start to the first headless frame takes 42 ms (p50) and cold start 303 ms, against a 150 ms target. A tab with 4 MiB of laid-out text is over the 60 MiB budget.{{LAB_LINE}}
+
+### Known gaps
+
+- In the headed and headless shells, images, fonts and backgrounds from the network do not reach the sandboxed page on its first load unless they are cached.
+- Documents, scripts and responses over about 256 KiB can time out while loading.
+- A script task that runs longer than its budget is stopped.
+- IndexedDB is not available to pages, and pages have no workers.
+- Tier 2 and Tier 3 can return a wrong value for `x && true` and `x || false`.
+- Live pages do not meet the 2 ms limit on major garbage-collection steps (JS-05 is reopened).
+- Extremely deep markup can exhaust the native stack and end the process. HTML and CSS parsing, SVG, XSLT, layout and paint recurse without the stack check that script execution has.
 - Recursion that keeps a lot of data per level can use 1.5 to 3 GB before it reaches the limit.
-- In the local page timings, drawing and PNG encoding now take the largest share of a full-page render.
+
+Fixes for most of these exist on branches that have not landed. [Unlanded work](roadmap/README.md#unlanded-work-december-23-2026) lists them with what is still missing.
 
 ## Checkout and verification
 

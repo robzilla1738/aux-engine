@@ -1314,6 +1314,14 @@ fn edge_end_width(edges: &[RelEdge]) -> f64 {
         .sum()
 }
 
+/// Whether `style` is `box-decoration-break: clone`.
+pub(crate) fn clones_decorations(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("box-decoration-break"),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("clone")
+    )
+}
+
 /// Inline-start room a line needs for cloned boxes it continues: those that did
 /// not start at `cursor`, whose start edge the run's `lead` does not hold.
 ///

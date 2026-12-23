@@ -878,10 +878,7 @@ pub(super) fn push_inline<'a>(
     let track_edges = is_relative || has_inline_box_edges(&used, emit.basis);
     if track_edges {
         let mut edge = rel_edge(path, is_relative, &used, emit.fonts, emit.basis);
-        edge.cloned = matches!(
-            element.style.get("box-decoration-break"),
-            Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("clone")
-        );
+        edge.cloned = inline::clones_decorations(element.style);
         edges.push(edge);
     }
     let mut groups = emit.effect_groups.to_vec();

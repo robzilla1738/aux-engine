@@ -2081,6 +2081,51 @@ mod tests {
         Ok(())
     }
 
+    /// Spec: CSS Fragmentation 3 §5.4: a box sized to its content counts the
+    /// cloned edges of every line, after a forced break and at each soft one.
+    #[test]
+    fn cloned_edges_count_in_shrink_to_fit_widths() -> TestResult {
+        let rules = "span { box-decoration-break: clone; border: 3px solid green; padding: 0 9px }\
+                     .w { border: 1px solid blue } table { border-spacing: 0 } td { padding: 0 }";
+        let apart = "<div><span>MM</span></div><div><span>MMMMMMMM</span></div>";
+        let broken = "<span>MM<br>MMMMMMMM</span>";
+        for (open, close) in [
+            ("<div class=w style=float:left>", "</div>"),
+            ("<div class=w style=display:inline-block>", "</div>"),
+            ("<div style=display:flex><div class=w>", "</div></div>"),
+            ("<table class=w><tr><td>", "</td></tr></table>"),
+        ] {
+            let got = decorated_page(rules, &format!("{open}{broken}{close}"))?;
+            let want = decorated_page(rules, &format!("{open}{apart}{close}"))?;
+            assert!(got.same_pixels(&want), "{open}");
+        }
+        // Min-content: each word is a line of its own, inside both boxes.
+        let open = "<div class=w style=\"float: left; width: min-content\">";
+        let got = decorated_page(
+            rules,
+            &format!("{open}<span><span>MM MMMM</span></span></div>"),
+        )?;
+        let want = decorated_page(
+            rules,
+            &format!(
+                "{open}<div><span><span>MM</span></span></div>\
+                 <div><span><span>MMMM</span></span></div></div>"
+            ),
+        )?;
+        // The wrapped line keeps its trailing space, so compare the box edges.
+        for y in 0..got.height {
+            for x in 0..got.width {
+                let blue = [0, 0, 255, 255];
+                assert_eq!(
+                    got.pixel(x, y) == blue,
+                    want.pixel(x, y) == blue,
+                    "({x}, {y})"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Spec: CSS Pseudo-Elements 4 §2.1: `currentcolor` in an inline box's
     /// filter is the first-line color on the first line only.
     #[test]

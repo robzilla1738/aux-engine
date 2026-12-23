@@ -21,6 +21,7 @@ use crate::used::margin_px;
 use crate::used::padding_px;
 use crate::used::resolve;
 use crate::used::resolve_specified;
+use ae_text::BaseDirection;
 use ae_text::FontSet;
 fn needs_intrinsic_size(spec: &Specified) -> bool {
     matches!(
@@ -172,6 +173,10 @@ struct InlineIntrinsicAcc {
     line_max: f64,
     best_max: f64,
     pending_space: f64,
+    /// Start and end edges of the open `box-decoration-break: clone` boxes,
+    /// which every line inside them repeats (CSS Fragmentation 3 §5.4).
+    cloned_start: f64,
+    cloned_end: f64,
     block_min: f64,
     block_max: f64,
     saw_block: bool,
@@ -185,6 +190,8 @@ impl InlineIntrinsicAcc {
             line_max: 0.0,
             best_max: 0.0,
             pending_space: 0.0,
+            cloned_start: 0.0,
+            cloned_end: 0.0,
             block_min: 0.0,
             block_max: 0.0,
             saw_block: false,
@@ -209,7 +216,7 @@ impl InlineIntrinsicAcc {
         } else {
             self.line_max += self.pending_space + body;
             self.pending_space = measured.trailing_space;
-            self.min_content = self.min_content.max(measured.min_content);
+            self.note_unbreakable(measured.min_content);
         }
         Ok(())
     }
@@ -217,8 +224,23 @@ impl InlineIntrinsicAcc {
     fn push_atomic(&mut self, min: f64, max: f64) {
         self.line_max += self.pending_space + max;
         self.pending_space = 0.0;
-        self.min_content = self.min_content.max(min);
+        self.note_unbreakable(min);
         self.collapse.note_content();
+    }
+
+    /// A piece that may land on a line of its own, inside every cloned box.
+    fn note_unbreakable(&mut self, width: f64) {
+        self.min_content = self
+            .min_content
+            .max(width + self.cloned_start + self.cloned_end);
+    }
+
+    /// A forced break ends the line inside the cloned boxes and opens them
+    /// again on the next one.
+    fn forced_break(&mut self) {
+        self.line_max += self.cloned_end;
+        self.flush_line();
+        self.line_max = self.cloned_start;
     }
 
     fn push_inline_edge(&mut self, px: f64) {
@@ -282,7 +304,7 @@ fn collect_inline_intrinsic(
                 } else if nested_used.float_side.is_none() && nested_used.display == Display::Inline
                 {
                     if nested.name.eq_ignore_ascii_case("br") {
-                        acc.flush_line();
+                        acc.forced_break();
                         continue;
                     }
                     // Spec: CSS 2.2 §10.3.2 & §10.3.7. Replaced inline elements
@@ -304,9 +326,20 @@ fn collect_inline_intrinsic(
                     let tail = nested_used.border.right
                         + padding_px(&nested_used.padding.right, font, root, 0.0)
                         + margin_px(&nested_used.margin.right, font, root, 0.0).unwrap_or(0.0);
+                    let (start, end) = if nested_used.direction == BaseDirection::Rtl {
+                        (tail, lead)
+                    } else {
+                        (lead, tail)
+                    };
+                    let outer = (acc.cloned_start, acc.cloned_end);
+                    if inline::clones_decorations(nested.style) {
+                        acc.cloned_start += start;
+                        acc.cloned_end += end;
+                    }
                     acc.push_inline_edge(lead);
                     collect_inline_intrinsic(nested, &nested_used, fonts, &next, cache, acc)?;
                     acc.push_inline_edge(tail);
+                    (acc.cloned_start, acc.cloned_end) = outer;
                 } else {
                     let (min, max) =
                         margin_box_intrinsic_cached(nested, &nested_used, fonts, &next, cache)?;

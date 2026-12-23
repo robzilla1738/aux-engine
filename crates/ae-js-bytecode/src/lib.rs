@@ -161,7 +161,13 @@ mod tests {
 
     #[test]
     fn a_tree_too_tall_for_the_stack_is_a_compile_error() -> Result<(), String> {
-        let (depth, links) = (1_000, 6_000);
+        // Optimized walks use less stack for each level, so it takes more of
+        // them to outgrow the same thread.
+        let (depth, links) = if cfg!(debug_assertions) {
+            (1_000, 6_000)
+        } else {
+            (10_000, 20_000)
+        };
         for source in [
             format!("{}1{}", "(a=>".repeat(depth), ")".repeat(depth)),
             format!("{}1{}", "[".repeat(depth), "]".repeat(depth)),
@@ -173,6 +179,33 @@ mod tests {
             let compiled = compile_on_a_small_stack(source.clone())?;
             if !matches!(&compiled, Err(error) if error.is_stack_exhausted()) {
                 return Err(format!("{}: {compiled:?}", &source[..20]));
+            }
+        }
+        Ok(())
+    }
+
+    /// Only the outermost statement list of a body is checked for early
+    /// errors, so that check has to reach every nested statement list.
+    #[test]
+    fn a_redeclaration_is_an_early_error_at_any_statement_depth() -> Result<(), String> {
+        for source in [
+            "{ { let a; let a; } }",
+            "function f() { for (;;) { { let a; var a; } } }",
+            "if (0) { switch (1) { case 1: let a; case 2: let a; } }",
+            "switch (1) { case 1: { const a = 1; var a; } }",
+            "class C { static { let a; var a; } }",
+            "class C { static { { let a; let a; } } }",
+            "try {} catch (e) { { let b; var b; } }",
+            "while (0) label: with (o) try { let c; let c; } finally {}",
+            "(() => { do { let d; class d {} } while (0); })",
+        ] {
+            // The parser reports some of these itself; either is an early error.
+            let outcome = parse_script(source)
+                .map_err(|err| err.to_string())
+                .and_then(|script| compile_script(&script).map_err(|err| err.to_string()));
+            match outcome {
+                Err(message) if message.contains("declare") => {}
+                other => return Err(format!("{source}: {:?}", other.map(drop))),
             }
         }
         Ok(())

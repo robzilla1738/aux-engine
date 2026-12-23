@@ -54,7 +54,7 @@ fn adopt_inherited_fd(fd: std::os::fd::RawFd) -> OwnedFd {
     }
 }
 
-/// Adopts the two inherited Chromium-convention DevTools pipe descriptors:
+/// Adopts the two inherited Chromium-convention `DevTools` pipe descriptors:
 /// `(read fd 3, write fd 4)`.
 ///
 /// Launchers such as Puppeteer and Playwright pass these as pipes or socket
@@ -221,11 +221,23 @@ impl Wire {
         }
     }
 
+    /// Most descriptors a peer may leave queued before being read. One frame
+    /// carries at most one descriptor on the send side; a peer that streams
+    /// descriptor-bearing fragments faster than they are consumed is hostile
+    /// or broken, and must not exhaust this process's descriptor table.
+    const MAX_QUEUED_FDS: usize = 16;
+
     fn push_fd(&mut self, raw: std::os::fd::RawFd) {
         // SAFETY: `recvmsg` returned `raw` as a fresh descriptor owned by us, and
         // nothing else in this process holds it.
         #[allow(unsafe_code)]
         let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        if self.fds.len() >= Self::MAX_QUEUED_FDS {
+            // Rejecting means closing: dropping the newest arrival caps the
+            // queue without disturbing descriptors a reader already expects.
+            drop(owned);
+            return;
+        }
         self.fds.push_back(owned);
     }
 

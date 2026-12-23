@@ -22,7 +22,9 @@ use ae_ipc_schema::{
     PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, RendererToKernel, ShutdownReason, TaskId, ViewId,
     negotiate_version,
 };
-use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child};
+use ae_sandbox::{
+    CHILD_EXIT_DEADLINE, SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child,
+};
 use ae_url::UrlError;
 
 mod assign;
@@ -954,8 +956,10 @@ impl RendererHandle {
     fn kill_and_reap(&mut self) {
         match &mut self.endpoint {
             RendererEndpoint::Child(child) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                // Waits for the worker's socket end of file so a replacement
+                // renderer cannot overlap a worker that outlives its
+                // supervisor by a moment (Linux PID-namespace spawns).
+                let _ = ae_sandbox::terminate_child(child, &mut self.channel, CHILD_EXIT_DEADLINE);
             }
             RendererEndpoint::SocketWorker(_) => {
                 // Dropping the kernel channel when `RendererHandle` drops closes
@@ -970,8 +974,7 @@ impl Drop for RendererHandle {
         if let RendererEndpoint::Child(child) = &mut self.endpoint
             && let Ok(None) = child.try_wait()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = ae_sandbox::terminate_child(child, &mut self.channel, CHILD_EXIT_DEADLINE);
         }
     }
 }

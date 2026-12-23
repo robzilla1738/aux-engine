@@ -370,3 +370,94 @@ fn sandboxed_renderer_cannot_open_storage_profile_file() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// Replacing the storage child while writes continue must never let the old
+/// and new worker touch the profile directory at the same time. On Linux the
+/// spawned child is a PID-namespace supervisor whose real worker exits a
+/// moment after it, so merely reaping the child says nothing; the client's
+/// restart path waits for the old worker's IPC socket to reach end of file
+/// before spawning the successor. If the two overlapped, the successor's
+/// readiness handshake would find the durable store still locked and the
+/// write after the kill would fail instead of being served by the
+/// replacement.
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_the_storage_child_under_write_load_never_overlaps() -> Result<(), String> {
+    let dir = TempDir::new("replace-under-load");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_ae-storage-proc"));
+    let mut client =
+        StorageProcessClient::spawn(&exe, &dir.0, 8 * 1024 * 1024).map_err(|e| e.to_string())?;
+    let scope = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("load.example")?,
+        "https://load.example",
+        "default",
+    )
+    .map_err(|e| e.to_string())?;
+    seed_scope(&mut client, &scope)?;
+
+    let mut req_id = 100_u64;
+    let mut put = |client: &mut StorageProcessClient, tag: &str| -> Result<(), String> {
+        req_id += 1;
+        let reply = client
+            .call(
+                &scope,
+                ClientToStorage::Put {
+                    req_id: req(req_id)?,
+                    kind: StoreKind::LocalStorage,
+                    store: "default".to_owned(),
+                    key: u16_bytes(tag),
+                    value: u16_bytes(&format!("value-{tag}")),
+                    blob_pipe: None,
+                    durability: Durability::Strict,
+                },
+            )
+            .map_err(|e| format!("put {tag}: {e}"))?;
+        if !matches!(reply, StorageToClient::Ack { .. }) {
+            return Err(format!("put {tag}: unexpected reply {reply:?}"));
+        }
+        Ok(())
+    };
+
+    for round in 0..6_u32 {
+        // Load before the replacement: committed writes the child must fsync.
+        for i in 0..4_u32 {
+            put(&mut client, &format!("pre-{round}-{i}"))?;
+        }
+        let doomed_pid = client.child_pid();
+        let status = Command::new("kill")
+            .args(["-9", &doomed_pid.to_string()])
+            .status()
+            .map_err(|e| e.to_string())?;
+        assert!(status.success(), "kill -9 failed");
+        // Write again immediately. `kill` returns while the PID-namespace
+        // worker can still be alive; the client's restart must not spawn a
+        // successor until the old worker's socket closed, so every one of
+        // these writes is served by exactly one healthy child.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match put(&mut client, &format!("post-{round}")) {
+                Ok(()) => break,
+                Err(err) => {
+                    // The write racing the kill may be the one that observes
+                    // the crash; the client surfaces it once and restarts.
+                    assert!(
+                        Instant::now() < deadline,
+                        "replacement never served writes in round {round}: {err}"
+                    );
+                }
+            }
+        }
+        assert_ne!(
+            client.child_pid(),
+            doomed_pid,
+            "round {round} must run on a replacement child"
+        );
+    }
+    assert!(
+        client.restart_count() >= 6,
+        "every round must have replaced the child"
+    );
+    client.shutdown();
+    Ok(())
+}

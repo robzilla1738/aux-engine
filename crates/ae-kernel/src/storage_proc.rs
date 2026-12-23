@@ -23,8 +23,9 @@ use ae_ipc_schema::generated::storage::{
     encode_client_to_storage, encode_storage_to_client,
 };
 use ae_sandbox::{
-    SandboxProfile, SandboxScope, SandboxedChild, apply_current_process_sandbox_with_scope,
-    run_sandbox_self_test_for, spawn_sandboxed_child_with_scope,
+    CHILD_EXIT_DEADLINE, SandboxProfile, SandboxScope, SandboxedChild,
+    apply_current_process_sandbox_with_scope, run_sandbox_self_test_for,
+    spawn_sandboxed_child_with_scope,
 };
 use ae_storage::{StorageBucketKey, StorageError, StorageService, TxMode, WebStorageArea};
 
@@ -280,7 +281,14 @@ impl StorageProcessClient {
     }
 
     fn restart(&mut self) -> Result<(), KernelError> {
-        self.terminate_child();
+        if !self.terminate_child() {
+            // The old worker's end of the socket never reached end of file,
+            // so it may still hold the profile directory. Spawning a
+            // replacement now could put two processes on one database.
+            return Err(KernelError::ProtocolViolation(
+                "storage child did not release its IPC socket before the replacement deadline",
+            ));
+        }
         let next = spawn_ready(
             &self.executable,
             &self.profile_dir,
@@ -292,15 +300,18 @@ impl StorageProcessClient {
         Ok(())
     }
 
-    fn terminate_child(&mut self) {
-        let _ = self.child.child.kill();
-        let _ = self.child.child.wait();
+    fn terminate_child(&mut self) -> bool {
+        // Kill, reap, then wait for the worker's socket end to close; on
+        // Linux the direct child is a PID-namespace supervisor and the real
+        // worker exits just after it, so only socket end-of-file proves the
+        // profile directory is free for a successor.
+        self.child.terminate(CHILD_EXIT_DEADLINE)
     }
 }
 
 impl Drop for StorageProcessClient {
     fn drop(&mut self) {
-        self.terminate_child();
+        let _ = self.terminate_child();
     }
 }
 
@@ -331,18 +342,19 @@ fn spawn_ready(
     let ready = match spawned.channel.recv_raw() {
         Ok(frame) => frame,
         Err(err) => {
-            let _ = spawned.child.kill();
-            let _ = spawned.child.wait();
+            let _ = spawned.terminate(CHILD_EXIT_DEADLINE);
             return Err(KernelError::Ipc(err));
         }
     };
-    let msg = decode_reply(&ready).inspect_err(|_| {
-        let _ = spawned.child.kill();
-        let _ = spawned.child.wait();
-    })?;
+    let msg = match decode_reply(&ready) {
+        Ok(msg) => msg,
+        Err(err) => {
+            let _ = spawned.terminate(CHILD_EXIT_DEADLINE);
+            return Err(err);
+        }
+    };
     if !matches!(msg, StorageToClient::Ack { commit_seq: 0, .. }) {
-        let _ = spawned.child.kill();
-        let _ = spawned.child.wait();
+        let _ = spawned.terminate(CHILD_EXIT_DEADLINE);
         return Err(KernelError::ProtocolViolation(
             "unexpected storage readiness frame",
         ));

@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use ae_ipc::shm::Ring;
 use ae_ipc::{IpcError, KernelChannel};
-use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child};
+use ae_sandbox::{
+    CHILD_EXIT_DEADLINE, SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child,
+};
 
 /// Wire magic identifying decoder IPC frames (`"AED1"`).
 pub const DECODER_MAGIC: [u8; 4] = *b"AED1";
@@ -990,10 +992,11 @@ fn send_and_recv(
 }
 
 fn reap_child(child: &mut SandboxedChild) {
-    if child.child.try_wait().ok().flatten().is_none() {
-        let _ = child.child.kill();
-        let _ = child.child.wait();
-    }
+    // Kill, reap, then wait for the worker's socket end of file: where the
+    // direct child is a PID-namespace supervisor the real worker exits just
+    // after it, and the next decode must not race a still-running worker on
+    // the shared-memory rings.
+    let _ = child.terminate(CHILD_EXIT_DEADLINE);
 }
 
 #[cfg(test)]

@@ -220,7 +220,10 @@ impl TextProvider for GlyphText {
         let idx = usize::try_from(face_key).ok()?;
         let font_index = self.instances.get(idx).map_or(idx, |inst| inst.font_index);
         let face = self.fonts.get(font_index)?;
-        let metrics = ae_text::DecorationMetrics::for_face(face, f64::from(size_px));
+        // Spec: CSS Fonts 5 §2.2 — `size-adjust` scales every font metric.
+        // Lengths relative to the element's `font-size` were resolved earlier.
+        let metrics =
+            ae_text::DecorationMetrics::for_face(face, f64::from(size_px) * face.size_adjust());
         Some(DecorationMetrics {
             underline: decoration_geometry(metrics.underline),
             overline: decoration_geometry(metrics.overline),

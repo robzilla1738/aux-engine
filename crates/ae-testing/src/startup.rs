@@ -23,15 +23,15 @@
 //! raise the hypervisor steal and scheduler delay seen during its own launch.
 
 use std::fmt;
-use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_kernel::RendererPool;
 
-use crate::memory::{AuxBrowserConfig, host_steal_ticks, process_run_delay_ns};
+use crate::memory::{AuxBrowserConfig, host_steal_ticks, process_run_delay_ns, spawn_line_reader};
 
 /// Cold start to first presented frame budget in nanoseconds (150 ms).
 pub const COLD_START_BUDGET_NS: u64 = 150_000_000;
@@ -97,6 +97,43 @@ fn harness(message: impl Into<String>) -> StartupError {
     StartupError::Harness(message.into())
 }
 
+/// Where the browser says its first frame went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// An offscreen buffer: the host has no window the browser can present to.
+    Headless,
+    /// A window on screen.
+    Window,
+    /// The browser did not say.
+    Unreported,
+}
+
+impl Surface {
+    /// Stable label for documents.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Headless => "headless",
+            Self::Window => "window",
+            Self::Unreported => "unreported",
+        }
+    }
+
+    fn of(line: &str) -> Self {
+        match field(line, "surface=") {
+            Some("headless") => Self::Headless,
+            Some("window") => Self::Window,
+            _ => Self::Unreported,
+        }
+    }
+}
+
+/// The value after `name` in one protocol line.
+fn field<'line>(line: &'line str, name: &str) -> Option<&'line str> {
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(name))
+}
+
 /// One measured launch of the shipping browser.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaunchSample {
@@ -105,6 +142,8 @@ pub struct LaunchSample {
     /// The browser's own first-frame clock from its process entry, when the
     /// event line carried one (cross-check only, never the gated figure).
     pub internal_ns: Option<u64>,
+    /// What the frame was presented to.
+    pub surface: Surface,
     /// Hypervisor CPU steal ticks across the launch window, when reported.
     /// Recorded only: the browser's own load raises it.
     pub steal_ticks: Option<u64>,
@@ -300,6 +339,63 @@ pub fn drop_page_cache() -> Result<(), StartupError> {
     }
 }
 
+/// Refuses while a process runs one of the browser's binaries: it holds them
+/// in memory, so the next launch would not be cold.
+fn refuse_a_running_browser(config: &AuxBrowserConfig) -> Result<(), StartupError> {
+    match running_instance(&[&config.shell_bin, &config.renderer_bin]) {
+        Some(pid) => Err(StartupError::ColdCacheUnavailable(format!(
+            "a browser is still running (pid {pid}); a cold start would find it in memory"
+        ))),
+        None => Ok(()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn running_instance(binaries: &[&Path]) -> Option<u32> {
+    let wanted: Vec<PathBuf> = binaries
+        .iter()
+        .filter_map(|binary| std::fs::canonicalize(binary).ok())
+        .collect();
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .find(|&pid| program_of(pid).is_some_and(|program| wanted.contains(&program)))
+}
+
+/// The binary `pid` runs. A sandboxed child hides its `exe` link, but not the
+/// path it was started by.
+#[cfg(target_os = "linux")]
+fn program_of(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .or_else(|| {
+            let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let first = arguments.split(|&byte| byte == 0).next()?;
+            std::fs::canonicalize(std::str::from_utf8(first).ok()?).ok()
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn running_instance(binaries: &[&Path]) -> Option<u32> {
+    binaries
+        .iter()
+        .filter_map(|binary| std::fs::canonicalize(binary).ok())
+        .find_map(|binary| {
+            let found = Command::new("pgrep")
+                .arg("-f")
+                .arg(format!("^{}", binary.display()))
+                .output()
+                .ok()?;
+            String::from_utf8_lossy(&found.stdout)
+                .lines()
+                .next()?
+                .trim()
+                .parse()
+                .ok()
+        })
+}
+
 /// Longest wait for the first-frame event of one launch.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -309,6 +405,15 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// # Errors
 /// Returns [`StartupError::Harness`] on spawn, protocol, or exit failure.
 pub fn measure_launch(config: &AuxBrowserConfig, url: &str) -> Result<LaunchSample, StartupError> {
+    measure_launch_within(config, url, LAUNCH_TIMEOUT)
+}
+
+/// [`measure_launch`], waiting `limit` for the whole launch.
+fn measure_launch_within(
+    config: &AuxBrowserConfig,
+    url: &str,
+    limit: Duration,
+) -> Result<LaunchSample, StartupError> {
     let steal_before = host_steal_ticks();
     let started = Instant::now();
     let mut child = Command::new(&config.shell_bin)
@@ -329,75 +434,80 @@ pub fn measure_launch(config: &AuxBrowserConfig, url: &str) -> Result<LaunchSamp
         .stdout
         .take()
         .ok_or_else(|| harness("browser stdout not captured"))?;
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    let wall_ns;
-    let internal_ns;
-    let steal_ticks;
-    let steal_fraction;
-    let run_delay_ns;
+    // Read on a thread: a browser that says nothing must not hold the lab.
+    let lines = spawn_line_reader(stdout);
+    let mut first_frame = None;
     loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| abort_launch(&mut child, format!("browser stdout: {error}")))?;
-        if read == 0 {
-            return Err(abort_launch(
-                &mut child,
-                "browser exited before its first frame".to_owned(),
-            ));
-        }
-        if line.starts_with("perf-lab first-frame") {
-            wall_ns = elapsed_ns(started);
-            run_delay_ns = process_run_delay_ns(child.id());
-            steal_ticks = match (steal_before, host_steal_ticks()) {
-                (Some(before), Some(after)) => Some(after.saturating_sub(before)),
-                _ => None,
-            };
-            steal_fraction = steal_ticks.map(|ticks| steal_cpu_fraction(ticks, wall_ns));
-            internal_ns = line
-                .rsplit_once("elapsed_ns=")
-                .and_then(|(_, value)| value.trim().parse::<u64>().ok());
-            break;
-        }
-        if started.elapsed() > LAUNCH_TIMEOUT {
-            return Err(abort_launch(
-                &mut child,
-                "timed out waiting for the first frame".to_owned(),
-            ));
-        }
-    }
-    // Drain the remaining lines so the browser never blocks on a full pipe,
-    // then reap its clean exit.
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(error) => {
+        let waiting = limit.saturating_sub(started.elapsed());
+        match lines.recv_timeout(waiting) {
+            Ok(Ok(line)) => {
+                if first_frame.is_none() && line.starts_with("perf-lab first-frame") {
+                    let sample = sample_at_first_frame(&line, &child, started, steal_before);
+                    first_frame = Some(sample);
+                }
+            }
+            Ok(Err(error)) => {
                 return Err(abort_launch(&mut child, format!("browser stdout: {error}")));
             }
+            // Its output closed: it is on its way out.
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
         }
-        if started.elapsed() > LAUNCH_TIMEOUT {
-            return Err(abort_launch(
-                &mut child,
-                "timed out waiting for browser exit".to_owned(),
-            ));
+        if started.elapsed() >= limit {
+            return Err(abort_launch(&mut child, timed_out(first_frame.is_some())));
         }
     }
-    let status = child
-        .wait()
-        .map_err(|error| harness(format!("wait for browser: {error}")))?;
-    if !status.success() {
-        return Err(harness(format!("browser exited with {status}")));
+    let Some(sample) = first_frame else {
+        return Err(abort_launch(
+            &mut child,
+            "browser exited before its first frame".to_owned(),
+        ));
+    };
+    loop {
+        let exited = child
+            .try_wait()
+            .map_err(|error| harness(format!("wait for browser: {error}")))?;
+        match exited {
+            Some(status) if status.success() => return Ok(sample),
+            Some(status) => return Err(harness(format!("browser exited with {status}"))),
+            None if started.elapsed() >= limit => {
+                return Err(abort_launch(&mut child, timed_out(true)));
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
     }
-    Ok(LaunchSample {
+}
+
+fn timed_out(after_first_frame: bool) -> String {
+    let what = if after_first_frame {
+        "browser exit"
+    } else {
+        "the first frame"
+    };
+    format!("timed out waiting for {what}")
+}
+
+/// Reads the clocks as the first frame's line arrives.
+fn sample_at_first_frame(
+    line: &str,
+    child: &Child,
+    started: Instant,
+    steal_before: Option<u64>,
+) -> LaunchSample {
+    let wall_ns = elapsed_ns(started);
+    let run_delay_ns = process_run_delay_ns(child.id());
+    let steal_ticks = match (steal_before, host_steal_ticks()) {
+        (Some(before), Some(after)) => Some(after.saturating_sub(before)),
+        _ => None,
+    };
+    LaunchSample {
         wall_ns,
-        internal_ns,
+        internal_ns: field(line, "elapsed_ns=").and_then(|value| value.parse().ok()),
+        surface: Surface::of(line),
         steal_ticks,
-        steal_fraction,
+        steal_fraction: steal_ticks.map(|ticks| steal_cpu_fraction(ticks, wall_ns)),
         run_delay_ns,
-    })
+    }
 }
 
 /// Steal ticks (`USER_HZ` 100) over the window's CPU time (wall times CPUs).
@@ -436,7 +546,7 @@ pub fn probe_host_steal() -> Option<f64> {
     Some(steal_cpu_fraction(stolen, window_ns).min(1.0))
 }
 
-fn abort_launch(child: &mut std::process::Child, message: String) -> StartupError {
+fn abort_launch(child: &mut Child, message: String) -> StartupError {
     let _ = child.kill();
     let _ = child.wait();
     harness(message)
@@ -461,6 +571,7 @@ pub fn run_startup_series(
     let mut host_probes = vec![probe_host_steal()];
     while samples.len() < launches {
         if mode == PageCacheMode::Cold {
+            refuse_a_running_browser(config)?;
             drop_page_cache()?;
         }
         samples.push(measure_launch(config, url)?);
@@ -569,6 +680,7 @@ mod tests {
         LaunchSample {
             wall_ns,
             internal_ns: None,
+            surface: Surface::Headless,
             steal_ticks: Some(0),
             steal_fraction: Some(0.0),
             run_delay_ns: Some(0),
@@ -723,6 +835,66 @@ mod tests {
             "control p50 {} did not grow over plain p50 {}",
             control.percentile_wall_ns(50),
             plain.percentile_wall_ns(50)
+        );
+        Ok(())
+    }
+
+    /// A temporary directory holding a fake browser binary.
+    #[cfg(target_os = "linux")]
+    fn fake_browser(name: &str, script: Option<&str>) -> Result<PathBuf, StartupError> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("aux-fake-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|error| harness(error.to_string()))?;
+        let path = dir.join(name);
+        match script {
+            Some(script) => std::fs::write(&path, script),
+            None => std::fs::copy("/bin/sleep", &path).map(drop),
+        }
+        .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)))
+        .map_err(|error| harness(error.to_string()))?;
+        Ok(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_browser_that_says_nothing_ends_the_launch() -> Result<(), StartupError> {
+        let shell_bin = fake_browser("silent", Some("#!/bin/sh\nexec sleep 600\n"))?;
+        let config = AuxBrowserConfig {
+            renderer_bin: shell_bin.clone(),
+            shell_bin,
+        };
+        let started = Instant::now();
+        let result = measure_launch_within(&config, "http://127.0.0.1:9/", Duration::from_secs(2));
+        assert!(
+            matches!(&result, Err(StartupError::Harness(text)) if text.contains("timed out")),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+        Ok(())
+    }
+
+    /// A browser left running keeps its binary mapped, so a "cold" launch
+    /// would find it in memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cold_series_refuses_while_a_browser_runs() -> Result<(), StartupError> {
+        let shell_bin = fake_browser("idle", None)?;
+        let mut idle = Command::new(&shell_bin)
+            .arg("600")
+            .spawn()
+            .map_err(|error| harness(error.to_string()))?;
+        let config = AuxBrowserConfig {
+            renderer_bin: PathBuf::from("/nonexistent/ae-renderer"),
+            shell_bin,
+        };
+        let result = run_startup_series(&config, "http://127.0.0.1:9/", 1, PageCacheMode::Cold);
+        let _ = idle.kill();
+        let _ = idle.wait();
+        assert!(
+            matches!(&result, Err(StartupError::ColdCacheUnavailable(text))
+                if text.contains("still running")),
+            "{result:?}"
         );
         Ok(())
     }

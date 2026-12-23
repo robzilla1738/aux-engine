@@ -9,7 +9,9 @@
 //! and a composited first frame before the tab is reported ready.
 //!
 //! Stdout protocol, one flushed line per event:
-//! - `perf-lab first-frame elapsed_ns=<n>` after the first tab presents.
+//! - `perf-lab first-frame elapsed_ns=<n> surface=headless` after the first
+//!   tab presents. The frame goes to an offscreen surface: this lab opens no
+//!   window.
 //! - `perf-lab tab-ready index=<i> renderer_pid=<p|unknown>` per tab.
 //! - `perf-lab ready tabs=<n> shell_pid=<pid>` once every tab presented.
 //!
@@ -169,7 +171,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
         let browser = session.open_tab(index, 1)?;
         if index == 0 {
             emit(&format!(
-                "perf-lab first-frame elapsed_ns={}",
+                "perf-lab first-frame elapsed_ns={} surface=headless",
                 started.elapsed().as_nanos()
             ))?;
         }

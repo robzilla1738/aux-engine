@@ -1090,6 +1090,15 @@ fn startup_run_json(run: &StartupRun) -> JsonValue {
             ),
         ),
         (
+            "presented_to".to_owned(),
+            JsonValue::Array(
+                run.samples
+                    .iter()
+                    .map(|sample| JsonValue::String(sample.surface.label().to_owned()))
+                    .collect(),
+            ),
+        ),
+        (
             "internal_ns".to_owned(),
             JsonValue::Array(
                 run.samples
@@ -1520,7 +1529,7 @@ fn micros(nanoseconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ae_testing::startup::LaunchSample;
+    use ae_testing::startup::{LaunchSample, Surface};
 
     #[test]
     fn rejects_unknown_arguments_and_bad_counts() {
@@ -1576,6 +1585,7 @@ mod tests {
         let sample = LaunchSample {
             wall_ns: 240_000_000,
             internal_ns: None,
+            surface: Surface::Headless,
             steal_ticks: Some(100),
             steal_fraction: Some(0.9),
             run_delay_ns: Some(0),

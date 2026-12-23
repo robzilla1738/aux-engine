@@ -914,7 +914,7 @@ impl Drop for AuxTabsSession {
     }
 }
 
-fn spawn_line_reader(
+pub(crate) fn spawn_line_reader(
     stdout: impl std::io::Read + Send + 'static,
 ) -> Receiver<std::io::Result<String>> {
     let (tx, rx) = channel();

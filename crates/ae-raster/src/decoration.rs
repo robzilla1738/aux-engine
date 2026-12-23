@@ -25,6 +25,11 @@ const MARGIN: f32 = 2.0;
 /// can cover. A thinner transformed line draws nothing.
 const HAIRLINE: f32 = 1.0 / 256.0;
 
+/// Pattern positions are summed one step at a time up to this many steps, and
+/// computed from the start beyond it, so reaching the visible part of a line
+/// of any length costs no more than this.
+const SUMMED_STEPS: u32 = 1 << 16;
+
 /// `text-decoration-style` of one line.
 ///
 /// Spec: CSS Text Decoration 4 §2.2.
@@ -166,6 +171,62 @@ pub struct LinePaint {
     pub color: LinearColor,
     /// Number of identical lines this stands for.
     pub count: u32,
+}
+
+/// The positions `start + k * step` along a line. Position `k` is the same
+/// however it is reached, so every tile samples the same pattern.
+#[derive(Clone, Copy)]
+struct Steps {
+    start: f32,
+    step: f32,
+    index: u32,
+    at: f32,
+}
+
+impl Steps {
+    fn new(start: f32, step: f32) -> Self {
+        Self {
+            start,
+            step,
+            index: 0,
+            at: start,
+        }
+    }
+
+    fn computed(self, index: u32) -> f32 {
+        #[allow(clippy::cast_precision_loss)]
+        let steps = index as f32;
+        self.start + steps * self.step
+    }
+
+    /// The position after this one.
+    fn next(self) -> Self {
+        let index = self.index.saturating_add(1);
+        let at = if index <= SUMMED_STEPS {
+            self.at + self.step
+        } else {
+            self.computed(index)
+        };
+        Self { index, at, ..self }
+    }
+
+    /// A position short of `target`, jumping there when it is far off.
+    fn toward(self, target: f32) -> Self {
+        let steps = (target - self.start) / self.step;
+        #[allow(clippy::cast_precision_loss)]
+        let summed = SUMMED_STEPS as f32;
+        if steps > summed + 4.0 && steps.is_finite() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let index = (steps as u32).saturating_sub(2);
+            Self {
+                index,
+                at: self.computed(index),
+                ..self
+            }
+        } else {
+            self
+        }
+    }
 }
 
 /// The transforms one span draws with.
@@ -374,8 +435,9 @@ impl Frame {
         let near = visible.x0 - self.span.offset.0 - MARGIN;
         let far = visible.x1 - self.span.offset.0 + MARGIN;
         let mut rects = Vec::new();
-        let mut x = device.x0;
-        while x < device.x1 && x <= far {
+        let mut pattern = Steps::new(device.x0, period).toward(near);
+        while pattern.at < device.x1 && pattern.at <= far {
+            let x = pattern.at;
             let end = (x + dash_px).min(device.x1);
             if end > x && end >= near {
                 rects.push(self.moved(Rect {
@@ -385,11 +447,11 @@ impl Frame {
                     y1: device.y1,
                 }));
             }
-            let next = x + period;
-            if next <= x || !period.is_finite() {
+            let next = pattern.next();
+            if next.at <= x || !period.is_finite() {
                 break;
             }
-            x = next;
+            pattern = next;
         }
         rects
     }
@@ -410,8 +472,9 @@ impl Frame {
         let dash_len = (dash * thickness).max(f32::MIN_POSITIVE);
         let period = dash_len + thickness;
         let (near, far) = self.local_window(visible);
-        let mut x = local.x0;
-        while x < local.x1 && x <= far {
+        let mut pattern = Steps::new(local.x0, period).toward(near);
+        while pattern.at < local.x1 && pattern.at <= far {
+            let x = pattern.at;
             let end = (x + dash_len).min(local.x1);
             if end >= near {
                 quads.extend(self.quad(Rect {
@@ -420,11 +483,11 @@ impl Frame {
                     ..local
                 }));
             }
-            let next = x + period;
-            if next <= x || !period.is_finite() {
+            let next = pattern.next();
+            if next.at <= x || !period.is_finite() {
                 break;
             }
-            x = next;
+            pattern = next;
         }
         quads
     }
@@ -452,15 +515,17 @@ impl Frame {
         if far < local.x0 - step || near > local.x1 {
             return None;
         }
+        // Out along the top edge from the start of the line, back along the
+        // bottom from its end, keeping one vertex past the window on each side.
         let mut builder = Path::builder();
         let mut first = true;
-        let mut x = local.x0;
-        while x < local.x1 {
-            let next = x + step;
-            if next <= x {
+        let mut top = Steps::new(local.x0, step).toward(near);
+        while top.at < local.x1 {
+            let (x, next) = (top.at, top.next());
+            if next.at <= x {
                 return None;
             }
-            if next > near {
+            if next.at > near {
                 if first {
                     builder.move_to(x, wave(x) - half).ok()?;
                     first = false;
@@ -471,27 +536,26 @@ impl Frame {
                     break;
                 }
             }
-            x = next;
+            top = next;
         }
-        let mut x = local.x1;
+        let mut bottom = Steps::new(local.x1, -step).toward(far);
         loop {
-            let clamped = x.min(local.x1);
-            let next = x - step;
-            if x > local.x0 && next >= x {
+            let (x, next) = (bottom.at, bottom.next());
+            if x > local.x0 && next.at >= x {
                 return None;
             }
-            if x <= local.x0 || next < far {
+            if x <= local.x0 || next.at < far {
                 if first {
-                    builder.move_to(clamped, wave(clamped) + half).ok()?;
+                    builder.move_to(x, wave(x) + half).ok()?;
                     first = false;
                 } else {
-                    builder.line_to(clamped, wave(clamped) + half).ok()?;
+                    builder.line_to(x, wave(x) + half).ok()?;
                 }
                 if x <= local.x0 || x <= near {
                     break;
                 }
             }
-            x = next;
+            bottom = next;
         }
         builder.close();
         Some(self.moved_path(&builder.finish().transformed(self.transform)))

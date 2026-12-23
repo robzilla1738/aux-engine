@@ -176,3 +176,34 @@ fn solid_lines_paint_what_solid_rects_paint() -> Result<(), RasterError> {
     assert_eq!(fast.rasterize(&lines)?, fast.rasterize(&rects)?);
     Ok(())
 }
+
+/// Far along a very long line the pattern is computed rather than summed, and
+/// tiles still agree on it.
+#[test]
+fn a_very_long_line_is_the_same_from_every_tile() -> Result<(), RasterError> {
+    let with_tiles = |tile_size| {
+        FastCpuRasterizer::with_options(FastRasterOptions {
+            tile_size,
+            ..FastRasterOptions::default()
+        })
+    };
+    for style in [LineStyle::Dotted, LineStyle::Dashed, LineStyle::Wavy] {
+        // The visible part is millions of steps from either end.
+        let span = LineSpan {
+            x0: -4_000_000.0,
+            x1: 4_000_000.0,
+            origin: 24.0,
+            transform: AffineTransform::IDENTITY,
+            vertical: false,
+            offset: (0.0, 0.0),
+        };
+        let scene = scene(vec![command(strokes(style)?, span, None)?])?;
+        let painted = with_tiles(16).rasterize(&scene)?;
+        assert!(
+            painted.pixels.chunks(4).any(|pixel| pixel != [255; 4]),
+            "{style:?}: nothing drawn"
+        );
+        assert_eq!(painted, with_tiles(512).rasterize(&scene)?, "{style:?}");
+    }
+    Ok(())
+}

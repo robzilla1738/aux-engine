@@ -945,7 +945,16 @@ pub(crate) const DOM_RECT_LIST_SPEC: InterfaceSpec = InterfaceSpec {
         put_forwards: None,
         coercion: CoercionKind::UnsignedLong,
     }],
-    operations: &[],
+    operations: &[OpSpec {
+        name: "item",
+        is_static: false,
+        length: 1,
+        min_args: 1,
+        overload_count: 1,
+        ce_reactions: false,
+        unscopable: false,
+        return_coercion: CoercionKind::InterfaceOrUnion,
+    }],
     unscopables: &[],
     iterable: None,
 };

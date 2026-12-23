@@ -7826,6 +7826,16 @@ pub(crate) const HTML_SELECT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
             return_coercion: CoercionKind::Boolean,
         },
         OpSpec {
+            name: "item",
+            is_static: false,
+            length: 1,
+            min_args: 1,
+            overload_count: 1,
+            ce_reactions: false,
+            unscopable: false,
+            return_coercion: CoercionKind::InterfaceOrUnion,
+        },
+        OpSpec {
             name: "namedItem",
             is_static: false,
             length: 1,

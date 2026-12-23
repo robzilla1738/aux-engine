@@ -17,8 +17,8 @@ use crate::emit::{GeneratedFile, SpecGenError};
 use crate::json::{JsonValue, parse_json, to_json_string_pretty};
 use crate::sha256::sha256_hex;
 use crate::webidl::{
-    ExtendedAttribute, IdlArgument, IdlInterface, IdlInterfaceMember, IdlOperationSpecial,
-    has_ce_reactions, has_legacy_unforgeable, has_same_object,
+    ExtendedAttribute, IdlArgument, IdlInterface, IdlInterfaceMember, has_ce_reactions,
+    has_legacy_unforgeable, has_same_object,
 };
 use crate::webref::{WebRefCorpus, is_no_interface_object, is_window_exposed};
 
@@ -583,16 +583,14 @@ fn accumulate_members<'a>(
                 name,
                 return_type,
                 arguments,
-                special,
                 is_static,
                 ext_attrs,
+                ..
             } => {
-                if name.is_empty() || *special != IdlOperationSpecial::None {
-                    if *special == IdlOperationSpecial::Stringifier && !name.is_empty() {
-                        // Named stringifier also exposes an ordinary method.
-                    } else {
-                        continue;
-                    }
+                // A special operation with an identifier is also an ordinary
+                // method (Web IDL §2.5.6); only the anonymous ones are not.
+                if name.is_empty() {
+                    continue;
                 }
                 if has_no_args_attr(ext_attrs, "Unscopable") {
                     tables.unscopables.insert(name.as_str());
@@ -1212,6 +1210,33 @@ mod tests {
             webref_revision: "rev".to_owned(),
             absent,
         }
+    }
+
+    #[test]
+    fn a_named_getter_or_setter_is_also_an_ordinary_operation() -> Result<(), String> {
+        let mut corpus = sample_corpus()?;
+        let extra = parse_webidl(
+            "[Exposed=Window] interface Storage { \
+             getter DOMString? getItem(DOMString key); \
+             setter undefined setItem(DOMString key, DOMString value); \
+             deleter undefined removeItem(DOMString key); \
+             getter long (unsigned long index); };",
+        )
+        .map_err(|err| err.to_string())?;
+        merge_idl_documents(&mut corpus.document, extra);
+        corpus
+            .interface_sources
+            .insert("Storage".to_owned(), "dom.idl".to_owned());
+        let files =
+            generate_bindings(&corpus, &sample_absent(), &[]).map_err(|err| err.to_string())?;
+        let source = &files["dom.rs"].source;
+        for (name, length) in [("getItem", 1), ("setItem", 2), ("removeItem", 1)] {
+            let spec = format!(
+                "name: {name:?},\n            is_static: false,\n            length: {length},"
+            );
+            assert!(source.contains(&spec), "missing {name} in {source}");
+        }
+        Ok(())
     }
 
     #[test]

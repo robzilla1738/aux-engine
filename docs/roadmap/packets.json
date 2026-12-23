@@ -3656,12 +3656,12 @@
       ],
       "wave": 0,
       "product_gate": "G1",
-      "status": "verified",
-      "owner": null,
-      "branch": "packet/js-05",
+      "status": "active",
+      "owner": "gc-lane",
+      "branch": "lane/gc",
       "base_commit": "1d9dd4378660d1916528c1d35a41cdb620009e0c",
       "receipt": "verified by @verifier-b (#450, f46c43dd3, merged 35510166b); external_and_lazy_sweep 7/7, gc_lifecycle 5/5, crates/ae-gc/tests 25/25 (approved #409/#451), xtask ledger 0 violations",
-      "blocker": null,
+      "blocker": "reopened: live pages measure a major-collection step p99 of 6 to 13 ms at 40,000 to 200,000 live objects (virtualized), against the 2 ms gate",
       "old_nodes": [
         "N08",
         "N09"

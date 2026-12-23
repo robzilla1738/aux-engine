@@ -67,6 +67,10 @@ This section is written by hand in the template. It lists what landed in `main` 
 - **Window**: one tiled rasterizer with exact coverage draws the window (`145c82c9f`), and Stop drops a page before layout and paint (`74379055e`). A repaint covers every changed row; before, updates with many separate changed bands left the lower ones stale (`2e13dd033`). Glyphs and shaping results are stored packed, which takes a page with 4 MiB of text from 1715 to 346 MiB in the renderer (`699f3cc61`).
 - **Performance lab** (`0604cb7eb`): the memory lab opens real tabs whose content is laid out and painted, startup counts every launch from process start, and recorded pages replay over one shared, throttled link.
 - **Verification**: `cargo xtask verify` passes on macOS arm64 and Linux x86-64 again. Timing tests judge many samples and leave out only time that the host took away, and the fetch tests check what the server sees.
+- **macOS 15**: sandboxed processes start there again. The sandbox check expected one error code for a blocked program launch and macOS 15 answers with another, so the renderer, the decoder and the storage process all refused to start.
+- **Text decoration**: an underline drawn by an element now reaches the text of its children, in the color of the element that declares it and below the letters. Before, `<a><span>text</span></a>` had no underline. Boxes with `box-decoration-break: clone` get their edges on every line. In uncommitted runs on December 23, `css-text-decor` went from 162 to 180 passing reftests and `CSS2` from 4604 to 4611; the `css-color`, `css-display`, `css-nesting` and `css-shadow` baselines hold with no regressions.
+- **Signed zeros**: `Math.min(-0, 0)` and `Math.max(0, -0)` return the right zero on x86-64. The nightly comparison with V8 found it.
+- **GitHub checks**: the hosted performance lab is a smoke test. A green run says that the lab works on that machine, not that a [performance target](perf-lab.md#hosted-ci) is met.
 
 Earlier the same day, pull requests [#1](https://github.com/robzilla1738/aux-engine/pull/1) (page loading), [#2](https://github.com/robzilla1738/aux-engine/pull/2) (script speed) and [#3](https://github.com/robzilla1738/aux-engine/pull/3) (stack limits) landed. They were timed only on local pages made by [`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py).
 
@@ -81,7 +85,6 @@ On a virtualized Linux host, so not a claim against the targets: warm start to t
 - A script task that runs longer than its budget is stopped.
 - IndexedDB is not available to pages, and pages have no workers.
 - Tier 2 and Tier 3 can return a wrong value for `x && true` and `x || false`.
-- Two `css-color` reftests that passed on December 21 fail: an underline is painted below the background of the text it belongs to, and `currentcolor` in a filter ignores `::first-line`.
 - Live pages do not meet the 2 ms limit on major garbage-collection steps (JS-05 is reopened).
 - Extremely deep markup can exhaust the native stack and end the process. HTML and CSS parsing, SVG, XSLT, layout and paint recurse without the stack check that script execution has.
 - Recursion that keeps a lot of data per level can use 1.5 to 3 GB before it reaches the limit.

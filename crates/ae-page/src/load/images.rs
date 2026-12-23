@@ -36,6 +36,46 @@ pub struct ImageDecodeStats {
 static OFF_THREAD_DECODES: AtomicU64 = AtomicU64::new(0);
 static DOWNSCALED_IMAGES: AtomicU64 = AtomicU64::new(0);
 static LRU_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static SANDBOXED_PROCESS_DECODES: AtomicU64 = AtomicU64::new(0);
+static SANDBOXED_PROCESS_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Raster decode executed outside this process: RGBA8 pixels plus size,
+/// or `None` when the bytes are not a raster image this engine decodes.
+pub type SandboxedRasterDecode = (u32, u32, Vec<u8>);
+
+/// Pluggable out-of-process raster decoder (HOST-12).
+///
+/// A trusted embedder (browser shell, embedding runtime, headless shell)
+/// installs a function backed by the OS-sandboxed `ae-decoder` child, so
+/// hostile image bytes are parsed in a no-network, no-filesystem, no-JIT
+/// process; a decoder crash costs that one image and the service respawns.
+/// Installation is process-wide and happens once, before pages load.
+///
+/// When nothing is installed — inside an OS-sandboxed `ae-renderer` child,
+/// which cannot spawn processes and whose own sandbox already confines the
+/// parse, and in unit tests — raster decoding stays in-process via
+/// `ae-codec`, exactly as the renderer's sandbox assumes.
+pub type SandboxedImageDecoder =
+    dyn Fn(&[u8]) -> Result<Option<SandboxedRasterDecode>, String> + Send + Sync;
+
+static SANDBOXED_DECODER: OnceLock<Box<SandboxedImageDecoder>> = OnceLock::new();
+
+/// Installs the process-wide sandboxed raster decoder. The first caller
+/// wins; later calls return `false` and change nothing.
+pub fn install_sandboxed_image_decoder(decoder: Box<SandboxedImageDecoder>) -> bool {
+    SANDBOXED_DECODER.set(decoder).is_ok()
+}
+
+/// Raster decodes performed by the installed out-of-process decoder, and
+/// decode attempts it failed (a failed attempt costs that image; nothing
+/// falls back to an in-process parse of the same hostile bytes).
+#[must_use]
+pub fn sandboxed_decode_counters() -> (u64, u64) {
+    (
+        SANDBOXED_PROCESS_DECODES.load(Ordering::Relaxed),
+        SANDBOXED_PROCESS_FAILURES.load(Ordering::Relaxed),
+    )
+}
 
 /// Snapshot of image-decode scheduling and LRU eviction counters.
 #[must_use]
@@ -322,8 +362,69 @@ fn worker_loop(queue: &SchedulerQueue) {
     }
 }
 
+/// Finishes a raster decode whose pixels came from the sandboxed decoder
+/// process: the child already applied colour management, so only the
+/// display-size downscale runs here, on validated pixel data.
+fn finish_sandboxed_decode(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    target_size: Option<(u32, u32)>,
+) -> Option<DecodedAsset> {
+    let decoded = ae_codec::Image::from_rgba(width, height, rgba).ok()?;
+    let natural_size = (decoded.width(), decoded.height());
+    let scaled = match target_size {
+        Some((max_w, max_h)) if max_w > 0 && max_h > 0 => {
+            match ae_codec::downscale_image(&decoded, max_w, max_h) {
+                Ok(img) => {
+                    if img.width() != decoded.width() || img.height() != decoded.height() {
+                        DOWNSCALED_IMAGES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    img
+                }
+                Err(_) => decoded,
+            }
+        }
+        _ => decoded,
+    };
+    let image = Arc::new(
+        ae_raster::scene::Image::new(scaled.width(), scaled.height(), scaled.rgba().to_vec())
+            .ok()?,
+    );
+    Some(DecodedAsset {
+        natural_size,
+        image,
+    })
+}
+
 fn decode_asset_on_worker(bytes: &[u8], target_size: Option<(u32, u32)>) -> Option<DecodedAsset> {
     OFF_THREAD_DECODES.fetch_add(1, Ordering::Relaxed);
+    if let Some(decoder) = SANDBOXED_DECODER.get() {
+        match decoder(bytes) {
+            Ok(Some((width, height, rgba))) => {
+                SANDBOXED_PROCESS_DECODES.fetch_add(1, Ordering::Relaxed);
+                return finish_sandboxed_decode(width, height, rgba, target_size);
+            }
+            Ok(None) => {
+                // Not a raster image: fall through to the SVG path below,
+                // which parses markup, not codec bitstreams.
+            }
+            Err(_) => {
+                // The decoder child rejected the bytes or crashed. The crash
+                // costs exactly this image (the service respawns for the
+                // next one); the hostile bytes are never re-parsed here.
+                SANDBOXED_PROCESS_FAILURES.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
+        let (width, height, draws) = ae_runtime::dom::svg::rasterizable_svg_draws(bytes)?;
+        let image = ae_paint::rasterize_svg_draws(width, height, &draws)?;
+        let natural_size = (image.width, image.height);
+        return Some(DecodedAsset {
+            natural_size,
+            image: Arc::new(image),
+        });
+    }
     if let Ok(decoded) = ae_codec::decode_image(bytes) {
         let natural_size = (decoded.width(), decoded.height());
         let scaled = match target_size {

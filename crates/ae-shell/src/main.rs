@@ -55,6 +55,11 @@ const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs 
 
 fn main() -> ExitCode {
     ae_base::stack::declare_main_thread();
+    // HOST-12: parse raster images in the OS-sandboxed `ae-decoder` child
+    // when its binary is built alongside this shell.
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = ae_shell_headless::install_sandboxed_image_decoding_near(&exe);
+    }
     match run(std::env::args_os().skip(1)) {
         Ok(text) => {
             if write_stdout(&text).is_err() {

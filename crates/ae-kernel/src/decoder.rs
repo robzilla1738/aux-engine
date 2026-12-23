@@ -655,6 +655,9 @@ impl DecoderService {
                 })
             }
         }?;
+        // An untrusted decoder must not park descriptors in this process:
+        // nothing in the readiness handshake legitimately carries one.
+        while child.channel.take_fd().is_some() {}
         match ready {
             DecoderResponse::Ready {
                 sandbox_enforced: true,
@@ -708,6 +711,7 @@ impl DecoderService {
     /// Returns [`DecoderError`] on oversized payloads, invalid image bytes, or crash.
     pub fn decode_image(&mut self, bytes: &[u8]) -> Result<DecodedImage, DecoderError> {
         let (out, width, height) = self.exchange(DecoderRole::Image, bytes, 0, 0, 0)?;
+        check_rgba_geometry(width, height, out.len())?;
         Ok(DecodedImage {
             width,
             height,
@@ -747,6 +751,7 @@ impl DecoderService {
         }
         let (out, out_w, out_h) =
             self.exchange(DecoderRole::Pdf, bytes, page_index, scale_percent, 0)?;
+        check_rgba_geometry(out_w, out_h, out.len())?;
         Ok(DecodedPdfPage {
             width: out_w,
             height: out_h,
@@ -986,9 +991,28 @@ fn send_and_recv(
     let reply = channel
         .recv_raw_within(timeout)
         .map_err(|err| err.to_string())?;
-    // Drop any unexpected descriptor returned by the untrusted decoder child.
-    let _ = channel.take_fd();
+    // Drop every unexpected descriptor returned by the untrusted decoder
+    // child, not just the first: replies legitimately carry none.
+    while channel.take_fd().is_some() {}
     decode_response(&reply).map_err(str::to_owned)
+}
+
+/// Rejects a decoder reply whose claimed dimensions do not match its pixel
+/// buffer: callers index the buffer by `width * height * 4`, and a hostile
+/// child must not hand them mismatched geometry.
+fn check_rgba_geometry(width: u32, height: u32, out_len: usize) -> Result<(), DecoderError> {
+    let expected = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4));
+    let actual = u64::try_from(out_len).ok();
+    if expected.is_some() && expected == actual {
+        Ok(())
+    } else {
+        Err(DecoderError::Decode {
+            code: DecoderErrorCode::Internal,
+            detail: format!("decoder claimed {width}x{height} but returned {out_len} bytes"),
+        })
+    }
 }
 
 fn reap_child(child: &mut SandboxedChild) {

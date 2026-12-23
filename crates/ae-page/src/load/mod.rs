@@ -5,7 +5,10 @@ pub mod net_loader;
 pub(crate) mod page_loader;
 pub mod progressive;
 
-pub use self::images::{DEFAULT_IMAGE_CACHE_BYTES, ImageDecodeStats, image_decode_stats};
+pub use self::images::{
+    DEFAULT_IMAGE_CACHE_BYTES, ImageDecodeStats, SandboxedImageDecoder, SandboxedRasterDecode,
+    image_decode_stats, install_sandboxed_image_decoder, sandboxed_decode_counters,
+};
 pub(crate) use self::images::{
     PageImages, decode_image_bytes, is_supported_image_mime, load_page_images,
 };

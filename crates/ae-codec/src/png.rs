@@ -65,7 +65,15 @@ impl Image {
     }
 
     /// Wraps straight RGBA8 pixels after checking them against the frame size.
-    pub(crate) fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, CodecError> {
+    /// Builds an image from already-decoded RGBA8 pixels, validating that
+    /// the buffer length matches `width * height * 4`. Public so embedders
+    /// that receive pixels from the sandboxed decoder process can reuse this
+    /// crate's downscaling on them (HOST-12).
+    ///
+    /// # Errors
+    /// Returns [`CodecError`] when the dimensions overflow or do not match
+    /// the buffer.
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, CodecError> {
         if rgba.len() != Self::checked_rgba_len(width, height)? {
             return Err(CodecError::Invalid("image data length"));
         }

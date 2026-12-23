@@ -305,10 +305,24 @@ fn decoder_role_decodes_via_shm_and_recovers_from_crash_without_killing_tab()
         .args(["-9", &pid1.to_string()])
         .status()?;
     assert!(kill_status.success(), "kill -9 on ae-decoder failed");
-    assert!(matches!(
-        decoder.decode_image(&bmp),
-        Err(ae_kernel::DecoderError::Crashed { .. })
-    ));
+    // `kill` returns before the worker is gone (on Linux it dies through its
+    // PID-namespace supervisor), so decodes issued immediately may still be
+    // served. Poll until the crash is observed: exactly the promise under
+    // test is that the crash costs one decode and nothing else.
+    let crash_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match decoder.decode_image(&bmp) {
+            Err(ae_kernel::DecoderError::Crashed { .. }) => break,
+            Ok(image) => {
+                assert_eq!(image.pixels, [0x12, 0x34, 0x56, 0xFF]);
+                assert!(
+                    std::time::Instant::now() < crash_deadline,
+                    "decoder child never observed the SIGKILL"
+                );
+            }
+            Err(other) => return Err(format!("unexpected decode failure: {other}").into()),
+        }
+    }
     tab.ping(0xDEC0_0002)?;
 
     let recovered = decoder.decode_image(&bmp)?;
@@ -322,5 +336,94 @@ fn decoder_role_decodes_via_shm_and_recovers_from_crash_without_killing_tab()
     decoder.shutdown()?;
     let tab_status = tab.shutdown()?;
     assert!(tab_status.success());
+    Ok(())
+}
+
+/// HOST-12 live caller: a real page render decodes its raster image inside
+/// the sandboxed `ae-decoder` process (the page pipeline's decode hook is
+/// installed exactly as the shells install it), and a hostile image that the
+/// decoder rejects costs only that image, never the page.
+#[test]
+fn page_image_decodes_in_the_sandboxed_decoder_process() -> Result<(), Box<dyn std::error::Error>> {
+    let decoder_bin = locate_binary("ae-decoder")?;
+    assert!(
+        ae_shell_headless::install_sandboxed_image_decoding(decoder_bin),
+        "this test must be the process-wide installer"
+    );
+
+    // Serve the image over plain loopback HTTP so the page loader takes its
+    // real subresource path.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let bmp = make_bmp_1x1(0xE1, 0x10, 0x22);
+    let server = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for stream in listener.incoming().take(2) {
+            let Ok(mut stream) = stream else { continue };
+            let mut sink = [0_u8; 2048];
+            let _ = stream.read(&mut sink);
+            let path_is_bad = {
+                let head = String::from_utf8_lossy(&sink);
+                head.lines().next().is_some_and(|l| l.contains("/bad"))
+            };
+            let body: Vec<u8> = if path_is_bad {
+                b"this is not an image at all".to_vec()
+            } else {
+                make_bmp_1x1(0xE1, 0x10, 0x22)
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+        drop(bmp);
+    });
+
+    let (ok_before, fail_before) = ae_shell_headless::sandboxed_decode_counters();
+    let html = format!(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+          <img src="http://127.0.0.1:{port}/one.bmp" width="40" height="40">
+        </body></html>"#
+    );
+    let options = ae_shell_headless::render::RenderOptions {
+        viewport_width: 80.0,
+        viewport_height: 80.0,
+        // Subresources only load through a network loader, which the render
+        // opens from the document URL.
+        document_url: Some(format!("http://127.0.0.1:{port}/")),
+        ..ae_shell_headless::render::RenderOptions::default()
+    };
+    let page = ae_shell_headless::render::render_html(&html, &options)?;
+    let (ok_after, _) = ae_shell_headless::sandboxed_decode_counters();
+    assert!(
+        ok_after > ok_before,
+        "the page's image must decode in the sandboxed decoder process"
+    );
+    // The decoded pixel really reached the rendered output.
+    let shot = ae_codec::decode_png(&page.png)?;
+    let idx = (usize::try_from(shot.width())? * 10 + 10) * 4;
+    let px = &shot.rgba()[idx..idx + 4];
+    assert!(
+        px[0] > 0xB0 && px[1] < 0x60 && px[2] < 0x60,
+        "expected the red image pixel in the render, got {px:?}"
+    );
+
+    // A payload the sandboxed decoder rejects costs exactly that image.
+    let bad_html = format!(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+          <p id="alive">still here</p>
+          <img src="http://127.0.0.1:{port}/bad.bmp" width="40" height="40">
+        </body></html>"#
+    );
+    let page = ae_shell_headless::render::render_html(&bad_html, &options)?;
+    assert!(!page.png.is_empty(), "the page must still render");
+    let (_, fail_after) = ae_shell_headless::sandboxed_decode_counters();
+    assert!(
+        fail_after > fail_before,
+        "the rejected image must be counted against the sandboxed decoder"
+    );
+    drop(server);
     Ok(())
 }

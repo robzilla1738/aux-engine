@@ -10,6 +10,7 @@ publish.workspace = true
 ae-base = { workspace = true }
 ae-devtools = { workspace = true }
 ae-embed = { workspace = true }
+ae-kernel = { workspace = true }
 ae-page = { workspace = true }
 ae-runtime = { workspace = true }
 ae-url = { workspace = true }

@@ -513,6 +513,7 @@ impl ProgressiveNavigation {
             let jobs: Vec<BatchJob> = to_fetch
                 .into_iter()
                 .map(|item| BatchJob {
+                    cors: item.kind == ProgressiveResourceKind::Font,
                     key: item.url,
                     module_depth: None,
                 })
@@ -795,6 +796,7 @@ fn run_background_subresource_pool(
         let jobs: Vec<BatchJob> = batch
             .into_iter()
             .map(|item| BatchJob {
+                cors: item.kind == ProgressiveResourceKind::Font,
                 key: item.url,
                 module_depth: None,
             })
@@ -1143,6 +1145,7 @@ fn fetch_critical_resources(
         initial_jobs.push(BatchJob {
             key: url.clone(),
             module_depth: None,
+            cors: false,
         });
     }
     for url in initial_scripts
@@ -1155,6 +1158,7 @@ fn fetch_critical_resources(
         initial_jobs.push(BatchJob {
             key: url.clone(),
             module_depth: Some(0),
+            cors: inline_module_imports.contains(url),
         });
     }
     if initial_jobs.is_empty() {
@@ -1211,6 +1215,7 @@ fn fetch_critical_resources(
                                 follow_ups.push(BatchJob {
                                     key: resolved,
                                     module_depth: None,
+                                    cors: false,
                                 });
                             }
                         }
@@ -1247,6 +1252,7 @@ fn fetch_critical_resources(
                                     follow_ups.push(BatchJob {
                                         key: resolved,
                                         module_depth: Some(depth + 1),
+                                        cors: true,
                                     });
                                 }
                             }

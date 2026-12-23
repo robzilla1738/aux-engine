@@ -96,6 +96,23 @@ impl RequestPriority {
     }
 }
 
+/// Fetch request mode. A transport that runs the Fetch protocol itself, such as
+/// a renderer's loader endpoint, decides by it what the requester may be handed.
+///
+/// Spec: WHATWG Fetch §2.2.5 (request mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestMode {
+    /// The CORS protocol.
+    Cors,
+    /// An opaque response for an element that may use one.
+    #[default]
+    NoCors,
+    /// Nothing from another origin.
+    SameOrigin,
+    /// A document.
+    Navigate,
+}
+
 /// Description of one request submitted to [`NetworkService::start`].
 #[derive(Debug, Clone)]
 pub struct RequestDescriptor {
@@ -111,6 +128,11 @@ pub struct RequestDescriptor {
     pub partition: NetworkPartitionKey,
     /// Whether credentials (cookies) are included and stored.
     pub include_credentials: bool,
+    /// Narrows [`Self::include_credentials`] to requests that stay on the
+    /// client's origin, for a transport that runs the Fetch protocol.
+    pub same_origin_credentials: bool,
+    /// Fetch mode, for a transport that runs the Fetch protocol.
+    pub mode: RequestMode,
     /// Top-level-navigation flag for `SameSite=Lax`.
     pub is_top_level_navigation: bool,
     /// Initiating client origin for RFC 6265bis §5.2 same-site evaluation.
@@ -143,6 +165,8 @@ impl RequestDescriptor {
             body: Vec::new(),
             partition,
             include_credentials: true,
+            same_origin_credentials: false,
+            mode: RequestMode::NoCors,
             is_top_level_navigation: false,
             client_origin: None,
             ancestor_frame_sites: Vec::new(),

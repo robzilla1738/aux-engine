@@ -21,7 +21,7 @@ use ae_ipc_schema::generated::wire::RawHandle;
 use ae_net::client::{ClientError, NegotiatedProtocol, RedirectMode, TimeoutStage};
 use ae_net::headers::Headers;
 use ae_net::service::{
-    LoadError, LoadEvent, LoadId, LoadTransport, RequestDescriptor, ResponseHead,
+    LoadError, LoadEvent, LoadId, LoadTransport, RequestDescriptor, RequestMode, ResponseHead,
 };
 
 /// Token of the one descriptor a `Start` message can carry.
@@ -286,11 +286,16 @@ fn request_to_wire(desc: &RequestDescriptor) -> Result<wire::RequestDescriptor, 
         } else {
             wire::RequestDestination::Empty
         },
-        mode: wire::RequestMode::NoCors,
-        credentials: if desc.include_credentials {
-            wire::CredentialsMode::Include
-        } else {
-            wire::CredentialsMode::Omit
+        mode: match desc.mode {
+            RequestMode::Cors => wire::RequestMode::Cors,
+            RequestMode::NoCors => wire::RequestMode::NoCors,
+            RequestMode::SameOrigin => wire::RequestMode::SameOrigin,
+            RequestMode::Navigate => wire::RequestMode::Navigate,
+        },
+        credentials: match (desc.include_credentials, desc.same_origin_credentials) {
+            (false, _) => wire::CredentialsMode::Omit,
+            (true, true) => wire::CredentialsMode::SameOrigin,
+            (true, false) => wire::CredentialsMode::Include,
         },
         redirect: match desc.redirect_mode {
             RedirectMode::Follow => wire::RedirectMode::Follow,

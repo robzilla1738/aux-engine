@@ -12,8 +12,9 @@ use ae_gc::{ExternalTypeTag, Gc, GcError, GcScope};
 use ae_url::Url as ParsedUrl;
 
 use ae_fetch::{
-    FetchHopState, HeadDecision, HopPlan, evaluate_fetch_head, is_cors_safelisted_request_header,
-    is_no_cors_safelisted_request_header, prepare_fetch_hop, verify_cors_preflight,
+    FetchHopState, HeadDecision, HopPlan, evaluate_delegated_head, evaluate_fetch_head,
+    is_cors_safelisted_request_header, is_no_cors_safelisted_request_header, prepare_delegated_hop,
+    prepare_fetch_hop, verify_cors_preflight,
 };
 pub(crate) use ae_fetch::{
     HeaderList, is_forbidden_request_header, is_valid_header_name, parse_simple_mime_essence,
@@ -62,6 +63,14 @@ pub trait FetchHost {
     /// Executes one synchronous fetch (used by sync `XMLHttpRequest` and legacy embedders);
     /// `Err` becomes a `TypeError` network rejection on the returned `Promise` (Fetch §4.1).
     fn fetch(&mut self, request: &HostFetchRequest) -> Result<HostFetchResponse, String>;
+
+    /// Whether this host performs the Fetch protocol itself: the CORS
+    /// preflight and check, header filtering and redirects. It is then handed
+    /// requests with their modes as the page asked, and its responses are
+    /// taken as already checked.
+    fn runs_fetch_protocol(&self) -> bool {
+        false
+    }
 
     /// Whether this host executes requests asynchronously without blocking the JS thread.
     fn supports_async(&self) -> bool {
@@ -2940,6 +2949,33 @@ impl<'gc> Interp<'gc> {
         res
     }
 
+    fn host_runs_protocol(&self) -> bool {
+        self.fetch_host
+            .as_ref()
+            .is_some_and(|host| host.runs_fetch_protocol())
+    }
+
+    fn plan_hop(&self, hop: FetchHopState) -> HopPlan {
+        if self.host_runs_protocol() {
+            prepare_delegated_hop(hop)
+        } else {
+            prepare_fetch_hop(hop)
+        }
+    }
+
+    fn judge_head(
+        &self,
+        hop: &FetchHopState,
+        host_req: &HostFetchRequest,
+        head: &HostFetchHead,
+    ) -> HeadDecision {
+        if self.host_runs_protocol() {
+            evaluate_delegated_head(hop, head)
+        } else {
+            evaluate_fetch_head(hop, host_req, head)
+        }
+    }
+
     fn initial_hop_state(
         &mut self,
         params: FetchNetworkParams,
@@ -3018,7 +3054,7 @@ impl<'gc> Interp<'gc> {
         hop: FetchHopState,
         keepalive_reserved: usize,
     ) -> Result<Result<FetchId, String>, Fail<'gc>> {
-        match prepare_fetch_hop(hop) {
+        match self.plan_hop(hop) {
             HopPlan::Error(msg) => Ok(Err(format!("Failed to fetch: {msg}"))),
             HopPlan::Send { hop, host_req } => {
                 match self.start_host_request(&host_req, hop.keepalive) {
@@ -3232,7 +3268,7 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         match event {
-            FetchEvent::Head(head) => match evaluate_fetch_head(&op.hop, &op.last_req, &head) {
+            FetchEvent::Head(head) => match self.judge_head(&op.hop, &op.last_req, &head) {
                 HeadDecision::Redirect { next_hop } => {
                     if let Some(host) = self.fetch_host.as_mut() {
                         host.cancel(id);
@@ -3405,7 +3441,7 @@ impl<'gc> Interp<'gc> {
         event: FetchEvent,
     ) -> Result<(), Fail<'gc>> {
         match event {
-            FetchEvent::Head(head) => match evaluate_fetch_head(&op.hop, &op.last_req, &head) {
+            FetchEvent::Head(head) => match self.judge_head(&op.hop, &op.last_req, &head) {
                 HeadDecision::Redirect { next_hop } => {
                     if let Some(host) = self.fetch_host.as_mut() {
                         host.cancel(id);
@@ -3599,7 +3635,7 @@ impl<'gc> Interp<'gc> {
             false,
         )?;
         loop {
-            let (ready_hop, host_req) = match prepare_fetch_hop(hop) {
+            let (ready_hop, host_req) = match self.plan_hop(hop) {
                 HopPlan::Error(msg) => return Ok(FetchNetworkOutcome::Error(msg)),
                 HopPlan::Send { hop, host_req } => (hop, host_req),
                 HopPlan::Preflight {
@@ -3638,7 +3674,7 @@ impl<'gc> Interp<'gc> {
                         headers: resp.headers,
                         redirected: resp.redirected,
                     };
-                    match evaluate_fetch_head(&ready_hop, &host_req, &head) {
+                    match self.judge_head(&ready_hop, &host_req, &head) {
                         HeadDecision::Redirect { next_hop } => hop = next_hop,
                         HeadDecision::OpaqueRedirect { url } => {
                             return Ok(FetchNetworkOutcome::OpaqueRedirect { url });

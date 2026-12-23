@@ -15,7 +15,7 @@ pub use headers::{
     parse_simple_mime_essence,
 };
 pub use protocol::{
-    FetchHopState, HeadDecision, HopPlan, evaluate_fetch_head, prepare_fetch_hop,
-    verify_cors_preflight, verify_cors_response,
+    FetchHopState, HeadDecision, HopPlan, evaluate_delegated_head, evaluate_fetch_head,
+    prepare_delegated_hop, prepare_fetch_hop, verify_cors_preflight, verify_cors_response,
 };
 pub use records::{HeaderList, HostFetchHead, HostFetchRequest, HostFetchResponse};

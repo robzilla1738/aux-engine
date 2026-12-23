@@ -37,6 +37,7 @@ use ae_page::render::{
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
 use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
+use ae_runtime::{FetchHost, HostFetchRequest, HostFetchResponse};
 
 use crate::loader::LoaderClient;
 
@@ -211,7 +212,21 @@ fn connect_resources(
             .ok_or_else(|| format!("cannot read module {spec}"))
     });
     if let Some(resources) = resources.cloned() {
-        embed.set_fetch_handler(move |request| resources.fetch(request));
+        embed.install_fetch_host(Box::new(BrokeredFetch(resources)));
+    }
+}
+
+/// Page `fetch()` over the document's loader endpoint. The browser at its other
+/// end runs the Fetch protocol, so this process only says what was asked.
+struct BrokeredFetch(Rc<PageResources>);
+
+impl FetchHost for BrokeredFetch {
+    fn fetch(&mut self, request: &HostFetchRequest) -> Result<HostFetchResponse, String> {
+        self.0.fetch(request)
+    }
+
+    fn runs_fetch_protocol(&self) -> bool {
+        true
     }
 }
 

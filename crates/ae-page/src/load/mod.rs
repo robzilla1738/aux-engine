@@ -711,5 +711,5 @@ fn prefetch_faces(sheets: &[Arc<Stylesheet>], charset: &DocumentCharset, loader:
         }
     }
     hrefs.retain(|href| loader.permits(ResourceUse::Font, href));
-    loader.prefetch(&hrefs);
+    loader.prefetch_fonts(&hrefs);
 }

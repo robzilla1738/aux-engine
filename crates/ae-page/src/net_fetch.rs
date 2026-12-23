@@ -15,7 +15,7 @@ use ae_net::headers::Headers;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::service::{
     DEFAULT_INITIAL_CREDIT, LoadCommand, LoadEvent, LoadId, NetworkService, RequestDescriptor,
-    RequestPriority,
+    RequestMode, RequestPriority,
 };
 use ae_net::ua::UserAgent;
 use ae_runtime::{
@@ -105,6 +105,8 @@ impl NetworkServiceFetchHost {
             body: request.body.clone(),
             partition: self.partition.clone(),
             include_credentials,
+            same_origin_credentials: false,
+            mode: RequestMode::NoCors,
             is_top_level_navigation: false,
             client_origin: self.client_origin.clone(),
             ancestor_frame_sites: Vec::new(),

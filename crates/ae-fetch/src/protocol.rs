@@ -83,38 +83,94 @@ pub enum HeadDecision {
     Error(String),
 }
 
+/// Refuses a hop that may not be sent at all, and records where it goes.
+fn admit_hop(hop: &mut FetchHopState) -> Result<(), String> {
+    let target = Url::parse(&hop.url).map_err(|_| "Invalid fetch URL".to_owned())?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err(format!(
+            "Fetch scheme '{}' is not supported",
+            target.scheme()
+        ));
+    }
+    if hop.reject_url_credentials
+        && (!target.username().is_empty() || !target.password().is_empty())
+    {
+        return Err("Fetch URL cannot include credentials".to_owned());
+    }
+    if let Some(port) = target.port()
+        && is_bad_port(port)
+    {
+        return Err(format!("Fetch blocked bad port {port}"));
+    }
+    hop.crossed_origin |= hop.doc_origin.as_ref() != Some(&target.origin());
+    if !hop.is_same_origin() && hop.mode == "same-origin" {
+        return Err("Fetch blocked by 'same-origin' mode".to_owned());
+    }
+    Ok(())
+}
+
+/// [`prepare_fetch_hop`] for a transport that runs the protocol itself: the
+/// request goes as asked, with no `Origin`, preflight or redirect handling.
+#[must_use]
+pub fn prepare_delegated_hop(mut hop: FetchHopState) -> HopPlan {
+    if let Err(refusal) = admit_hop(&mut hop) {
+        return HopPlan::Error(refusal);
+    }
+    let host_req = HostFetchRequest {
+        url: hop.url.clone(),
+        method: hop.method.clone(),
+        headers: hop.headers.clone(),
+        body: hop.body.clone(),
+        mode: hop.mode.clone(),
+        credentials: hop.credentials.clone(),
+        redirect: hop.redirect.clone(),
+    };
+    HopPlan::Send { hop, host_req }
+}
+
+/// [`evaluate_fetch_head`] for a transport that runs the protocol itself: what
+/// it hands over is already checked, followed and filtered, so only the kind of
+/// response is left to tell.
+#[must_use]
+pub fn evaluate_delegated_head(hop: &FetchHopState, head: &HostFetchHead) -> HeadDecision {
+    let final_url = if head.url.is_empty() {
+        hop.url.clone()
+    } else {
+        head.url.clone()
+    };
+    // An opaque redirect arrives with no status of its own.
+    if hop.redirect == "manual" && head.status == 0 {
+        return HeadDecision::OpaqueRedirect {
+            url: hop.url.clone(),
+        };
+    }
+    let cross_origin = !hop.is_same_origin()
+        || Url::parse(&final_url)
+            .map_or(true, |url| hop.doc_origin.as_ref() != Some(&url.origin()));
+    if cross_origin && hop.mode == "no-cors" {
+        return HeadDecision::Opaque;
+    }
+    HeadDecision::Response {
+        resp_type: if cross_origin { "cors" } else { "basic" },
+        redirected: head.redirected,
+        final_url,
+        status: head.status,
+        status_text: head.status_text.clone(),
+        headers: filter_response_headers(&head.headers, false, false),
+        suppress_body: hop.method == "HEAD" || matches!(head.status, 101 | 204 | 205 | 304),
+    }
+}
+
 /// Plans the next hop: whether it may be sent at all, what headers it carries
 /// and whether a preflight comes first.
 ///
 /// Spec: WHATWG Fetch §4.3 to §4.8.
 #[must_use]
 pub fn prepare_fetch_hop(mut hop: FetchHopState) -> HopPlan {
-    let Ok(target_parsed) = Url::parse(&hop.url) else {
-        return HopPlan::Error("Invalid fetch URL".to_owned());
-    };
-    if !matches!(target_parsed.scheme(), "http" | "https") {
-        return HopPlan::Error(format!(
-            "Fetch scheme '{}' is not supported",
-            target_parsed.scheme()
-        ));
+    if let Err(refusal) = admit_hop(&mut hop) {
+        return HopPlan::Error(refusal);
     }
-    if hop.reject_url_credentials
-        && (!target_parsed.username().is_empty() || !target_parsed.password().is_empty())
-    {
-        return HopPlan::Error("Fetch URL cannot include credentials".to_owned());
-    }
-    if let Some(port) = target_parsed.port()
-        && is_bad_port(port)
-    {
-        return HopPlan::Error(format!("Fetch blocked bad port {port}"));
-    }
-
-    let is_same_origin =
-        !hop.crossed_origin && hop.doc_origin.as_ref() == Some(&target_parsed.origin());
-    hop.crossed_origin = !is_same_origin;
-    if !is_same_origin && hop.mode == "same-origin" {
-        return HopPlan::Error("Fetch blocked by 'same-origin' mode".to_owned());
-    }
+    let is_same_origin = hop.is_same_origin();
 
     if (!is_same_origin || !matches!(hop.method.as_str(), "GET" | "HEAD"))
         && !hop.headers.iter().any(|(k, _)| k == "origin")

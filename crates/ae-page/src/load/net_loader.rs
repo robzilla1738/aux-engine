@@ -32,7 +32,8 @@ use ae_net::headers::Headers;
 use ae_net::mime::MimeType;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::service::{
-    LoadError, LoadEvent, LoadId, LoadTransport, NetworkService, RequestDescriptor, ResponseHead,
+    LoadError, LoadEvent, LoadId, LoadTransport, NetworkService, RequestDescriptor, RequestMode,
+    ResponseHead,
 };
 use ae_net::ua::{Platform, UserAgent};
 use ae_paint::UrlResolver;
@@ -411,6 +412,9 @@ impl NetworkProfile {
             let mut desc = RequestDescriptor::get(&job.key, partition.clone());
             desc.client_origin = Some(partition.origin.clone());
             desc.timeouts = bounded_timeouts(budget);
+            if job.cors {
+                require_cors(&mut desc);
+            }
             match self.transport.start(desc) {
                 Ok((id, rx)) => in_flight.push(InFlightLoad {
                     job,
@@ -462,6 +466,16 @@ fn record_batch_completion<F>(
 pub(crate) struct BatchJob {
     pub(crate) key: String,
     pub(crate) module_depth: Option<usize>,
+    /// Fonts and modules are fetched with CORS (WHATWG HTML §4.6.7.9 and
+    /// CSS Fonts §4.9); everything else an element names is not.
+    pub(crate) cors: bool,
+}
+
+/// Marks `desc` as a CORS request with same-origin credentials, as fonts and
+/// module scripts are.
+fn require_cors(desc: &mut RequestDescriptor) {
+    desc.mode = RequestMode::Cors;
+    desc.same_origin_credentials = true;
 }
 
 pub(crate) struct BatchResult {
@@ -1281,7 +1295,7 @@ impl NetLoader {
         Some(self.policy.resource_timeout.min(remaining))
     }
 
-    fn load(&self, href: &str) -> Result<ReadyBody, ResourceFailure> {
+    fn load(&self, href: &str, cors: bool) -> Result<ReadyBody, ResourceFailure> {
         let key = match resolve_reference(&self.base, href) {
             Ok(key) => key,
             Err(failure) => {
@@ -1333,7 +1347,7 @@ impl NetLoader {
             self.record(failure.clone());
             return Err(failure);
         };
-        let outcome = fetch_body(&self.profile, &self.partition, href, &key, budget);
+        let outcome = fetch_body(&self.profile, &self.partition, href, &key, budget, cors);
         match outcome {
             Ok(body) => {
                 self.store_ready(&key, &body);
@@ -1355,7 +1369,7 @@ impl NetLoader {
     /// failures are merged into the same cache a synchronous read uses, so the
     /// later `read_*` calls stay ordered and decide content-type acceptance
     /// exactly as before.
-    fn prefetch_parallel(&self, hrefs: &[String], modules: &[String]) {
+    fn prefetch_parallel(&self, hrefs: &[String], modules: &[String], cors: bool) {
         if hrefs.is_empty() && modules.is_empty() {
             return;
         }
@@ -1380,6 +1394,7 @@ impl NetLoader {
                 .map(|key| BatchJob {
                     key,
                     module_depth: None,
+                    cors,
                 }),
         );
         self.run_jobs(jobs);
@@ -1416,6 +1431,7 @@ impl NetLoader {
                 None => jobs.push(BatchJob {
                     key,
                     module_depth: Some(depth),
+                    cors: true,
                 }),
             }
         }
@@ -1468,6 +1484,7 @@ impl NetLoader {
                         next.push(BatchJob {
                             key,
                             module_depth: Some(depth + 1),
+                            cors: true,
                         });
                     }
                     next
@@ -1610,7 +1627,7 @@ impl NetLoader {
             blocked();
             return None;
         }
-        let body = self.load(href).ok()?;
+        let body = self.load(href, use_as == ResourceUse::Font).ok()?;
         // A redirect has to be allowed as well.
         if !self.permits(use_as, &body.final_url) {
             blocked();
@@ -1800,7 +1817,11 @@ impl PageLoader for NetLoader {
     }
 
     fn prefetch_with_modules(&self, hrefs: &[String], modules: &[String]) {
-        self.prefetch_parallel(hrefs, modules);
+        self.prefetch_parallel(hrefs, modules, false);
+    }
+
+    fn prefetch_fonts(&self, hrefs: &[String]) {
+        self.prefetch_parallel(hrefs, &[], true);
     }
 
     fn prefetch_module(&self, url: &str) {
@@ -2240,6 +2261,7 @@ pub fn fetch_scripts_batch(
         .map(|url| BatchJob {
             key: url.clone(),
             module_depth: None,
+            cors: false,
         })
         .collect();
     profile
@@ -2312,15 +2334,26 @@ fn execute_script_fetch(
     request.method.clone_from(&input.method);
     request.body.clone_from(&input.body);
     request.include_credentials = input.credentials != "omit";
+    request.same_origin_credentials = input.credentials == "same-origin";
+    request.mode = match input.mode.as_str() {
+        "cors" => RequestMode::Cors,
+        "same-origin" => RequestMode::SameOrigin,
+        "navigate" => RequestMode::Navigate,
+        _ => RequestMode::NoCors,
+    };
     request.timeouts = bounded_timeouts(budget);
     request.redirect_mode = match input.redirect.as_str() {
         "error" => RedirectMode::Error,
         "manual" => RedirectMode::Manual,
         _ => RedirectMode::Follow,
     };
+    // A preflight names what it asks about in headers a script may not set.
+    let preflight = input.method == "OPTIONS" && request.mode == RequestMode::Cors;
     for (name, value) in &input.headers {
         let lower = name.to_ascii_lowercase();
-        if ae_net::headers::script_header_allowed(&lower, value) {
+        if (preflight && lower.starts_with("access-control-request-"))
+            || ae_net::headers::script_header_allowed(&lower, value)
+        {
             request
                 .headers
                 .append_str(&lower, value)
@@ -2431,9 +2464,13 @@ pub(crate) fn fetch_body(
     reference: &str,
     url: &str,
     budget: Duration,
+    cors: bool,
 ) -> Result<ReadyBody, ResourceFailure> {
     let mut request = RequestDescriptor::get(url, partition.clone());
     request.client_origin = Some(partition.origin.clone());
+    if cors {
+        require_cors(&mut request);
+    }
     request.timeouts = bounded_timeouts(budget);
     let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
     let response = profile

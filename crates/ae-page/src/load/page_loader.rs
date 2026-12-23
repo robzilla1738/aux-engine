@@ -142,6 +142,10 @@ pub(crate) trait PageLoader: StylesheetLoader {
     /// `modulepreload` is (WHATWG HTML §4.6.7.9): modules still link and run in
     /// their own order, from the same cached sources.
     fn prefetch_with_modules(&self, _hrefs: &[String], _modules: &[String]) {}
+    /// [`Self::prefetch`] for font files, which are fetched with CORS.
+    fn prefetch_fonts(&self, hrefs: &[String]) {
+        self.prefetch(hrefs);
+    }
     /// Fetches the ES module at `url`, which the page is about to read, together
     /// with the graph of static imports below it. A module already followed costs
     /// a lookup.

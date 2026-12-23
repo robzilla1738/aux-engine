@@ -49,6 +49,7 @@ dependencies = [
  "ae-devtools",
  "ae-dom",
  "ae-encoding",
+ "ae-fetch",
  "ae-ipc",
  "ae-ipc-schema",
  "ae-kernel",

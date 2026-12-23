@@ -140,6 +140,8 @@ pub enum ValueNode {
     BigInt(String),
     /// A string primitive.
     String(String),
+    /// A string primitive with a lone surrogate, as its code units.
+    Utf16(Vec<u16>),
     /// A `Boolean` object.
     BooleanObject(bool),
     /// A `Number` object, as IEEE-754 bits.
@@ -461,6 +463,7 @@ fn is_object(node: &ValueNode) -> bool {
             | ValueNode::Number(_)
             | ValueNode::BigInt(_)
             | ValueNode::String(_)
+            | ValueNode::Utf16(_)
     )
 }
 
@@ -549,6 +552,7 @@ const DATA_VIEW: u8 = 20;
 const BACKREF: u8 = 21;
 const HOLE: u8 = 22;
 const BLOB: u8 = 23;
+const UTF16: u8 = 24;
 
 /// Serializes `root` for an `IndexedDB` record.
 ///
@@ -709,6 +713,15 @@ fn write_blob(
     Ok(())
 }
 
+fn read_units(cursor: &mut Cursor<'_>) -> Result<Vec<u16>, CloneError> {
+    let bytes = cursor.blob()?;
+    let (pairs, odd) = bytes.as_chunks::<2>();
+    if !odd.is_empty() {
+        return Err(CloneError::Corrupt);
+    }
+    Ok(pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect())
+}
+
 fn read_blob(cursor: &mut Cursor<'_>) -> Result<ValueNode, CloneError> {
     let bytes = cursor.blob()?;
     let mime = cursor.text()?;
@@ -821,6 +834,11 @@ fn write_primitive(out: &mut Vec<u8>, node: &ValueNode) -> Result<(), CloneError
             out.push(STRING);
             write_text(out, value)?;
         }
+        ValueNode::Utf16(units) => {
+            out.push(UTF16);
+            let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+            write_bytes(out, &bytes)?;
+        }
         _ => return Err(CloneError::DataClone),
     }
     Ok(())
@@ -854,6 +872,7 @@ fn read_value(
             Some(ValueNode::BigInt(value))
         }
         STRING => Some(ValueNode::String(cursor.text()?)),
+        UTF16 => Some(ValueNode::Utf16(read_units(cursor)?)),
         _ => None,
     };
     if let Some(node) = primitive {

@@ -492,6 +492,9 @@ fn resolve_segments(graph: &Graph, root: NodeId, segs: &[String]) -> Option<Reso
             ValueNode::String(s) | ValueNode::StringObject(s) if is_last && seg == "length" => {
                 return Some(Resolved::Length(s.encode_utf16().count()));
             }
+            ValueNode::Utf16(units) if is_last && seg == "length" => {
+                return Some(Resolved::Length(units.len()));
+            }
             ValueNode::Array(items) if is_last && seg == "length" => {
                 return Some(Resolved::Length(items.len()));
             }
@@ -538,6 +541,7 @@ fn convert_node(
         }
         ValueNode::Date(bits) => IdbKey::date(f64::from_bits(*bits)),
         ValueNode::String(text) | ValueNode::StringObject(text) => Ok(IdbKey::text(text)),
+        ValueNode::Utf16(units) => Ok(IdbKey::String(units.clone())),
         ValueNode::ArrayBuffer { bytes, detached } => {
             if *detached {
                 return Err(StorageError::InvalidKeyRange);

@@ -157,6 +157,22 @@ fn indexed_db_full_lifecycle_indexes_cursors_and_rollback() -> TestResult {
 }
 
 #[test]
+fn stored_strings_keep_lone_surrogates() -> TestResult {
+    let mut page = idb_page()?;
+    page.eval(
+        "var got; var open = indexedDB.open('u'); \
+         open.onupgradeneeded = () => open.result.createObjectStore('s', {keyPath: 'k'}); \
+         open.onsuccess = () => { var t = open.result.transaction('s', 'readwrite'); \
+           var s = t.objectStore('s'); s.put({k: 'a\\uD800', v: ['\\uDC00z']}); \
+           s.get('a\\uD800').onsuccess = e => { var r = e.target.result; \
+             got = [r.k.charCodeAt(1), r.v[0].charCodeAt(0), r.v[0].length].join(); }; };",
+    )?;
+    settle(&mut page)?;
+    assert_eq!(page.eval("got")?.value, "55296,56320,2");
+    Ok(())
+}
+
+#[test]
 fn indexed_db_blocks_opaque_origin_with_security_error() -> TestResult {
     let mut page = WindowProxy::new()?;
     page.install_dom()?;

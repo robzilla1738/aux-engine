@@ -314,8 +314,11 @@ fn serialize_val<'gc>(
     if let Some(n) = vm.as_number(val) {
         return Ok(graph.push(ValueNode::Number(n.to_bits())));
     }
-    if let Some(s) = vm.primitive_string(val)? {
-        return Ok(graph.push(ValueNode::String(s)));
+    if let Some(units) = vm.primitive_string_units(val)? {
+        return Ok(graph.push(match String::from_utf16(&units) {
+            Ok(text) => ValueNode::String(text),
+            Err(_) => ValueNode::Utf16(units),
+        }));
     }
     if vm.symbol_id(val).is_some() {
         return Err(vm.dom_exception("DataCloneError", "A Symbol is not serializable"));
@@ -619,6 +622,7 @@ fn deserialize_node<'gc>(
         ValueNode::Boolean(b) => Ok(Val::bool(*b)),
         ValueNode::Number(bits) => Ok(Val::number(f64::from_bits(*bits))),
         ValueNode::String(s) => vm.new_string(s),
+        ValueNode::Utf16(units) => vm.new_string_units(units),
         ValueNode::BigInt(text) => {
             let bi = BigInt::parse_string(text)
                 .ok_or_else(|| vm.dom_exception("UnknownError", "corrupt BigInt"))?;

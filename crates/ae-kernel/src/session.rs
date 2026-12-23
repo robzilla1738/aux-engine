@@ -3044,7 +3044,6 @@ pub fn error_code_name(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::UnexpectedMessage => "unexpected-message",
         ErrorCode::UnknownView => "unknown-view",
-        ErrorCode::TooManyViews => "too-many-views",
         ErrorCode::TooManyChunks => "too-many-chunks",
         ErrorCode::SequenceMismatch => "sequence-mismatch",
         ErrorCode::RenderFailed => "render-failed",

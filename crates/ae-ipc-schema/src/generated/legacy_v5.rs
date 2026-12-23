@@ -129,8 +129,6 @@ pub enum LegacyErrorCode {
     UnexpectedMessage,
     /// Variant `UnknownView`.
     UnknownView,
-    /// Variant `TooManyViews`.
-    TooManyViews,
     /// Variant `TooManyChunks`.
     TooManyChunks,
     /// Variant `SequenceMismatch`.
@@ -155,9 +153,6 @@ impl LegacyErrorCode {
             }
             Self::UnknownView => {
                 w.write_u8(1);
-            }
-            Self::TooManyViews => {
-                w.write_u8(2);
             }
             Self::TooManyChunks => {
                 w.write_u8(3);
@@ -187,7 +182,6 @@ impl LegacyErrorCode {
         match r.read_u8()? {
             0 => Ok(Self::UnexpectedMessage),
             1 => Ok(Self::UnknownView),
-            2 => Ok(Self::TooManyViews),
             3 => Ok(Self::TooManyChunks),
             4 => Ok(Self::SequenceMismatch),
             5 => Ok(Self::RenderFailed),
@@ -202,7 +196,6 @@ impl LegacyErrorCode {
         match self {
             Self::UnexpectedMessage => "UnexpectedMessage".to_owned(),
             Self::UnknownView => "UnknownView".to_owned(),
-            Self::TooManyViews => "TooManyViews".to_owned(),
             Self::TooManyChunks => "TooManyChunks".to_owned(),
             Self::SequenceMismatch => "SequenceMismatch".to_owned(),
             Self::RenderFailed => "RenderFailed".to_owned(),

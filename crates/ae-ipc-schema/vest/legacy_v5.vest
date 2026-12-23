@@ -31,7 +31,6 @@ legacy_error_code = {
     body: choose(tag) {
         0 => empty, // UnexpectedMessage
         1 => empty, // UnknownView
-        2 => empty, // TooManyViews
         3 => empty, // TooManyChunks
         4 => empty, // SequenceMismatch
         5 => empty, // RenderFailed

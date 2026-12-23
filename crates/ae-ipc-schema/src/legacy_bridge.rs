@@ -108,7 +108,6 @@ const fn to_err_code(c: ErrorCode) -> v5::LegacyErrorCode {
     match c {
         ErrorCode::UnexpectedMessage => v5::LegacyErrorCode::UnexpectedMessage,
         ErrorCode::UnknownView => v5::LegacyErrorCode::UnknownView,
-        ErrorCode::TooManyViews => v5::LegacyErrorCode::TooManyViews,
         ErrorCode::TooManyChunks => v5::LegacyErrorCode::TooManyChunks,
         ErrorCode::SequenceMismatch => v5::LegacyErrorCode::SequenceMismatch,
         ErrorCode::RenderFailed => v5::LegacyErrorCode::RenderFailed,
@@ -123,7 +122,6 @@ const fn from_err_code(c: v5::LegacyErrorCode) -> ErrorCode {
     match c {
         v5::LegacyErrorCode::UnexpectedMessage => ErrorCode::UnexpectedMessage,
         v5::LegacyErrorCode::UnknownView => ErrorCode::UnknownView,
-        v5::LegacyErrorCode::TooManyViews => ErrorCode::TooManyViews,
         v5::LegacyErrorCode::TooManyChunks => ErrorCode::TooManyChunks,
         v5::LegacyErrorCode::SequenceMismatch => ErrorCode::SequenceMismatch,
         v5::LegacyErrorCode::RenderFailed => ErrorCode::RenderFailed,

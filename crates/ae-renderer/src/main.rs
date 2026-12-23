@@ -15,8 +15,8 @@
 //! reader thread flips the JS VM's `Arc<AtomicBool>` interrupt flag immediately
 //! so runaway scripts unwind at the next safepoint instead of blocking the
 //! renderer forever. Commands that arrive mid-task are parked in a queue capped
-//! at [`MAX_PENDING_COMMANDS`]; beyond that the newest command is dropped and
-//! reported as `Error { code: QueueFull }`.
+//! at [`MAX_PENDING_COMMANDS`] per view; beyond that the newest command is
+//! dropped and reported as `Error { code: QueueFull }` naming its request.
 
 mod page;
 
@@ -31,7 +31,7 @@ use ae_base::{ProcessId, SiteKey};
 use ae_ipc::{IpcError, RendererChannel, RendererWriter};
 use ae_ipc_schema::{
     ErrorCode, FrameSeq, KernelToRenderer, MAX_CHUNK_BYTES, MAX_INLINE_ANSWER_BYTES,
-    MAX_LIVE_VIEWS, MAX_PENDING_COMMANDS, NavId, PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION,
+    MAX_PENDING_COMMANDS, NavId, PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION,
     PROTOCOL_MIN_VERSION, PROTOCOL_MISMATCH_EXIT, PROTOCOL_VERSION, PixelFormat, RendererToKernel,
     ShutdownReason, TaskId, ViewId, WireError, negotiate_version,
 };
@@ -147,14 +147,14 @@ fn run() -> Result<(), Fail> {
     let mut state = State::default();
     loop {
         let (queued, dropped) = control.next_command()?;
-        if dropped > 0 {
+        for request in dropped {
             send(
                 &mut writer,
                 wire,
                 &RendererToKernel::Error {
                     code: ErrorCode::QueueFull,
-                    request: 0,
-                    detail: format!("{dropped} command(s) dropped"),
+                    request,
+                    detail: "command queue full".to_owned(),
                 },
             )?;
         }
@@ -228,9 +228,33 @@ enum QueuedCommand {
 
 struct CommandQueue {
     items: VecDeque<QueuedCommand>,
-    dropped: u32,
+    /// Requests of the commands dropped since the last one was taken; 0 stands
+    /// for any number of commands that open no request.
+    dropped: Vec<u64>,
     closed: bool,
     fatal: Option<Fail>,
+}
+
+impl CommandQueue {
+    /// Parks `cmd` behind the commands already waiting, unless its view has as
+    /// many waiting as it may. Destroying a view is always accepted: it is what
+    /// frees the view and its queue.
+    fn park(&mut self, cmd: KernelToRenderer, fd: Option<OwnedFd>) {
+        let view = cmd.view();
+        let waiting = self
+            .items
+            .iter()
+            .filter(|item| matches!(item, QueuedCommand::Command { cmd, .. } if cmd.view() == view))
+            .count();
+        if waiting < MAX_PENDING_COMMANDS || matches!(cmd, KernelToRenderer::DestroyView { .. }) {
+            self.items.push_back(QueuedCommand::Command { cmd, fd });
+            return;
+        }
+        let request = command_request(&cmd);
+        if request != 0 || !self.dropped.contains(&0) {
+            self.dropped.push(request);
+        }
+    }
 }
 
 /// Shared IPC queue and active-task interrupt state.
@@ -247,7 +271,7 @@ impl ControlState {
         Self {
             queue: Mutex::new(CommandQueue {
                 items: VecDeque::new(),
-                dropped: 0,
+                dropped: Vec::new(),
                 closed: false,
                 fatal: None,
             }),
@@ -256,10 +280,11 @@ impl ControlState {
         }
     }
 
-    /// Blocks until a command arrives, returning any queue-overflow count.
+    /// Blocks until a command arrives, returning the requests dropped from a
+    /// full queue.
     /// When the popped command is cancellable, `active` is installed before
     /// releasing `queue` so a concurrent `Cancel` can never fall between them.
-    fn next_command(&self) -> Result<(QueuedCommand, u32), Fail> {
+    fn next_command(&self) -> Result<(QueuedCommand, Vec<u64>), Fail> {
         let mut guard = self
             .queue
             .lock()
@@ -347,15 +372,8 @@ impl ControlState {
                 return;
             }
         }
-        if queue.items.len() >= MAX_PENDING_COMMANDS {
-            queue.dropped = queue.dropped.saturating_add(1);
-        } else {
-            queue.items.push_back(QueuedCommand::Command {
-                cmd: KernelToRenderer::Cancel { task },
-                fd: None,
-            });
-            self.wake.notify_one();
-        }
+        queue.park(KernelToRenderer::Cancel { task }, None);
+        self.wake.notify_one();
     }
 
     fn push_shutdown(&self, cmd: KernelToRenderer) {
@@ -380,11 +398,7 @@ impl ControlState {
         let Ok(mut queue) = self.queue.lock() else {
             return;
         };
-        if queue.items.len() >= MAX_PENDING_COMMANDS {
-            queue.dropped = queue.dropped.saturating_add(1);
-        } else {
-            queue.items.push_back(QueuedCommand::Command { cmd, fd });
-        }
+        queue.park(cmd, fd);
         self.wake.notify_one();
     }
 
@@ -807,33 +821,21 @@ impl State {
                         "CreateView before AssignSite",
                     ));
                 }
-                if self.views.len() >= MAX_LIVE_VIEWS {
-                    send(
-                        channel,
-                        wire,
-                        &RendererToKernel::Error {
-                            code: ErrorCode::TooManyViews,
-                            request: 0,
-                            detail: format!("{MAX_LIVE_VIEWS} views in use"),
-                        },
-                    )?;
-                } else {
-                    // A view is created empty; the document arrives with LoadDocument.
-                    match Page::blank(view, width, height, scale_milli, 0) {
-                        Ok(page) => {
-                            self.views.insert(view, page);
-                        }
-                        Err(err) => {
-                            send(
-                                channel,
-                                wire,
-                                &RendererToKernel::Error {
-                                    code: err.code,
-                                    request: 0,
-                                    detail: err.detail,
-                                },
-                            )?;
-                        }
+                // A view is created empty; the document arrives with LoadDocument.
+                match Page::blank(view, width, height, scale_milli, 0) {
+                    Ok(page) => {
+                        self.views.insert(view, page);
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                request: 0,
+                                detail: err.detail,
+                            },
+                        )?;
                     }
                 }
             }
@@ -1829,3 +1831,42 @@ fn send_frame(
 
 /// Unused-import guard for the pixel format constant relationship.
 const _: PixelFormat = FRAME_FORMAT;
+
+#[cfg(test)]
+mod tests {
+    use super::{ControlState, KernelToRenderer, MAX_PENDING_COMMANDS};
+    use ae_ipc_schema::{NavId, ViewId};
+
+    fn hit_test(view: u64, request: u64) -> Option<KernelToRenderer> {
+        Some(KernelToRenderer::HitTest {
+            view: ViewId::new(view)?,
+            nav: NavId::new(1),
+            request,
+            x: 0.0,
+            y: 0.0,
+        })
+    }
+
+    fn dropped_by_the_next_take(control: &ControlState) -> Option<Vec<u64>> {
+        control.next_command().ok().map(|(_, dropped)| dropped)
+    }
+
+    #[test]
+    fn the_queue_bound_is_per_view_and_names_what_it_drops() -> Result<(), &'static str> {
+        let control = ControlState::new();
+        let views = 4 * MAX_PENDING_COMMANDS as u64;
+        for view in 1..=views {
+            control.push_command(hit_test(view, view).ok_or("view id")?, None);
+        }
+        assert_eq!(dropped_by_the_next_take(&control), Some(Vec::new()));
+
+        let busy = views + 1;
+        for offset in 0..=MAX_PENDING_COMMANDS as u64 {
+            let command = hit_test(busy, 1_000 + offset).ok_or("view id")?;
+            control.push_command(command, None);
+        }
+        let last = 1_000 + MAX_PENDING_COMMANDS as u64;
+        assert_eq!(dropped_by_the_next_take(&control), Some(vec![last]));
+        Ok(())
+    }
+}

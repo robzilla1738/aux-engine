@@ -33,7 +33,6 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
     enum LegacyErrorCode {
         UnexpectedMessage = 0,
         UnknownView = 1,
-        TooManyViews = 2,
         TooManyChunks = 3,
         SequenceMismatch = 4,
         RenderFailed = 5,

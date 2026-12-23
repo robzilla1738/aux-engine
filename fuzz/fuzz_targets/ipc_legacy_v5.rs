@@ -256,16 +256,15 @@ fuzz_target!(|data: &[u8]| {
                 request: cur.u64(),
             },
             9 => legacy_v5::LegacyRenderer::Error {
-                code: match usize::from(cur.byte()) % 10 {
+                code: match usize::from(cur.byte()) % 9 {
                     0 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::UnexpectedMessage,
                     1 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::UnknownView,
-                    2 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::TooManyViews,
-                    3 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::TooManyChunks,
-                    4 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::SequenceMismatch,
-                    5 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::RenderFailed,
-                    6 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::PayloadTooLarge,
-                    7 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::Cancelled,
-                    8 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::QueueFull,
+                    2 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::TooManyChunks,
+                    3 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::SequenceMismatch,
+                    4 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::RenderFailed,
+                    5 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::PayloadTooLarge,
+                    6 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::Cancelled,
+                    7 => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::QueueFull,
                     _ => ae_ipc_schema::generated::legacy_v5::LegacyErrorCode::StaleGeneration,
                 },
                 request: cur.u64(),

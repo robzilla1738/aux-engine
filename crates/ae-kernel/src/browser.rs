@@ -8,6 +8,7 @@
 //! renderer pool sized by memory pressure so new tabs never block on a
 //! synchronous process spawn when a site process or pre-warmed spare exists.
 
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -704,6 +705,8 @@ pub struct BrowserKernel {
     handles: HashMap<ProcessId, Arc<Mutex<SharedRenderer>>>,
     services: KernelServices,
     spare_pool: AsyncSparePool,
+    /// What the embedder keeps once per storage partition, by type.
+    partition_services: HashMap<(StoragePartitionId, TypeId), Arc<dyn Any + Send + Sync>>,
 }
 
 impl BrowserKernel {
@@ -731,7 +734,29 @@ impl BrowserKernel {
             handles: HashMap::new(),
             services: KernelServices::new(spare_policy),
             spare_pool: AsyncSparePool::start(backend, target),
+            partition_services: HashMap::new(),
         }
+    }
+
+    /// The embedder's `T` for `partition`, made by `create` the first time it is
+    /// asked for and kept as long as this kernel. Every tab of the partition
+    /// shares it, as the tabs of a profile share a network stack.
+    ///
+    /// # Errors
+    /// Returns what `create` returns.
+    pub fn partition_service<T: Any + Send + Sync, E>(
+        &mut self,
+        partition: StoragePartitionId,
+        create: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E> {
+        let key = (partition, TypeId::of::<T>());
+        let kept = self.partition_services.get(&key).cloned();
+        if let Some(service) = kept.and_then(|service| service.downcast::<T>().ok()) {
+            return Ok(service);
+        }
+        let service = Arc::new(create()?);
+        self.partition_services.insert(key, service.clone());
+        Ok(service)
     }
 
     /// Applies a new spare-pool sizing policy and trims excess idle spares off-thread.

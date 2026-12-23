@@ -109,14 +109,14 @@ pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum reassembled pixel payload for one frame (256 MiB, covering 5K and 8K RGBA frames).
 pub const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
-/// Queue bound for kernel commands parked in a renderer while a task runs.
+/// Queue bound for the commands of one view parked in a renderer while a task
+/// runs.
 ///
-/// A renderer that already holds this many undelivered commands answers
-/// `Error { code: QueueFull }` for the next one instead of growing.
+/// A renderer that already holds this many undelivered commands for a view
+/// answers `Error { code: QueueFull }` for the next one, naming its request,
+/// instead of growing. A renderer holds as many views as its site has tabs, so
+/// the bound is per view.
 pub const MAX_PENDING_COMMANDS: usize = 64;
-
-/// View generations a renderer can hold at once.
-pub const MAX_LIVE_VIEWS: usize = 16;
 
 /// Why the kernel is asking a renderer to stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,8 +138,6 @@ pub enum ErrorCode {
     UnexpectedMessage,
     /// `view` is not live in this renderer.
     UnknownView,
-    /// All [`MAX_LIVE_VIEWS`] generations are in use.
-    TooManyViews,
     /// `FrameHeader.chunks` exceeds what [`MAX_FRAME_BYTES`] allows.
     TooManyChunks,
     /// A chunk index or frame sequence arrived out of order.
@@ -964,6 +962,39 @@ impl KernelToRenderer {
             | Self::Key { view, request, .. }
             | Self::Ime { view, request, .. } => Some((*request, *view)),
             _ => None,
+        }
+    }
+
+    /// The view this command addresses, if it addresses one.
+    #[must_use]
+    pub const fn view(&self) -> Option<ViewId> {
+        match self {
+            Self::CreateView { view, .. }
+            | Self::DestroyView { view }
+            | Self::LoadDocument { view, .. }
+            | Self::LoadDocumentShm { view, .. }
+            | Self::Tick { view, .. }
+            | Self::Scroll { view, .. }
+            | Self::Resize { view, .. }
+            | Self::Eval { view, .. }
+            | Self::HitTest { view, .. }
+            | Self::Focusables { view, .. }
+            | Self::VisibleText { view, .. }
+            | Self::Pointer { view, .. }
+            | Self::Key { view, .. }
+            | Self::AttachRing { view, .. }
+            | Self::FrameRelease { view, .. }
+            | Self::Ime { view, .. }
+            | Self::Accessibility { view, .. }
+            | Self::Dom { view, .. } => Some(*view),
+            Self::Hello { .. }
+            | Self::InitRenderer { .. }
+            | Self::AssignSite { .. }
+            | Self::Cancel { .. }
+            | Self::Ping { .. }
+            | Self::Shutdown { .. }
+            | Self::AttachFonts { .. }
+            | Self::BulkCommand { .. } => None,
         }
     }
 

@@ -108,6 +108,9 @@ struct Wire {
     stream: UnixStream,
     /// Descriptors received with the last frames, oldest first.
     fds: VecDeque<std::os::fd::OwnedFd>,
+    /// Whether the peer may send any. The kernel end takes none, so a sandboxed
+    /// child cannot make it hold one.
+    keeps_fds: bool,
     buffered: Vec<u8>,
     /// Offset of the first byte of the next frame header. Everything before it
     /// has already been returned to the caller.
@@ -115,10 +118,11 @@ struct Wire {
 }
 
 impl Wire {
-    fn new(stream: UnixStream) -> Self {
+    fn new(stream: UnixStream, keeps_fds: bool) -> Self {
         Self {
             stream,
             fds: VecDeque::new(),
+            keeps_fds,
             buffered: Vec::new(),
             consumed: 0,
         }
@@ -140,7 +144,9 @@ impl Wire {
         // nothing else in this process holds it.
         #[allow(unsafe_code)]
         let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-        self.fds.push_back(owned);
+        if self.keeps_fds {
+            self.fds.push_back(owned);
+        }
     }
 
     fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
@@ -271,8 +277,8 @@ impl Wire {
             // stack frame.
             let mut chunk = vec![0_u8; READ_CHUNK];
             match crate::shm::recv_fd(&self.stream, &mut chunk) {
-                Ok((count, fd)) => {
-                    if let Some(fd) = fd {
+                Ok((count, fds)) => {
+                    for fd in fds {
                         self.push_fd(fd);
                     }
                     if count == 0 {
@@ -340,10 +346,10 @@ pub fn channel_pair() -> Result<(KernelChannel, RendererChannel), IpcError> {
     let (kernel_stream, renderer_stream) = UnixStream::pair()?;
     Ok((
         KernelChannel {
-            wire: Wire::new(kernel_stream),
+            wire: Wire::new(kernel_stream, false),
         },
         RendererChannel {
-            wire: Wire::new(renderer_stream),
+            wire: Wire::new(renderer_stream, true),
         },
     ))
 }
@@ -377,7 +383,7 @@ impl KernelChannel {
     #[must_use]
     pub fn from_stream(stream: UnixStream) -> Self {
         Self {
-            wire: Wire::new(stream),
+            wire: Wire::new(stream, false),
         }
     }
 
@@ -440,11 +446,6 @@ impl KernelChannel {
         fd: std::os::fd::RawFd,
     ) -> Result<(), IpcError> {
         self.wire.write_frame_with_fd(payload, fd)
-    }
-
-    /// Takes the oldest descriptor received with a frame.
-    pub fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
-        self.wire.take_fd()
     }
 
     /// Receives the next raw frame, giving up after `deadline`.
@@ -573,7 +574,7 @@ impl RendererChannel {
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
         Ok(Self {
-            wire: Wire::new(UnixStream::from(owned)),
+            wire: Wire::new(UnixStream::from(owned), true),
         })
     }
 
@@ -698,6 +699,26 @@ mod tests {
         assert_eq!(renderer.recv()?, KernelToRenderer::Ping { nonce: 7 });
         let received = renderer.take_fd().ok_or("missing SCM_RIGHTS descriptor")?;
         assert!(received.as_raw_fd() >= 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_kernel_end_keeps_no_descriptor_it_is_sent() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+
+        let (mut kernel, renderer) = channel_pair()?;
+        let (mut watched, sent) = UnixStream::pair()?;
+        let frame = encode_renderer_message(&RendererToKernel::Pong { nonce: 1 })?;
+        let length = u32::try_from(frame.len())?.to_le_bytes();
+        let framed: Vec<u8> = length.into_iter().chain(frame).collect();
+        let descriptors = [sent.as_raw_fd(), sent.as_raw_fd()];
+        shm::send_fds(&renderer.wire.stream, &framed, &descriptors)?;
+        drop(sent);
+        kernel.recv_raw()?;
+        // End of file means no copy of the other end is left open anywhere.
+        watched.set_read_timeout(Some(Duration::from_secs(2)))?;
+        assert_eq!(watched.read(&mut [0])?, 0);
         Ok(())
     }
 

@@ -4040,7 +4040,10 @@ fn definite_absolute(pairs: &[(&str, &str)]) -> ComputedStyle {
 }
 
 #[test]
-fn absolute_static_margin_collapses_through_non_bfc_parent() -> Result<(), String> {
+fn absolute_static_margin_does_not_collapse_through_parent() -> Result<(), String> {
+    // CSS 2.2 §8.3.1: the margins of an absolutely positioned box never
+    // collapse, so its own top margin offsets it from the static position and
+    // leaves the parent where it was.
     let root_style = styles(&[("display", "block")]);
     let parent_style = styles(&[("display", "block"), ("position", "relative")]);
     let abs_style = definite_absolute(&[("margin-top", "10px")]);
@@ -4062,7 +4065,7 @@ fn absolute_static_margin_collapses_through_non_bfc_parent() -> Result<(), Strin
     near("parent height", parent.rect.height, 0.0)?;
     let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
     near("abs x", abs.rect.x, 0.0)?;
-    near("abs y", abs.rect.y, 0.0)?;
+    near("abs y", abs.rect.y, 10.0)?;
     Ok(())
 }
 
@@ -4164,7 +4167,9 @@ fn absolute_static_does_not_advance_following_block() -> Result<(), String> {
 }
 
 #[test]
-fn absolute_static_adjoins_previous_margin() -> Result<(), String> {
+fn absolute_static_follows_previous_margin_without_collapsing() -> Result<(), String> {
+    // 1px padding, a 20px sibling and its 10px bottom margin, then the box's
+    // own 4px margin, which does not collapse with it (CSS 2.2 §8.3.1).
     let root_style = styles(&[("display", "block"), ("padding-top", "1px")]);
     let sibling = styles(&[
         ("display", "block"),
@@ -4182,7 +4187,7 @@ fn absolute_static_adjoins_previous_margin() -> Result<(), String> {
     let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
         .map_err(|err| err.to_string())?;
     let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
-    near("abs y", abs.rect.y, 31.0)?;
+    near("abs y", abs.rect.y, 35.0)?;
     near("root height", tree.fragment_tree.root.rect.height, 31.0)?;
     Ok(())
 }

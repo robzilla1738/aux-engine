@@ -16,7 +16,6 @@ use crate::exclusion::Clear;
 use crate::exclusion::ExclusionSpace;
 use crate::flow::AbsContaining;
 use crate::flow::AbsStatic;
-use crate::flow::Collapse;
 use crate::flow::EPS;
 use crate::flow::content_width_spec;
 use crate::flow::shift_fragment;
@@ -39,7 +38,6 @@ use crate::used::blockify;
 use crate::used::establishes_bfc;
 use crate::used::is_atomic_inline;
 use crate::used::is_block_level;
-use crate::used::margin_px;
 use crate::used::padding_px;
 use crate::used::resolve_cached;
 use crate::used::resolve_length;
@@ -706,7 +704,7 @@ pub(super) fn note_ifc_static_absolutes(
         }
         if used.position.is_out_of_flow() && static_block(&used) {
             let end = items.partition_point(|item| item.origin < index);
-            record_static_after(index, &used, element, &items[..end], env, exclusions, state)?;
+            record_static_after(index, element, &items[..end], env, exclusions, state)?;
         }
     }
     let horizontal = !matches!(
@@ -766,14 +764,14 @@ fn note_nested_inline_static_absolutes(
                 let content_left = env.style.border.left + env.metrics.padding.left;
                 let end = items.partition_point(|item| item.origin < path[0]);
                 let y = if end == 0 {
-                    Some(static_top(&used, env.ctx, env.style, env.metrics, state))
+                    Some(static_top(env.ctx, env.style, env.metrics, state))
                 } else {
                     let probe =
                         flow_after_preceding(root_parent, &items[..end], env, exclusions, state)?;
                     if probe.break_token.is_some() || !probe.floats.is_empty() {
                         Some(state.cursor)
                     } else {
-                        Some(static_top(&used, env.ctx, env.style, env.metrics, &probe))
+                        Some(static_top(env.ctx, env.style, env.metrics, &probe))
                     }
                 };
                 state.static_anchors.insert(
@@ -841,7 +839,7 @@ pub(super) fn note_grouped_static(
     if !used.position.is_out_of_flow() || !static_block(&used) {
         return Ok(());
     }
-    record_static_after(index, &used, parent, run, env, exclusions, state)
+    record_static_after(index, parent, run, env, exclusions, state)
 }
 
 /// Whether the unpositioned box would have been inline-level. Its static
@@ -889,7 +887,6 @@ fn run_contains_float(run: &[InlineItem<'_>]) -> bool {
 
 fn record_static_after(
     index: usize,
-    used: &UsedStyle,
     parent: &ElementNode<'_>,
     preceding: &[InlineItem<'_>],
     env: &BoxEnv<'_>,
@@ -897,14 +894,14 @@ fn record_static_after(
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
     if preceding.is_empty() {
-        push_static_anchor(index, used, env.ctx, env.style, env.metrics, state);
+        push_static_anchor(index, env.ctx, env.style, env.metrics, state);
         return Ok(());
     }
     let probe = flow_after_preceding(parent, preceding, env, exclusions, state)?;
     if probe.break_token.is_some() || !probe.floats.is_empty() {
         return Ok(());
     }
-    let (path, anchor) = static_anchor(index, used, env.ctx, env.style, env.metrics, &probe);
+    let (path, anchor) = static_anchor(index, env.ctx, env.style, env.metrics, &probe);
     state.static_anchors.insert(path, anchor);
     Ok(())
 }
@@ -932,19 +929,17 @@ fn flow_after_preceding(
 
 fn push_static_anchor(
     index: usize,
-    used: &UsedStyle,
     ctx: &BlockContext<'_>,
     style: &UsedStyle,
     metrics: &BoxMetrics,
     state: &mut FlowState,
 ) {
-    let (path, anchor) = static_anchor(index, used, ctx, style, metrics, state);
+    let (path, anchor) = static_anchor(index, ctx, style, metrics, state);
     state.static_anchors.insert(path, anchor);
 }
 
 fn static_anchor(
     index: usize,
-    used: &UsedStyle,
     ctx: &BlockContext<'_>,
     style: &UsedStyle,
     metrics: &BoxMetrics,
@@ -960,7 +955,7 @@ fn static_anchor(
             } else {
                 content_left + metrics.solved.content
             },
-            y: Some(static_top(used, ctx, style, metrics, flow)),
+            y: Some(static_top(ctx, style, metrics, flow)),
             ltr,
             inline_align: 0.0,
             block_align: 0.0,
@@ -970,11 +965,12 @@ fn static_anchor(
 
 /// Hypothetical top margin edge, relative to this box’s border edge.
 ///
-/// Spec: CSS 2.2 §10.6.4. Same adjoining rules as [`flow_border_y`], including
-/// collapse through a parent with no border-top, padding-top, or min-height.
-/// Nothing is written back onto `state`, so the margin is not exported.
+/// Spec: CSS 2.2 §10.6.4. The margins before the box separate it from the
+/// preceding content as they would separate a following block. Its own top
+/// margin is added to this position and never collapses with them (CSS 2.2
+/// §8.3.1: margins of absolutely positioned boxes do not collapse). At the
+/// start of a parent the top margin collapses through, the edge is the cursor.
 fn static_top(
-    used: &UsedStyle,
     ctx: &BlockContext<'_>,
     style: &UsedStyle,
     metrics: &BoxMetrics,
@@ -982,21 +978,11 @@ fn static_top(
 ) -> f64 {
     let can_top =
         !establishes_bfc(style, ctx.role) && style.border.top <= EPS && metrics.padding.top <= EPS;
-    let margin_top = margin_px(
-        &used.margin.top,
-        used.font_size,
-        used.root_font_size,
-        metrics.solved.content,
-    )
-    .unwrap_or(0.0);
-    let collapsed = Collapse::from_margin(margin_top);
-    let tentative = state.cursor + state.pending.adjoin(collapsed).size();
-    let border_y = if !state.placed_in_flow && can_top {
+    if !state.placed_in_flow && can_top {
         state.cursor
     } else {
-        tentative
-    };
-    border_y - margin_top
+        state.cursor + state.pending.size()
+    }
 }
 
 pub(super) fn layout_positioned_root(

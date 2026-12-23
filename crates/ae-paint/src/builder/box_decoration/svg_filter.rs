@@ -420,7 +420,6 @@ fn resolve_input<'a>(
     })
 }
 
-#[allow(clippy::too_many_lines)]
 fn apply_primitive(
     ctx: &EvalCtx,
     source: &Buffer,
@@ -468,65 +467,19 @@ fn apply_primitive(
             std_x,
             std_y,
             color,
-        } => {
-            let src = input()?;
-            let mut shadow = source_alpha(&src);
-            gaussian_blur(ctx, &mut shadow, *std_x, *std_y);
-            let tint = convert_color(*color, ctx.linear);
-            for px in &mut shadow.px {
-                *px = [tint[0], tint[1], tint[2], px[3] * tint[3]];
-            }
-            let mut out = offset(ctx, &shadow, *dx, *dy);
-            composite_over(&mut out, &src);
-            out
-        }
+        } => drop_shadow(ctx, input()?.as_ref(), [*dx, *dy], [*std_x, *std_y], *color),
         SvgFilterKind::Tile => tile(ctx, input()?.as_ref()),
         SvgFilterKind::ComponentTransfer { functions } => {
-            let mut buf = input()?.into_owned();
-            for px in &mut buf.px {
-                for (channel, func) in px.iter_mut().zip(functions.iter()) {
-                    *channel = transfer(*channel, func);
-                }
-            }
-            buf
+            component_transfer(input()?.into_owned(), functions)
         }
         SvgFilterKind::Morphology {
             dilate,
             radius_x,
             radius_y,
         } => morphology(ctx, input()?.as_ref(), *dilate, *radius_x, *radius_y),
-        SvgFilterKind::DiffuseLighting {
-            surface_scale,
-            diffuse_constant,
-            color,
-            light,
-        } => lighting(
-            ctx,
-            input()?.as_ref(),
-            *surface_scale,
-            &LightModel::Diffuse {
-                constant: *diffuse_constant,
-            },
-            *color,
-            light,
-        ),
-        SvgFilterKind::SpecularLighting {
-            surface_scale,
-            specular_constant,
-            specular_exponent,
-            color,
-            light,
-        } => lighting(
-            ctx,
-            input()?.as_ref(),
-            *surface_scale,
-            &LightModel::Specular {
-                constant: *specular_constant,
-                exponent: *specular_exponent,
-            },
-            *color,
-            light,
-        ),
+        SvgFilterKind::DiffuseLighting { .. } | SvgFilterKind::SpecularLighting { .. } => {
+            light_surface(ctx, input()?.as_ref(), &primitive.kind)?
+        }
         SvgFilterKind::Turbulence {
             base_frequency,
             octaves,
@@ -560,6 +513,71 @@ fn apply_primitive(
             *preserve_alpha,
         ),
     })
+}
+
+/// Spec: Filter Effects 1 §9.11.
+fn drop_shadow(
+    ctx: &EvalCtx,
+    source: &Buffer,
+    [dx, dy]: [f64; 2],
+    [std_x, std_y]: [f64; 2],
+    color: Rgba,
+) -> Buffer {
+    let mut shadow = source_alpha(source);
+    gaussian_blur(ctx, &mut shadow, std_x, std_y);
+    let tint = convert_color(color, ctx.linear);
+    for px in &mut shadow.px {
+        *px = [tint[0], tint[1], tint[2], px[3] * tint[3]];
+    }
+    let mut out = offset(ctx, &shadow, dx, dy);
+    composite_over(&mut out, source);
+    out
+}
+
+/// Spec: Filter Effects 1 §9.8.
+fn component_transfer(mut buffer: Buffer, functions: &[SvgTransferFn; 4]) -> Buffer {
+    for px in &mut buffer.px {
+        for (channel, func) in px.iter_mut().zip(functions) {
+            *channel = transfer(*channel, func);
+        }
+    }
+    buffer
+}
+
+/// Spec: Filter Effects 1 §§9.12 and 9.18 — the two lighting primitives.
+fn light_surface(ctx: &EvalCtx, input: &Buffer, kind: &SvgFilterKind) -> Option<Buffer> {
+    let (surface_scale, model, color, light) = match kind {
+        SvgFilterKind::DiffuseLighting {
+            surface_scale,
+            diffuse_constant,
+            color,
+            light,
+        } => (
+            surface_scale,
+            LightModel::Diffuse {
+                constant: *diffuse_constant,
+            },
+            color,
+            light,
+        ),
+        SvgFilterKind::SpecularLighting {
+            surface_scale,
+            specular_constant,
+            specular_exponent,
+            color,
+            light,
+        } => (
+            surface_scale,
+            LightModel::Specular {
+                constant: *specular_constant,
+                exponent: *specular_exponent,
+            },
+            color,
+            light,
+        ),
+        _ => return None,
+    };
+    Some(lighting(ctx, input, *surface_scale, &model, *color, light))
 }
 
 fn premultiply(px: [f32; 4]) -> [f32; 4] {

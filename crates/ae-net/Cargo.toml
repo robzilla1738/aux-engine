@@ -10,7 +10,6 @@ publish.workspace = true
 ae-base.workspace = true
 ae-codec.workspace = true
 ae-fetch.workspace = true
-ae-js-syntax.workspace = true
 ae-url.workspace = true
 ae-encoding.workspace = true
 rustls.workspace = true

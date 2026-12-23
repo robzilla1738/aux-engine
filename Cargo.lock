@@ -315,7 +315,6 @@ dependencies = [
  "ae-codec",
  "ae-encoding",
  "ae-fetch",
- "ae-js-syntax",
  "ae-specgen",
  "ae-url",
  "aws-lc-rs",

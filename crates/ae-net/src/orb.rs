@@ -2,9 +2,11 @@
 //! handed. It is an allow list. Style sheets, scripts, SVG, and images, audio
 //! and video recognised by their bytes pass; everything else stays behind.
 //!
-//! The decision is staged so that a response need not be held longer than it
-//! takes: the head, then the first [`SNIFF_BYTES`], and only for what is still
-//! unknown the whole body.
+//! The decision is staged so that a response is never held longer than it
+//! takes: the head, then the first [`SNIFF_BYTES`]. Nothing past them is read to
+//! decide, and nothing is parsed as a script. Where the proposal parses the
+//! whole body, this looks for the signs of a document or data in its first
+//! bytes, which is the confirmation sniffing Chrome ships.
 //!
 //! Spec: the opaque-response blocking algorithm proposed for WHATWG Fetch
 //! (`annevk/orb`), and MIME Sniffing §6 for the byte patterns.
@@ -35,8 +37,6 @@ pub enum StartVerdict {
     Media,
     /// A network error.
     Block,
-    /// Only a script may pass now; [`is_script`] decides from the whole body.
-    NeedsBody,
 }
 
 /// The parts of a response head the algorithm reads.
@@ -102,11 +102,12 @@ impl OpaqueResponse {
         HeadVerdict::Sniff
     }
 
-    /// Steps that need the first bytes. `continues_media` says that this URL
-    /// was already handed over as audio or video, which the caller has to know
-    /// from its own records and never from the requester.
+    /// Steps that need the first bytes: at most [`SNIFF_BYTES`] of them, and
+    /// `complete` when they are the whole body. `continues_media` says that
+    /// this URL was already handed over as audio or video, which the caller has
+    /// to know from its own records and never from the requester.
     #[must_use]
-    pub fn on_start(&self, bytes: &[u8], continues_media: bool) -> StartVerdict {
+    pub fn on_start(&self, bytes: &[u8], complete: bool, continues_media: bool) -> StartVerdict {
         if continues_media {
             return StartVerdict::Media;
         }
@@ -132,19 +133,47 @@ impl OpaqueResponse {
             Some(mime) if matches!(mime.type_name.as_str(), "audio" | "image" | "video") => {
                 StartVerdict::Block
             }
-            Some(_) => StartVerdict::NeedsBody,
+            Some(_) if is_data(bytes, complete) => StartVerdict::Block,
+            Some(_) => StartVerdict::Allow,
         }
     }
 }
 
-/// The last step: whether `body` is a script and not a JSON document.
-///
-/// The parser guards its recursion against the calling thread's declared stack
-/// ([`ae_base::stack::declare_thread`]).
-#[must_use]
-pub fn is_script(body: &[u8]) -> bool {
-    let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
-    !is_json(body) && ae_js_syntax::parse_script(&String::from_utf8_lossy(body)).is_ok()
+/// Prefixes servers put before JSON so that it cannot run as a script.
+const SCRIPT_BREAKERS: [&[u8]; 5] = [b")]}'", b"{}&&", b"{} &&", b"for(;;);", b"while(1);"];
+
+/// Whether the first bytes of a body show a document or data: markup, a JSON
+/// object, a JSON guard prefix, or, for a body this short, any JSON value. No
+/// script starts with a tag, or with a quoted key and its colon.
+fn is_data(start: &[u8], complete: bool) -> bool {
+    let text = start
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(start)
+        .trim_ascii_start();
+    let code = after_markup_comments(text);
+    // A comment still open is also how a script may begin.
+    let markup = code.starts_with(b"<") && !code.starts_with(b"<!--");
+    let object = text
+        .strip_prefix(b"{")
+        .and_then(|rest| json_member_name(rest.trim_ascii_start()))
+        .is_some();
+    markup
+        || object
+        || SCRIPT_BREAKERS
+            .iter()
+            .any(|breaker| code.starts_with(breaker))
+        || (complete && is_json(text))
+}
+
+/// `text` past any leading `<!-- -->` comments and white space.
+fn after_markup_comments(mut text: &[u8]) -> &[u8] {
+    while let Some(comment) = text.strip_prefix(b"<!--") {
+        let Some(end) = comment.windows(3).position(|window| window == b"-->") else {
+            break;
+        };
+        text = comment[end + 3..].trim_ascii_start();
+    }
+    text
 }
 
 /// HTML, JSON and XML MIME types.
@@ -398,7 +427,7 @@ fn json_scalar(text: &[u8]) -> Option<&[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeadVerdict, OpaqueResponse, StartVerdict, is_json, is_script};
+    use super::{HeadVerdict, OpaqueResponse, StartVerdict, is_json};
     use crate::headers::{HeaderError, Headers};
 
     fn response(status: u16, headers: &[(&str, &str)]) -> Result<OpaqueResponse, HeaderError> {
@@ -461,14 +490,20 @@ mod tests {
         mp3.resize(417, 0);
         mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
         for mime in ["image/png", "application/octet-stream", "text/html"] {
-            assert_eq!(typed(mime)?.on_start(png, false), StartVerdict::Allow);
+            assert_eq!(
+                typed(mime)?.on_start(png, false, false),
+                StartVerdict::Allow
+            );
             for media in [&mp4[..], b"OggS\0rest", b"RIFF\0\0\0\0WAVEfmt ", &mp3] {
-                assert_eq!(typed(mime)?.on_start(media, false), StartVerdict::Media);
+                assert_eq!(
+                    typed(mime)?.on_start(media, false, false),
+                    StartVerdict::Media
+                );
             }
         }
         // Called an image and not recognised as one.
         assert_eq!(
-            typed("image/png")?.on_start(b"secret", false),
+            typed("image/png")?.on_start(b"secret", false, false),
             StartVerdict::Block
         );
         Ok(())
@@ -477,30 +512,66 @@ mod tests {
     #[test]
     fn ranges_pass_only_from_the_start_or_as_known_media() -> Result<(), HeaderError> {
         let middle = response(206, &[("content-range", "bytes 100-200/300")])?;
-        assert_eq!(middle.on_start(b"OggS\0", false), StartVerdict::Block);
-        assert_eq!(middle.on_start(b"anything", true), StartVerdict::Media);
+        assert_eq!(
+            middle.on_start(b"OggS\0", false, false),
+            StartVerdict::Block
+        );
+        assert_eq!(
+            middle.on_start(b"anything", false, true),
+            StartVerdict::Media
+        );
         let first = response(206, &[("content-range", "bytes 0-200/300")])?;
-        assert_eq!(first.on_start(b"OggS\0", false), StartVerdict::Media);
-        assert_eq!(first.on_start(b"secret", false), StartVerdict::Block);
+        assert_eq!(first.on_start(b"OggS\0", false, false), StartVerdict::Media);
+        assert_eq!(first.on_start(b"secret", false, false), StartVerdict::Block);
         Ok(())
     }
 
     #[test]
-    fn what_is_left_passes_only_as_a_script() -> Result<(), HeaderError> {
+    fn what_is_left_passes_unless_its_start_shows_a_document() -> Result<(), HeaderError> {
         let text = typed("text/plain")?;
-        assert_eq!(text.on_start(b"var a = 1;", false), StartVerdict::NeedsBody);
         let failed = response(404, &[("content-type", "text/plain")])?;
-        assert_eq!(failed.on_start(b"var a = 1;", false), StartVerdict::Block);
-        assert!(is_script(b"var a = 1;"));
-        assert!(is_script(b"\xEF\xBB\xBFcallback({\"a\": 1});"));
-        for data in [
-            &b"{\"secret\": [1, -2.5e3, true, null, \"x\\\"\"]}"[..],
-            b" [1, 2, []] ",
-            b"\"secret\"",
-            b"<!doctype html><p>secret</p>",
-            b"Dear Robin, the account number is",
+        assert_eq!(
+            failed.on_start(b"var a = 1;", true, false),
+            StartVerdict::Block
+        );
+        for script in [
+            &b"var a = 1;"[..],
+            b"\xEF\xBB\xBFcallback({\"a\": 1});",
+            b"{ a: 1 }",
+            b"<!--\nvar a;\n//-->",
+            b"<!-- old --> var a;",
+            b"",
         ] {
-            assert!(!is_script(data), "{}", String::from_utf8_lossy(data));
+            assert_eq!(
+                text.on_start(script, true, false),
+                StartVerdict::Allow,
+                "{}",
+                String::from_utf8_lossy(script)
+            );
+        }
+        // These show themselves whether or not the rest is there.
+        for start in [
+            &b"<!doctype html><p>secret</p>"[..],
+            b" <!-- a --> <html>",
+            b"<?xml version=\"1.0\"?>",
+            b"{\"secret\": [1, -2.5e3, true, null, \"x\\\"\"]}",
+            b"\xEF\xBB\xBF { \"secret\" :",
+            b")]}'\n[1]",
+            b"for(;;);{}",
+        ] {
+            for complete in [false, true] {
+                assert_eq!(
+                    text.on_start(start, complete, false),
+                    StartVerdict::Block,
+                    "{}",
+                    String::from_utf8_lossy(start)
+                );
+            }
+        }
+        // These are data only if nothing follows them.
+        for value in [&b" [1, 2, []] "[..], b"\"secret\""] {
+            assert_eq!(text.on_start(value, true, false), StartVerdict::Block);
+            assert_eq!(text.on_start(value, false, false), StartVerdict::Allow);
         }
         assert!(!is_json(b"[1,]"));
         assert!(!is_json(b"01"));

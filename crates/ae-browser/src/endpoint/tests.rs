@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ae_base::StoragePartitionId;
-use ae_ipc::RendererChannel;
+use ae_ipc::KernelChannel;
 use ae_ipc_schema::generated::loader as wire;
 use ae_ipc_schema::generated::types::LoadId;
 use ae_net::address::AddressSpace;
@@ -35,6 +35,16 @@ struct Answer {
     status: &'static str,
     headers: Vec<(&'static str, String)>,
     body: Vec<u8>,
+    then: Then,
+}
+
+/// What follows the body.
+#[derive(Clone)]
+enum Then {
+    /// Nothing: the response is complete.
+    Done,
+    /// Nothing for a long while, with the response unfinished.
+    Stall,
 }
 
 fn answer(content_type: &str, body: impl Into<Vec<u8>>) -> Answer {
@@ -42,12 +52,18 @@ fn answer(content_type: &str, body: impl Into<Vec<u8>>) -> Answer {
         status: "200 OK",
         headers: vec![("Content-Type", content_type.to_owned())],
         body: body.into(),
+        then: Then::Done,
     }
 }
 
 impl Answer {
     fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
         self.headers.push((name, value.into()));
+        self
+    }
+
+    fn then(mut self, then: Then) -> Self {
+        self.then = then;
         self
     }
 
@@ -130,17 +146,26 @@ fn serve(stream: TcpStream, route: &Route, log: &Mutex<Vec<Seen>>) -> std::io::R
         .unwrap_or_else(PoisonError::into_inner)
         .push(seen);
     let mut head = format!(
-        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
+        "HTTP/1.1 {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
         reply.status,
-        reply.body.len()
     );
+    if matches!(reply.then, Then::Done) {
+        head = head + "Content-Length: " + &reply.body.len().to_string() + "\r\n";
+    }
     for (name, value) in &reply.headers {
         head = head + name + ": " + value + "\r\n";
     }
     head.push_str("\r\n");
     let mut stream = stream;
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&reply.body)
+    stream.write_all(&reply.body)?;
+    match reply.then {
+        Then::Done => Ok(()),
+        Then::Stall => {
+            std::thread::sleep(Duration::from_secs(30));
+            Ok(())
+        }
+    }
 }
 
 /// What came back for one load.
@@ -177,7 +202,8 @@ impl Got {
 
 /// The renderer's end of an endpoint for a document at `document`.
 struct Hostile {
-    channel: RendererChannel,
+    /// Framing is the same at both ends, and this end has a receive deadline.
+    channel: KernelChannel,
     next: u64,
 }
 
@@ -218,16 +244,14 @@ impl Hostile {
             .ok_or("no partition for the document")?;
         let endpoint = super::open(Arc::clone(network), key, space)?;
         let stream = UnixStream::from(endpoint);
-        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
         Ok(Self {
-            channel: RendererChannel::from_stream(stream),
+            channel: KernelChannel::from_stream(stream),
             next: 1,
         })
     }
 
-    fn load(&mut self, claim: &Claim) -> TestResult<Got> {
-        let load_id = LoadId::new(self.next).ok_or("no load id")?;
-        self.next += 1;
+    /// The `Start` for `claim` under `load_id`.
+    fn start(claim: &Claim, load_id: LoadId, body: bool) -> wire::ClientToNetwork {
         let request = wire::RequestDescriptor {
             url: claim.url.clone(),
             method: claim.method,
@@ -251,21 +275,39 @@ impl Hostile {
             keepalive: false,
             policy_container: None,
         };
-        let start = wire::ClientToNetwork::Start {
+        wire::ClientToNetwork::Start {
             load_id,
             request,
-            request_body: None,
+            request_body: body.then(|| wire::BodyPipeHandle::new(1)).flatten(),
             initial_credit: 1 << 20,
-        };
+        }
+    }
+
+    fn send(&mut self, message: wire::ClientToNetwork) -> TestResult {
         let encoded =
-            wire::encode_client_to_network(start).map_err(|err| format!("encode: {err:?}"))?;
+            wire::encode_client_to_network(message).map_err(|err| format!("encode: {err:?}"))?;
         self.channel.send_raw(&encoded.bytes)?;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> TestResult<wire::NetworkToClient> {
+        let payload = self.channel.recv_raw_within(Duration::from_secs(10))?;
+        Ok(wire::decode_network_to_client(&payload, &[])
+            .map_err(|err| format!("decode: {err:?}"))?)
+    }
+
+    fn next_id(&mut self) -> TestResult<LoadId> {
+        let load_id = LoadId::new(self.next).ok_or("no load id")?;
+        self.next += 1;
+        Ok(load_id)
+    }
+
+    fn load(&mut self, claim: &Claim) -> TestResult<Got> {
+        let load_id = self.next_id()?;
+        self.send(Self::start(claim, load_id, false))?;
         let mut got = Got::default();
         loop {
-            let payload = self.channel.recv_raw()?;
-            let message = wire::decode_network_to_client(&payload, &[])
-                .map_err(|err| format!("decode: {err:?}"))?;
-            match message {
+            match self.receive()? {
                 wire::NetworkToClient::Redirect { location, .. } => got.redirects.push(location),
                 wire::NetworkToClient::Head { head, .. } => got.head = Some(head),
                 wire::NetworkToClient::Data { bytes, .. } => got.body.extend_from_slice(&bytes),
@@ -384,7 +426,11 @@ fn no_cors_hands_over_only_what_an_element_can_use() -> TestResult {
     let (_own, other, mut renderer) = two_origins(|seen| match seen.path.as_str() {
         "/json" => answer("application/json", "{\"secret\":1}"),
         "/untyped-json" => answer("text/plain", "{\"secret\":1}"),
-        "/text" => answer("text/plain", "The password is swordfish."),
+        "/text" => answer("text/plain", "The password is swordfish.")
+            .header("X-Content-Type-Options", "nosniff"),
+        // Nothing in its bytes tells prose from a script, and nothing parses
+        // it to find out: Chrome hands this over too.
+        "/prose" => answer("text/plain", "The password is swordfish."),
         "/page" => answer("text/html", "<!doctype html><p>secret"),
         "/fake-image" => answer("image/png", "secret"),
         "/image" => answer("application/octet-stream", PNG).header("X-Secret", "1"),
@@ -404,6 +450,7 @@ fn no_cors_hands_over_only_what_an_element_can_use() -> TestResult {
         ("/script", b"var a = 1"),
         ("/sheet", b"p{}"),
         ("/plain-script", b"var a = 1;"),
+        ("/prose", b"The password is swordfish."),
     ] {
         let got = renderer.load(&no_cors(path))?;
         got.delivered(body)?;
@@ -628,5 +675,29 @@ fn a_public_document_needs_leave_to_reach_this_machine() -> TestResult {
             .get("access-control-request-private-network"),
         Some(&"true".to_owned())
     );
+    Ok(())
+}
+
+#[test]
+fn a_response_is_judged_by_its_first_bytes_and_never_held_whole() -> TestResult {
+    let (_own, other, mut renderer) = two_origins(|seen| {
+        let text = format!("var a = 1;\n{}", "// more\n".repeat(400));
+        answer("text/plain", text).then(if seen.path == "/unfinished" {
+            Then::Stall
+        } else {
+            Then::Done
+        })
+    })?;
+    let id = renderer.next_id()?;
+    let claim = claim(other.url("/unfinished"), wire::RequestMode::NoCors);
+    renderer.send(Hostile::start(&claim, id, false))?;
+    assert!(matches!(
+        renderer.receive()?,
+        wire::NetworkToClient::Head { .. }
+    ));
+    assert!(matches!(
+        renderer.receive()?,
+        wire::NetworkToClient::Data { .. }
+    ));
     Ok(())
 }

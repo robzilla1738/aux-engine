@@ -3,7 +3,7 @@
 use ae_fetch::HeaderList;
 use ae_ipc_schema::generated::loader as wire;
 use ae_net::mime::MimeType;
-use ae_net::orb::{self, HeadVerdict, OpaqueResponse, SNIFF_BYTES, StartVerdict};
+use ae_net::orb::{HeadVerdict, OpaqueResponse, SNIFF_BYTES, StartVerdict};
 use ae_net::service::{LoadEvent, ResponseHead};
 
 use super::load::{Load, Running, Stop};
@@ -87,8 +87,8 @@ impl Load {
         self.send_end(0)
     }
 
-    /// Sends the response if opaque-response blocking allows it, holding it
-    /// until that is known.
+    /// Sends the response if opaque-response blocking allows it, holding no
+    /// more of it than its first bytes until that is known.
     fn send_if_usable(&self, running: &Running, head: &ResponseHead) -> Result<(), Stop> {
         let blocked = || {
             let _ = self.context.network.cancel(running.id);
@@ -106,23 +106,13 @@ impl Load {
                 let complete = self.hold(running, &mut buffer, SNIFF_BYTES)?;
                 let known = locked(&self.context.media).contains(&head.url);
                 let start = &buffer[..buffer.len().min(SNIFF_BYTES)];
-                match response.on_start(start, known) {
+                let whole = complete && buffer.len() <= SNIFF_BYTES;
+                match response.on_start(start, whole, known) {
                     StartVerdict::Allow => {}
                     StartVerdict::Media => {
                         locked(&self.context.media).insert(head.url.clone());
                     }
                     StartVerdict::Block => return Err(blocked()),
-                    StartVerdict::NeedsBody => {
-                        if !complete {
-                            self.hold(running, &mut buffer, usize::MAX)?;
-                        }
-                        if !orb::is_script(&buffer) {
-                            return Err(blocked());
-                        }
-                        self.send_head(opaque_head(head))?;
-                        let total = self.send_data(&buffer)?;
-                        return self.send_end(total);
-                    }
                 }
                 if complete {
                     self.send_head(opaque_head(head))?;

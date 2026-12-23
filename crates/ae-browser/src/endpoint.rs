@@ -39,9 +39,6 @@ const BODY_HANDLE: RawHandle = 1;
 const MAX_REQUEST_BODY_BYTES: u64 = 256 * 1024 * 1024;
 /// Loads one document may have in flight.
 const MAX_ACTIVE_LOADS: usize = 1024;
-/// Stack of the thread that drives one load; deciding whether an opaque
-/// response is a script parses it.
-const LOAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Opens an endpoint bound to `key` and serves it until the renderer lets go.
 ///
@@ -226,11 +223,7 @@ impl Endpoint {
         };
         let driver = std::thread::Builder::new()
             .name("ae-browser-load".to_owned())
-            .stack_size(LOAD_STACK_BYTES)
-            .spawn(move || {
-                ae_base::stack::declare_thread(LOAD_STACK_BYTES);
-                load.run(asked);
-            });
+            .spawn(move || load.run(asked));
         if driver.is_err() {
             locked(&context.active).remove(&load_id.raw());
             let _ = context.send(Stop::refused("no thread for the load").message(load_id));

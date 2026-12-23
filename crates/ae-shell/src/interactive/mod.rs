@@ -15,10 +15,7 @@ mod tab;
 #[cfg(test)]
 mod tests;
 use self::navigation::{elapsed_us, resolve_click_navigation, start_root_history};
-use self::query::{
-    CHILD_SERIALIZE_HTML, child_focusables, dom_hit_from, maybe_present_gpu_frame,
-    surface_dimensions,
-};
+use self::query::{child_focusables, dom_hit_from, maybe_present_gpu_frame, surface_dimensions};
 #[cfg(test)]
 use self::scripts::{PRELOADED_FALLBACK_BUDGET, is_same_site_url, resolve_module_specifier};
 use self::scripts::{
@@ -979,8 +976,6 @@ impl InteractiveBrowser {
             kernel.load_in_frame(root_frame, initial_url, &initial_markup, &mut trace)?;
         kernel.note_presented(&isolated, &mut trace)?;
         let isolated_os_pid = isolated.os_process_id;
-        let isolated_view = isolated.view;
-        let isolated_nav = isolated.nav;
         let child_frame = Some(ChildFramePixels {
             frame_id: root_frame,
             document: 0,
@@ -1028,18 +1023,8 @@ impl InteractiveBrowser {
         let stop_ids: Vec<u32> = focus_map.iter().map(|stop| stop.id).collect();
         kernel.set_focusables(root_frame, &stop_ids)?;
 
-        // The history snapshot is the child's live serialization, not the
-        // host shadow copy.
-        let history_body = kernel
-            .eval_in_frame(
-                root_frame,
-                isolated_view,
-                isolated_nav,
-                CHILD_SERIALIZE_HTML,
-                &mut trace,
-            )?
-            .value;
-        let history = start_root_history(initial_url, history_body)?;
+        // Leaving the page replaces this with the child's live state.
+        let history = start_root_history(initial_url, initial_html.to_owned())?;
 
         let mut frames = BTreeMap::new();
         frames.insert(

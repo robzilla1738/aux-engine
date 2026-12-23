@@ -1011,16 +1011,6 @@ pub(super) fn maybe_present_gpu_frame(surface: &HostSurface) -> Result<bool, Int
     Ok(false)
 }
 
-/// Serializes the root document as the child holds it, carrying current form
-/// control values into the markup so a restored document keeps typed edits.
-pub(super) const CHILD_SERIALIZE_HTML: &str = "(function(){var c=document.documentElement.cloneNode(true);\
-     var a=document.querySelectorAll('input,textarea'),b=c.querySelectorAll('input,textarea');\
-     for(var i=0;i<a.length&&i<b.length;i++){var t=String(a[i].type||'').toLowerCase();\
-     if(t==='password'){continue;}\
-     if(t==='checkbox'||t==='radio'){if(a[i].checked){b[i].setAttribute('checked','');}else{b[i].removeAttribute('checked');}}\
-     else if('value' in a[i]){b[i].setAttribute('value',a[i].value);}}\
-     return c.outerHTML;})()";
-
 /// Child query for visible links: `x`, `y`, `href`, and trimmed text per line.
 const VISIBLE_LINKS: &str = "(function(){var out=[];var as=document.querySelectorAll('a[href],area[href]');\
      for(var i=0;i<as.length;i++){var a=as[i];var r=a.getBoundingClientRect();\

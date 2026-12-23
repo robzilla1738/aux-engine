@@ -70,6 +70,30 @@ fn a_fifty_mebibyte_document_opens_and_stays_live() -> TestResult {
 }
 
 #[test]
+fn a_large_document_survives_leaving_and_coming_back() -> TestResult {
+    let bytes = 400 << 10;
+    let mut browser = open(&page_with_data(bytes))?;
+    let root = browser.root_frame();
+    browser.evaluate_in_frame(
+        root,
+        "document.getElementById('mark').textContent = 'edited'",
+    )?;
+    browser.navigate_root(
+        "https://large.test/next",
+        "<!doctype html><p id=mark>next</p>",
+    )?;
+    let _ = browser.go_back()?;
+    let root = browser.root_frame();
+    let answer = browser.evaluate_in_frame(
+        root,
+        "document.getElementById('mark').textContent + ':' + \
+         document.getElementById('data').textContent.length",
+    )?;
+    assert_eq!(answer, format!("edited:{bytes}"));
+    Ok(())
+}
+
+#[test]
 fn script_sources_and_results_have_no_inline_cap() -> TestResult {
     let mut browser = open("<!doctype html><p>eval</p>")?;
     let root = browser.root_frame();
@@ -117,5 +141,31 @@ fn typing_into_a_large_control_keeps_its_whole_value_and_submits_it() -> TestRes
         return Err("the focused form did not submit".into());
     };
     assert_eq!(body.len(), "t=".len() + value.len() + 3);
+    Ok(())
+}
+
+#[test]
+fn script_cannot_block_or_forge_the_state_a_page_is_left_in() -> TestResult {
+    let mut browser = open(
+        "<!doctype html><p id=mark>real</p><input id=name>\
+         <script>\
+         Node.prototype.cloneNode = function(){ throw new Error('no'); };\
+         Object.defineProperty(Element.prototype, 'outerHTML', {get(){ return '<p>forged</p>'; }});\
+         </script>",
+    )?;
+    let _ = browser.tab_next()?;
+    let _ = browser.type_into_focused("typed")?;
+    browser.navigate_root("https://large.test/next", "<!doctype html><p>next</p>")?;
+    let (restored, _, _) = browser.go_back()?;
+    assert!(restored);
+    let root = browser.root_frame();
+    assert_eq!(
+        browser.evaluate_in_frame(
+            root,
+            "document.getElementById('mark').textContent + ':' + \
+             document.getElementById('name').value + ':' + document.compatMode",
+        )?,
+        "real:typed:CSS1Compat"
+    );
     Ok(())
 }

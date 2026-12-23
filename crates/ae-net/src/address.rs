@@ -18,6 +18,21 @@ pub enum AddressSpace {
 }
 
 impl AddressSpace {
+    /// The byte that stands for the space in a stored record.
+    pub(crate) const fn as_byte(self) -> u8 {
+        self as u8
+    }
+
+    /// The space [`Self::as_byte`] wrote.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Public),
+            1 => Some(Self::Private),
+            2 => Some(Self::Loopback),
+            _ => None,
+        }
+    }
+
     /// The space of `address`.
     #[must_use]
     pub fn of(address: IpAddr) -> Self {

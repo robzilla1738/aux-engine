@@ -14,6 +14,7 @@ use mio::{Events, Interest, Poll, Token};
 use rustls::ServerConnection;
 
 use super::*;
+use crate::address::AddressSpace;
 use crate::h2::{ERROR_CANCEL, H2Connection, H2Event, H2Role};
 use crate::hpack::HpackField;
 use crate::tls::ALPN_H2;
@@ -1977,5 +1978,69 @@ fn a_command_during_connect_keeps_the_attempts_alive() -> Result<(), Box<dyn std
             .map_err(|error| format!("round {round}: {error}"))?;
         assert_eq!(body, b"ok");
     }
+    Ok(())
+}
+
+#[test]
+fn a_cached_response_keeps_the_address_space_it_came_from() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (addr, log, stop, srv) = spawn_recording_http_server(|req| {
+        let (status, cache) = match req.header("if-none-match") {
+            Some(_) => ("304 Not Modified", "max-age=600"),
+            None if req.path == "/stale" => ("200 OK", "max-age=0"),
+            None => ("200 OK", "max-age=600"),
+        };
+        let body = if status == "200 OK" { "page" } else { "" };
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\n\
+             ETag: \"1\"\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    })?;
+    let dir = ServiceTempDir::new("address-space")?;
+    let partition = make_partition(9, "http", "127.0.0.1", Some(addr.port()))?;
+    let open = || {
+        NetworkService::with_disk_cache(
+            test_ua(),
+            test_client_config(),
+            dir.0.clone(),
+            1024 * 1024,
+            4 * 1024 * 1024,
+        )
+    };
+    let get = |service: &NetworkService,
+               path: &str,
+               limit: Option<AddressSpace>|
+     -> Result<(ResponseHead, Vec<u8>), Box<dyn std::error::Error>> {
+        let mut desc = RequestDescriptor::get(&format!("http://{addr}{path}"), partition.clone());
+        desc.address_space_limit = limit;
+        let (_, rx) = service.start(desc)?;
+        collect_body(&rx, Duration::from_secs(5))
+    };
+    {
+        let service = open()?;
+        for path in ["/fresh", "/stale"] {
+            let (head, _) = get(&service, path, None)?;
+            assert_eq!(head.address_space, Some(AddressSpace::Loopback), "{path}");
+        }
+    }
+    let restarted = open()?;
+    for path in ["/fresh", "/stale"] {
+        let (head, body) = get(&restarted, path, None)?;
+        assert!(head.from_cache, "{path}");
+        assert_eq!(head.address_space, Some(AddressSpace::Loopback), "{path}");
+        assert_eq!(body, b"page", "{path}");
+    }
+    let asked = log.lock().map_err(|_| "lock poisoned")?.len();
+    // Nor is it handed to a request that may not reach where it came from.
+    let limited = get(&restarted, "/fresh", Some(AddressSpace::Public));
+    let refusal = limited
+        .err()
+        .ok_or("a cached response got past the limit")?;
+    assert!(refusal.to_string().contains("Loopback"), "{refusal}");
+    assert_eq!(log.lock().map_err(|_| "lock poisoned")?.len(), asked);
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
     Ok(())
 }

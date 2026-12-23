@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ae_base::{SiteKey, StoragePartitionId};
 use aws_lc_rs::digest;
 
+use crate::address::AddressSpace;
 use crate::cache::{
     CachePartitionKey, CodeCacheEntry, CodeCacheKind, estimate_entry_bytes, uri_matches_origin,
     uri_without_query_or_fragment,
@@ -114,6 +115,8 @@ pub struct DiskEntryData {
     pub code_cache: Vec<CodeCacheEntry>,
     /// Monotonic LRU sequence number.
     pub lru_seq: u64,
+    /// Address space of the server the body came from, when that is known.
+    pub address_space: Option<AddressSpace>,
 }
 
 impl DiskEntryData {
@@ -627,6 +630,10 @@ fn encode_entry(data: &DiskEntryData) -> Vec<u8> {
         w.write_u64(side.tag);
         w.write_bytes(&side.bytes);
     }
+    // Trailing and optional, so that entries written without it still read.
+    if let Some(space) = data.address_space {
+        w.write_u8(space.as_byte());
+    }
     wrap_checksummed(MAGIC_ENTRY, FORMAT_VERSION, &w.buf)
 }
 
@@ -669,6 +676,11 @@ fn decode_entry(raw: &[u8]) -> Option<DiskEntryData> {
         code_cache.push(CodeCacheEntry { kind, tag, bytes });
     }
 
+    let address_space = if r.is_eof() {
+        None
+    } else {
+        Some(AddressSpace::from_byte(r.read_u8()?)?)
+    };
     if !r.is_eof() {
         return None;
     }
@@ -684,6 +696,7 @@ fn decode_entry(raw: &[u8]) -> Option<DiskEntryData> {
         no_vary_search_header,
         code_cache,
         lru_seq,
+        address_space,
     })
 }
 

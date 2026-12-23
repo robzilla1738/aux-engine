@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_url::Url;
 
+use crate::address::AddressSpace;
 use crate::cache_disk::{DiskCache, DiskCacheKey, DiskEntryData, DiskIndexRecord, disk_key_hash};
 use crate::headers::{HeaderName, Headers};
 use crate::partition::NetworkPartitionKey;
@@ -614,6 +615,8 @@ pub struct CachedResponse {
     pub age_secs: u64,
     /// Parsed `No-Vary-Search` header policy, if present.
     pub no_vary_search: Option<NoVarySearch>,
+    /// Address space of the server the body came from, when that is known.
+    pub address_space: Option<AddressSpace>,
 }
 
 impl CachedResponse {
@@ -633,6 +636,7 @@ impl CachedResponse {
             date_unix: entry.date_unix,
             age_secs: entry.age_secs,
             no_vary_search,
+            address_space: None,
         }
     }
 
@@ -793,6 +797,7 @@ fn apply_validation_to_fields(
 
 #[derive(Debug)]
 struct StoredEntry {
+    address_space: Option<AddressSpace>,
     meta: CacheEntry,
     body: Arc<[u8]>,
     no_vary_search: Option<NoVarySearch>,
@@ -817,6 +822,7 @@ impl StoredEntry {
             date_unix: self.meta.date_unix,
             age_secs: self.meta.age_secs,
             no_vary_search: self.no_vary_search.clone(),
+            address_space: self.address_space,
         }
     }
 
@@ -846,6 +852,7 @@ impl StoredEntry {
             no_vary_search_header: header_combined(&self.meta.headers, "no-vary-search"),
             code_cache: self.code_cache.clone(),
             lru_seq: self.lru_seq,
+            address_space: self.address_space,
         }
     }
 }
@@ -1565,6 +1572,7 @@ impl HttpCache {
 
         let lru_seq = self.bump_lru();
         let mut stored = StoredEntry {
+            address_space: response.address_space,
             meta: response.meta_entry(),
             body: response.body,
             no_vary_search,
@@ -1779,6 +1787,7 @@ impl HttpCache {
                 .no_vary_search_header
                 .as_deref()
                 .and_then(NoVarySearch::parse),
+            address_space: data.address_space,
         };
         // Promote only if it fits `self.max_bytes`; never recurse back into `freshen_validated`.
         self.promote_disk_entry(data);
@@ -2190,6 +2199,7 @@ impl HttpCache {
                     .no_vary_search_header
                     .as_deref()
                     .and_then(NoVarySearch::parse),
+                address_space: data.address_space,
             };
             self.promote_disk_entry(data);
             return (decision, Some(response));
@@ -2502,6 +2512,7 @@ impl HttpCache {
         let lru = self.bump_lru();
         let has_nvs = no_vary_search.is_some();
         let stored = StoredEntry {
+            address_space: data.address_space,
             meta: CacheEntry {
                 status: data.status,
                 headers: data.headers,
@@ -4251,6 +4262,7 @@ mod net08_tests {
             date_unix: Some(stored_at),
             age_secs: 0,
             no_vary_search,
+            address_space: None,
         })
     }
 

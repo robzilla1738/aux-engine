@@ -11042,7 +11042,9 @@ fn inline_block_wraps_away_from_a_word_that_has_no_break_opportunity() -> Result
     // The atomic box is its own break opportunity even though "AB" has none.
     near("wrapped x", box_.rect.x, 0.0)?;
     near("wrapped y", box_.rect.y, 20.0)?;
-    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
+    // Spec: CSS 2.2 §10.8. The empty box sits on the baseline, so the
+    // strut's 4px descent lies below it on its 24px line.
+    near("root height", tree.fragment_tree.root.rect.height, 44.0)?;
     Ok(())
 }
 

@@ -1609,8 +1609,10 @@ fn fit_line_with_hyphens(
         end: start,
         content_end: start,
         ink: 0.0,
-        ascent: 0.0,
-        descent: 0.0,
+        // Nothing yet: with negative half-leading a box can end above the
+        // baseline, so zero is not "no box".
+        ascent: f64::NEG_INFINITY,
+        descent: f64::NEG_INFINITY,
         detached_height: 0.0,
         last_break: None,
         pending_trim: None,
@@ -1722,12 +1724,16 @@ fn fit_line_with_hyphens(
     let broke_hyphen = line
         .last_break
         .filter(|b| b.is_hyphen && b.content_end == line.content_end);
+    // Spec: CSS 2.2 §10.8 — the line box runs from the highest inline box top
+    // to the lowest bottom, and the strut is one of those boxes.
+    let ascent = line.ascent.max(strut.ascent);
+    let descent = line.descent.max(strut.descent);
     Fit {
         end: line.end,
         content_end: line.content_end,
         ink: line.ink,
-        ascent: line.ascent,
-        height: (line.ascent + line.descent).max(line.detached_height),
+        ascent,
+        height: (ascent + descent).max(line.detached_height),
         stuck: false,
         is_hyphen: broke_hyphen.is_some(),
         hyphen_run: broke_hyphen.map_or(0, |b| b.hyphen_run),

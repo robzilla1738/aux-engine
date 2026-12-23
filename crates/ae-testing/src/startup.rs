@@ -793,6 +793,7 @@ mod tests {
     /// frame, and the delayed control page must slow the measured startup by
     /// most of its injected delay (measurement sensitivity).
     #[test]
+    #[cfg_attr(miri, ignore = "starts processes, which Miri cannot do")]
     fn real_launches_measure_to_first_frame_and_see_the_control_delay() -> Result<(), StartupError>
     {
         let config = AuxBrowserConfig {
@@ -858,6 +859,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "starts processes, which Miri cannot do")]
     fn a_browser_that_says_nothing_ends_the_launch() -> Result<(), StartupError> {
         let shell_bin = fake_browser("silent", Some("#!/bin/sh\nexec sleep 600\n"))?;
         let config = AuxBrowserConfig {
@@ -878,6 +880,7 @@ mod tests {
     /// would find it in memory.
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "starts processes, which Miri cannot do")]
     fn a_cold_series_refuses_while_a_browser_runs() -> Result<(), StartupError> {
         let shell_bin = fake_browser("idle", None)?;
         let mut idle = Command::new(&shell_bin)

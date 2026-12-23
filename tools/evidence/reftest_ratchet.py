@@ -37,8 +37,10 @@ def cases(document: dict, where: str, *, legacy: bool = False) -> dict[str, dict
 def validate_comparison(row: dict) -> None:
     """Check the same three verdict conditions as the Rust reftest runner."""
     name = row["name"]
-    pixels = bundle.require_count(row, "differing_pixels", name)
-    delta = bundle.require_count(row, "max_channel_delta", name)
+    must_differ = row.get("comparison_kind") == "mismatch"
+    prefix = "mismatch_" if must_differ else ""
+    pixels = bundle.require_count(row, f"{prefix}differing_pixels", name)
+    delta = bundle.require_count(row, f"{prefix}max_channel_delta", name)
     if delta > 255 or (delta == 0) != (pixels == 0):
         raise bundle.BundleError(f"{name}: pixel count contradicts channel delta")
     hashes = bundle.require_object_field(row, "artifact_hashes", name)
@@ -48,7 +50,8 @@ def validate_comparison(row: dict) -> None:
     same_size = row["actual_size"] == row["expected_size"]
     if (same_size and pixels == 0) != (hashes["actual"] == hashes["expected"]):
         raise bundle.BundleError(f"{name}: pixel count contradicts deterministic PNG hashes")
-    passed = same_size and pixels <= row["pixel_budget"] and delta <= row["threshold"]
+    matches = same_size and pixels <= row["pixel_budget"] and delta <= row["threshold"]
+    passed = matches != must_differ
     if passed != (row["status"] == "pass"):
         raise bundle.BundleError(f"{name}: status contradicts comparison")
 
@@ -86,7 +89,8 @@ def regressions(baseline: dict, current: dict) -> list[str]:
                 if new[count] < old[count]:
                     problems.append(f"{name}: decreased {count}")
                 limits.extend((f"{role}_script_errors", f"{role}_unsupported_svg_elements"))
-            if old["status"] == new["status"] and old["status"] in {"pass", "fail"}:
+            must_differ = "mismatch" in (old.get("comparison_kind"), new.get("comparison_kind"))
+            if old["status"] == new["status"] and old["status"] in {"pass", "fail"} and not must_differ:
                 # Preserve improvements even within fuzzy limits and on known failures.
                 if old["actual_size"] == old["expected_size"] and new["actual_size"] != new["expected_size"]:
                     problems.append(f"{name}: new size mismatch")

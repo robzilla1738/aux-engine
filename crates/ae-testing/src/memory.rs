@@ -1642,6 +1642,7 @@ mod tests {
     /// path (`footprint`) is exercised by `perf_lab` on a macOS lab host.
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "starts processes, which Miri cannot do")]
     fn two_tab_browser_content_is_visible_in_tree_pss() -> Result<(), MemoryError> {
         let config = AuxBrowserConfig {
             shell_bin: locate_workspace_binary("ae-shell")?,
@@ -1710,6 +1711,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "starts processes, which Miri cannot do")]
     fn a_renderer_that_died_fails_the_measurement() -> Result<(), MemoryError> {
         let config = AuxBrowserConfig {
             shell_bin: locate_workspace_binary("ae-shell")?,
@@ -1739,6 +1741,7 @@ mod tests {
     /// must raise the marginal figure by half as much again.
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "starts processes, which Miri cannot do")]
     fn a_leaked_document_per_tab_moves_the_per_tab_figure() -> Result<(), MemoryError> {
         let config = AuxBrowserConfig {
             shell_bin: locate_workspace_binary("ae-shell")?,
@@ -1775,6 +1778,7 @@ mod tests {
     /// the lab host supplies it (`AUX_CHROME_BIN`, `AUX_CHROMEDRIVER_BIN`).
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "starts processes, which Miri cannot do")]
     fn chrome_two_tab_session_measures_its_tree() -> Result<(), MemoryError> {
         let (Ok(chrome_bin), Ok(chromedriver_bin)) = (
             std::env::var("AUX_CHROME_BIN"),

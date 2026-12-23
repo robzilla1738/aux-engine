@@ -1994,6 +1994,21 @@ mod tests {
         Ok(())
     }
 
+    /// Spec: CSS Values 4 §6: a zero length needs no unit.
+    #[test]
+    fn a_unitless_zero_underline_offset_keeps_the_underline() -> TestResult {
+        let page = |offset: &str| {
+            decorated_page(
+                &format!("u {{ text-underline-offset: {offset} }}"),
+                "<u>MMMM</u>",
+            )
+        };
+        let unitless = page("0")?;
+        assert!(unitless.same_pixels(&page("0px")?));
+        assert!(!unitless.same_pixels(&decorated_page("", "MMMM")?));
+        Ok(())
+    }
+
     /// Spec: CSS Text Decoration 4 §2.1 and §5.1.
     #[test]
     fn an_ancestors_underline_paints_over_a_descendants_background() -> TestResult {

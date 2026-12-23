@@ -1172,6 +1172,8 @@ fn length_px(value: &PropertyValue, style: &ComputedStyle, em_px: f64) -> Option
     ctx.font_size = em_px;
     ctx.percentage_basis = Some(em_px);
     match value {
+        // CSS Values 4 §6: a zero length needs no unit.
+        PropertyValue::Number(number) => (*number == 0.0).then_some(0.0),
         PropertyValue::LengthPercentage(length) => length_percentage_px(length, &ctx),
         PropertyValue::Percentage(percent) => {
             let px = percent / 100.0 * em_px;

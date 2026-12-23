@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
-use ae_layout::{Fragment, FragmentKind, FragmentTree};
+use ae_layout::{Fragment, FragmentTree};
 use ae_paint::{
     AnimatedPropertyHandles, ClipNodeId, DecorationGeometry, DecorationMetrics, DisplayItemKind,
     DisplayList, DisplayListBuilder, EffectNodeId, FilterEffect, FontFaceId, HitTestRegion,
@@ -44,7 +44,7 @@ use ae_raster::{
     composite_srgb_sprite_over_bg,
 };
 use ae_render_tree::StyleMap;
-use ae_runtime::dom::layout_tree::viewport_overflow_source;
+use ae_runtime::dom::paint_scene;
 use ae_shell_headless::render::{
     LiveFrame, LiveRenderCache, RenderOptions, prepare_live_document_scene,
 };
@@ -53,7 +53,6 @@ use ae_text::{FontQuery, FontSet, GlyphOutline, OutlineCommand};
 
 use crate::cpu_trace::{DamageRect, DamageReport, FallbackReason, RenderPath};
 
-const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 const TEXT_NODE: u16 = 3;
 const AXIS_EPS: f32 = 1e-3;
 const FULL_REPAINT_AREA_RATIO: f64 = 0.65;
@@ -722,14 +721,19 @@ impl ViewportRenderer {
         // overlays. On fractional DPR with fixed/sticky, bake scroll to avoid
         // sub-pixel rounding drift.
         let scroll_mode = if has_fixed_or_sticky && !integer_dpr {
-            let (sx, sy) = (f64::from(scroll.0), f64::from(scroll.1));
-            prepared.fragment_tree.translate(-sx, -sy);
-            restore_fixed_fragments(&mut prepared.fragment_tree.root, &prepared.styles, sx, sy);
+            paint_scene::scroll_into_viewport(
+                &mut prepared.fragment_tree,
+                &prepared.styles,
+                scroll,
+            );
             ScrollMode::Baked
         } else {
             if has_fixed_or_sticky && scroll != (0, 0) {
-                let (sx, sy) = (f64::from(scroll.0), f64::from(scroll.1));
-                restore_fixed_fragments(&mut prepared.fragment_tree.root, &prepared.styles, sx, sy);
+                paint_scene::anchor_fixed(
+                    &mut prepared.fragment_tree.root,
+                    &prepared.styles,
+                    scroll,
+                );
             }
             ScrollMode::DocumentSpace
         };
@@ -1547,43 +1551,28 @@ fn lower_fragment_tree_to_units(
     let has_canvases = !image_store.canvas.is_empty();
     let retain_chunks = !animated_candidates.is_empty() || has_canvases;
 
-    let paint_styles = build_paint_styles(fragment_tree, styles, document);
+    let (paint_styles, _keying) = paint_scene::paint_styles(fragment_tree, styles, document);
     let mut builder = DisplayListBuilder::with_images(fragment_tree, &paint_styles, image_store);
     if !force_nodes.is_empty() {
         builder.set_force_property_nodes(force_nodes);
     }
-    if !document.element_scroll_offsets().is_empty() {
-        let offsets = document
-            .element_scroll_offsets()
-            .iter()
-            .map(|(&slot, &(x, y))| (slot, Point { x, y }))
-            .collect();
-        builder.set_element_scroll_offsets(offsets);
-    }
-    if let Some(root) = fragment_tree.root.node
-        && let Some(style) = styles.style(root)
-    {
-        let body = first_html_body(document, root)
-            .map_err(|err| err.to_string())?
-            .and_then(|slot| Some((slot, styles.style(slot)?.as_ref())));
-        let (bg_w, bg_h) = if baked_scroll {
-            (css_w, css_h)
-        } else {
-            (
-                canvas_edge(root_width.max(options.viewport_width))?,
-                canvas_edge(
-                    scrollable_height
-                        .max(root_height)
-                        .max(options.viewport_height),
-                )?,
-            )
-        };
-        builder.set_canvas_background((root, style), body, bg_w, bg_h);
-    }
-    builder.set_selected_fragments(
-        selected_text_slots(&fragment_tree.root, document).map_err(|err| err.to_string())?,
-    );
-    builder.set_tree_order(document_tree_order(document, styles).map_err(|err| err.to_string())?);
+    let (bg_w, bg_h) = if baked_scroll {
+        (css_w, css_h)
+    } else {
+        (
+            canvas_edge(root_width.max(options.viewport_width))?,
+            canvas_edge(
+                scrollable_height
+                    .max(root_height)
+                    .max(options.viewport_height),
+            )?,
+        )
+    };
+    paint_scene::set_canvas_background(&mut builder, document, styles, fragment_tree, bg_w, bg_h)
+        .and_then(|()| {
+            paint_scene::configure_builder(&mut builder, document, styles, fragment_tree)
+        })
+        .map_err(|err| err.to_string())?;
     let display_list = builder.build();
     let hit_test_scene = builder.hit_test_scene();
 
@@ -1638,7 +1627,7 @@ fn build_retained_paint_scene(
     background: LinearColor,
     glyph_text: &mut ShellGlyphText,
 ) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>), String> {
-    let chunk_ranges = partition_display_list_chunks(&display_list, &properties);
+    let chunk_ranges = partition_display_list_chunks(&display_list, &properties)?;
     let mut chunks = Vec::with_capacity(chunk_ranges.len());
     let mut item_to_chunk = vec![0usize; display_list.items.len()];
     for (chunk_idx, (item_start, item_end)) in chunk_ranges.into_iter().enumerate() {
@@ -1901,13 +1890,16 @@ fn topmost_clip(trees: &PaintPropertyTrees, mut id: ClipNodeId) -> ClipNodeId {
 /// such that every non-root `EffectNodeId` and every `ClipNodeId` stays
 /// strictly inside a single chunk. Lowering each chunk independently produces
 /// bit-identical commands to lowering the full display list.
+/// Splits the display list into ranges that lower independently: a layer, a
+/// clip group and a 3D rendering context each stay within one range, the last
+/// because its planes are sorted against each other (CSS Transforms 2 §4.1).
 fn partition_display_list_chunks(
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
-) -> Vec<(usize, usize)> {
+) -> Result<Vec<(usize, usize)>, String> {
     let n = display_list.items.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut effect_spans: HashMap<EffectNodeId, (usize, usize)> = HashMap::new();
     let mut clip_spans: HashMap<ClipNodeId, (usize, usize)> = HashMap::new();
@@ -1927,8 +1919,17 @@ fn partition_display_list_chunks(
         }
     }
     let mut max_end = vec![0usize; n];
-    for (i, slot) in max_end.iter_mut().enumerate() {
-        *slot = i;
+    let mut previous_context = None;
+    for (i, item) in display_list.items.iter().enumerate() {
+        max_end[i] = i;
+        let context = trees
+            .transforms
+            .preserve_3d_context_root(item.transform)
+            .map_err(|err| err.to_string())?;
+        if context.is_some() && context == previous_context {
+            max_end[i - 1] = i;
+        }
+        previous_context = context;
     }
     for (start, end) in effect_spans.into_values().chain(clip_spans.into_values()) {
         if end > max_end[start] {
@@ -1949,7 +1950,7 @@ fn partition_display_list_chunks(
         ranges.push((start, end + 1));
         start = end + 1;
     }
-    ranges
+    Ok(ranges)
 }
 
 fn lower_item_slice_to_units(
@@ -2019,6 +2020,13 @@ fn retarget_animated_transform(
 ) -> Result<Option<bool>, String> {
     match new_local {
         ae_paint::AnimatedLocalTransform::Flat(new_local) => {
+            // A `Flat` tick has no context flags: a node that carried one
+            // changes which planes are sorted together.
+            if transforms.is_preserve_3d(handle.transform)
+                || transforms.is_backface_hidden(handle.transform)
+            {
+                return Ok(None);
+            }
             // A node that was 3D last tick must drop its 3D matrix too.
             let prev_3d = transforms
                 .local_3d(handle.transform)
@@ -2268,7 +2276,13 @@ fn validate_sprite_chunk_items(
         return Ok(false);
     }
     for item in items {
-        if matches!(item.kind, DisplayItemKind::BackdropFilter { .. }) {
+        if matches!(item.kind, DisplayItemKind::BackdropFilter { .. })
+            || retained
+                .properties
+                .transforms
+                .has_3d(item.transform)
+                .map_err(|err| err.to_string())?
+        {
             return Ok(false);
         }
         if !retained
@@ -2607,7 +2621,14 @@ fn try_composite_single_sprite(
         .transforms
         .to_root(handle.transform)
         .map_err(|err| err.to_string())?;
-    if !is_pure_translation(cur_local) || !is_pure_translation(cur_world) {
+    if !is_pure_translation(cur_local)
+        || !is_pure_translation(cur_world)
+        || retained
+            .properties
+            .transforms
+            .has_3d(handle.transform)
+            .map_err(|err| err.to_string())?
+    {
         return Ok(None);
     }
     let cur_eff = retained
@@ -4845,209 +4866,6 @@ impl OutlineSource for ShellFaceOutlines<'_> {
 // ---------------------------------------------------------------------------
 
 /// Spec: CSS Position 3 §3.5.
-fn restore_fixed_fragments(fragment: &mut Fragment, styles: &StyleMap, dx: f64, dy: f64) {
-    let fixed = fragment
-        .node
-        .and_then(|node| styles.style(node))
-        .is_some_and(|style| {
-            matches!(
-                style.get("position"),
-                Some(PropertyValue::Keyword(kw)) if kw == "fixed"
-            )
-        });
-    if fixed {
-        shift_fragment(fragment, dx, dy);
-        return;
-    }
-    for child in &mut fragment.children {
-        restore_fixed_fragments(child, styles, dx, dy);
-    }
-}
-
-fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
-    fragment.rect.x += dx;
-    fragment.rect.y += dy;
-    for glyph in &mut fragment.glyphs {
-        glyph.x += dx;
-        glyph.y += dy;
-    }
-    for child in &mut fragment.children {
-        shift_fragment(child, dx, dy);
-    }
-}
-
-/// Spec: CSS Backgrounds 3 §2.11.2.
-fn first_html_body(document: &Document, root: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
-    if document.element_namespace_uri(root)? != Some(HTML_NAMESPACE)
-        || document.element_local_name(root)? != "html"
-    {
-        return Ok(None);
-    }
-    let mut child = document.first_child(root)?;
-    while let Some(node) = child {
-        if document.node_type(node)? == 1
-            && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE)
-            && document.element_local_name(node)? == "body"
-        {
-            return Ok(Some(node));
-        }
-        child = document.next_sibling(node)?;
-    }
-    Ok(None)
-}
-
-/// Spec: CSS 2.2 Appendix E.
-fn document_tree_order(
-    document: &Document,
-    styles: &StyleMap,
-) -> Result<HashMap<NodeSlot, u32>, DomError> {
-    let mut order = HashMap::new();
-    let mut pending = vec![document.root()];
-    while let Some(node) = pending.pop() {
-        order.insert(
-            node,
-            u32::try_from(order.len()).map_err(|_| DomError::Capacity)?,
-        );
-        if document.node_type(node)? == 1
-            && let Some(shadow) = document.shadow_root_for_rendering(node)?
-        {
-            pending.push(shadow);
-            continue;
-        }
-        let assigned = styles.assigned_nodes(node);
-        if !assigned.is_empty() {
-            pending.extend(assigned.iter().rev());
-            continue;
-        }
-        let mut child = document.last_child(node)?;
-        while let Some(slot) = child {
-            pending.push(slot);
-            child = document.previous_sibling(slot)?;
-        }
-    }
-    Ok(order)
-}
-
-fn selected_text_slots(
-    root: &Fragment,
-    document: &Document,
-) -> Result<HashSet<NodeSlot>, DomError> {
-    let mut selected = HashSet::new();
-    if document.selection().range().is_none() {
-        return Ok(selected);
-    }
-    collect_selected_text(root, document, &mut 0, &mut selected)?;
-    Ok(selected)
-}
-
-fn collect_selected_text(
-    fragment: &Fragment,
-    document: &Document,
-    index: &mut u32,
-    selected: &mut HashSet<NodeSlot>,
-) -> Result<(), DomError> {
-    let slot = fragment_slot(*index);
-    *index = index.saturating_add(1);
-    if matches!(fragment.kind, FragmentKind::Text)
-        && let Some(node) = fragment.node
-        && text_run_is_selected(document, node)?
-    {
-        selected.insert(slot);
-    }
-    for child in &fragment.children {
-        collect_selected_text(child, document, index, selected)?;
-    }
-    Ok(())
-}
-
-fn text_run_is_selected(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
-    let mut current = Some(node);
-    while let Some(slot) = current {
-        match document.selection_contains_node(slot) {
-            Ok(true) => return Ok(true),
-            Ok(false) | Err(DomError::WrongDocument) => {}
-            Err(err) => return Err(err),
-        }
-        current = document.parent(slot)?;
-    }
-    let mut child = document.first_child(node)?;
-    let mut saw_text = false;
-    while let Some(slot) = child {
-        if document.node_type(slot)? == TEXT_NODE && !document.character_data(slot)?.is_empty() {
-            saw_text = true;
-            if !matches!(document.selection_contains_node(slot), Ok(true)) {
-                return Ok(false);
-            }
-        }
-        child = document.next_sibling(slot)?;
-    }
-    Ok(saw_text)
-}
-
-fn build_paint_styles(
-    tree: &FragmentTree,
-    cascade: &StyleMap,
-    document: &Document,
-) -> ae_paint::StyleMap {
-    let mut styles = ae_paint::StyleMap::new();
-    let mut index = 0u32;
-    let propagated_overflow = viewport_overflow_source(document, cascade);
-    key_fragment(
-        &tree.root,
-        None,
-        cascade,
-        propagated_overflow,
-        &mut styles,
-        &mut index,
-    );
-    styles
-}
-
-fn key_fragment(
-    fragment: &Fragment,
-    parent: Option<NodeSlot>,
-    cascade: &StyleMap,
-    propagated_overflow: Option<NodeSlot>,
-    out: &mut ae_paint::StyleMap,
-    index: &mut u32,
-) {
-    let generated = fragment
-        .node
-        .zip(fragment.box_pseudo)
-        .and_then(|(node, pseudo)| cascade.pseudo_style(node, pseudo));
-    let slot = fragment_slot(*index);
-    *index = index.saturating_add(1);
-
-    let governing = if let Some(style) = generated {
-        out.insert(slot, Arc::clone(style));
-        fragment.node
-    } else if let Some(node) = fragment.node {
-        if let Some(style) = cascade.style(node) {
-            let paint_style = if propagated_overflow == Some(node) {
-                let mut cleared = (**style).clone();
-                cleared.properties.remove("overflow-x");
-                cleared.properties.remove("overflow-y");
-                Arc::new(cleared)
-            } else {
-                Arc::clone(style)
-            };
-            out.insert(slot, paint_style);
-        }
-        Some(node)
-    } else {
-        if matches!(fragment.kind, FragmentKind::Text)
-            && let Some(style) = parent.and_then(|node| cascade.style(node))
-        {
-            out.insert(slot, Arc::clone(style));
-        }
-        parent
-    };
-
-    for child in &fragment.children {
-        key_fragment(child, governing, cascade, propagated_overflow, out, index);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Numeric / geometry helpers
 // ---------------------------------------------------------------------------

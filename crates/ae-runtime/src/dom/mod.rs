@@ -49,6 +49,7 @@
 
 mod hit_test;
 pub mod layout_tree;
+pub mod paint_scene;
 pub mod replaced;
 mod selectors;
 pub mod style_element;

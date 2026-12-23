@@ -129,3 +129,33 @@ pub fn collect_focusables(
     positive.truncate(limit);
     positive
 }
+
+/// Where input goes when nothing is under the pointer or focused: the body, or
+/// the document element without one.
+///
+/// Spec: UI Events §5.2.
+#[must_use]
+pub fn document_fallback_target(document: &Document) -> Option<NodeSlot> {
+    let mut doc_elem = None;
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot).ok() == Some(1) {
+            if doc_elem.is_none() {
+                doc_elem = Some(slot);
+            }
+            if document.element_local_name(slot).ok() == Some("body") {
+                return Some(slot);
+            }
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot).ok().flatten();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node).ok().flatten();
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    doc_elem
+}

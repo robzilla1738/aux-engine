@@ -1174,6 +1174,12 @@ impl DomHost for RuntimeDomHost {
         self.read_at(index, |document| document.parent(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
+    fn accept_submission(&mut self, form: u64) {
+        self.accepted_submission = Some(form);
+    }
+    fn take_accepted_submission(&mut self) -> Option<u64> {
+        self.accepted_submission.take()
+    }
     fn user_activation(&self) -> (bool, bool) {
         self.read_at(0, |document| {
             Ok((

@@ -40,8 +40,8 @@ mod view;
 
 pub use ae_ipc_schema::{
     A11yNode, ActivationResult, ActivationTarget, DocumentState, DomOp, DomResult, EditableOp,
-    FocusAction, FocusStop, GeometryQuery, GeometryReport, ImeKind, KeyKind, PendingNavigation,
-    PointerKind, SelectionOp, SelectionReport,
+    ErrorCode as RendererErrorCode, FocusAction, FocusStop, GeometryQuery, GeometryReport, ImeKind,
+    KeyKind, PendingNavigation, PointerKind, SelectionOp, SelectionReport,
 };
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
 pub use browser::{

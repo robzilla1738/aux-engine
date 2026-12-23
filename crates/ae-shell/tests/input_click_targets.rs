@@ -475,3 +475,22 @@ fn a_persons_input_activates_the_window() -> TestResult {
     browser.shutdown()?;
     Ok(())
 }
+
+/// A page whose serialization is larger than one IPC message opens and takes
+/// input.
+#[test]
+fn a_page_of_five_thousand_elements_opens_and_takes_pointer_moves() -> TestResult {
+    let mut browser = open(
+        "<div id=h></div><script>var d=document.getElementById('h');\
+         for(var i=0;i<5000;i++){var e=document.createElement('span');e.textContent='x';\
+         d.appendChild(e);}window.moves=0;addEventListener('pointermove',function(){\
+         d.firstChild.textContent=++moves;});</script>",
+    )?;
+    let _ = browser.pointer_move(10.0, 20.0, false)?;
+    assert_eq!(eval(&mut browser, "moves")?, "1");
+    // An answer too large for the wire is refused, not fatal.
+    assert!(eval(&mut browser, "document.documentElement.outerHTML").is_err());
+    assert_eq!(eval(&mut browser, "moves")?, "1");
+    browser.shutdown()?;
+    Ok(())
+}

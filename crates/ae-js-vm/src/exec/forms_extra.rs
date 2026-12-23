@@ -744,19 +744,26 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn forms_user_selection(
         &mut self,
         handle: u64,
-    ) -> Result<Option<(u32, u32)>, Fail<'gc>> {
+    ) -> Result<Option<(u32, u32, bool)>, Fail<'gc>> {
         Ok(self
             .forms_selection_cached(handle)?
-            .map(|(start, end, _)| (start, end)))
+            .map(|(start, end, direction)| (start, end, direction == "backward")))
     }
 
-    /// Records the caret left by a user edit.
-    pub(crate) fn forms_set_user_caret(
+    /// Records the selection left by a user edit or caret key.
+    pub(crate) fn forms_set_user_selection(
         &mut self,
         handle: u64,
-        caret: u32,
+        start: u32,
+        end: u32,
+        backward: bool,
     ) -> Result<(), Fail<'gc>> {
-        self.forms_store_selection(handle, caret, caret, "none")
+        let direction = match (start == end, backward) {
+            (true, _) => "none",
+            (false, true) => "backward",
+            (false, false) => "forward",
+        };
+        self.forms_store_selection(handle, start, end, direction)
     }
 
     fn forms_selection_state(&mut self, handle: u64) -> Result<(u32, u32, String), Fail<'gc>> {

@@ -13,11 +13,14 @@ pub mod capture;
 pub mod dispatch;
 pub mod edit;
 pub mod hit_test;
+mod keyboard;
 
 pub use capture::{CaptureTransition, PointerCaptureTable};
 pub use dispatch::{DispatchOutcome, InputDispatcher, event_path_elements, wheel_pixel_delta};
 pub use edit::TextEdit;
-pub use hit_test::{FocusCandidate, closest_link_slot, collect_focusables};
+pub use hit_test::{
+    FocusCandidate, closest_link_slot, collect_focusables, document_fallback_target,
+};
 
 /// Modifier bitmask matching `idl/input.aeidl` (`1` alt, `2` ctrl, `4` meta, `8` shift).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -277,6 +280,29 @@ pub struct NativeTouchEvent {
     pub timestamp_us: u64,
 }
 
+/// A text control's selection, in UTF-16 units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    /// First selected unit.
+    pub start: u32,
+    /// The unit after the last selected one.
+    pub end: u32,
+    /// Whether the caret is at `start`, the anchor at `end`.
+    pub backward: bool,
+}
+
+impl TextSelection {
+    /// A collapsed selection at `offset`.
+    #[must_use]
+    pub const fn caret(offset: u32) -> Self {
+        Self {
+            start: offset,
+            end: offset,
+            backward: false,
+        }
+    }
+}
+
 /// High-level event timing metadata for INP correlation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EventTiming {
@@ -368,18 +394,22 @@ pub trait InputEventSink {
         cancelable: bool,
     ) -> Result<bool, String>;
 
-    /// A text control's selection in UTF-16 units; `None` when the realm has
-    /// recorded none, which puts the caret at the end.
+    /// A text control's selection; `None` when the realm has recorded none,
+    /// which puts the caret at the end.
     ///
     /// # Errors
     /// Returns a human-readable error if the realm cannot be entered.
-    fn text_selection(&mut self, target: NodeSlot) -> Result<Option<(u32, u32)>, String>;
+    fn text_selection(&mut self, target: NodeSlot) -> Result<Option<TextSelection>, String>;
 
-    /// Moves a text control's caret after a user edit.
+    /// Moves a text control's selection after a user edit or caret key.
     ///
     /// # Errors
     /// Returns a human-readable error if the realm cannot be entered.
-    fn set_text_selection(&mut self, target: NodeSlot, caret: u32) -> Result<(), String>;
+    fn set_text_selection(
+        &mut self,
+        target: NodeSlot,
+        selection: TextSelection,
+    ) -> Result<(), String>;
 
     /// Dispatches a trusted `FocusEvent`.
     ///

@@ -13,8 +13,8 @@ use ae_runtime::input::{
     InputDispatcher, InputEventSink, InputModifiers, NativeCompositionAction,
     NativeCompositionEvent, NativeKeyAction, NativeKeyEvent, NativePointerAction,
     NativePointerEvent, NativePointerType, NativeTouchEvent, NativeTouchPoint,
-    NativeWheelDeltaMode, NativeWheelEvent, PointerCaptureTable, PointerSample, closest_link_slot,
-    collect_focusables,
+    NativeWheelDeltaMode, NativeWheelEvent, PointerCaptureTable, PointerSample, TextSelection,
+    closest_link_slot, collect_focusables,
 };
 
 #[derive(Debug, Default)]
@@ -120,11 +120,15 @@ impl InputEventSink for RecordingSink {
         Ok(self.allow_or_cancel(type_name))
     }
 
-    fn text_selection(&mut self, _target: NodeSlot) -> Result<Option<(u32, u32)>, String> {
+    fn text_selection(&mut self, _target: NodeSlot) -> Result<Option<TextSelection>, String> {
         Ok(None)
     }
 
-    fn set_text_selection(&mut self, _target: NodeSlot, _caret: u32) -> Result<(), String> {
+    fn set_text_selection(
+        &mut self,
+        _target: NodeSlot,
+        _selection: TextSelection,
+    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -377,7 +381,8 @@ fn key_and_ime_dispatch_edit_controls_without_eval() -> Result<(), String> {
         "a"
     );
     let knames: Vec<&str> = sink.events.iter().map(|e| e.0.as_str()).collect();
-    assert_eq!(knames, vec!["keydown", "beforeinput", "input"]);
+    // UI Events §5.6: a key that types fires `keypress` after `keydown`.
+    assert_eq!(knames, vec!["keydown", "keypress", "beforeinput", "input"]);
 
     // Backspace deletes last char.
     let bs = NativeKeyEvent {

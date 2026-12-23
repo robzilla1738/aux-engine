@@ -36,10 +36,11 @@ use ae_render_tree::StyleMap;
 use ae_runtime::dom::element_at_point;
 use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
 use ae_runtime::input::{
-    InputDispatcher, InputModifiers, NativeCompositionAction, NativeCompositionEvent,
-    NativeKeyAction, NativeKeyEvent, NativePointerAction, NativePointerEvent, NativePointerType,
-    NativeWheelDeltaMode, NativeWheelEvent, PointerSample, buttons_for, closest_link_slot,
-    collect_focusables, event_path_elements,
+    InputDispatcher, InputEventSink, InputModifiers, NativeCompositionAction,
+    NativeCompositionEvent, NativeKeyAction, NativeKeyEvent, NativePointerAction,
+    NativePointerEvent, NativePointerType, NativeWheelDeltaMode, NativeWheelEvent, PointerSample,
+    buttons_for, closest_link_slot, collect_focusables, document_fallback_target,
+    event_path_elements,
 };
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
@@ -123,6 +124,14 @@ pub(crate) struct PageError {
 }
 
 impl PageError {
+    /// An answer too large to send.
+    pub(crate) fn too_large(detail: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::PayloadTooLarge,
+            detail: detail.into(),
+        }
+    }
+
     fn new(detail: impl Into<String>) -> Self {
         Self {
             code: ErrorCode::RenderFailed,
@@ -692,6 +701,9 @@ impl Page {
         };
         let mods = InputModifiers::from_bits(modifiers);
         self.clicked = None;
+        if pointer == PointerKind::Down {
+            let _ = self.embed.take_accepted_submission();
+        }
         let outcome = if pointer == PointerKind::Wheel {
             let Some(target) = hit_target else {
                 return Ok(PointerReport {
@@ -822,6 +834,9 @@ impl Page {
             is_composing: self.input.is_composing(),
             timestamp_us: 0,
         };
+        if kind == KeyKind::Down {
+            let _ = self.embed.take_accepted_submission();
+        }
         let mut sink = self.embed.input_sink();
         let outcome = self
             .input
@@ -1123,6 +1138,7 @@ impl Page {
                 }))
             }
             DomOp::Selection(op) => {
+                let extract = matches!(op, SelectionOp::Extract);
                 let (changed, copied_text) = self
                     .embed
                     .with_document_mut(|document| -> Result<(bool, String), DomError> {
@@ -1195,11 +1211,19 @@ impl Page {
                         }
                     })
                     .map_err(|err| PageError::new(err.to_string()))?;
-                let selected_text = self
-                    .embed
-                    .document()
-                    .and_then(|document| document.extract_selection().ok())
-                    .unwrap_or_default();
+                // A focused text control keeps its own selection, outside the
+                // document's (HTML §4.10.20); extraction reports that one.
+                let control = if extract {
+                    self.control_selected_text()?
+                } else {
+                    None
+                };
+                let selected_text = control.unwrap_or_else(|| {
+                    self.embed
+                        .document()
+                        .and_then(|document| document.extract_selection().ok())
+                        .unwrap_or_default()
+                });
                 let highlighted_fragments = self.selection_highlight_count()?;
                 Ok(DomResult::Selection(SelectionReport {
                     changed,
@@ -1247,6 +1271,12 @@ impl Page {
                         })
                     };
                 let clicked = self.clicked.take();
+                let implicit = if target == ActivationTarget::FocusedForm {
+                    self.submit_implicitly()?
+                } else {
+                    None
+                };
+                let accepted = self.embed.take_accepted_submission();
                 let result = self
                     .embed
                     .with_document_mut(|document| -> Result<ActivationResult, DomError> {
@@ -1280,6 +1310,13 @@ impl Page {
                                 // DOM single-activation-target behavior (checkbox/radio
                                 // checkedness, form submit event, summary toggle).
                                 if document.is_submitter(slot)? {
+                                    // The click requested submission; a
+                                    // canceled `submit` event stops it.
+                                    if accepted.is_none()
+                                        || accepted != document.form_owner(slot)?
+                                    {
+                                        return Ok(ActivationResult::None);
+                                    }
                                     return match document.form_submission(slot)? {
                                         Some(submission) => to_activation(submission),
                                         None => Ok(ActivationResult::None),
@@ -1303,13 +1340,9 @@ impl Page {
                                 }
                             }
                             ActivationTarget::FocusedForm => {
-                                let Some(focused) = document.focused_element() else {
-                                    return Err(DomError::InvalidState);
-                                };
-                                let Some(form) = document.form_owner(focused)? else {
+                                let Some((form, submitter)) = implicit else {
                                     return Ok(ActivationResult::None);
                                 };
-                                let submitter = document.implicit_submission(form)?;
                                 match document.form_submission_for(form, submitter)? {
                                     Some(submission) => to_activation(submission),
                                     None => Ok(ActivationResult::None),
@@ -1398,6 +1431,97 @@ impl Page {
                 Ok(DomResult::Navigation { pending })
             }
         }
+    }
+
+    /// Implicit submission from the focused field: a click at the form's
+    /// default button, or a submission request for a form without one. Returns
+    /// the form and submitter the page let through.
+    ///
+    /// Spec: WHATWG HTML §4.10.21.2.
+    fn submit_implicitly(&mut self) -> Result<Option<(NodeSlot, Option<NodeSlot>)>, PageError> {
+        let found = self
+            .embed
+            .with_document_mut(|document| -> Result<_, DomError> {
+                let Some(focused) = document.focused_element() else {
+                    return Err(DomError::InvalidState);
+                };
+                let Some(form) = document.form_owner(focused)? else {
+                    return Ok(None);
+                };
+                let submitter = document.implicit_submission(form)?;
+                Ok(match submitter {
+                    Some(button) if document.is_disabled_control(button)? => None,
+                    // Without a button, only a form with one such field.
+                    None if fields_blocking_submission(document, form)? > 1 => None,
+                    _ => Some((form, submitter)),
+                })
+            })
+            .map_err(|err| PageError::new(err.to_string()))?;
+        let Some((form, submitter)) = found else {
+            return Ok(None);
+        };
+        // Nothing an earlier event left counts for this one.
+        let _ = self.embed.take_accepted_submission();
+        match submitter {
+            Some(button) => {
+                let mut sink = self.embed.input_sink();
+                sink.mouse_event(
+                    button,
+                    "click",
+                    0.0,
+                    0.0,
+                    0,
+                    0,
+                    0,
+                    InputModifiers::default(),
+                    None,
+                    true,
+                    true,
+                )
+                .map_err(PageError::new)?;
+            }
+            None => self
+                .embed
+                .request_form_submit(form)
+                .map_err(|err| PageError::new(err.to_string()))?,
+        }
+        let accepted = self.embed.take_accepted_submission();
+        Ok((accepted == Some(form)).then_some((form, submitter)))
+    }
+
+    /// The selected part of the focused text control's value, or `None` when
+    /// no text control is focused.
+    fn control_selected_text(&mut self) -> Result<Option<String>, PageError> {
+        let focused = self
+            .embed
+            .with_document_mut(|document| -> Result<_, DomError> {
+                let Some(slot) = document.focused_element() else {
+                    return Ok(None);
+                };
+                if !is_text_entry_control(document, slot)? {
+                    return Ok(None);
+                }
+                Ok(Some((slot, document.control_value(slot)?)))
+            })
+            .map_err(|err| PageError::new(err.to_string()))?;
+        let Some((slot, value)) = focused else {
+            return Ok(None);
+        };
+        let selection = self
+            .embed
+            .input_sink()
+            .text_selection(slot)
+            .map_err(PageError::new)?;
+        Ok(Some(selection.map_or_else(String::new, |selection| {
+            let units: Vec<u16> = value.encode_utf16().collect();
+            let clamp =
+                |offset: u32| usize::try_from(offset).map_or(units.len(), |o| o.min(units.len()));
+            String::from_utf16_lossy(
+                units
+                    .get(clamp(selection.start)..clamp(selection.end))
+                    .unwrap_or_default(),
+            )
+        })))
     }
 
     fn selection_highlight_count(&self) -> Result<u16, PageError> {
@@ -1512,31 +1636,6 @@ fn resolve_href(document: &Document, raw: &str) -> String {
         return joined.to_string();
     }
     href
-}
-
-fn document_fallback_target(document: &Document) -> Option<NodeSlot> {
-    let mut doc_elem = None;
-    let mut stack = vec![document.root()];
-    while let Some(slot) = stack.pop() {
-        if document.node_type(slot).ok() == Some(1) {
-            if doc_elem.is_none() {
-                doc_elem = Some(slot);
-            }
-            if document.element_local_name(slot).ok() == Some("body") {
-                return Some(slot);
-            }
-        }
-        let mut children = Vec::new();
-        let mut child = document.first_child(slot).ok().flatten();
-        while let Some(node) = child {
-            children.push(node);
-            child = document.next_sibling(node).ok().flatten();
-        }
-        for node in children.into_iter().rev() {
-            stack.push(node);
-        }
-    }
-    doc_elem
 }
 
 fn find_element_by_id(document: &Document, target_id: &str) -> Result<Option<NodeSlot>, DomError> {
@@ -1715,6 +1814,47 @@ fn is_password_input(document: &Document, element: NodeSlot) -> Result<bool, Dom
     Ok(document
         .attribute(element, "type")?
         .is_some_and(|kind| kind.eq_ignore_ascii_case("password")))
+}
+
+/// How many of `form`'s fields block implicit submission: the one-line text
+/// fields of HTML §4.10.21.2 step 3.
+fn fields_blocking_submission(document: &mut Document, form: NodeSlot) -> Result<usize, DomError> {
+    let mut count = 0;
+    let mut stack = vec![document.root()];
+    while let Some(node) = stack.pop() {
+        if document.node_type(node)? == 1
+            && document.element_local_name(node)? == "input"
+            && matches!(
+                document
+                    .attribute(node, "type")?
+                    .unwrap_or("text")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "text"
+                    | "search"
+                    | "url"
+                    | "tel"
+                    | "email"
+                    | "password"
+                    | "date"
+                    | "month"
+                    | "week"
+                    | "time"
+                    | "datetime-local"
+                    | "number"
+                    | ""
+            )
+            && document.form_owner(node)? == Some(form)
+        {
+            count += 1;
+        }
+        let mut child = document.first_child(node)?;
+        while let Some(next) = child {
+            stack.push(next);
+            child = document.next_sibling(next)?;
+        }
+    }
+    Ok(count)
 }
 
 fn is_text_entry_control(document: &Document, element: NodeSlot) -> Result<bool, DomError> {

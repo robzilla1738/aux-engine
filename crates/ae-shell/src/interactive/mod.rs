@@ -48,9 +48,9 @@ use ae_embed::{DocumentView, EmbedError};
 use ae_js_vm::DomHostError;
 use ae_kernel::{
     ActivationResult, ActivationTarget, BfcachePolicy, ChildFrame, DocumentSnapshot, DomOp,
-    DomResult, EditableOp, FocusAction, FocusStop, FocusTarget, FrameBox, GeometryQuery,
-    HistoryError, HistoryEvent, HistoryOutcome, IsolatedSession, IsolationMode, KernelError,
-    NavigateDisposition, PendingNavigation, SelectionOp, SessionHistory, StaleReason,
+    DomResult, FocusAction, FocusStop, FocusTarget, FrameBox, GeometryQuery, HistoryError,
+    HistoryEvent, HistoryOutcome, IsolatedSession, IsolationMode, KernelError, NavigateDisposition,
+    PendingNavigation, SelectionOp, SessionHistory, StaleReason,
 };
 use ae_net::Headers;
 use ae_net::NetworkPartitionKey;
@@ -737,7 +737,8 @@ pub struct InteractiveBrowser {
     /// Active primary-button press state for pointer-down -> drag -> up lifecycles.
     pointer_down_state: Option<PointerDownState>,
     /// Per-control caret, selection, and IME composition state.
-    control_edits: HashMap<(FrameId, NodeSlot), input_edit::ControlEditSession>,
+    /// The frame holding an open IME composition.
+    composing: Option<FrameId>,
     /// Per-history-entry saved scroll and keyboard focus state for Back/Forward.
     entry_view_states: HashMap<u64, HistoryEntryViewState>,
     /// Last observed JS `history.length` to distinguish `pushState` vs `replaceState`.
@@ -1030,15 +1031,20 @@ impl InteractiveBrowser {
 
         // The history snapshot is the child's live serialization, not the
         // host shadow copy.
-        let history_body = kernel
-            .eval_in_frame(
-                root_frame,
-                isolated_view,
-                isolated_nav,
-                CHILD_SERIALIZE_HTML,
-                &mut trace,
-            )?
-            .value;
+        let history_body = kernel.eval_in_frame(
+            root_frame,
+            isolated_view,
+            isolated_nav,
+            CHILD_SERIALIZE_HTML,
+            &mut trace,
+        );
+        // A document too large to serialize over the wire keeps the markup it
+        // was loaded from.
+        let history_body = match history_body {
+            Ok(outcome) => outcome.value,
+            Err(error) if is_too_large(&error) => initial_html.to_owned(),
+            Err(error) => return Err(error.into()),
+        };
         let history = start_root_history(initial_url, history_body)?;
 
         let mut frames = BTreeMap::new();
@@ -1086,7 +1092,7 @@ impl InteractiveBrowser {
             system_fonts,
             external_presenter,
             pointer_down_state: None,
-            control_edits: HashMap::new(),
+            composing: None,
             entry_view_states: HashMap::new(),
             last_js_history_len: 1,
             trace,
@@ -1229,6 +1235,17 @@ impl InteractiveBrowser {
             InteractionError::InvalidState(format!("unknown frame {}", frame_id.raw()))
         })
     }
+}
+
+/// Whether the renderer refused an answer as larger than one message.
+fn is_too_large(error: &KernelError) -> bool {
+    matches!(
+        error,
+        KernelError::Renderer {
+            code: ae_kernel::RendererErrorCode::PayloadTooLarge,
+            ..
+        }
+    )
 }
 
 /// Filters raw key-down text down to the printable characters that may be

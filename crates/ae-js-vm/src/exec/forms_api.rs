@@ -280,6 +280,10 @@ impl<'gc> Interp<'gc> {
         };
         if !self.form_dispatch(form, "submit")? {
             self.dom_host_call(|host| host.submit_form(form, submitter))?;
+            self.dom_host_call(|host| {
+                host.accept_submission(form);
+                Ok::<(), crate::DomHostError>(())
+            })?;
         }
         Ok(Val::undef())
     }
@@ -360,6 +364,9 @@ impl<'gc> Interp<'gc> {
         let type_arg = self.new_string(event_type)?;
         let event =
             self.dom_event_constructor(type_arg, init, Val::undef(), true, false, false, 1)?;
+        // The user agent fires these, even for a script's `requestSubmit()`
+        // (WHATWG DOM §2.9).
+        self.dom_event_trust(event)?;
         let target = self.dom_wrap(target)?;
         self.dom_dispatch_event(target, event, 1)?;
         let prevented = self.dom_event_default_prevented(event)?;

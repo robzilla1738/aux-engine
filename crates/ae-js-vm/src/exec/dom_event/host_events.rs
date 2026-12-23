@@ -310,20 +310,40 @@ impl crate::Realm {
     pub fn dom_text_selection(
         &mut self,
         handle: u64,
-    ) -> Result<Option<(u32, u32)>, crate::VmError> {
+    ) -> Result<Option<(u32, u32, bool)>, crate::VmError> {
         self.with_interp(|vm| {
             vm.forms_user_selection(handle)
                 .map_err(|fail| vm.fail_to_vm(fail))
         })
     }
 
-    /// Moves a text control's caret after a user edit.
+    /// Requests submission of the form `handle` with no submitter, as implicit
+    /// submission does for a form without a submit button.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot run it.
+    pub fn request_form_submit(&mut self, handle: u64) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            let form = vm.dom_wrap(handle).map_err(|fail| vm.fail_to_vm(fail))?;
+            vm.dom_form_request_submit(form, Val::undef())
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            vm.drain_microtasks().map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Moves a text control's selection after a user edit or caret key.
     ///
     /// # Errors
     /// Returns [`crate::VmError`] when the realm cannot be entered.
-    pub fn set_dom_text_caret(&mut self, handle: u64, caret: u32) -> Result<(), crate::VmError> {
+    pub fn set_dom_text_selection(
+        &mut self,
+        handle: u64,
+        start: u32,
+        end: u32,
+        backward: bool,
+    ) -> Result<(), crate::VmError> {
         self.with_interp(|vm| {
-            vm.forms_set_user_caret(handle, caret)
+            vm.forms_set_user_selection(handle, start, end, backward)
                 .map_err(|fail| vm.fail_to_vm(fail))
         })
     }

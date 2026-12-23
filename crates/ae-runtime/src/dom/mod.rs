@@ -304,6 +304,8 @@ pub struct RuntimeDomHost {
     /// `getRangeAt()` returns a view that mutations keep adjusting, and its points
     /// may live in another document than the primary one.
     selection_live: Option<(usize, LiveRangeId, u64)>,
+    /// The form whose `submit` event nothing canceled, until the host takes it.
+    accepted_submission: Option<u64>,
     /// Bumped on every mutating document borrow. The mutation epoch mixed into
     /// live-collection cache keys also covers detached subtrees, which never bump
     /// the document/layout epochs.

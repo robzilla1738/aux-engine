@@ -43,7 +43,7 @@ pub use ae_runtime::dom::DocumentView;
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
 use ae_runtime::input::{
     InputEventSink, InputModifiers, NativeKeyEvent, NativePointerEvent, NativeTouchPoint,
-    NativeWheelEvent, to_vm_modifiers, to_vm_pointer_sample,
+    NativeWheelEvent, TextSelection, to_vm_modifiers, to_vm_pointer_sample,
 };
 
 #[cfg(test)]
@@ -617,6 +617,27 @@ impl Embed {
     #[must_use]
     pub fn take_pending_navigation(&mut self) -> Option<PendingLocationNavigation> {
         self.session.take_pending_navigation()
+    }
+
+    /// The form last submitted with its `submit` event not canceled, if any
+    /// since the last call.
+    #[must_use]
+    pub fn take_accepted_submission(&mut self) -> Option<ae_base::NodeSlot> {
+        self.session.take_accepted_submission().map(node_slot)
+    }
+
+    /// Requests submission of `form` with no submitter: it fires `submit`, and
+    /// [`Self::take_accepted_submission`] says whether it may go ahead.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the realm cannot run it.
+    pub fn request_form_submit(&mut self, form: ae_base::NodeSlot) -> Result<(), EmbedError> {
+        self.run_trusted_event(|session| {
+            session
+                .request_form_submit(node_handle(form))
+                .map(|()| true)
+        })?;
+        Ok(())
     }
 
     /// Replaces the live document by parsing `html` (WHATWG HTML §13.2).
@@ -1502,17 +1523,32 @@ impl InputEventSink for EmbedInputSink<'_> {
             .map_err(|err| err.to_string())
     }
 
-    fn text_selection(&mut self, target: NodeSlot) -> Result<Option<(u32, u32)>, String> {
-        self.embed
+    fn text_selection(&mut self, target: NodeSlot) -> Result<Option<TextSelection>, String> {
+        let recorded = self
+            .embed
             .session
             .text_selection(node_handle(target))
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        Ok(recorded.map(|(start, end, backward)| TextSelection {
+            start,
+            end,
+            backward,
+        }))
     }
 
-    fn set_text_selection(&mut self, target: NodeSlot, caret: u32) -> Result<(), String> {
+    fn set_text_selection(
+        &mut self,
+        target: NodeSlot,
+        selection: TextSelection,
+    ) -> Result<(), String> {
         self.embed
             .session
-            .set_text_caret(node_handle(target), caret)
+            .set_text_selection(
+                node_handle(target),
+                selection.start,
+                selection.end,
+                selection.backward,
+            )
             .map_err(|err| err.to_string())
     }
 

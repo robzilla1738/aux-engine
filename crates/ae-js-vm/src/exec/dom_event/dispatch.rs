@@ -44,6 +44,15 @@ impl<'gc> Interp<'gc> {
         Ok(cell)
     }
 
+    /// Marks `event`, which the user agent made, as trusted (WHATWG DOM §2.2).
+    pub(crate) fn dom_event_trust(&mut self, event: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let Some(cell) = event.cell else {
+            return Err(super::host("event is not an object"));
+        };
+        let flags = self.dom_event_flags(cell)? | FLAG_TRUSTED;
+        self.dom_event_set_flags(cell, flags)
+    }
+
     pub(super) fn dom_event_flags(&mut self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id())
     }

@@ -14,10 +14,9 @@ use ae_base::NodeSlot;
 use ae_dom::Document;
 
 use super::capture::PointerCaptureTable;
-use super::edit::{self, TextEdit};
+use super::keyboard::MarkedRange;
 use super::{
-    InputEventSink, NativeCompositionAction, NativeCompositionEvent, NativeKeyAction,
-    NativeKeyEvent, NativePointerAction, NativePointerEvent, NativePointerType, NativeTouchEvent,
+    InputEventSink, NativePointerAction, NativePointerEvent, NativePointerType, NativeTouchEvent,
     NativeTouchPoint, NativeWheelDeltaMode, NativeWheelEvent,
 };
 
@@ -74,8 +73,12 @@ pub struct InputDispatcher {
     hovered: Option<NodeSlot>,
     /// Press target and its ancestors, per `(pointer id, button)` still down.
     pressed: BTreeMap<(i32, i32), Vec<NodeSlot>>,
-    composing: bool,
-    ime_preedit: String,
+    pub(super) composing: bool,
+    pub(super) ime_preedit: String,
+    /// What the open composition has put into its target.
+    pub(super) marked: Option<MarkedRange>,
+    /// The control `Space` went down on, which its release clicks.
+    pub(super) space_down: Option<NodeSlot>,
     active_touches: BTreeMap<i32, (NodeSlot, NativeTouchPoint)>,
 }
 
@@ -111,6 +114,8 @@ impl InputDispatcher {
         self.pressed.clear();
         self.composing = false;
         self.ime_preedit.clear();
+        self.marked = None;
+        self.space_down = None;
         self.active_touches.clear();
     }
 
@@ -525,140 +530,13 @@ impl InputDispatcher {
             ..DispatchOutcome::default()
         })
     }
-
-    /// Dispatches a trusted keyboard event and performs native default editing
-    /// or activation behavior without evaluating JavaScript.
-    ///
-    /// # Errors
-    /// Returns a human-readable error if the event sink fails.
-    pub fn dispatch_key(
-        &mut self,
-        sink: &mut dyn InputEventSink,
-        doc: &RefCell<Document>,
-        target: NodeSlot,
-        event: &NativeKeyEvent,
-    ) -> Result<DispatchOutcome, String> {
-        let type_name = if event.action == NativeKeyAction::Down {
-            "keydown"
-        } else {
-            "keyup"
-        };
-        let mut outcome = DispatchOutcome::default();
-        if event.action == NativeKeyAction::Down && event.key != "Escape" {
-            notify_activation(doc);
-        }
-        let key_ok = sink.key_event(target, type_name, event)?;
-        outcome.allowed = key_ok;
-        if event.action != NativeKeyAction::Down || !key_ok {
-            return Ok(outcome);
-        }
-        let typed = !event.text.is_empty() && !event.modifiers.ctrl && !event.modifiers.meta;
-        if typed && edit::accepts_text(doc, target) {
-            outcome.changes.edited = apply_edit(
-                sink,
-                doc,
-                target,
-                TextEdit::Insert(&event.text),
-                "insertText",
-                event.is_composing,
-            )?;
-        } else if event.key == "Backspace" && edit::accepts_text(doc, target) {
-            outcome.changes.edited = apply_edit(
-                sink,
-                doc,
-                target,
-                TextEdit::DeleteBackward,
-                "deleteContentBackward",
-                event.is_composing,
-            )?;
-        } else if event.key == "Enter" || event.key == " " {
-            let click_ok = sink.mouse_event(
-                target,
-                "click",
-                0.0,
-                0.0,
-                0,
-                0,
-                1,
-                event.modifiers,
-                None,
-                true,
-                true,
-            )?;
-            outcome.allowed = click_ok;
-            if click_ok {
-                outcome.activation_target = Some(target);
-            }
-        }
-        Ok(outcome)
-    }
-
-    /// Dispatches a trusted IME composition step without mutating DOM
-    /// attributes via JavaScript `eval`.
-    ///
-    /// # Errors
-    /// Returns a human-readable error if the event sink fails.
-    pub fn dispatch_composition(
-        &mut self,
-        sink: &mut dyn InputEventSink,
-        doc: &RefCell<Document>,
-        target: NodeSlot,
-        event: &NativeCompositionEvent,
-    ) -> Result<DispatchOutcome, String> {
-        let mut outcome = DispatchOutcome {
-            allowed: true,
-            ..DispatchOutcome::default()
-        };
-        match event.action {
-            NativeCompositionAction::Start => {
-                self.composing = true;
-                self.ime_preedit.clear();
-                outcome.allowed = sink.composition_event(target, "compositionstart", "")?;
-            }
-            NativeCompositionAction::Preedit => {
-                if !self.composing {
-                    self.composing = true;
-                    let _ = sink.composition_event(target, "compositionstart", "")?;
-                }
-                self.ime_preedit.clone_from(&event.text);
-                outcome.allowed =
-                    sink.composition_event(target, "compositionupdate", &event.text)?;
-            }
-            NativeCompositionAction::Commit => {
-                let committed = if event.text.is_empty() {
-                    std::mem::take(&mut self.ime_preedit)
-                } else {
-                    self.ime_preedit.clear();
-                    event.text.clone()
-                };
-                if !committed.is_empty() && edit::accepts_text(doc, target) {
-                    outcome.changes.edited = apply_edit(
-                        sink,
-                        doc,
-                        target,
-                        TextEdit::Insert(&committed),
-                        "insertCompositionText",
-                        true,
-                    )?;
-                }
-                self.composing = false;
-                let _ = sink.composition_event(target, "compositionend", &committed)?;
-            }
-            NativeCompositionAction::Cancel => {
-                self.composing = false;
-                self.ime_preedit.clear();
-                let _ = sink.composition_event(target, "compositionend", "")?;
-            }
-        }
-        Ok(outcome)
-    }
 }
 
 /// Records the activation a person's input gives the window, before the page
 /// sees the event.
 ///
 /// Spec: WHATWG HTML §6.4.2, "activation notification".
-fn notify_activation(doc: &RefCell<Document>) {
+pub(super) fn notify_activation(doc: &RefCell<Document>) {
     if let Ok(mut document) = doc.try_borrow_mut() {
         document.set_user_activation(true);
     }
@@ -690,40 +568,4 @@ fn ancestors(doc: &RefCell<Document>, target: NodeSlot) -> Vec<NodeSlot> {
     doc.try_borrow()
         .map(|document| event_path_elements(&document, target))
         .unwrap_or_default()
-}
-
-/// Fires `beforeinput`, performs the edit at the caret, and fires `input`.
-///
-/// Spec: UI Events §5.5 and Input Events 2. Returns whether text changed.
-fn apply_edit(
-    sink: &mut dyn InputEventSink,
-    doc: &RefCell<Document>,
-    target: NodeSlot,
-    change: TextEdit<'_>,
-    input_type: &str,
-    is_composing: bool,
-) -> Result<bool, String> {
-    let data = match change {
-        TextEdit::Insert(text) => Some(text),
-        TextEdit::DeleteBackward => None,
-    };
-    if !sink.input_event(target, "beforeinput", data, input_type, is_composing, true)? {
-        return Ok(false);
-    }
-    let selection = sink.text_selection(target)?;
-    let Ok(mut document) = doc.try_borrow_mut() else {
-        return Ok(false);
-    };
-    let edited = edit::apply(&mut document, target, change, selection);
-    drop(document);
-    let Some(edited) = edited else {
-        return Ok(false);
-    };
-    if let Some(caret) = edited.caret {
-        sink.set_text_selection(target, caret)?;
-    }
-    // A committed composition is over by the time its `input` event fires.
-    let composing = is_composing && input_type != "insertCompositionText";
-    let _ = sink.input_event(target, "input", data, input_type, composing, false)?;
-    Ok(true)
 }

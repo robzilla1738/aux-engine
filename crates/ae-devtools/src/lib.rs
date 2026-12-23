@@ -663,6 +663,22 @@ impl Session {
         self.realm.take_pending_navigation()
     }
 
+    /// The form last submitted with its `submit` event not canceled, if any.
+    #[must_use]
+    pub fn take_accepted_submission(&mut self) -> Option<u64> {
+        self.realm.take_accepted_submission()
+    }
+
+    /// Requests submission of the form `handle` with no submitter.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot run it.
+    pub fn request_form_submit(&mut self, handle: u64) -> Result<(), SessionError> {
+        self.realm
+            .request_form_submit(handle)
+            .map_err(SessionError::Realm)
+    }
+
     /// Resets `document.readyState` back to `"loading"` and clears any stale
     /// pending navigation when a new document is loaded (WHATWG HTML §13.2.7).
     pub fn reset_document_ready_state(&mut self) {
@@ -902,23 +918,33 @@ impl Session {
             .map_err(SessionError::Realm)
     }
 
-    /// A text control's selection in UTF-16 units, if one was recorded.
+    /// A text control's selection in UTF-16 units and whether it runs
+    /// backward, if one was recorded.
     ///
     /// # Errors
     /// Returns [`SessionError`] when the realm cannot be entered.
-    pub fn text_selection(&mut self, handle: u64) -> Result<Option<(u32, u32)>, SessionError> {
+    pub fn text_selection(
+        &mut self,
+        handle: u64,
+    ) -> Result<Option<(u32, u32, bool)>, SessionError> {
         self.realm
             .dom_text_selection(handle)
             .map_err(SessionError::Realm)
     }
 
-    /// Moves a text control's caret after a user edit.
+    /// Moves a text control's selection after a user edit or caret key.
     ///
     /// # Errors
     /// Returns [`SessionError`] when the realm cannot be entered.
-    pub fn set_text_caret(&mut self, handle: u64, caret: u32) -> Result<(), SessionError> {
+    pub fn set_text_selection(
+        &mut self,
+        handle: u64,
+        start: u32,
+        end: u32,
+        backward: bool,
+    ) -> Result<(), SessionError> {
         self.realm
-            .set_dom_text_caret(handle, caret)
+            .set_dom_text_selection(handle, start, end, backward)
             .map_err(SessionError::Realm)
     }
 

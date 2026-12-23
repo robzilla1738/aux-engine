@@ -4,8 +4,8 @@ use super::{
     FrameRuntime, GeometryQuery, HashMap, HistoryEntryViewState, HistoryEvent, HistoryOutcome,
     Instant, InteractionError, InteractionTelemetry, InteractiveBrowser, IsolationMode,
     MemorySnapshot, NavigateDisposition, NodeSlot, PendingNavigation, ProcessId, RecordingDelegate,
-    SessionHistory, Url, child_focusables, geometry, handle_from_slot, run_view_scripts_with_mode,
-    slot_from_handle,
+    SessionHistory, Url, child_focusables, geometry, handle_from_slot, is_too_large,
+    run_view_scripts_with_mode, slot_from_handle,
 };
 
 impl InteractiveBrowser {
@@ -411,7 +411,7 @@ impl InteractiveBrowser {
         let root = self.root_frame();
         self.save_current_entry_view_state();
         self.refresh_active_history_snapshot()?;
-        self.control_edits.clear();
+        self.composing = None;
         self.pointer_down_state = None;
         let outcome = self.history.navigate(url, NavigateDisposition::Allow)?;
         match outcome {
@@ -810,7 +810,12 @@ impl InteractiveBrowser {
 
     fn refresh_active_history_snapshot(&mut self) -> Result<(), InteractionError> {
         let root = self.root_frame();
-        let body = self.child_serialized_html(root)?;
+        let body = match self.child_serialized_html(root) {
+            Ok(body) => body,
+            // Too large to send: the snapshot taken at load stays.
+            Err(InteractionError::Kernel(error)) if is_too_large(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let (scroll_x, scroll_y) = self.frame_scroll(root)?;
         self.history.update_active_snapshot(DocumentSnapshot {
             body,

@@ -414,6 +414,16 @@ impl Realm {
         self.pending_navigation.take()
     }
 
+    /// The form that was last submitted with its `submit` event not canceled,
+    /// if any since the last call. A host that carries out submissions takes
+    /// it, so `preventDefault()` on `submit` stops the navigation.
+    #[must_use]
+    pub fn take_accepted_submission(&mut self) -> Option<u64> {
+        self.dom_host
+            .as_mut()
+            .and_then(|host| host.take_accepted_submission())
+    }
+
     /// Resets `document.readyState` back to `"loading"` and clears any stale
     /// pending navigation when the embedder loads a new HTML document into the
     /// realm (WHATWG HTML §13.2.7).

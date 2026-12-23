@@ -2631,6 +2631,14 @@ pub trait DomHost {
         0
     }
 
+    /// Records that `form`'s `submit` event was not canceled.
+    fn accept_submission(&mut self, _form: u64) {}
+
+    /// The form [`Self::accept_submission`] last recorded, once.
+    fn take_accepted_submission(&mut self) -> Option<u64> {
+        None
+    }
+
     /// The window's activation state, `(sticky, transient)`: whether a person
     /// has ever interacted with it and whether they just did (HTML §6.4.2).
     fn user_activation(&self) -> (bool, bool) {

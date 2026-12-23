@@ -2970,6 +2970,7 @@ pub(crate) mod window_extra;
 pub(crate) use safepoint::{NativeCell, NativeRoot};
 pub(crate) mod html_globals;
 mod selection;
+mod selection_modify;
 mod shadow;
 pub(crate) mod streams_blob;
 pub(crate) mod streams_writable;

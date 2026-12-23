@@ -17,6 +17,7 @@
 use ae_gc::Gc;
 
 use super::exec_run::fail_gc;
+use super::selection_modify::Step;
 use super::{Fail, Interp, PKey, Val};
 use crate::SelectionPoint;
 use crate::cell::{JsCell, KIND_DOM_SELECTION};
@@ -532,8 +533,8 @@ impl<'gc> Interp<'gc> {
     /// `Selection.modify(alter, direction, granularity)`.
     ///
     /// Spec: Selection API §Selection interface. Validates optional string
-    /// arguments and applies character/document boundary adjustments on the
-    /// current selection range.
+    /// arguments and moves or extends the selection by character, word, or to
+    /// a line or document edge.
     pub(crate) fn dom_selection_modify(
         &mut self,
         this: Val<'gc>,
@@ -571,27 +572,18 @@ impl<'gc> Interp<'gc> {
         if !is_forward && !is_backward {
             return Ok(Val::undef());
         }
-        let max_len = self.selection_node_length(focus.node)?;
-        let next_offset = match granularity_s.to_ascii_lowercase().as_str() {
-            "character" => {
-                if is_forward {
-                    focus.offset.saturating_add(1).min(max_len)
-                } else {
-                    focus.offset.saturating_sub(1)
-                }
-            }
-            "lineboundary" | "documentboundary" | "document" | "line" => {
-                if is_forward {
-                    max_len
+        let next_focus = match granularity_s.to_ascii_lowercase().as_str() {
+            "character" => self.selection_step(focus, is_forward, Step::Character)?,
+            "word" => self.selection_step(focus, is_forward, Step::Word)?,
+            "lineboundary" | "documentboundary" | "document" | "line" => SelectionPoint {
+                node: focus.node,
+                offset: if is_forward {
+                    self.selection_node_length(focus.node)?
                 } else {
                     0
-                }
-            }
+                },
+            },
             _ => return Ok(Val::undef()),
-        };
-        let next_focus = SelectionPoint {
-            node: focus.node,
-            offset: next_offset,
         };
         match alter_s.to_ascii_lowercase().as_str() {
             "move" => self.dom_host_call(|host| host.set_selection(next_focus, next_focus))?,

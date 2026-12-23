@@ -299,6 +299,153 @@ pub fn rasterizable_svg_draws(bytes: &[u8]) -> Option<(u32, u32, Vec<SvgDraw>)> 
     Some((width, height, draws))
 }
 
+/// A rectangle of an OpenType `SVG ` glyph's coordinate system, in font design
+/// units with `y` down from the glyph origin, and the pixels it is drawn into.
+#[derive(Debug, Clone, Copy)]
+pub struct SvgGlyphRegion {
+    /// Left edge.
+    pub x: f64,
+    /// Top edge.
+    pub y: f64,
+    /// Width in font units.
+    pub width: f64,
+    /// Height in font units.
+    pub height: f64,
+    /// Width and height of the raster.
+    pub pixels: (u32, u32),
+}
+
+/// Elements that draw nothing themselves and are drawn through references.
+const SVG_RESOURCE_ELEMENTS: &[&str] = &[
+    "clipPath",
+    "defs",
+    "linearGradient",
+    "marker",
+    "mask",
+    "pattern",
+    "radialGradient",
+    "style",
+    "symbol",
+];
+
+/// The draws of the element `glyph<glyph_id>` of an OpenType `SVG ` document
+/// that fall in `region`, or `None` when the document has no such element.
+///
+/// Spec: OpenType `SVG ` (glyph identifiers, coordinate systems and glyph
+/// metrics): the initial viewport is the em square of `units_per_em` design
+/// units with its origin at the glyph origin, a root `viewBox` maps onto it,
+/// and only the glyph's own element and what it references are drawn.
+#[must_use]
+pub fn svg_glyph_draws(
+    bytes: &[u8],
+    glyph_id: u32,
+    units_per_em: u16,
+    region: SvgGlyphRegion,
+    current_color: Rgba,
+) -> Option<Vec<SvgDraw>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let doc = XmlParser::parse_document(text).ok()?;
+    let root_id = doc.root_element()?;
+    if doc.element(root_id)?.name.local != "svg" {
+        return None;
+    }
+    let stylesheets = collect_xml_stylesheets(&doc, root_id);
+    let mut arena = SvgArena::new();
+    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena, 0)?;
+    keep_only_glyph(&mut arena, root_idx, &format!("glyph{glyph_id}"))?;
+
+    // The root becomes a group that maps its `viewBox` onto the em square,
+    // inside a viewport that shows `region`.
+    let em = f64::from(units_per_em.max(1));
+    let root = &mut arena.nodes[root_idx];
+    let attr = |name: &str| {
+        root.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let to_em = attr("viewBox")
+        .and_then(ViewBox::parse)
+        .filter(|view| view.width > 0.0 && view.height > 0.0)
+        .map(|view| {
+            let (mut sx, mut sy) = (em / view.width, em / view.height);
+            if attr("preserveAspectRatio").is_none_or(|value| value.trim() != "none") {
+                sx = sx.min(sy);
+                sy = sx;
+            }
+            let dx = (em - view.width * sx) / 2.0 - view.min_x * sx;
+            let dy = (em - view.height * sy) / 2.0 - view.min_y * sy;
+            format!("matrix({sx} 0 0 {sy} {dx} {dy})")
+        });
+    "g".clone_into(&mut root.name);
+    root.attrs.retain(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "viewBox" | "width" | "height" | "x" | "y" | "preserveAspectRatio" | "transform"
+        )
+    });
+    root.attrs
+        .extend(to_em.map(|matrix| ("transform".to_owned(), matrix)));
+    let view_box = format!(
+        "{} {} {} {}",
+        region.x, region.y, region.width, region.height
+    );
+    let viewport = arena.push(
+        "svg",
+        vec![
+            ("viewBox".to_owned(), view_box),
+            ("preserveAspectRatio".to_owned(), "none".to_owned()),
+        ],
+    );
+    arena.nodes[viewport].children = vec![root_idx];
+    let (width, height) = region.pixels;
+    Some(arena.collect_draws(viewport, f64::from(width), f64::from(height), current_color))
+}
+
+/// Prunes the tree under `root` to the path down to the element with `id`, that
+/// element's subtree, and the resources beside the path.
+fn keep_only_glyph(arena: &mut SvgArena, root: usize, id: &str) -> Option<()> {
+    let has_id = |node: usize| {
+        arena.nodes[node]
+            .attrs
+            .iter()
+            .any(|(key, value)| key == "id" && value == id)
+    };
+    // Depth-first, keeping the path from the root in `path`.
+    let mut path = vec![(root, 0_usize)];
+    while let Some(&(node, next)) = path.last() {
+        if has_id(node) {
+            break;
+        }
+        match arena.nodes[node].children.get(next) {
+            Some(&child) => {
+                path.last_mut()?.1 += 1;
+                path.push((child, 0));
+            }
+            None => {
+                path.pop();
+            }
+        }
+    }
+    if path.is_empty() {
+        return None;
+    }
+    for pair in path.windows(2) {
+        let (parent, on_path) = (pair[0].0, pair[1].0);
+        let children: Vec<usize> = arena.nodes[parent]
+            .children
+            .iter()
+            .copied()
+            .filter(|&child| {
+                child == on_path
+                    || SVG_RESOURCE_ELEMENTS.contains(&arena.nodes[child].name.as_str())
+            })
+            .collect();
+        arena.nodes[parent].children = children;
+    }
+    Some(())
+}
+
 /// Lightweight [`ae_style::Element`] adapter over an [`XmlDocument`] element so
 /// standalone `.svg` `<style>` blocks use the full CSS Selectors 4 matcher.
 ///

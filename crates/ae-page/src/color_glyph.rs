@@ -5,11 +5,13 @@
 
 use std::sync::Arc;
 
+use ae_css::Rgba;
 use ae_paint::{FontPaletteMode, PaintError};
 use ae_raster::{
     AffineTransform, Color, DisplayCommand, FillRule, GradientKind, GradientSpace, GradientStop,
     Image, LayerFilter, LinearColor, Path, Point, Rect,
 };
+use ae_runtime::dom::svg::{SvgGlyphRegion, svg_glyph_draws};
 use ae_text::{
     BitmapGlyphData, ColorExtend, ColorGlyphCommand, Face, FontPaletteSelection, OutlineCommand,
     ResolvedColorStop, Variation,
@@ -191,15 +193,7 @@ pub(crate) fn lower_color_glyph(
     let scale = transform.a.hypot(transform.b).max(1.0e-6);
 
     // 1. OpenType SVG glyph (uses the engine's existing SVG layout + rasterizer).
-    if let Ok(Some(svg_text)) = face.resolve_svg_glyph_with(glyph_id, |gz| {
-        ae_codec::inflate_gzip(gz, MAX_SVG_BYTES).map_err(|_| ae_text::TextError::InvalidFont)
-    }) && let Some((w, h, draws)) =
-        ae_runtime::dom::svg::rasterizable_svg_draws(svg_text.as_bytes())
-        && let Some(image) = ae_paint::rasterize_svg_draws(w, h, &draws)
-    {
-        let draw_w = size_px * scale;
-        let rect = Rect::new(origin.x, origin.y - draw_w, origin.x + draw_w, origin.y)
-            .map_err(|err| PaintError::Validation(err.to_string()))?;
+    if let Some((rect, image)) = svg_glyph(face, glyph_id, size_px * scale, origin, fg_srgba)? {
         out.push(DisplayCommand::Image {
             rect,
             image: Arc::new(image),
@@ -247,6 +241,69 @@ pub(crate) fn lower_color_glyph(
     }
 
     Ok(false)
+}
+
+/// The image of `glyph_id` from the face's `SVG ` table and where it goes, for
+/// an em of `em_px` device pixels at `origin`.
+///
+/// The raster covers the font's bounding box and at least the em square above
+/// the baseline, on whole pixels of the destination.
+fn svg_glyph(
+    face: &Face,
+    glyph_id: u32,
+    em_px: f32,
+    origin: Point,
+    current_color: [u8; 4],
+) -> Result<Option<(Rect, Image)>, PaintError> {
+    let Ok(Some(document)) = face.resolve_svg_glyph_with(glyph_id, |gz| {
+        ae_codec::inflate_gzip(gz, MAX_SVG_BYTES).map_err(|_| ae_text::TextError::InvalidFont)
+    }) else {
+        return Ok(None);
+    };
+    let em = f64::from(face.units_per_em().max(1));
+    let px_per_unit = f64::from(em_px) / em;
+    if !(px_per_unit.is_finite() && px_per_unit > 0.0) {
+        return Ok(None);
+    }
+    let (x_min, y_min, x_max, y_max) = face.bounds();
+    let left = (x_min.min(0.0) * px_per_unit).floor();
+    let top = (-(y_max.max(em)) * px_per_unit).floor();
+    let right = (x_max.max(em) * px_per_unit).ceil();
+    let bottom = ((-y_min).max(em / 4.0) * px_per_unit).ceil();
+    let region = SvgGlyphRegion {
+        x: left / px_per_unit,
+        y: top / px_per_unit,
+        width: (right - left) / px_per_unit,
+        height: (bottom - top) / px_per_unit,
+        pixels: (raster_edge(right - left), raster_edge(bottom - top)),
+    };
+    let [r, g, b, a] = current_color;
+    let color = Rgba::from_u8(r, g, b, a);
+    let Some(draws) = svg_glyph_draws(
+        document.as_bytes(),
+        glyph_id,
+        face.units_per_em(),
+        region,
+        color,
+    ) else {
+        return Ok(None);
+    };
+    let Some(image) = ae_paint::rasterize_svg_draws(region.pixels.0, region.pixels.1, &draws)
+    else {
+        return Ok(None);
+    };
+    let x = origin.x + narrow(left);
+    let y = origin.y + narrow(top);
+    let rect = Rect::new(x, y, x + narrow(right - left), y + narrow(bottom - top))
+        .map_err(|err| PaintError::Validation(err.to_string()))?;
+    Ok(Some((rect, image)))
+}
+
+/// A raster edge in whole pixels, which the rasterizer bounds further.
+fn raster_edge(length: f64) -> u32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let edge = length.clamp(1.0, 4096.0) as u32;
+    edge
 }
 
 fn lower_colr_commands(
@@ -783,6 +840,137 @@ mod tests {
             img_normal.pixels, img_dark.pixels,
             "dark palette must change rendered pixels"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod svg_tests {
+    use super::{
+        AffineTransform, DisplayCommand, Face, FontPaletteSelection, Image, LinearColor, Point,
+        Rect, lower_color_glyph,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The builtin monospace face with one `SVG ` document for glyphs `first..=last`.
+    fn svg_face(first: u16, last: u16, document: &str) -> Result<Face, Box<dyn std::error::Error>> {
+        let base = ae_text::builtin_mono_font()?;
+        let word = |at: usize| -> Result<usize, Box<dyn std::error::Error>> {
+            let bytes = base.get(at..at + 4).ok_or("short font")?;
+            Ok(usize::try_from(u32::from_be_bytes(bytes.try_into()?))?)
+        };
+        let count = usize::from(u16::from_be_bytes([base[4], base[5]]));
+        let mut tables = Vec::new();
+        for record in (0..count).map(|index| 12 + index * 16) {
+            let (offset, length) = (word(record + 8)?, word(record + 12)?);
+            tables.push((
+                base[record..record + 4].to_vec(),
+                base[offset..offset + length].to_vec(),
+            ));
+        }
+        // Version, offset of the document list, reserved; then one record.
+        let mut svg = [
+            &[0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 1][..],
+            &first.to_be_bytes(),
+        ]
+        .concat();
+        svg.extend_from_slice(&last.to_be_bytes());
+        svg.extend_from_slice(&14_u32.to_be_bytes());
+        svg.extend_from_slice(&u32::try_from(document.len())?.to_be_bytes());
+        svg.extend_from_slice(document.as_bytes());
+        tables.push((b"SVG ".to_vec(), svg));
+        tables.sort();
+        let mut font = base[..4].to_vec();
+        font.extend_from_slice(&u16::try_from(tables.len())?.to_be_bytes());
+        font.extend_from_slice(&[0; 6]);
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            font.extend_from_slice(tag);
+            font.extend_from_slice(&[0; 4]);
+            font.extend_from_slice(&u32::try_from(offset)?.to_be_bytes());
+            font.extend_from_slice(&u32::try_from(data.len())?.to_be_bytes());
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            font.extend_from_slice(data);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        Ok(Face::from_bytes(&font, 0)?)
+    }
+
+    /// The image `glyph` lowers to at 1 px per font unit / 10, with its origin
+    /// at (50, 100).
+    fn lowered(
+        face: &Face,
+        glyph: u32,
+    ) -> Result<Option<(Rect, Image)>, Box<dyn std::error::Error>> {
+        let size = f32::from(face.units_per_em()) / 10.0;
+        let mut commands = Vec::new();
+        lower_color_glyph(
+            face,
+            glyph,
+            size,
+            &[],
+            &FontPaletteSelection::Normal,
+            Point { x: 50.0, y: 100.0 },
+            AffineTransform::IDENTITY,
+            LinearColor::BLACK,
+            None,
+            &mut commands,
+        )?;
+        Ok(match commands.pop() {
+            Some(DisplayCommand::Image { rect, image, .. }) => {
+                Some((rect, std::sync::Arc::unwrap_or_clone(image)))
+            }
+            _ => None,
+        })
+    }
+
+    /// The pixel of `image` drawn at device point `(x, y)`, transparent outside it.
+    fn at(rect: Rect, image: &Image, x: f32, y: f32) -> [u8; 4] {
+        let (col, row) = ((x - rect.x0).floor(), (y - rect.y0).floor());
+        if col < 0.0 || row < 0.0 || col >= image.width as f32 || row >= image.height as f32 {
+            return [0; 4];
+        }
+        let index = (row as usize * image.width as usize + col as usize) * 4;
+        image.pixels[index..index + 4].try_into().unwrap_or([0; 4])
+    }
+
+    /// Spec: OpenType `SVG ` — a document draws only the element `glyph<id>`,
+    /// in a coordinate system whose origin is the glyph origin and whose
+    /// `viewBox` maps to the em square.
+    #[test]
+    fn svg_glyph_draws_its_own_element_in_the_em_square() -> TestResult {
+        let upem = u32::from(svg_face(34, 35, "<svg/>")?.units_per_em());
+        let (twice, up, side) = (upem * 2, upem * 3 / 2, upem);
+        let document = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {twice} {twice}'>\
+             <defs><linearGradient id='g'><stop stop-color='#f00'/></linearGradient></defs>\
+             <g id='glyph34'><rect x='{}' y='-{up}' width='{side}' height='{up}' fill='url(#g)'/></g>\
+             <rect id='glyph35' x='0' y='-{twice}' width='{twice}' height='{twice}' fill='#00f'/></svg>",
+            upem / 2,
+        );
+        let face = svg_face(34, 35, &document)?;
+        let em = upem as f32 / 10.0;
+        let (rect, image) = lowered(&face, 34)?.ok_or("no image")?;
+        // Half the user units: x from em/4 to 3em/4, three quarters of an em tall.
+        assert_eq!(
+            at(rect, &image, 50.0 + em * 0.5, 100.0 - em * 0.5),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(at(rect, &image, 50.0 + em * 0.1, 100.0 - em * 0.5), [0; 4]);
+        assert_eq!(at(rect, &image, 50.0 + em * 0.9, 100.0 - em * 0.5), [0; 4]);
+        assert_eq!(at(rect, &image, 50.0 + em * 0.5, 100.0 - em * 0.9), [0; 4]);
+        assert_eq!(at(rect, &image, 50.0 + em * 0.5, 100.0 + em * 0.1), [0; 4]);
+        // A glyph the document has no element for keeps its outline.
+        assert!(lowered(&face, 36)?.is_none());
+        let unnamed = svg_face(
+            34,
+            34,
+            "<svg xmlns='http://www.w3.org/2000/svg'><rect width='9' height='9'/></svg>",
+        )?;
+        assert!(lowered(&unnamed, 34)?.is_none());
         Ok(())
     }
 }

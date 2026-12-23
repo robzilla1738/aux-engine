@@ -1326,6 +1326,19 @@ impl Face {
         self.blank || font_covers(&self.font, text)
     }
 
+    /// The box enclosing every glyph of the default instance (`head`), in font
+    /// units with `y` up: `(x_min, y_min, x_max, y_max)`.
+    #[must_use]
+    pub fn bounds(&self) -> (f64, f64, f64, f64) {
+        let bounds = &self.font.metrics().bounds;
+        (
+            bounds.x_min.to_f64(),
+            bounds.y_min.to_f64(),
+            bounds.x_max.to_f64(),
+            bounds.y_max.to_f64(),
+        )
+    }
+
     /// Advance of glyph 0 in font units, used when a missing-glyph sentinel has no width.
     #[must_use]
     pub fn notdef_advance(&self) -> f64 {

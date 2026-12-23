@@ -876,10 +876,32 @@ impl Document {
     }
 
     pub(crate) fn is_focusable(&self, element: NodeSlot) -> Result<bool, DomError> {
+        if self.in_inert_subtree(element)? {
+            return Ok(false);
+        }
         if self.is_html_dialog(element)? {
             return Ok(!self.has_attribute(element, "disabled")?);
         }
         self.is_sequentially_focusable(element)
+    }
+
+    /// Whether `element` or an ancestor carries `inert`.
+    ///
+    /// Spec: WHATWG HTML §6.4: an inert node is not a focusable area.
+    fn in_inert_subtree(&self, element: NodeSlot) -> Result<bool, DomError> {
+        let mut current = Some(element);
+        while let Some(node) = current {
+            if self.columns.kind[self.must(node)?] == NodeKind::Element
+                && self.has_attribute(node, "inert")?
+            {
+                return Ok(true);
+            }
+            current = match self.parent(node)? {
+                Some(parent) => Some(parent),
+                None => self.shadow_host(node)?,
+            };
+        }
+        Ok(false)
     }
 
     fn is_sequentially_focusable(&self, element: NodeSlot) -> Result<bool, DomError> {

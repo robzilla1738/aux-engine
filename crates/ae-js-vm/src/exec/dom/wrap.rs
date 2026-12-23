@@ -1514,11 +1514,19 @@ impl<'gc> Interp<'gc> {
         if child == Some(node) {
             return Ok(Val::undef());
         }
+        let focused = self.dom_host_call(|host| host.focused_element())?;
         if self.dom_host_call(|host| host.parent(node))?.is_some() {
             self.dom_pre_remove_node(node)?;
         }
         node = self.dom_adopt_into_parent(parent, node)?;
         self.dom_host_call(|host| host.insert_before(parent, node, child))?;
+        // A move is not a removal: the focused element keeps focus.
+        if let Some(focused) = focused
+            && self.dom_host_call(|host| host.focused_element())?.is_none()
+            && self.is_connected_to_document(focused)?
+        {
+            self.dom_host_call(|host| host.set_focused_element(Some(focused)))?;
+        }
         Ok(Val::undef())
     }
 

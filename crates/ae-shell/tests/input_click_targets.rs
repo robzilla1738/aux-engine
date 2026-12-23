@@ -330,3 +330,42 @@ fn active_element_is_retargeted_to_the_shadow_host() -> TestResult {
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn a_moved_focused_element_keeps_focus() -> TestResult {
+    let mut browser = open("<div id=from><button id=a>a</button></div><div id=to></div>")?;
+    let _ = gesture(&mut browser, 0, 0)?;
+    let state = eval(
+        &mut browser,
+        "var a=document.getElementById('a');a.focus();\
+         document.getElementById('to').moveBefore(a,null);name(document.activeElement)",
+    )?;
+    assert_eq!(state, "a");
+    // Removal is still a removal.
+    let state = eval(
+        &mut browser,
+        "a.remove();document.body.append(a);name(document.activeElement)",
+    )?;
+    assert_eq!(state, "BODY");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn an_inert_dialog_takes_no_focus() -> TestResult {
+    let mut browser =
+        open("<input id=outer><dialog id=d inert><input id=inner autofocus></dialog>")?;
+    let state = eval(
+        &mut browser,
+        "document.getElementById('outer').focus();document.getElementById('d').show();\
+         name(document.activeElement)",
+    )?;
+    assert_eq!(state, "outer");
+    let state = eval(
+        &mut browser,
+        "document.getElementById('inner').focus();name(document.activeElement)",
+    )?;
+    assert_eq!(state, "outer");
+    browser.shutdown()?;
+    Ok(())
+}

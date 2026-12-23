@@ -696,6 +696,9 @@ pub struct Face {
     axes: FaceAxes,
     /// What an `@font-face` rule declares about shaping and metrics.
     author: AuthorDescriptors,
+    /// Whether this is an invisible fallback face: it measures like the face it
+    /// was copied from, covers every character, and draws no ink.
+    blank: bool,
 }
 
 /// `@font-face` descriptors that change how a face shapes and measures.
@@ -853,6 +856,7 @@ impl Face {
             descriptor_variations: Vec::new(),
             axes,
             author: AuthorDescriptors::default(),
+            blank: false,
         })
     }
 
@@ -1194,8 +1198,27 @@ impl Face {
     #[must_use]
     pub fn with_unicode_ranges(mut self, ranges: Vec<(u32, u32)>) -> Self {
         self.unicode_ranges = ranges;
-        self.ascii_mask = ascii_coverage_mask(&self.font, &self.unicode_ranges);
+        self.ascii_mask = if self.blank {
+            ascii_range_mask(&self.unicode_ranges)
+        } else {
+            ascii_coverage_mask(&self.font, &self.unicode_ranges)
+        };
         self
+    }
+
+    /// The invisible fallback face that stands in for `family` while its
+    /// download is in the block period: this face's metrics, no ink, and every
+    /// character, so private-use icon code points stay invisible too.
+    ///
+    /// Spec: CSS Fonts 4 §4.9 (an "invisible fallback font face").
+    #[must_use]
+    pub fn invisible_fallback(&self, family: &str) -> Self {
+        let mut face = self.clone();
+        family.clone_into(&mut face.family);
+        face.generics = Vec::new();
+        face.blank = true;
+        face.ascii_mask = ascii_range_mask(&face.unicode_ranges);
+        face
     }
 
     /// Configured `@font-face` `unicode-range` intervals (empty = full codespace).
@@ -1300,7 +1323,7 @@ impl Face {
         {
             return false;
         }
-        font_covers(&self.font, text)
+        self.blank || font_covers(&self.font, text)
     }
 
     /// Advance of glyph 0 in font units, used when a missing-glyph sentinel has no width.
@@ -1374,6 +1397,9 @@ impl Face {
             || size_px > f64::from(MAX_OUTLINE_PPEM)
         {
             return false;
+        }
+        if self.blank {
+            return true;
         }
         let ppem = narrow_ppem(size_px);
         let font = self.instantiate(variations);
@@ -2023,6 +2049,13 @@ fn in_unicode_ranges(code: u32, ranges: &[(u32, u32)]) -> bool {
     ranges
         .iter()
         .any(|&(start, end)| code >= start && code <= end)
+}
+
+/// Every ASCII code point inside `unicode_ranges`, all of them when empty.
+fn ascii_range_mask(unicode_ranges: &[(u32, u32)]) -> u128 {
+    (0u32..128)
+        .filter(|&code| unicode_ranges.is_empty() || in_unicode_ranges(code, unicode_ranges))
+        .fold(0, |mask, code| mask | (1u128 << code))
 }
 
 fn ascii_coverage_mask(font: &Font, unicode_ranges: &[(u32, u32)]) -> u128 {

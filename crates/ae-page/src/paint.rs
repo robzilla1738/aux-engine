@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use ae_base::NodeSlot;
 use ae_base::phase_trace::{self, Phase};
@@ -12,8 +13,9 @@ use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_paint::{DisplayItemKind, DisplayList, DisplayListBuilder};
 use ae_raster::FastCpuRasterizer;
 use ae_style::{ComputedStyle, PropertyValue};
-use ae_text::{Face, FontFeatureValues, FontSet};
+use ae_text::{Face, FontDisplayState, FontFeatureValues, FontSet};
 
+use crate::font_display::FontTimeline;
 use crate::frames::{LoadedFrame, rasterize_nested_frames};
 use crate::glyph_text::{GlyphText, PaletteRules};
 use crate::layout::{
@@ -63,6 +65,15 @@ pub(crate) struct FontSetKey {
 }
 
 pub(crate) type CachedFontSet = (FontSetKey, Arc<FontSet>, usize, usize);
+
+/// What a document keeps between font set assemblies.
+#[derive(Default)]
+pub(crate) struct FontCache {
+    /// The last set assembled and what it was built from.
+    pub(crate) set: Option<CachedFontSet>,
+    /// Font downloads the document has rendered without (CSS Fonts 4 §4.9).
+    pub(crate) timeline: FontTimeline,
+}
 fn mix_fnv64(mut hash: u64, word: u64) -> u64 {
     hash ^= word;
     hash.wrapping_mul(0x0100_0000_01b3)
@@ -619,7 +630,10 @@ pub(crate) fn assemble_fonts(
     media: &MediaEnvironment,
     charset: &DocumentCharset,
     loader: Option<&dyn PageLoader>,
-    cache: Option<&mut Option<CachedFontSet>>,
+    FontCache {
+        set: cache,
+        timeline,
+    }: &mut FontCache,
 ) -> Result<(Arc<FontSet>, usize, usize), RenderError> {
     let has_brokered = brokered_fonts.is_some();
     let needs_cjk = system_fonts && !has_brokered && charset.needs_cjk_fallback();
@@ -631,8 +645,10 @@ pub(crate) fn assemble_fonts(
         media,
         charset,
     );
-    if let Some(Some((cached_key, fonts, installed, skipped))) = cache.as_deref()
+    let now = Instant::now();
+    if let Some((cached_key, fonts, installed, skipped)) = cache
         && *cached_key == key
+        && !timeline.expired(now)
     {
         return Ok((Arc::clone(fonts), *installed, *skipped));
     }
@@ -661,19 +677,19 @@ pub(crate) fn assemble_fonts(
     } else {
         builtin
     };
+    timeline.begin_assembly();
     let (installed, skipped) = loader.map_or((0, 0), |loader| {
-        install_authored_faces(&mut fonts, sheets, charset, loader)
+        install_authored_faces(&mut fonts, sheets, charset, loader, timeline, now)
     });
     fonts.set_feature_values(key.feature_values.clone());
     let fonts = Arc::new(fonts);
-    if let Some(cache) = cache {
-        *cache = Some((key, Arc::clone(&fonts), installed, skipped));
-    }
+    *cache = Some((key, Arc::clone(&fonts), installed, skipped));
     Ok((fonts, installed, skipped))
 }
 
 /// Loads each valid `@font-face` whose `unicode-range` overlaps the document
-/// and whose `src` this renderer can read.
+/// and whose `src` this renderer can read. A face still downloading inside its
+/// block period is stood in for by an invisible fallback face (§4.9).
 ///
 /// Spec: CSS Fonts Level 4 §4.3 (`src` source-list order) and §4.5
 /// (`unicode-range` per-face coverage). `local()`, unsupported `format()`
@@ -684,6 +700,8 @@ fn install_authored_faces(
     sheets: &[Arc<Stylesheet>],
     charset: &DocumentCharset,
     loader: &dyn PageLoader,
+    timeline: &mut FontTimeline,
+    now: Instant,
 ) -> (usize, usize) {
     let mut installed = 0;
     let mut skipped = 0;
@@ -701,16 +719,30 @@ fn install_authored_faces(
             let Some(family) = descriptors.family.clone() else {
                 continue;
             };
-            if let Some(face) =
-                load_authored_face(&descriptors.sources, loader, &family, &mut decoded_sfnt)
-            {
-                fonts.push(ae_runtime::dom::font_faces::apply_descriptors(
-                    face,
-                    &descriptors,
-                ));
-                installed += 1;
-            } else {
-                skipped += 1;
+            let display = ae_runtime::dom::font_faces::font_display(&descriptors);
+            let source =
+                load_authored_face(&descriptors.sources, loader, &family, &mut decoded_sfnt);
+            let usable = match source {
+                AuthoredFace::Ready { face, key } => (timeline.loaded(&key, display, now)
+                    == FontDisplayState::Loaded)
+                    .then_some((*face, true)),
+                AuthoredFace::Pending { key } => (timeline.pending(&key, display, now)
+                    == FontDisplayState::Invisible)
+                    .then(|| fonts.get(0))
+                    .flatten()
+                    .map(|fallback| (fallback.invisible_fallback(&family), false)),
+                AuthoredFace::Unavailable => None,
+            };
+            match usable {
+                Some((face, from_source)) => {
+                    fonts.push(ae_runtime::dom::font_faces::apply_descriptors(
+                        face,
+                        &descriptors,
+                    ));
+                    installed += usize::from(from_source);
+                    skipped += usize::from(!from_source);
+                }
+                None => skipped += 1,
             }
         }
     }
@@ -720,13 +752,23 @@ fn install_authored_faces(
 const MAX_WOFF1_SFNT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WOFF2_SFNT_BYTES: usize = 64 * 1024 * 1024;
 
+/// What the source list of one `@font-face` rule yields now.
+enum AuthoredFace {
+    /// The first `url()` source that decodes, and its canonical URL.
+    Ready { face: Box<Face>, key: String },
+    /// A source that comes before any usable one is still downloading.
+    Pending { key: String },
+    /// No source is readable.
+    Unavailable,
+}
+
 /// First `url()` source whose font bytes decode (SFNT, WOFF1, or WOFF2) in source-list order.
 fn load_authored_face(
     sources: &[FontFaceSource],
     loader: &dyn PageLoader,
     family: &str,
     decoded_sfnt: &mut HashMap<String, Option<Arc<[u8]>>>,
-) -> Option<Face> {
+) -> AuthoredFace {
     for source in sources {
         let FontFaceSource::Url { url, formats, .. } = source else {
             continue;
@@ -736,7 +778,7 @@ fn load_authored_face(
         }
         let cache_key = loader.resolve_key(url).unwrap_or_else(|| url.clone());
         let sfnt = decoded_sfnt
-            .entry(cache_key)
+            .entry(cache_key.clone())
             .or_insert_with(|| {
                 let bytes = loader.read_bytes(url)?;
                 if bytes.starts_with(b"wOF2") {
@@ -757,13 +799,19 @@ fn load_authored_face(
             })
             .clone();
         let Some(sfnt) = sfnt else {
+            if loader.is_pending(url) {
+                return AuthoredFace::Pending { key: cache_key };
+            }
             continue;
         };
         if let Ok(face) = Face::from_bytes_named(&sfnt, 0, Some(family.to_owned())) {
-            return Some(face);
+            return AuthoredFace::Ready {
+                face: Box::new(face),
+                key: cache_key,
+            };
         }
     }
-    None
+    AuthoredFace::Unavailable
 }
 
 /// `format()` keywords this renderer supports (CSS Fonts 4 §4.3, W3C WOFF 1.0 / 2.0).

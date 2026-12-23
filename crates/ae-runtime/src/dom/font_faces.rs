@@ -13,6 +13,18 @@ use ae_text::{
     AlternateKind, Face, FaceStyleDescriptor, FontDisplay, FontFeatureValues, MetricOverrides,
 };
 
+/// The `font-display` strategy a rule asks for (CSS Fonts 4 §4.9).
+#[must_use]
+pub const fn font_display(descriptors: &FontFaceDescriptors) -> FontDisplay {
+    match descriptors.display {
+        FontFaceDisplay::Auto => FontDisplay::Auto,
+        FontFaceDisplay::Block => FontDisplay::Block,
+        FontFaceDisplay::Swap => FontDisplay::Swap,
+        FontFaceDisplay::Fallback => FontDisplay::Fallback,
+        FontFaceDisplay::Optional => FontDisplay::Optional,
+    }
+}
+
 /// Applies an `@font-face` rule's descriptors to the face its `src` loaded.
 ///
 /// Spec: CSS Fonts 4 §4.3–§4.9; CSS Fonts 5 §2.
@@ -20,13 +32,7 @@ use ae_text::{
 pub fn apply_descriptors(face: Face, descriptors: &FontFaceDescriptors) -> Face {
     let mut face = face
         .with_author_origin()
-        .with_font_display(match descriptors.display {
-            FontFaceDisplay::Auto => FontDisplay::Auto,
-            FontFaceDisplay::Block => FontDisplay::Block,
-            FontFaceDisplay::Swap => FontDisplay::Swap,
-            FontFaceDisplay::Fallback => FontDisplay::Fallback,
-            FontFaceDisplay::Optional => FontDisplay::Optional,
-        })
+        .with_font_display(font_display(descriptors))
         .with_style_descriptor(match descriptors.style {
             FontFaceStyle::Auto => FaceStyleDescriptor::Auto,
             FontFaceStyle::Normal => FaceStyleDescriptor::Normal,

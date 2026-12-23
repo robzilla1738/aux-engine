@@ -239,6 +239,29 @@ impl ViewportRenderer {
         }
     }
 
+    /// How long until text that is invisible while its webfont downloads must
+    /// be painted in the fallback font, or `None` when none is waiting.
+    ///
+    /// Spec: CSS Fonts 4 §4.9.
+    #[must_use]
+    pub fn font_period_ends_in(&self) -> Option<std::time::Duration> {
+        self.live_cache.as_ref()?.font_period_ends_in()
+    }
+
+    /// Ends the font block periods that are over and returns whether the next
+    /// render therefore differs.
+    pub fn end_font_periods(&mut self) -> bool {
+        let ended = self
+            .live_cache
+            .as_mut()
+            .is_some_and(LiveRenderCache::end_font_periods);
+        if ended {
+            self.pending_resource_refresh = true;
+            self.glyph_text = None;
+        }
+        ended
+    }
+
     /// Drops all retained viewport pixels, subresource/image/font caches, and
     /// glyph atlas entries (e.g. on memory pressure or tab disposal).
     pub fn clear_caches(&mut self) {

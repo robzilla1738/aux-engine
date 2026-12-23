@@ -2465,10 +2465,30 @@ impl Session {
                 }
             }
         }
+        needs_repaint |= self.end_font_periods();
         if needs_repaint {
             self.present(window)?;
         }
         Ok(())
+    }
+
+    /// Repaints a tab whose webfont block period has ended with its text in the
+    /// fallback font (CSS Fonts 4 §4.9). Returns whether the visible tab did.
+    fn end_font_periods(&mut self) -> bool {
+        let mut visible = false;
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if !tab.viewport_renderer.end_font_periods() {
+                continue;
+            }
+            tab.browser.invalidate_document_view();
+            tab.invalidate_cache();
+            if idx == self.active {
+                visible = true;
+            } else {
+                tab.schedule.dirty_while_hidden = true;
+            }
+        }
+        visible
     }
 
     fn record_stale_discard(&mut self, token: NavigationToken, url: &str) {
@@ -7229,6 +7249,9 @@ fn schedule_next_visual_wakes(
     tick_mutated: bool,
     next_wake: &mut Option<(Duration, WakeReason)>,
 ) {
+    if let Some(delay) = session.active().viewport_renderer.font_period_ends_in() {
+        push_wake(next_wake, delay, WakeReason::Timer);
+    }
     if session.active().loading
         || session.active().unresponsive
         || session.active().browser.any_frame_busy()

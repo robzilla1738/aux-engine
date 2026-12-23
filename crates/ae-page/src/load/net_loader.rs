@@ -1701,6 +1701,12 @@ impl PageLoader for NetLoader {
         true
     }
 
+    fn is_pending(&self, href: &str) -> bool {
+        self.non_blocking
+            && resolve_reference(&self.base, href)
+                .is_ok_and(|key| !key.starts_with("data:") && self.cached(&key).is_none())
+    }
+
     fn collect_sheets(
         &mut self,
         document: &ae_dom::Document,

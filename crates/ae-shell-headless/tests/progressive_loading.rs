@@ -375,11 +375,14 @@ fn delayed_font_does_not_block_first_paint_and_swaps_in_when_ready() -> Result<(
 
     let mut live_cache = LiveRenderCache::new();
     let first_scene = prepare_live_document_scene(&doc, &opts, &mut live_cache)?;
-    assert!(
-        !has_delayed_face(&first_scene.fonts),
-        "delayed font is not yet ready at first paint"
-    );
-    let _first_frame = render_live_document_view_cached(&doc, &opts, &mut live_cache)?;
+    // Spec: CSS Fonts 4 §4.9 — `font-display: auto` blocks, so the text of a
+    // font that is not ready paints no ink, in no font.
+    let has_ink = |image: &ae_shell_headless::render::LiveFrame| {
+        let (pixels, _) = image.image.pixels.as_chunks::<4>();
+        pixels.iter().any(|pixel| pixel[0] < 128)
+    };
+    let first_frame = render_live_document_view_cached(&doc, &opts, &mut live_cache)?;
+    assert!(!has_ink(&first_frame), "text is visible before its font");
 
     let update = wait_resource(&nav)?;
     assert_eq!(update.kind, ProgressiveResourceKind::Font);
@@ -392,7 +395,12 @@ fn delayed_font_does_not_block_first_paint_and_swaps_in_when_ready() -> Result<(
         has_delayed_face(&second_scene.fonts),
         "delayed font must install cleanly after FontsAndLayout invalidation"
     );
-    assert!(second_scene.fonts.len() > first_scene.fonts.len());
+    assert_ne!(
+        second_scene.resource_revision,
+        first_scene.resource_revision
+    );
+    let second_frame = render_live_document_view_cached(&doc, &opts, &mut live_cache)?;
+    assert!(has_ink(&second_frame), "the arrived font draws no text");
     Ok(())
 }
 

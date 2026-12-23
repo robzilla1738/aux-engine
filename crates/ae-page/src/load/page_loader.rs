@@ -94,6 +94,11 @@ pub(crate) trait PageLoader: StylesheetLoader {
     fn read_decoded_image(&self, _key: &str) -> Option<Arc<ae_raster::scene::Image>> {
         None
     }
+    /// Whether `href` was not supplied only because its download has not ended:
+    /// a render that does not wait reads it again when it has.
+    fn is_pending(&self, _href: &str) -> bool {
+        false
+    }
     /// HTML subdocument for a nested browsing context (`iframe` / `object`), or `None`.
     fn read_subdocument(&self, href: &str) -> Option<SubdocumentLoad>;
     /// Fetches independent references ahead of the ordered read loop.

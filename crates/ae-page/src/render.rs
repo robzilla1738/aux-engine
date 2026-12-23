@@ -104,6 +104,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ae_base::NodeSlot;
 use ae_base::phase_trace::{self, Phase, PhaseTrace};
@@ -132,7 +133,7 @@ use crate::layout::{
 };
 use crate::load::{OpenedLoader, open_loader, open_loader_with_profile};
 use crate::paint::{
-    CachedFontSet, compute_resource_signature, encode_rgba_png, rasterize_document_image,
+    FontCache, compute_resource_signature, encode_rgba_png, rasterize_document_image,
     rasterize_document_image_with_glyph_cache,
 };
 use crate::script::{prepare_document_loop, prepare_xhtml_document_loop, run_interaction_probe};
@@ -680,7 +681,7 @@ impl LiveRenderCache {
     pub fn set_brokered_fonts(&mut self, fonts: Option<Arc<FontSet>>) {
         self.brokered_fonts.clone_from(&fonts);
         self.caches.brokered_fonts = fonts;
-        self.caches.font_set = None;
+        self.caches.fonts.set = None;
         self.glyph_text = None;
         self.last_resource_signature = None;
         self.resource_revision = self.resource_revision.wrapping_add(1);
@@ -698,7 +699,7 @@ impl LiveRenderCache {
         if changed {
             self.caches.cssom_overrides = overrides;
             self.caches.adopted_sheets = adopted;
-            self.caches.font_set = None;
+            self.caches.fonts.set = None;
             self.caches.last_styles = None;
             self.last_resource_signature = None;
             self.resource_revision = self.resource_revision.wrapping_add(1);
@@ -730,6 +731,32 @@ impl LiveRenderCache {
         true
     }
 
+    /// How long until a font's block period ends and its text must be painted
+    /// in the fallback font, or `None` when no text is waiting (CSS Fonts 4
+    /// §4.9). The host renders again then.
+    #[must_use]
+    pub fn font_period_ends_in(&self) -> Option<Duration> {
+        self.caches
+            .fonts
+            .timeline
+            .next_change()
+            .map(|end| end.saturating_duration_since(Instant::now()))
+    }
+
+    /// Ends the block periods that are over, so the next render paints their
+    /// text in the fallback font. Returns whether any had ended.
+    pub fn end_font_periods(&mut self) -> bool {
+        if !self.caches.fonts.timeline.expired(Instant::now()) {
+            return false;
+        }
+        self.caches.fonts.timeline.begin_assembly();
+        self.caches.fonts.set = None;
+        self.glyph_text = None;
+        self.last_resource_signature = None;
+        self.resource_revision = self.resource_revision.wrapping_add(1);
+        true
+    }
+
     /// Current monotonic resource revision.
     #[must_use]
     pub const fn resource_revision(&self) -> u64 {
@@ -744,6 +771,16 @@ impl LiveRenderCache {
         invalidation: crate::load::progressive::ResourceInvalidation,
         resolved_urls: &[String],
     ) {
+        // A font that a render did without can arrive under any kind.
+        let now = Instant::now();
+        let mut font_arrived = false;
+        for url in resolved_urls {
+            font_arrived |= self.caches.fonts.timeline.arrived(url, now);
+        }
+        if font_arrived {
+            self.caches.fonts.set = None;
+            self.glyph_text = None;
+        }
         match invalidation {
             crate::load::progressive::ResourceInvalidation::ImagesOnly => {
                 for url in resolved_urls {
@@ -751,11 +788,11 @@ impl LiveRenderCache {
                 }
             }
             crate::load::progressive::ResourceInvalidation::FontsAndLayout => {
-                self.caches.font_set = None;
+                self.caches.fonts.set = None;
                 self.glyph_text = None;
             }
             crate::load::progressive::ResourceInvalidation::StylesAndLayout => {
-                self.caches.font_set = None;
+                self.caches.fonts.set = None;
                 self.caches.container_boxes.clear();
             }
         }
@@ -1082,7 +1119,7 @@ pub fn render_url_with_profile(
 pub(crate) struct PageRenderCaches {
     pub(crate) decoded_images: crate::load::images::ImageLruCache,
     pub(crate) brokered_fonts: Option<Arc<FontSet>>,
-    pub(crate) font_set: Option<CachedFontSet>,
+    pub(crate) fonts: FontCache,
     pub(crate) cssom_overrides: HashMap<NodeSlot, String>,
     pub(crate) adopted_sheets: AdoptedSheetMap,
     /// Last measured `@container` size boxes (CSS Conditional Rules 5 §5),

@@ -517,7 +517,7 @@ pub(crate) fn layout_page_with_frames(
         &cascade.media,
         &charset,
         page_loader,
-        Some(&mut caches.font_set),
+        &mut caches.fonts,
     )?;
     let mut image_store = load_page_images(
         document,

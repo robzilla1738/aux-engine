@@ -692,7 +692,9 @@ impl TransformTree {
     }
 
     /// Returns the outermost `preserve-3d` rendering context root containing `id`,
-    /// or `None` if `id` does not participate in a `preserve-3d` scene.
+    /// or `None` if `id` does not participate in a `preserve-3d` scene. A
+    /// `preserve-3d` element whose parent is `flat` establishes a context and is
+    /// one of its planes.
     ///
     /// Spec: CSS Transforms 2 §4.1 (3D Rendering Context).
     ///
@@ -704,6 +706,14 @@ impl TransformTree {
     ) -> Result<Option<TransformNodeId>, PaintError> {
         if self.preserve_3d.is_empty() {
             return Ok(None);
+        }
+        let establishes = self.preserve_3d.contains(&id)
+            && self
+                .node(id)?
+                .parent
+                .is_some_and(|parent| !self.preserve_3d.contains(&parent));
+        if establishes {
+            return Ok(Some(id));
         }
         let mut context_root: Option<TransformNodeId> = None;
         let mut hops = 0usize;

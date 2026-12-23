@@ -832,3 +832,45 @@ fn layout_containment_alone_does_not_flatten_preserve_3d() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_plane_behind_its_preserve_3d_parent_is_hidden_by_it() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+    let scene = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("position", "relative"),
+        ("transform-style", "preserve-3d"),
+        ("background-color", "rgb(0, 128, 0)"),
+    ]);
+    let behind = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "20px"),
+        ("top", "20px"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("background-color", "rgb(255, 0, 0)"),
+        ("transform", "translateZ(-30px)"),
+    ]);
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(
+            &scene,
+            vec![Node::Element(element(&behind, vec![]))],
+        ))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(scene.clone()),
+            2 => Some(behind.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    assert_eq!(r.image.pixel(40, 40), Some([0, 128, 0, 255]));
+    Ok(())
+}

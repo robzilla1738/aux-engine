@@ -1339,7 +1339,9 @@ fn recolor_first_line(
     let Some(line) = line.filter(|line| line.active) else {
         return;
     };
-    if !matches!(fragment.kind, FragmentKind::Text) {
+    // An effect fragment is an inline box's `filter` or `opacity` on this
+    // line, so its `currentcolor` is the first-line color too.
+    if !matches!(fragment.kind, FragmentKind::Text | FragmentKind::Effect) {
         return;
     }
     let Some(color) = first_line_text_color(fragment, inherited, line, ctx) else {

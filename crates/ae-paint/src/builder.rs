@@ -561,9 +561,10 @@ struct Recorder<'a> {
     contexts: Vec<StackingContext>,
     /// Arena of non-SC positioned layers (`z-index: auto`).
     positioned_layers: Vec<PositionedLayer>,
-    /// Maps `(enclosing_sc, parent_effect, element_dom_slot)` to the shared
-    /// stacking context and effect property context for split inline effects.
-    inline_effects: HashMap<(usize, EffectNodeId, NodeSlot), InlineEffectEntry>,
+    /// Maps `(enclosing_sc, parent_effect, element_dom_slot, currentcolor)` to
+    /// the shared stacking context and effect property context for split inline
+    /// effects.
+    inline_effects: HashMap<(usize, EffectNodeId, NodeSlot, [u8; 4]), InlineEffectEntry>,
     /// Active stacking context for the fragment currently being walked.
     active_sc: usize,
     /// CSS 2.2 Appendix E phase of the fragment currently being walked.
@@ -733,9 +734,12 @@ impl Recorder<'_> {
                     if matches!(fragment.kind, FragmentKind::Effect)
                         && let Some(style) = style
                     {
-                        let cache_key = fragment
-                            .node
-                            .map(|node| (self.active_sc, context.effect, node));
+                        // `::first-line` can give one line's fragment of the
+                        // box another `currentcolor`, so it is part of the key.
+                        let cache_key = fragment.node.map(|node| {
+                            let color = style.current_color().to_u8_rgba();
+                            (self.active_sc, context.effect, node, color)
+                        });
                         if let Some(entry) =
                             cache_key.and_then(|key| self.inline_effects.get(&key).copied())
                         {

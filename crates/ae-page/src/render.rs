@@ -1923,6 +1923,10 @@ mod tests {
             false
         }
 
+        fn same_pixels(&self, other: &Self) -> bool {
+            self.rgba == other.rgba
+        }
+
         /// Contiguous runs of rows with ink in the `x0..x1` column strip.
         fn ink_row_bands(&self, x0: u32, x1: u32) -> Vec<(u32, u32)> {
             let mut bands = Vec::new();
@@ -1951,6 +1955,60 @@ mod tests {
             height: image.height(),
             rgba: image.rgba().to_vec(),
         })
+    }
+
+    /// Renders `body` under `rules` at 200 px with 16/24 text.
+    fn decorated_page(rules: &str, body: &str) -> Result<DecodedImage, Box<dyn Error>> {
+        let html = format!(
+            "<!doctype html><html><head><style>\
+             html, body {{ margin: 0 }}\
+             body {{ font-size: 16px; line-height: 24px; color: black }}\
+             br {{ line-height: 0 }}\
+             {rules}\
+             </style></head><body>{body}</body></html>"
+        );
+        decode(&render_html(&html, &options(200.0))?)
+    }
+
+    /// Spec: CSS Fragmentation 3 §5.4: every fragment of a cloned inline has
+    /// its own edges, and the line has room for them.
+    #[test]
+    fn cloned_inline_edges_take_room_on_every_line() -> TestResult {
+        let rules = "div { width: 50px }\
+                     span { box-decoration-break: clone; border: 5px solid green }";
+        let apart = "<div><span>MMMM</span></div><div><span>MMMM</span></div>";
+        for broken in [
+            "<div><span>MMMM<br>MMMM</span></div>",
+            "<div><span>MMMM MMMM</span></div>",
+        ] {
+            assert!(
+                decorated_page(rules, broken)?.same_pixels(&decorated_page(rules, apart)?),
+                "{broken}"
+            );
+        }
+        // Without the two borders, "MM MM" (48 px) fits one 50 px line.
+        let wrapped = decorated_page(rules, "<div><span>MM MM</span></div>")?;
+        assert!(
+            wrapped.has_ink_in(0, 50, 30, 45),
+            "the cloned edges force a second line"
+        );
+        Ok(())
+    }
+
+    /// Spec: CSS Pseudo-Elements 4 §2.1: `currentcolor` in an inline box's
+    /// filter is the first-line color on the first line only.
+    #[test]
+    fn filter_currentcolor_follows_the_first_line_color() -> TestResult {
+        let rules = "div { color: red }\
+                     span { filter: drop-shadow(100px 0 0 currentColor) }";
+        let first_line = format!("{rules} div::first-line {{ color: green }}");
+        let split = decorated_page(&first_line, "<div><span>MMMM<br>MMMM</span></div>")?;
+        let apart = decorated_page(
+            rules,
+            "<div style=\"color: green\"><span>MMMM</span></div><div><span>MMMM</span></div>",
+        )?;
+        assert!(split.same_pixels(&apart));
+        Ok(())
     }
 
     #[test]

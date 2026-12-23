@@ -680,6 +680,10 @@ pub struct DeliveredFrame {
     pub width: u32,
     /// Frame height in device pixels.
     pub height: u32,
+    /// Device pixels per CSS pixel, in thousandths.
+    pub scale_milli: u32,
+    /// What changed since the frame with the sequence number before this one.
+    pub damage: FrameDamage,
     /// Document URL associated with this frame.
     pub document_url: String,
     /// CPU pixel buffer or GPU shared-texture handle.
@@ -766,6 +770,142 @@ impl Drop for TapGuard {
             guard.remove(&self.id);
         }
     }
+}
+
+/// Whether a view can step back or forward in its history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HistoryState {
+    /// There is an earlier entry.
+    pub can_go_back: bool,
+    /// There is a later entry.
+    pub can_go_forward: bool,
+}
+
+/// One step in the life of a navigation.
+///
+/// A navigation reports `Started`, then `Committed` when its document replaces
+/// the old one, and exactly one of `Finished`, `Failed` and `Stopped` at the end.
+/// The old document stays when a navigation fails or stops before it commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadEvent {
+    /// The load began.
+    Started {
+        /// Requested URL.
+        url: String,
+    },
+    /// The new document is live and its first frame is on its way.
+    Committed {
+        /// URL after redirects.
+        url: String,
+        /// Where the entry sits in the view's history.
+        history: HistoryState,
+    },
+    /// The document loaded.
+    Finished,
+    /// The load could not produce a document.
+    Failed {
+        /// Requested URL.
+        url: String,
+        /// Why, for a person to read.
+        reason: String,
+    },
+    /// [`AsyncWebView::stop`] or a newer navigation ended the load.
+    Stopped,
+}
+
+/// The focused element of a page.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FocusedElement {
+    /// Element id attribute, when it has one.
+    pub id: String,
+    /// Lower-case tag name.
+    pub tag: String,
+    /// Whether typed text goes into it.
+    pub accepts_text: bool,
+    /// Whether it is a password field.
+    pub is_password: bool,
+    /// Current value of a form control.
+    pub value: String,
+}
+
+/// What a view's live document says about itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PageState {
+    /// Current URL, including same-document changes.
+    pub url: String,
+    /// Document title.
+    pub title: String,
+    /// Element that receives keys.
+    pub focused: Option<FocusedElement>,
+    /// Scroll offset in CSS pixels.
+    pub scroll: (i32, i32),
+}
+
+/// What a pointer did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerPhase {
+    /// A button went down.
+    Down,
+    /// A button went up.
+    Up,
+    /// The pointer moved.
+    Move,
+    /// The wheel turned; the deltas say how far.
+    Wheel,
+}
+
+/// One input for a page, in CSS pixels of its viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewInput {
+    /// A mouse or trackpad event.
+    Pointer {
+        /// What happened.
+        phase: PointerPhase,
+        /// Distance from the left edge.
+        x: f32,
+        /// Distance from the top edge.
+        y: f32,
+        /// Horizontal wheel distance.
+        dx: f32,
+        /// Vertical wheel distance.
+        dy: f32,
+        /// DOM button number.
+        button: u8,
+        /// Clicks in this sequence.
+        clicks: u8,
+        /// Modifier bits: shift 1, control 2, alt 4, meta 8.
+        modifiers: u8,
+    },
+    /// A key went down or up.
+    Key {
+        /// Whether it went down.
+        down: bool,
+        /// DOM `key`.
+        key: String,
+        /// DOM `code`.
+        code: String,
+        /// Text the key types.
+        text: String,
+        /// Modifier bits, as for a pointer.
+        modifiers: u8,
+        /// Whether the key repeats.
+        repeat: bool,
+    },
+    /// An input method changed its marked text.
+    Preedit(String),
+    /// An input method committed text.
+    Commit(String),
+    /// An input method gave up its marked text.
+    CancelComposition,
+}
+
+/// What a page did with a [`ViewInput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InputReply {
+    /// The document changed.
+    pub changed: bool,
+    /// No listener called `preventDefault`.
+    pub allowed: bool,
 }
 
 /// `DevTools` endpoint descriptor exposed by [`AsyncWebView::devtools_endpoint`].
@@ -994,6 +1134,19 @@ pub struct CrashInfo {
     pub detail: String,
 }
 
+/// Device pixels of a frame that differ from the one before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameDamage {
+    /// Left edge.
+    pub x: u32,
+    /// Top edge.
+    pub y: u32,
+    /// Width.
+    pub width: u32,
+    /// Height.
+    pub height: u32,
+}
+
 /// Thread-safe delegate callbacks, the `Send + Sync` form of SPEC §21's
 /// `ViewDelegate`.
 pub trait AsyncViewDelegate: Send + Sync + fmt::Debug {
@@ -1037,9 +1190,30 @@ pub trait AsyncViewDelegate: Send + Sync + fmt::Debug {
         let _ = res;
     }
 
-    /// Reports a renderer crash for this view.
+    /// Reports a renderer crash for this view. Its last frame stays valid;
+    /// [`AsyncWebView::reload`] brings the page back in a new process.
     fn on_crash(&self, info: &CrashInfo) {
         let _ = info;
+    }
+
+    /// Follows a navigation.
+    fn on_load(&self, navigation: NavigationId, event: &LoadEvent) {
+        let _ = (navigation, event);
+    }
+
+    /// Reports a changed title, URL, focus or scroll offset.
+    fn on_page_state(&self, state: &PageState) {
+        let _ = state;
+    }
+
+    /// Observes a page that asks for a new window.
+    fn on_new_window(&self, req: &NewWindowRequest) {
+        let _ = req;
+    }
+
+    /// Reports that a page stopped answering, and later that it answers again.
+    fn on_responsive(&self, responsive: bool) {
+        let _ = responsive;
     }
 }
 
@@ -1057,6 +1231,7 @@ struct SlotInner<T> {
 /// Resolver side of a [`PendingResult`].
 pub struct ResultSender<T> {
     shared: Arc<(Mutex<SlotInner<T>>, Condvar)>,
+    answered: bool,
 }
 
 impl<T> fmt::Debug for ResultSender<T> {
@@ -1065,9 +1240,26 @@ impl<T> fmt::Debug for ResultSender<T> {
     }
 }
 
+/// A request that nobody can answer any more ends instead of hanging.
+impl<T> Drop for ResultSender<T> {
+    fn drop(&mut self) {
+        self.complete(Err(EmbedError::Response(
+            "the engine ended before it answered".to_owned(),
+        )));
+    }
+}
+
 impl<T> ResultSender<T> {
     /// Completes the associated [`PendingResult`] and wakes any polling task or waiter.
-    pub fn send(self, value: Result<T, EmbedError>) {
+    pub fn send(mut self, value: Result<T, EmbedError>) {
+        self.complete(value);
+    }
+
+    /// Stores the first answer; later ones have no reader.
+    fn complete(&mut self, value: Result<T, EmbedError>) {
+        if std::mem::replace(&mut self.answered, true) {
+            return;
+        }
         if let Ok(mut guard) = self.shared.0.lock() {
             guard.value = Some(value);
             let waker = guard.waker.take();
@@ -1106,7 +1298,10 @@ impl<T> PendingResult<T> {
             Self {
                 shared: Arc::clone(&shared),
             },
-            ResultSender { shared },
+            ResultSender {
+                shared,
+                answered: false,
+            },
         )
     }
 
@@ -1173,6 +1368,18 @@ pub trait BrowserDriver: Send + Sync + fmt::Debug {
     /// # Errors
     /// Returns [`EmbedError`] when the partition cannot be initialized.
     fn create_partition(&self, spec: &PartitionSpec) -> Result<u64, EmbedError>;
+
+    /// Steps `delta` entries through the view's history; zero reloads.
+    fn traverse(&self, view_id: u64, delta: i32, tx: ResultSender<NavigationId>);
+
+    /// Stops the view's navigation and whatever script it is running.
+    fn stop(&self, view_id: u64);
+
+    /// Delivers one input event.
+    fn send_input(&self, view_id: u64, input: ViewInput, tx: ResultSender<InputReply>);
+
+    /// Says whether anybody can see the view.
+    fn set_visible(&self, view_id: u64, visible: bool);
 
     /// Updates theme/appearance settings for `partition_id`.
     fn set_appearance(&self, partition_id: u64, config: AppearanceConfig);
@@ -1544,7 +1751,52 @@ impl AsyncWebView {
         self.driver.devtools_endpoint(self.view_id)
     }
 
-    /// Resizes this view's logical viewport and device pixel scale.
+    /// Reloads the current history entry; also the way back after a crash.
+    #[must_use]
+    pub fn reload(&self) -> PendingResult<NavigationId> {
+        self.traverse(0)
+    }
+
+    /// Goes back one history entry.
+    #[must_use]
+    pub fn go_back(&self) -> PendingResult<NavigationId> {
+        self.traverse(-1)
+    }
+
+    /// Goes forward one history entry.
+    #[must_use]
+    pub fn go_forward(&self) -> PendingResult<NavigationId> {
+        self.traverse(1)
+    }
+
+    fn traverse(&self, delta: i32) -> PendingResult<NavigationId> {
+        let (pending, tx) = PendingResult::pair();
+        self.driver.traverse(self.view_id, delta, tx);
+        pending
+    }
+
+    /// Stops the navigation in flight, or the script a page is stuck in.
+    pub fn stop(&self) {
+        self.driver.stop(self.view_id);
+    }
+
+    /// Delivers one input event to the page. Links, form controls and forms act
+    /// on it the way they do for a person.
+    pub fn send_input(&self, input: ViewInput) -> PendingResult<InputReply> {
+        let (pending, tx) = PendingResult::pair();
+        self.driver.send_input(self.view_id, input, tx);
+        pending
+    }
+
+    /// Says whether anybody can see this view. A hidden page's timers slow down
+    /// and it draws nothing.
+    pub fn set_visible(&self, visible: bool) {
+        self.driver.set_visible(self.view_id, visible);
+    }
+
+    /// Resizes this view's surface to `width` by `height` device pixels at
+    /// `scale` device pixels per CSS pixel. The page lays out again and delivers
+    /// a new frame.
     ///
     /// # Errors
     /// Returns [`EmbedError`] if the view is closed.

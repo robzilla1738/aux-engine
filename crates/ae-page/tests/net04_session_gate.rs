@@ -385,7 +385,11 @@ fn login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls() -
         &RenderOptions::new(320.0),
         &profile,
     )?;
-    let hs_after_nav1 = profile.service().pool_stats()?.tcp_tls_handshakes;
+    let hs_after_nav1 = profile
+        .service()
+        .ok_or("profile owns no service")?
+        .pool_stats()?
+        .tcp_tls_handshakes;
     let accepts_after_nav1 = server.accepts.load(Ordering::Relaxed);
     assert_eq!(
         hs_after_nav1, 1,
@@ -399,7 +403,11 @@ fn login_post_redirect_two_navigations_fetch_and_iframe_share_cookie_and_tls() -
         &RenderOptions::new(320.0),
         &profile,
     )?;
-    let hs_after_nav2 = profile.service().pool_stats()?.tcp_tls_handshakes;
+    let hs_after_nav2 = profile
+        .service()
+        .ok_or("profile owns no service")?
+        .pool_stats()?
+        .tcp_tls_handshakes;
     let accepts_after_nav2 = server.accepts.load(Ordering::Relaxed);
     assert_eq!(
         hs_after_nav2 - hs_after_nav1,

@@ -197,6 +197,8 @@ pub struct RenderOptions {
     /// prefetch workers. Filesystem renders ignore it. An expired budget records
     /// [`ResourceFailureReason::Deadline`] and the page still renders.
     pub network: NetworkPolicy,
+    /// Transport for this document's loads; `None` uses the process default.
+    pub network_profile: Option<crate::load::net_loader::NetworkProfile>,
     /// Wall-clock budget for the animation-frame pump, after the document's
     /// scripts and `load`.
     ///
@@ -242,6 +244,7 @@ impl RenderOptions {
             canvas_covers_viewport: false,
             scroll: None,
             network: NetworkPolicy::default(),
+            network_profile: None,
             animation_pump_budget: None,
             subresource_cache: None,
             non_blocking_subresources: false,
@@ -269,6 +272,7 @@ impl RenderOptions {
             canvas_covers_viewport: false,
             scroll: None,
             network: NetworkPolicy::default(),
+            network_profile: None,
             animation_pump_budget: None,
             subresource_cache: None,
             non_blocking_subresources: false,

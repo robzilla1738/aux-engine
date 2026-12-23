@@ -456,6 +456,21 @@ impl RendererHandle {
         Ok(())
     }
 
+    /// Hands `view`'s next document the renderer end of its loader endpoint.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the descriptor cannot be sent.
+    pub fn attach_loader(
+        &mut self,
+        view: ViewId,
+        loader: &std::os::fd::OwnedFd,
+    ) -> Result<(), KernelError> {
+        use std::os::fd::AsRawFd as _;
+        self.channel
+            .send_with_fd(&KernelToRenderer::AttachLoader { view }, loader.as_raw_fd())?;
+        Ok(())
+    }
+
     /// Sends `LoadDocument` inline when `html` fits [`ae_ipc_schema::MAX_HTML_BYTES`],
     /// or over a read-only sealed SHM buffer (`LoadDocumentShm`) otherwise (`R03`).
     ///

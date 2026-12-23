@@ -1929,6 +1929,11 @@ pub enum LegacyKernel {
         /// Field `first_frame`.
         first_frame: u64,
     },
+    /// Message `AttachLoader`.
+    AttachLoader {
+        /// Field `view`.
+        view: ViewId,
+    },
 }
 
 /// Endpoint receiver trait for [`LegacyKernel`] messages.
@@ -2099,6 +2104,8 @@ pub trait LegacyKernelHandler {
         scroll_y: i32,
         first_frame: u64,
     ) -> Result<(), Self::Error>;
+    /// Handles [`LegacyKernel::AttachLoader`].
+    fn on_attach_loader(&mut self, view: ViewId) -> Result<(), Self::Error>;
 }
 
 /// Encodes a [`LegacyKernel`] message into caller-provided buffers.
@@ -2387,6 +2394,10 @@ pub fn encode_legacy_kernel_into(
             w.write_i32(*scroll_y);
             w.write_u64(*first_frame);
         }
+        LegacyKernel::AttachLoader { view } => {
+            w.write_legacy_header(INTERFACE_VERSION, 26);
+            view.encode(&mut w);
+        }
     }
     if out.len() > crate::MAX_MESSAGE_BYTES {
         return Err(WireError::FrameTooLarge);
@@ -2565,6 +2576,9 @@ pub fn decode_legacy_kernel(
             scroll_y: r.read_i32()?,
             first_frame: r.read_u64()?,
         },
+        26 => LegacyKernel::AttachLoader {
+            view: ViewId::decode(&mut r)?,
+        },
         other => return Err(WireError::UnknownTag(other)),
     };
     r.finish()?;
@@ -2742,6 +2756,7 @@ pub fn dispatch_legacy_kernel<H: LegacyKernelHandler>(
             scroll_y,
             first_frame,
         ),
+        LegacyKernel::AttachLoader { view } => receiver.on_attach_loader(view),
     }
 }
 
@@ -3011,6 +3026,7 @@ pub fn trace_legacy_kernel(bytes: &[u8], handles: &[RawHandle]) -> Result<String
             format!("{}", scroll_y),
             format!("{}", first_frame)
         ),
+        LegacyKernel::AttachLoader { view } => format!("AttachLoader {{ view={} }}", view.trace()),
     };
     Ok(format!("LegacyV5.v5 LegacyKernel::{body}"))
 }
@@ -4511,6 +4527,9 @@ mod generated_tests {
                 scroll_x: -5,
                 scroll_y: -5,
                 first_frame: 4,
+            },
+            LegacyKernel::AttachLoader {
+                view: ViewId::new(1).ok_or(WireError::InvalidDomainValue)?,
             },
         ])
     }

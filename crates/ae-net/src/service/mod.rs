@@ -54,6 +54,12 @@ pub const DEFAULT_INITIAL_CREDIT: usize = 256 * 1024;
 pub struct LoadId(u64);
 
 impl LoadId {
+    /// Identifier minted by a [`LoadTransport`] other than [`NetworkService`].
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
     /// Raw numeric identifier.
     #[must_use]
     pub const fn raw(self) -> u64 {
@@ -225,6 +231,45 @@ pub enum LoadCommand {
     Credit(LoadId, usize),
     /// Stop delivering body bytes and reading from the socket without discarding credit.
     Pause(LoadId),
+}
+
+/// Something that runs loads: the [`NetworkService`] itself, or a sandboxed
+/// client that forwards them to the process that owns one.
+///
+/// A renderer has no socket. It holds a transport whose requests travel over an
+/// endpoint the browser minted, so page code uses one loader everywhere.
+pub trait LoadTransport: Send + Sync + fmt::Debug {
+    /// Starts one request; its events arrive on the returned receiver.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the request cannot be submitted.
+    fn start(&self, desc: RequestDescriptor) -> Result<(LoadId, Receiver<LoadEvent>), ClientError>;
+
+    /// Cancels `id`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the transport is gone.
+    fn cancel(&self, id: LoadId) -> Result<(), ClientError>;
+
+    /// Grants `bytes` of body delivery credit to `id`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the transport is gone.
+    fn credit(&self, id: LoadId, bytes: usize) -> Result<(), ClientError>;
+}
+
+impl LoadTransport for NetworkService {
+    fn start(&self, desc: RequestDescriptor) -> Result<(LoadId, Receiver<LoadEvent>), ClientError> {
+        Self::start(self, desc)
+    }
+
+    fn cancel(&self, id: LoadId) -> Result<(), ClientError> {
+        Self::cancel(self, id)
+    }
+
+    fn credit(&self, id: LoadId, bytes: usize) -> Result<(), ClientError> {
+        Self::credit(self, id, bytes)
+    }
 }
 
 /// Shared state owned by the reactor for one [`StoragePartitionId`].

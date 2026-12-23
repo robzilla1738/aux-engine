@@ -634,6 +634,9 @@ pub(crate) fn encode_kernel_v5(msg: &KernelToRenderer) -> Result<Vec<u8>, WireEr
             }
             v5::LegacyKernel::AttachFonts { bytes: *bytes }
         }
+        KernelToRenderer::AttachLoader { view } => v5::LegacyKernel::AttachLoader {
+            view: to_gview(*view)?,
+        },
         KernelToRenderer::LoadDocumentShm {
             view,
             nav,
@@ -915,6 +918,9 @@ pub(crate) fn decode_kernel_v5(bytes: &[u8]) -> Result<KernelToRenderer, WireErr
             }
             KernelToRenderer::AttachFonts { bytes }
         }
+        v5::LegacyKernel::AttachLoader { view } => KernelToRenderer::AttachLoader {
+            view: from_gview(view)?,
+        },
         v5::LegacyKernel::LoadDocumentShm {
             view,
             nav,

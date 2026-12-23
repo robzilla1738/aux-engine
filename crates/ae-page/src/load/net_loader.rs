@@ -32,7 +32,7 @@ use ae_net::headers::Headers;
 use ae_net::mime::MimeType;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::service::{
-    LoadError, LoadEvent, LoadId, NetworkService, RequestDescriptor, ResponseHead,
+    LoadError, LoadEvent, LoadId, LoadTransport, NetworkService, RequestDescriptor, ResponseHead,
 };
 use ae_net::ua::{Platform, UserAgent};
 use ae_paint::UrlResolver;
@@ -54,7 +54,9 @@ pub(crate) const MAX_MODULE_DEPTH: usize = 16;
 /// `fetch()`, and iframes.
 #[derive(Clone)]
 pub struct NetworkProfile {
-    service: Arc<NetworkService>,
+    transport: Arc<dyn LoadTransport>,
+    /// The reactor behind `transport`, when this process owns it.
+    service: Option<Arc<NetworkService>>,
     storage_partition: StoragePartitionId,
 }
 
@@ -62,8 +64,16 @@ impl std::fmt::Debug for NetworkProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NetworkProfile")
             .field("storage_partition", &self.storage_partition)
-            .field("reactor_thread_id", &self.service.reactor_thread_id())
+            .field("transport", &self.transport)
             .finish_non_exhaustive()
+    }
+}
+
+/// Two profiles are equal when they share one transport.
+impl PartialEq for NetworkProfile {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.transport, &other.transport)
+            && self.storage_partition == other.storage_partition
     }
 }
 
@@ -71,13 +81,27 @@ impl NetworkProfile {
     /// Wraps an existing [`NetworkService`] (used by tests injecting custom TLS
     /// configs or pool limits without adding `rustls` to `ae-page`).
     #[must_use]
-    pub const fn from_service(
+    pub fn from_service(
         service: Arc<NetworkService>,
         storage_partition: StoragePartitionId,
     ) -> Self {
         Self {
-            service,
+            transport: Arc::clone(&service) as Arc<dyn LoadTransport>,
+            service: Some(service),
             storage_partition,
+        }
+    }
+
+    /// Wraps a transport whose [`NetworkService`] lives in another process.
+    ///
+    /// The other side binds each request to an origin and a storage partition,
+    /// so the one named here never leaves this process.
+    #[must_use]
+    pub fn from_transport(transport: Arc<dyn LoadTransport>) -> Self {
+        Self {
+            transport,
+            service: None,
+            storage_partition: StoragePartitionId::new(0),
         }
     }
 
@@ -89,10 +113,10 @@ impl NetworkProfile {
     pub fn new() -> Result<Self, NetworkError> {
         let service = NetworkService::with_platform_tls(user_agent())
             .map_err(|error| NetworkError::Transport(error.to_string()))?;
-        Ok(Self {
-            service: Arc::new(service),
-            storage_partition: StoragePartitionId::new(0),
-        })
+        Ok(Self::from_service(
+            Arc::new(service),
+            StoragePartitionId::new(0),
+        ))
     }
 
     /// Process-wide default profile used by free functions that do not take an
@@ -108,10 +132,11 @@ impl NetworkProfile {
         }
     }
 
-    /// Shared [`NetworkService`] driving all loads for this profile.
+    /// The [`NetworkService`] driving this profile's loads, or `None` when it
+    /// lives in another process.
     #[must_use]
-    pub fn service(&self) -> &NetworkService {
-        &self.service
+    pub fn service(&self) -> Option<&NetworkService> {
+        self.service.as_deref()
     }
 
     /// Storage partition identifier associated with this profile.
@@ -132,7 +157,7 @@ impl NetworkProfile {
                 Url::parse(&desc.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
             check_same_origin(base, &parsed)?;
         }
-        let (id, rx) = self.service.start(desc)?;
+        let (id, rx) = self.transport.start(desc)?;
         let mut head: Option<ResponseHead> = None;
         let mut body = Vec::new();
         let mut redirect_chain = Vec::new();
@@ -141,13 +166,13 @@ impl NetworkProfile {
                 Some(limit) => {
                     let remaining = limit.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        let _ = self.service.cancel(id);
+                        let _ = self.transport.cancel(id);
                         return Err(ClientError::Timeout(TimeoutStage::Total));
                     }
                     match rx.recv_timeout(remaining) {
                         Ok(ev) => ev,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let _ = self.service.cancel(id);
+                            let _ = self.transport.cancel(id);
                             return Err(ClientError::Timeout(TimeoutStage::Total));
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -169,7 +194,7 @@ impl NetworkProfile {
                         let next = Url::parse(&next_url)
                             .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
                         if let Err(err) = check_same_origin(base, &next) {
-                            let _ = self.service.cancel(id);
+                            let _ = self.transport.cancel(id);
                             return Err(err);
                         }
                     }
@@ -234,7 +259,7 @@ impl NetworkProfile {
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
                 for active in in_flight.drain(..) {
-                    let _ = self.service.cancel(active.id);
+                    let _ = self.transport.cancel(active.id);
                 }
                 break;
             }
@@ -255,7 +280,9 @@ impl NetworkProfile {
             let now = Instant::now();
             let mut idx = 0;
             while idx < in_flight.len() {
-                if let Some(outcome) = drain_in_flight(&mut in_flight[idx], now, &self.service) {
+                if let Some(outcome) =
+                    drain_in_flight(&mut in_flight[idx], now, self.transport.as_ref())
+                {
                     progressed = true;
                     let finished = in_flight.swap_remove(idx);
                     record_batch_completion(
@@ -332,7 +359,7 @@ impl NetworkProfile {
             let mut desc = RequestDescriptor::get(&job.key, partition.clone());
             desc.client_origin = Some(partition.origin.clone());
             desc.timeouts = bounded_timeouts(budget);
-            match self.service.start(desc) {
+            match self.transport.start(desc) {
                 Ok((id, rx)) => in_flight.push(InFlightLoad {
                     job,
                     id,
@@ -470,7 +497,7 @@ fn apply_load_event(
 fn drain_in_flight(
     active: &mut InFlightLoad,
     now: Instant,
-    service: &NetworkService,
+    transport: &dyn LoadTransport,
 ) -> Option<Result<ReadyBody, ResourceFailure>> {
     loop {
         match active.rx.try_recv() {
@@ -481,7 +508,7 @@ fn drain_in_flight(
             }
             Err(mpsc::TryRecvError::Empty) => {
                 if now >= active.deadline {
-                    let _ = service.cancel(active.id);
+                    let _ = transport.cancel(active.id);
                     return Some(Err(ResourceFailure::new(
                         active.job.key.clone(),
                         Some(active.job.key.clone()),
@@ -1069,43 +1096,6 @@ pub(crate) struct NetLoader {
     non_blocking: bool,
 }
 
-/// Fetch §2.2.2, forbidden request headers controlled by the transport.
-fn script_header_allowed(name: &str, value: &str) -> bool {
-    match name {
-        "accept-charset"
-        | "accept-encoding"
-        | "access-control-request-headers"
-        | "access-control-request-method"
-        | "connection"
-        | "content-length"
-        | "cookie"
-        | "cookie2"
-        | "date"
-        | "dnt"
-        | "expect"
-        | "host"
-        | "keep-alive"
-        | "referer"
-        | "set-cookie"
-        | "te"
-        | "trailer"
-        | "transfer-encoding"
-        | "upgrade"
-        | "via" => false,
-        "x-http-method" | "x-http-method-override" | "x-method-override" => {
-            !value.split(',').any(|method| {
-                matches!(
-                    method.trim().to_ascii_uppercase().as_str(),
-                    "CONNECT" | "TRACE" | "TRACK"
-                )
-            })
-        }
-        // `origin` is allowed when synthesized by the VM's Fetch CORS layer.
-        "origin" => true,
-        _ => !name.starts_with("proxy-") && !name.starts_with("sec-"),
-    }
-}
-
 impl NetLoader {
     /// Fetch §§4.1, 4.4 and 4.6. HTTP errors are responses, transport errors reject.
     pub(crate) fn fetch_for_script(
@@ -1180,6 +1170,15 @@ impl NetLoader {
 
     /// Budget for the next fetch: the smaller of the per-resource limit and
     /// what remains of the page budget, or `None` when the page budget expired.
+    /// Restarts the page budget, for loads that begin after the page settled.
+    pub(crate) fn renew_deadline(&self) {
+        self.deadline.set(
+            Instant::now()
+                .checked_add(self.policy.page_deadline.min(MAX_FETCH_BUDGET))
+                .unwrap_or_else(|| Instant::now() + MAX_FETCH_BUDGET),
+        );
+    }
+
     fn next_budget(&self) -> Option<Duration> {
         let remaining = self
             .deadline
@@ -1280,11 +1279,7 @@ impl NetLoader {
         // A prefetch starts a fresh network window. The page budget bounds time
         // spent fetching, not script, style, or layout time: a page whose
         // scripts run for a minute must not lose its stylesheets because of it.
-        self.deadline.set(
-            Instant::now()
-                .checked_add(self.policy.page_deadline.min(MAX_FETCH_BUDGET))
-                .unwrap_or_else(|| Instant::now() + MAX_FETCH_BUDGET),
-        );
+        self.renew_deadline();
         let mut jobs = self.module_jobs(modules);
         let module_keys: HashSet<String> = jobs.iter().map(|job| job.key.clone()).collect();
         jobs.extend(
@@ -2146,7 +2141,7 @@ fn execute_script_fetch(
     };
     for (name, value) in &input.headers {
         let lower = name.to_ascii_lowercase();
-        if script_header_allowed(&lower, value) {
+        if ae_net::headers::script_header_allowed(&lower, value) {
             request
                 .headers
                 .append_str(&lower, value)

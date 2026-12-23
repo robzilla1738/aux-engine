@@ -242,6 +242,14 @@ impl SharedRenderer {
     }
 
     /// Delivers a host-brokered `AEFB` font bundle over read-only sealed SHM (`R03`).
+    pub(crate) fn attach_loader(
+        &mut self,
+        view: ViewId,
+        loader: &std::os::fd::OwnedFd,
+    ) -> Result<(), KernelError> {
+        self.handle.attach_loader(view, loader)
+    }
+
     pub(crate) fn attach_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
         self.handle.attach_font_bundle(bundle)
     }

@@ -894,6 +894,15 @@ pub enum KernelToRenderer {
         /// Exact byte length stored in the accompanying read-only SHM slot.
         bytes: u32,
     },
+    /// Hands over the loader endpoint for the next document of `view`, as an
+    /// accompanying socket fd that speaks [`generated::loader`].
+    ///
+    /// The browser binds the endpoint to one document's origin and storage
+    /// partition before it sends it. A document without one has no network.
+    AttachLoader {
+        /// View whose next document owns the endpoint.
+        view: ViewId,
+    },
     /// Loads a document whose UTF-8 HTML sits in an accompanying read-only SHM fd (`R03`).
     LoadDocumentShm {
         /// Target view.
@@ -1587,6 +1596,7 @@ mod tests {
                 op: DomOp::TakeNavigation,
             },
             KernelToRenderer::AttachFonts { bytes: 4096 },
+            KernelToRenderer::AttachLoader { view: view()? },
             KernelToRenderer::LoadDocumentShm {
                 view: view()?,
                 nav: NavId::new(3),

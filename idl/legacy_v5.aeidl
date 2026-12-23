@@ -394,6 +394,9 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             scroll_y: i32,
             first_frame: u64,
         }
+        AttachLoader = 26 {
+            view: ViewId,
+        }
     }
 
     messages LegacyRenderer {

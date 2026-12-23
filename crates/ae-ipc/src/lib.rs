@@ -557,6 +557,14 @@ impl KernelChannel {
 }
 
 impl RendererChannel {
+    /// Wraps an already-connected Unix stream as the renderer side.
+    #[must_use]
+    pub fn from_stream(stream: UnixStream) -> Self {
+        Self {
+            wire: Wire::new(stream),
+        }
+    }
+
     /// Adopts the inherited IPC socket descriptor specified by [`INHERITED_IPC_ENV`].
     ///
     /// # Errors

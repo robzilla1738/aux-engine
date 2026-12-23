@@ -90,6 +90,7 @@ impl RequestId {
 enum Kind {
     Load,
     Scroll,
+    Resize,
     Tick,
     Eval,
     HitTest,
@@ -108,6 +109,7 @@ impl Kind {
             self,
             Self::Load
                 | Self::Scroll
+                | Self::Resize
                 | Self::Tick
                 | Self::Eval
                 | Self::Pointer
@@ -153,7 +155,7 @@ pub enum Outcome {
     Load(NavigationOutcome),
     /// A tick ran; the frame, if any.
     Tick(TickOutcome),
-    /// A scroll or pointer frame.
+    /// A scroll or resize frame.
     Scroll(NavigationOutcome),
     /// An expression evaluated.
     Eval(EvalOutcome),
@@ -273,6 +275,21 @@ impl ProcHandle {
                 .lock()
                 .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
                 .attach_font_bundle(bundle),
+        }
+    }
+
+    /// Hands `view`'s next document its loader endpoint.
+    fn attach_loader(
+        &mut self,
+        view: ViewId,
+        loader: &std::os::fd::OwnedFd,
+    ) -> Result<(), KernelError> {
+        match self {
+            Self::Owned(handle) => handle.attach_loader(view, loader),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .attach_loader(view, loader),
         }
     }
 
@@ -689,6 +706,8 @@ pub struct IsolatedSession {
     /// Outcomes collected by a poll but not yet claimed, by id.
     settled: HashMap<RequestId, Settled>,
     next_request: u64,
+    /// Loader endpoint for the document being submitted.
+    next_loader: Option<std::os::fd::OwnedFd>,
     /// Shared browser-wide kernel binding when this tab participates in process sharing.
     shared_tab: Option<(Arc<Mutex<BrowserKernel>>, TabId, Option<ViewId>)>,
 }
@@ -738,6 +757,7 @@ impl IsolatedSession {
             unresponsive: HashMap::new(),
             settled: HashMap::new(),
             next_request: 1,
+            next_loader: None,
             shared_tab: Some((kernel, reg.tab_id, Some(reg.view_id))),
         })
     }
@@ -836,6 +856,7 @@ impl IsolatedSession {
             unresponsive: HashMap::new(),
             settled: HashMap::new(),
             next_request: 1,
+            next_loader: None,
             shared_tab: None,
         })
     }
@@ -1239,6 +1260,29 @@ impl IsolatedSession {
         self.processes.handle(process)?.attach_font_bundle(bundle)
     }
 
+    /// [`Self::submit_load`] for a document that may load subresources.
+    ///
+    /// `loader` is the renderer end of an endpoint the caller already bound to
+    /// this document's origin and partition. It is handed over before the
+    /// document, so the first script and stylesheet can use it.
+    ///
+    /// # Errors
+    /// See [`Self::submit_load_at`].
+    pub fn submit_load_with_loader(
+        &mut self,
+        frame: FrameId,
+        url: &str,
+        html: &str,
+        loader: std::os::fd::OwnedFd,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        self.next_loader = Some(loader);
+        let submitted = self.submit_load(frame, url, html, trace, now);
+        self.next_loader = None;
+        submitted
+    }
+
     /// Submits a load for an explicit `(view, nav)`.
     ///
     /// # Errors
@@ -1266,6 +1310,9 @@ impl IsolatedSession {
             height: extent.height,
             scale_milli: extent.scale_milli,
         })?;
+        if let Some(loader) = self.next_loader.take() {
+            handle.attach_loader(view, &loader)?;
+        }
         handle.send_load_document(view, nav, task, id.raw(), url, html, 0, 0, first_frame)?;
         trace.event(
             "nav_started",
@@ -1444,6 +1491,36 @@ impl IsolatedSession {
             y,
         })?;
         self.record(id, frame, view, nav, Kind::Scroll, None, now);
+        Ok(id)
+    }
+
+    /// Resizes `frame`'s live document. The answer is its frame at the new size.
+    ///
+    /// Later loads use `extent` too, as after [`Self::set_extent`].
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    pub fn submit_resize(
+        &mut self,
+        frame: FrameId,
+        extent: Extent,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        self.set_extent(extent);
+        self.processes
+            .handle(process_id)?
+            .send(&KernelToRenderer::Resize {
+                view,
+                width: extent.width,
+                height: extent.height,
+                scale_milli: extent.scale_milli,
+            })?;
+        self.record(id, frame, view, nav, Kind::Resize, None, now);
         Ok(id)
     }
 
@@ -2164,8 +2241,8 @@ impl IsolatedSession {
             | M::Error { request, .. } => *request,
             _ => 0,
         };
-        // A frame arriving before any reply is a scroll, which answers with the
-        // frame itself. Frames trailing a reply we already settled are noise.
+        // A frame arriving before any reply is a scroll or a resize, which
+        // answer with the frame itself. Frames trailing a reply we already settled are noise.
         if matches!(
             message,
             ae_ipc_schema::RendererToKernel::FrameHeader { .. }
@@ -2174,7 +2251,7 @@ impl IsolatedSession {
             let Some(entry) = self.oldest_for(view) else {
                 return Ok(());
             };
-            if entry.kind != Kind::Scroll {
+            if !matches!(entry.kind, Kind::Scroll | Kind::Resize) {
                 return Ok(());
             }
             // A frame from a request that already expired carries its old nav;
@@ -2220,6 +2297,10 @@ impl IsolatedSession {
                     .map(Outcome::Scroll),
                 Err(err) => Err(err),
             };
+            if entry.kind == Kind::Resize {
+                // The new geometry needs a ring of its own size.
+                let _ = self.attach_ring_for(entry.frame, view, trace);
+            }
             out.push(Settled {
                 id: entry.id,
                 frame: entry.frame,

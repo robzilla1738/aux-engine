@@ -3,10 +3,9 @@
 //! One untrusted document, owned by the renderer child.
 //!
 //! The child parses, scripts, styles, lays out and rasterizes; the kernel only
-//! receives damage-bounded pixels. Nothing here touches the filesystem or the
-//! network: documents arrive inline over IPC and render options are pinned to
-//! inert resource lookups with deterministic builtin fonts, because the
-//! Seatbelt profile allows `sysctl-read` and nothing else.
+//! receives damage-bounded pixels. Nothing here touches the filesystem or a
+//! socket of its own: documents arrive inline over IPC, and a document that may
+//! load subresources asks the browser for them over its [`LoaderClient`].
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,6 +26,8 @@ use ae_ipc_schema::{
     PointerKind, SelectionOp, SelectionReport, ViewId,
 };
 use ae_js_vm::DomHostError;
+use ae_page::load::live::PageResources;
+use ae_page::load::net_loader::{NetworkProfile, SharedSubresourceCache};
 use ae_page::render::{
     LiveRenderCache, RenderOptions, layout_live_document_with_cssom,
     render_live_document_view_cached, resolve_live_document_styles_with_cssom,
@@ -34,6 +35,8 @@ use ae_page::render::{
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
 use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
+
+use crate::loader::LoaderClient;
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
 ///
@@ -106,6 +109,52 @@ impl DocumentView for LiveView {
     }
 }
 
+/// Where one document's subresources come from.
+#[derive(Debug, Clone, Default)]
+struct ResourceSource {
+    /// Directory of a `file:` document.
+    directory: Option<std::path::PathBuf>,
+    /// Loader endpoint of a network document.
+    network: Option<NetworkSource>,
+}
+
+#[derive(Debug, Clone)]
+struct NetworkSource {
+    document_url: String,
+    profile: NetworkProfile,
+    /// Bytes already fetched, shared by scripts, style, layout and paint.
+    cache: SharedSubresourceCache,
+    client: Arc<LoaderClient>,
+}
+
+impl ResourceSource {
+    fn new(url: &str, loader: Option<Arc<LoaderClient>>) -> Self {
+        let on_network =
+            ae_url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+        Self {
+            directory: file_document_dir(url),
+            network: loader.filter(|_| on_network).map(|client| NetworkSource {
+                document_url: url.to_owned(),
+                profile: NetworkProfile::from_transport(client.clone()),
+                cache: SharedSubresourceCache::new(),
+                client,
+            }),
+        }
+    }
+
+    /// Render options for a viewport, with this document's resources.
+    fn options(&self, width: u32, height: u32, scale_milli: u32) -> RenderOptions {
+        let mut options = render_options(width, height, scale_milli);
+        options.document_dir.clone_from(&self.directory);
+        if let Some(network) = &self.network {
+            options.document_url = Some(network.document_url.clone());
+            options.network_profile = Some(network.profile.clone());
+            options.subresource_cache = Some(network.cache.clone());
+        }
+        options
+    }
+}
+
 /// Renderer-side failure with a stable code.
 #[derive(Debug)]
 pub(crate) struct PageError {
@@ -148,6 +197,10 @@ pub(crate) struct Page {
     ring: Option<ae_ipc::shm::Ring>,
     /// Previous raster, for damage diffing.
     previous: Option<Vec<u8>>,
+    /// Where scripts, styles, images and fonts come from.
+    source: ResourceSource,
+    /// Whether the last frame showed a running CSS animation.
+    animating: bool,
 }
 
 impl Page {
@@ -177,6 +230,8 @@ impl Page {
             render_cache: Rc::new(RefCell::new(LiveRenderCache::new())),
             ring: None,
             previous: None,
+            source: ResourceSource::default(),
+            animating: false,
         })
     }
 
@@ -190,6 +245,12 @@ impl Page {
     #[must_use]
     pub(crate) fn interrupt_handle(&self) -> Arc<AtomicBool> {
         self.embed.interrupt_handle()
+    }
+
+    /// Loader endpoint this document's scripts may be waiting on.
+    #[must_use]
+    pub(crate) fn loader(&self) -> Option<Arc<LoaderClient>> {
+        Some(Arc::clone(&self.source.network.as_ref()?.client))
     }
 
     /// Parses `url`/`html` into a fresh realm, runs the page's scripts, and
@@ -210,19 +271,19 @@ impl Page {
         scroll: (i32, i32),
         first_frame: u64,
         brokered_fonts: Option<Arc<ae_text::FontSet>>,
+        loader: Option<Arc<LoaderClient>>,
         on_interrupt_handle: impl FnOnce(Arc<AtomicBool>),
     ) -> Result<(Self, LoadReport), PageError> {
         let started = Instant::now();
-        let mut options = render_options(width, height, scale_milli);
+        // Without a loader endpoint only `file:` documents have a resolver.
+        // Layout must never open a network loader of its own: the sandbox gives
+        // this process no socket.
+        let source = ResourceSource::new(url, loader);
+        let mut options = source.options(width, height, scale_milli);
         options.scroll = Some(scroll);
-        // A child reads its own `file:` subresources; there is no network
-        // loader in a renderer, so only file documents get a resolver. The
-        // document URL still drives DOM URL resolution through the realm's
-        // base URL; renderer layout must never open a `NetLoader` because
-        // synchronous layout would block on network I/O (and the sandboxed
-        // child has no network permission to begin with).
-        let document_dir = file_document_dir(url);
-        options.document_dir.clone_from(&document_dir);
+        let resources = PageResources::open(&options)
+            .map_err(|err| PageError::new(err.to_string()))?
+            .map(Rc::new);
 
         let mut embed = Embed::empty().map_err(|err| PageError::new(err.to_string()))?;
         embed
@@ -242,19 +303,29 @@ impl Page {
         }
         // Classic scripts the host did not inline resolve only from the same
         // `data:` map; an unknown one fails immediately instead of waiting.
-        embed.set_script_loader(|src: &str| decode_data_module(src));
+        let script_resources = resources.clone();
+        embed.set_script_loader(move |src: &str| {
+            decode_data_module(src).or_else(|| script_resources.as_ref()?.script(src))
+        });
         // Module graphs resolve from the host-brokered `data:` map first; a
         // file document falls back to its own directory when it has one.
-        let file_dir = document_dir.clone();
+        let file_dir = source.directory.clone();
+        let module_resources = resources.clone();
         embed.set_module_loader(move |spec| {
             if let Some(text) = decode_data_module(spec) {
                 return Ok(text);
+            }
+            if let Some(resources) = &module_resources {
+                return resources.module(spec);
             }
             file_dir
                 .as_deref()
                 .and_then(|dir| read_relative(dir, spec))
                 .ok_or_else(|| format!("cannot read module {spec}"))
         });
+        if let Some(resources) = resources.clone() {
+            embed.set_fetch_handler(move |request| resources.fetch(request));
+        }
         let render_cache = Rc::new(RefCell::new(LiveRenderCache::new()));
         if brokered_fonts.is_some() {
             render_cache.borrow_mut().set_brokered_fonts(brokered_fonts);
@@ -265,13 +336,24 @@ impl Page {
         }));
 
         let before_epoch = embed.dom_mutation_epoch();
+        let interrupt = embed.interrupt_handle();
+        on_interrupt_handle(Arc::clone(&interrupt));
+        if let Some(resources) = &resources
+            && let Some(document) = embed.document()
+        {
+            resources
+                .prefetch(&document, &options)
+                .map_err(|err| PageError::new(err.to_string()))?;
+        }
         let mut resolve_external = |src: &str| {
-            document_dir
+            if let Some(resources) = &resources {
+                return resources.script(src);
+            }
+            source
+                .directory
                 .as_deref()
                 .and_then(|dir| read_relative(dir, src))
         };
-        let interrupt = embed.interrupt_handle();
-        on_interrupt_handle(Arc::clone(&interrupt));
         let report = embed
             .run_document_scripts(&mut resolve_external)
             .map_err(|err| PageError::new(err.to_string()))?;
@@ -294,6 +376,8 @@ impl Page {
             render_cache,
             ring: None,
             previous: None,
+            source,
+            animating: false,
         };
         let image = page.render()?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -450,6 +534,15 @@ impl Page {
         self.width = width;
         self.height = height;
         self.scale_milli = scale_milli;
+        let options = self.source.options(width, height, scale_milli);
+        self.embed.set_document_view(Rc::new(LiveView {
+            options,
+            cache: Rc::clone(&self.render_cache),
+        }));
+        // Spec: CSSOM View §13.1 (resize steps).
+        if let Err(err) = self.embed.eval_js("dispatchEvent(new Event('resize'))") {
+            self.script_errors.push(err.to_string());
+        }
         self.render()
     }
 
@@ -481,11 +574,14 @@ impl Page {
             .map_err(|err| PageError::new(err.to_string()))?;
         let callbacks_ran = report.ran_callbacks;
         let dom_mutations = u32::from(report.dom_or_style_mutated);
-        let active_dom_animations = self.active_dom_animations();
+        // CSS animations advance with the clock alone, so the last frame saying
+        // that one is running is reason enough for the next frame.
+        let animating = self.animating;
+        let active_dom_animations = animating || self.active_dom_animations();
         // A callback that touched no observable document/style/scroll/canvas
         // state and left no running transition or animation cannot change the
         // frame, so skip the raster and full present for it.
-        let image = if dom_mutations > 0 || (callbacks_ran && active_dom_animations) {
+        let image = if dom_mutations > 0 || animating || (callbacks_ran && active_dom_animations) {
             Some(self.render()?)
         } else {
             None
@@ -881,7 +977,9 @@ impl Page {
             .embed
             .accessibility_tree_with_slots()
             .map_err(|err| PageError::new(err.to_string()))?;
-        let options = render_options(self.width, self.height, self.scale_milli);
+        let options = self
+            .source
+            .options(self.width, self.height, self.scale_milli);
         let Some(document) = self.embed.document() else {
             return Err(PageError::new("page has no live document"));
         };
@@ -1100,7 +1198,9 @@ impl Page {
                         height: 0.0,
                     }));
                 };
-                let options = render_options(self.width, self.height, self.scale_milli);
+                let options = self
+                    .source
+                    .options(self.width, self.height, self.scale_milli);
                 let (overrides, adopted) = self.embed.cssom_state();
                 let mut cache = self.render_cache.borrow_mut();
                 let (_styles, fragment) = layout_live_document_with_cssom(
@@ -1405,7 +1505,9 @@ impl Page {
         if range.is_collapsed() {
             return Ok(0);
         }
-        let options = render_options(self.width, self.height, self.scale_milli);
+        let options = self
+            .source
+            .options(self.width, self.height, self.scale_milli);
         let (overrides, adopted) = self.embed.cssom_state();
         let mut cache = self.render_cache.borrow_mut();
         let (_styles, fragment) =
@@ -1435,7 +1537,9 @@ impl Page {
     /// render cache (also backing [`LiveView`]) so parsed sheets, fonts,
     /// frames, container measurements, and glyph masks stay coherent.
     fn render(&mut self) -> Result<Image, PageError> {
-        let mut options = render_options(self.width, self.height, self.scale_milli);
+        let mut options = self
+            .source
+            .options(self.width, self.height, self.scale_milli);
         let (overrides, adopted) = self.embed.cssom_state();
         let document = self
             .embed
@@ -1447,6 +1551,7 @@ impl Page {
         let live = render_live_document_view_cached(&document, &options, &mut cache)
             .map_err(|err| PageError::new(err.to_string()))?;
         drop(cache);
+        self.animating = live.has_active_animations;
         Ok(Image {
             width: live.image.width,
             height: live.image.height,
@@ -2160,6 +2265,7 @@ mod tests {
             (0, 0),
             1,
             None,
+            None,
             |_| {},
         )
         .map_err(|error| error.to_string())?;
@@ -2237,6 +2343,7 @@ mod tests {
             1000,
             (0, 0),
             1,
+            None,
             None,
             |_| {},
         );

@@ -1,6 +1,7 @@
 //! Subresource loading, prefetching, image decoding, and srcset selection.
 
 pub(crate) mod images;
+pub mod live;
 pub mod net_loader;
 pub(crate) mod page_loader;
 pub mod progressive;
@@ -430,7 +431,7 @@ pub(crate) fn open_loader_with_profile(
     profile: Option<&net_loader::NetworkProfile>,
 ) -> Result<OpenedLoader, RenderError> {
     if let Some(url) = &base.document_url {
-        let profile = match profile {
+        let profile = match profile.or(base.network_profile.as_ref()) {
             Some(profile) => profile.clone(),
             None => net_loader::NetworkProfile::default_profile()?.clone(),
         };

@@ -754,6 +754,8 @@ impl<'gc> Interp<'gc> {
                 outcome.fired += 1;
                 // One task, one microtask checkpoint (WHATWG HTML §8.4).
                 vm.drain_microtasks()?;
+                // Everything this loop holds is published as a native root.
+                vm.idb_collect_after_burst()?;
                 if task_fuel != u64::MAX {
                     let spent = step_budget.saturating_sub(vm.fuel);
                     pump_fuel_remaining = pump_fuel_remaining.saturating_sub(spent);

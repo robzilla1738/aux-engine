@@ -6,6 +6,7 @@
 use ae_gc::Gc;
 
 use super::install::{KEY_OPEN_REQ_PROTO, KEY_REQ_PROTO, KEY_VC_EVENT_PROTO};
+use super::registry;
 use super::*;
 use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_DOM_EVENT_TARGET};
 use crate::exec::PKey;
@@ -75,11 +76,19 @@ pub(super) fn cache_proto<'gc>(
 
 pub(super) fn cache_get<'gc>(vm: &mut Interp<'gc>, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
     let cache = vm.dom_cache_value()?;
-    vm.get_str(cache, key)
+    let found = vm.get_str(cache, key)?;
+    // A pending request is not a property of the registry itself.
+    if found.cell.is_none() && registry::is_request_key(key) {
+        return registry::pending(vm, key);
+    }
+    Ok(found)
 }
 
 /// Lets the collector take an object whose events have all been delivered.
 pub(super) fn release<'gc>(vm: &mut Interp<'gc>, key: &str) -> Result<(), Fail<'gc>> {
+    if registry::is_request_key(key) {
+        return registry::forget(vm, key);
+    }
     let cache = vm.dom_cache_value()?;
     vm.set_str(cache, key, Val::undef(), true)
 }
@@ -91,19 +100,28 @@ pub(super) fn new_target_object<'gc>(
     proto_key: &str,
     brand: &str,
 ) -> Result<(String, Val<'gc>), Fail<'gc>> {
-    let proto = cache_proto(vm, proto_key)?;
     let key = vm.dom_event_target_allocate_key()?;
+    let val = target_object(vm, proto_key, brand, &key)?;
+    let cache = vm.dom_cache_value()?;
+    vm.set_str(cache, &key, val, true)?;
+    Ok((key, val))
+}
+
+fn target_object<'gc>(
+    vm: &mut Interp<'gc>,
+    proto_key: &str,
+    brand: &str,
+    key: &str,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let proto = cache_proto(vm, proto_key)?;
     let cell = vm.alloc_with(|token| {
         let mut object = JsCell::blank(KIND_DOM_EVENT_TARGET);
         object.set_proto(token.field(proto));
         object.assign_name(brand);
-        object.assign_text(&key);
+        object.assign_text(key);
         object
     })?;
-    let val = Val::from_cell(cell);
-    let cache = vm.dom_cache_value()?;
-    vm.set_str(cache, &key, val, true)?;
-    Ok((key, val))
+    Ok(Val::from_cell(cell))
 }
 
 /// The receiver as one of `brands`, with its registry key.
@@ -170,7 +188,7 @@ pub(super) fn new_request<'gc>(
     } else {
         (KEY_REQ_PROTO, BRAND_REQ)
     };
-    let (key, request) = new_target_object(vm, proto, brand)?;
+    let (key, request) = registry::keep(vm, |vm, key| target_object(vm, proto, brand, key))?;
     set_pending(vm, request)?;
     vm.set_str(request, "\0idb.source", source, true)?;
     vm.set_str(request, "\0idb.tx", txn, true)?;

@@ -4,6 +4,14 @@
 //! Spec: W3C `IndexedDB` 3.0 §2.7.1 (transaction lifetime), §5.4 (commit),
 //! §5.5 (abort), §5.9 (firing success and error events). Events are delivered
 //! in slices so a large transaction never holds a frame.
+//!
+//! A slice pays for the collector work it causes. Every settled request is a
+//! write into an old object, and delivery is native code, which passes no
+//! safepoint by itself: left alone, a large transaction's worth of them would
+//! be read by one later collection, a pause of tens of milliseconds. So a
+//! task that delivered or placed many requests ends with a collection, while
+//! there is little to read and copy. The task that placed them is the page's
+//! own, which it lengthens; the later ones stay short.
 
 use std::time::Instant;
 
@@ -18,8 +26,14 @@ use super::install::KEY_PUMP_FN;
 use super::*;
 use crate::exec::{CallMode, PKey};
 
-/// How long one delivery task runs before it yields to other tasks.
-const SLICE: Duration = Duration::from_millis(4);
+/// How long one delivery task delivers before it yields to other tasks, which
+/// leaves room in a 4 ms budget for the collection that follows.
+const SLICE: Duration = Duration::from_millis(2);
+/// And how many events at most, whatever the clock says.
+const SLICE_EVENTS: usize = 1024;
+/// A task ends with a collection once this many requests were placed or events
+/// delivered since the last one.
+const COLLECT_EVENTS: usize = 512;
 
 impl IdbState {
     /// Sends `Commit` once a transaction is inactive with nothing left to
@@ -78,6 +92,16 @@ impl<'gc> Interp<'gc> {
         self.idb_schedule(0)
     }
 
+    /// Collects at the end of a task that placed or delivered many requests.
+    /// The caller holds no value the collector cannot see.
+    pub(crate) fn idb_collect_after_burst(&mut self) -> Result<(), Fail<'gc>> {
+        if self.idb.uncollected >= COLLECT_EVENTS {
+            self.idb.uncollected = 0;
+            self.safepoint_collect()?;
+        }
+        Ok(())
+    }
+
     /// Picks up events another page's action produced for this one.
     pub(crate) fn idb_poll(&mut self) -> Result<(), Fail<'gc>> {
         if self.idb.pump_scheduled || !self.idb.listening() {
@@ -97,7 +121,9 @@ pub(super) fn run<'gc>(vm: &mut Interp<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     vm.idb.delivering = true;
     let delivered = deliver_slice(vm);
     vm.idb.delivering = false;
-    delivered?;
+    vm.idb.uncollected += delivered?;
+    // Delivery passes no safepoint of its own; nothing of it is held here.
+    vm.safepoint_poll()?;
     if !vm.idb.inbox.is_empty() || vm.idb.awaiting_reply() {
         vm.idb_schedule(1)?;
     }
@@ -105,12 +131,13 @@ pub(super) fn run<'gc>(vm: &mut Interp<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
 }
 
 /// Hands out events until the slice is used, waiting within it for replies
-/// that are on their way.
-fn deliver_slice<'gc>(vm: &mut Interp<'gc>) -> Result<(), Fail<'gc>> {
+/// that are on their way. Returns how many it handed out.
+fn deliver_slice<'gc>(vm: &mut Interp<'gc>) -> Result<usize, Fail<'gc>> {
     vm.idb_checkpoint()?;
     vm.idb.receive(Duration::ZERO);
     let started = Instant::now();
-    while started.elapsed() < SLICE {
+    let mut delivered = 0;
+    while delivered < SLICE_EVENTS && started.elapsed() < SLICE {
         if vm.idb.inbox.is_empty() {
             if !vm.idb.awaiting_reply() {
                 break;
@@ -129,6 +156,7 @@ fn deliver_slice<'gc>(vm: &mut Interp<'gc>) -> Result<(), Fail<'gc>> {
             Incoming::Server(event) => deliver(vm, event)?,
             Incoming::Aborted(txn) => finish_abort(vm, txn)?,
         }
+        delivered += 1;
         vm.idb.flush();
         // Each event is a task of its own: what its listeners queued runs
         // before the next one.
@@ -137,7 +165,7 @@ fn deliver_slice<'gc>(vm: &mut Interp<'gc>) -> Result<(), Fail<'gc>> {
         }
         vm.idb.receive(Duration::ZERO);
     }
-    Ok(())
+    Ok(delivered)
 }
 
 fn exception<'gc>(vm: &mut Interp<'gc>, name: &str, message: &str) -> Result<Val<'gc>, Fail<'gc>> {

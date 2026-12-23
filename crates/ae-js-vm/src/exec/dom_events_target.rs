@@ -41,6 +41,7 @@ pub(crate) fn dom_key_is_event_target(key: &str) -> bool {
         || key
             .strip_prefix('t')
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+        || crate::exec::indexeddb::is_request_key(key)
 }
 
 impl<'gc> Interp<'gc> {
@@ -70,7 +71,10 @@ impl<'gc> Interp<'gc> {
         }
         if dom_key_is_event_target(key) {
             let cache = self.dom_cache_value()?;
-            let target = self.get_str(cache, key)?;
+            let mut target = self.get_str(cache, key)?;
+            if target.cell.is_none() {
+                target = crate::exec::indexeddb::pending_request(self, key)?;
+            }
             if target.cell.is_none() {
                 return Err(host("DOM event holds a dangling EventTarget"));
             }

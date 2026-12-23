@@ -1336,7 +1336,12 @@ impl Realm {
             link(&mut self.program, compiled)?
         };
         let _run_span = trace_phase::span(TracePhase::ScriptRun);
-        self.with_interp(move |vm| vm.run(main))
+        self.with_interp(move |vm| {
+            let outcome = vm.run(main)?;
+            vm.idb_collect_after_burst()
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            Ok(outcome)
+        })
     }
 
     /// Runs every timer due at or before `now_ms`.
@@ -2013,6 +2018,13 @@ impl Realm {
     #[must_use]
     pub fn heap_stats(&self) -> ae_gc::GcHeapStats {
         self.heap.stats()
+    }
+
+    /// Turns the collector's check of its remembered set, which reads the whole
+    /// old space before every scavenge, on or off. Debug builds have it on; a
+    /// measurement of what collections cost turns it off.
+    pub const fn set_remembered_set_verification(&mut self, enabled: bool) {
+        self.heap.set_remembered_set_verification(enabled);
     }
 
     /// Cells still allocated.

@@ -17,7 +17,10 @@ fn storage() -> WebStorageRuntime {
 
 /// A document of [`URL`] with storage installed as an embedder installs it.
 fn page_of(storage: &WebStorageRuntime) -> TestResult<WindowProxy> {
-    let mut window = WindowProxy::new()?;
+    install(WindowProxy::new()?, storage)
+}
+
+fn install(mut window: WindowProxy, storage: &WebStorageRuntime) -> TestResult<WindowProxy> {
     window.install_dom()?;
     window.set_url_base(URL)?;
     let context = storage.create_top_level_context(URL)?;
@@ -225,6 +228,58 @@ fn a_generated_key_is_written_into_blobs_files_typed_arrays_and_arrays() -> Test
         page.eval("log.join(';')")?.value,
         "DataError;key1;key2;key3;key4;key5;key6;sourceundefinedundefined;\
          true,5,text/plain,1;true,a.txt,2;true,567,3;true,12,4;true,0,5;index33;deep11;again7"
+    );
+    Ok(())
+}
+
+/// One hundred thousand writes queued in one task, each request listened to.
+const BULK_INSERT: &str = r"
+    var succeeded = 0, finished = false;
+    var open = indexedDB.open('bulk');
+    open.onupgradeneeded = () => open.result.createObjectStore('s');
+    open.onsuccess = () => {
+        var t = open.result.transaction('s', 'readwrite'), store = t.objectStore('s');
+        var count = () => { succeeded++; };
+        for (var i = 0; i < 100000; i++) store.put({v: i, p: 'payload'}, i).onsuccess = count;
+        t.oncomplete = () => { finished = true; };
+    };
+";
+
+/// A bulk insert must not hold a frame. The clock is unreliable on a shared
+/// machine, so this counts what each task after the page's own has to do: the
+/// events it dispatches, and what it leaves the collector for later.
+#[test]
+fn a_bulk_insert_of_100k_records_leaves_every_later_task_small() -> TestResult {
+    // A page's heap, not the small one embedders get by default.
+    let window = WindowProxy::with_config(ae_gc::GcConfig::default())?;
+    let mut page = install(window, &storage())?;
+    // The debug build's self-check reads every old object at each collection,
+    // which no release build does.
+    page.set_remembered_set_verification(false);
+    page.eval(BULK_INSERT)?;
+    let (mut seen, mut most, mut owed) = (0_u32, 0_u32, 0_usize);
+    let mut tasks = 0_u32;
+    while let Some(due) = page.next_timer_deadline()? {
+        page.run_due_timers(due)?;
+        let count: u32 = page.eval("succeeded")?.value.parse()?;
+        let delivered = count - seen;
+        seen = count;
+        // The first task opens the database and runs the page's own loop.
+        if delivered > 0 {
+            most = most.max(delivered);
+            owed = owed.max(page.heap_stats().remembered_owners);
+        }
+        tasks += 1;
+        assert!(tasks < 100_000, "the page never became idle");
+    }
+    assert_eq!(
+        page.eval("[succeeded, finished].join()")?.value,
+        "100000,true"
+    );
+    assert!(most <= 1024, "{most} results dispatched in one task");
+    assert!(
+        owed <= 2048,
+        "{owed} objects left for the next collection to read"
     );
     Ok(())
 }

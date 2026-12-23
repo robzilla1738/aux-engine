@@ -916,6 +916,17 @@ impl WindowProxy {
         self.realm.next_timer_deadline()
     }
 
+    /// See [`ae_js_vm::Realm::set_remembered_set_verification`].
+    pub const fn set_remembered_set_verification(&mut self, enabled: bool) {
+        self.realm.set_remembered_set_verification(enabled);
+    }
+
+    /// Heap usage and collection counts of this window's realm.
+    #[must_use]
+    pub fn heap_stats(&self) -> ae_gc::GcHeapStats {
+        self.realm.heap_stats()
+    }
+
     /// Monotonic DOM/CSSOM/scroll/canvas mutation epoch reported by the active
     /// DOM host (`0` when no DOM is installed).
     #[must_use]

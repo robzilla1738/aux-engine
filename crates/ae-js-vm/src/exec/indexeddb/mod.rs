@@ -21,6 +21,9 @@ mod events;
 mod factory;
 mod install;
 mod pump;
+mod registry;
+
+pub(crate) use self::registry::{is_request_key, pending as pending_request};
 mod store;
 
 pub(crate) use self::install::install;
@@ -365,6 +368,10 @@ pub(crate) struct IdbState {
     pump_scheduled: bool,
     /// The delivery task is running; it schedules its own continuation.
     delivering: bool,
+    /// Requests placed and events delivered since a task last ended with a
+    /// collection.
+    uncollected: usize,
+    registry: registry::RequestRegistry,
 }
 
 impl std::fmt::Debug for IdbState {
@@ -403,6 +410,7 @@ impl IdbState {
 
     /// Queues a command and sends the queue once it is large.
     fn command(&mut self, command: Command, bytes: usize) {
+        self.uncollected += 1;
         self.outbox.push(command);
         self.outbox_bytes = self.outbox_bytes.saturating_add(bytes);
         if self.outbox.len() >= OUTBOX_COMMANDS || self.outbox_bytes >= OUTBOX_BYTES {

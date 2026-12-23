@@ -54,6 +54,7 @@ impl ScriptedHttpServer {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let resp_fn = Arc::clone(&responder);
                         thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -134,6 +135,24 @@ fn new_headless_view() -> Result<WebView, TestError> {
         },
         Box::new(AllowAllDelegate),
     )?)
+}
+
+/// The test server must wait for a request that arrives after its connection. An
+/// accepted socket inherits the listener's non-blocking mode on macOS, and without a
+/// reset an early read finds nothing and the server answers for the wrong path.
+#[test]
+fn scripted_server_waits_for_a_late_request() -> Result<(), TestError> {
+    let server = ScriptedHttpServer::start(|path| {
+        let status = if path == "/late" { 200 } else { 404 };
+        (Duration::ZERO, http_response(status, "Scripted", &[], b""))
+    })?;
+    let mut stream = std::net::TcpStream::connect(server.addr)?;
+    thread::sleep(Duration::from_millis(50));
+    stream.write_all(b"GET /late HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    assert!(reply.starts_with("HTTP/1.1 200"), "got {reply:?}");
+    Ok(())
 }
 
 #[test]

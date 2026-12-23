@@ -1393,9 +1393,9 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_TOKEN_LIST);
-            cell.proto = token.field(proto);
-            cell.text = element.to_string();
-            cell.primitive_id = attr_index as u32;
+            cell.set_proto(token.field(proto));
+            cell.set_text(element.to_string());
+            cell.set_primitive_id(attr_index as u32);
             cell
         })?;
         let value = Val::from_cell(cell);
@@ -1586,7 +1586,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_TOKEN_LIST {
             return Err(self.type_error("Illegal invocation"));
         }
-        let index = self.scope.get(cell).map_err(fail_gc)?.primitive_id as usize;
+        let index = self.scope.get(cell).map_err(fail_gc)?.primitive_id() as usize;
         Self::TOKEN_LIST_ATTRS
             .get(index)
             .copied()
@@ -1994,8 +1994,8 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut implementation = JsCell::blank(KIND_DOM_IMPLEMENTATION);
-            implementation.proto = token.field(proto);
-            implementation.text = document.to_string();
+            implementation.set_proto(token.field(proto));
+            implementation.set_text(document.to_string());
             implementation
         })?;
         let value = Val::from_cell(cell);
@@ -2021,7 +2021,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_IMPLEMENTATION {
             return Err(self.type_error("Illegal invocation"));
         }
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("DOMImplementation holds a corrupt document handle"))
     }
@@ -2123,8 +2123,8 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_NODE);
-            cell.proto = token.field(proto);
-            cell.text = handle.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(handle.to_string());
             cell
         })?;
         let value = Val::from_cell(cell);

@@ -592,11 +592,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(Val<'gc>, Val<'gc>), Fail<'gc>> {
         let target = self
             .scope
-            .read_field(cell, |c| &c.target)
+            .read_field(cell, |c| c.target())
             .map_err(fail_gc)?;
         let handler = self
             .scope
-            .read_field(cell, |c| &c.parent)
+            .read_field(cell, |c| c.parent())
             .map_err(fail_gc)?;
         match (target, handler) {
             (Some(target), Some(handler)) => Ok((Val::from_cell(target), Val::from_cell(handler))),
@@ -656,16 +656,16 @@ impl<'gc> Interp<'gc> {
         // target function's), so the capture copies at creation.
         let target_realm = self
             .scope
-            .read_field(target_cell, |object| &object.realm)
+            .read_field(target_cell, |object| object.realm())
             .map_err(fail_gc)?;
         let cell = self.alloc_with(move |token| {
             let mut cell = JsCell::blank(KIND_PROXY);
-            cell.proto = token.field(object_proto);
-            cell.target = token.field(target_cell);
-            cell.parent = token.field(handler_cell);
-            cell.constructable = constructable;
-            cell.strict = callable;
-            cell.realm = token.field_option(target_realm);
+            cell.set_proto(token.field(object_proto));
+            cell.set_target(token.field(target_cell));
+            cell.set_parent(token.field(handler_cell));
+            cell.set_constructable(constructable);
+            cell.set_strict(callable);
+            cell.set_realm(token.field_option(target_realm));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -688,10 +688,10 @@ impl<'gc> Interp<'gc> {
         let function_proto = self.function_proto;
         let revoke = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(function_proto);
-            cell.native_id = crate::native::N_PROXY_REVOKE;
-            cell.target = token.field(proxy_cell);
-            cell.length = 0.0;
+            cell.set_proto(token.field(function_proto));
+            cell.set_native_id(crate::native::N_PROXY_REVOKE);
+            cell.set_target(token.field(proxy_cell));
+            cell.set_length(0.0);
             cell
         })?;
         // The revocation function carries the standard built-in function
@@ -727,20 +727,20 @@ impl<'gc> Interp<'gc> {
         };
         let proxy = self
             .scope
-            .read_field(callee_cell, |c| &c.target)
+            .read_field(callee_cell, |c| c.target())
             .map_err(fail_gc)?;
         if let Some(proxy) = proxy {
             self.scope
                 .mutate_cell(proxy, |object, token| {
-                    object.target = token.field_option(None);
-                    object.parent = token.field_option(None);
-                    object.iter_done = true;
+                    object.set_target(token.field_option(None));
+                    object.set_parent(token.field_option(None));
+                    object.set_iter_done(true);
                 })
                 .map_err(fail_gc)?;
             // Drop the closure's own reference as well — revocation is final.
             self.scope
                 .mutate_cell(callee_cell, |object, token| {
-                    object.target = token.field_option(None);
+                    object.set_target(token.field_option(None));
                 })
                 .map_err(fail_gc)?;
         }

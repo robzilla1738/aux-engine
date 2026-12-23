@@ -108,7 +108,7 @@ impl<'gc> Interp<'gc> {
     /// serialization but is a distinct function object.
     pub(crate) fn url_to_string(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.url_cell(this)?;
-        let href = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let href = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         self.new_string(&href)
     }
 
@@ -345,7 +345,7 @@ impl<'gc> Interp<'gc> {
     /// `URLSearchParams.prototype.toString()` (§6.2.3).
     pub(crate) fn params_to_string(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.params_cell(this)?;
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         self.new_string(&text)
     }
 
@@ -463,7 +463,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .handle_from_named_root::<JsCell>(URL_BASE_ROOT)
             .map_err(fail_gc)?;
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         if text.is_empty() {
             return Ok(None);
         }
@@ -481,8 +481,8 @@ impl<'gc> Interp<'gc> {
         let href = parsed.href();
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_URL);
-            cell.proto = token.field(proto);
-            href.clone_into(&mut cell.text);
+            cell.set_proto(token.field(proto));
+            cell.assign_text(&href);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -496,8 +496,8 @@ impl<'gc> Interp<'gc> {
         let text = params.serialize();
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_URL_SEARCH_PARAMS);
-            cell.proto = token.field(proto);
-            text.clone_into(&mut cell.text);
+            cell.set_proto(token.field(proto));
+            cell.assign_text(&text);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -512,7 +512,7 @@ impl<'gc> Interp<'gc> {
     fn url_search_params(&mut self, url: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         if let Some(params) = self
             .scope
-            .read_field(url, |cell| &cell.target)
+            .read_field(url, |cell| cell.target())
             .map_err(fail_gc)?
         {
             return Ok(Val::from_cell(params));
@@ -524,14 +524,14 @@ impl<'gc> Interp<'gc> {
         let query = self.url_parsed(url)?.query().unwrap_or_default().to_owned();
         let params = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_URL_SEARCH_PARAMS);
-            cell.proto = token.field(proto);
-            cell.text = query;
-            cell.target = token.field(url);
+            cell.set_proto(token.field(proto));
+            cell.set_text(query);
+            cell.set_target(token.field(url));
             cell
         })?;
         self.scope
             .mutate_cell(url, |cell, token| {
-                cell.target = token.field(params);
+                cell.set_target(token.field(params));
             })
             .map_err(fail_gc)?;
         Ok(Val::from_cell(params))
@@ -558,19 +558,19 @@ impl<'gc> Interp<'gc> {
     }
 
     fn url_parsed(&mut self, cell: Gc<'gc, JsCell>) -> Result<ParsedUrl, Fail<'gc>> {
-        let href = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let href = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         ParsedUrl::parse(&href).map_err(|_| host("a URL object holds an unparseable serialization"))
     }
 
     fn params_load(&mut self, cell: Gc<'gc, JsCell>) -> Result<Params, Fail<'gc>> {
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         Ok(Params::parse(&text))
     }
 
     fn params_store(&mut self, cell: Gc<'gc, JsCell>, params: &Params) -> Result<(), Fail<'gc>> {
         let text = params.serialize();
         self.scope
-            .mutate_cell(cell, |cell, _| text.clone_into(&mut cell.text))
+            .mutate_cell(cell, |cell, _| cell.assign_text(&text))
             .map_err(fail_gc)?;
         self.params_update_url(cell)
     }
@@ -584,15 +584,15 @@ impl<'gc> Interp<'gc> {
         let href = url.href();
         let query = url.query().unwrap_or_default().to_owned();
         self.scope
-            .mutate_cell(cell, |cell, _| href.clone_into(&mut cell.text))
+            .mutate_cell(cell, |cell, _| cell.assign_text(&href))
             .map_err(fail_gc)?;
         if let Some(params) = self
             .scope
-            .read_field(cell, |cell| &cell.target)
+            .read_field(cell, |cell| cell.target())
             .map_err(fail_gc)?
         {
             self.scope
-                .mutate_cell(params, |cell, _| query.clone_into(&mut cell.text))
+                .mutate_cell(params, |cell, _| cell.assign_text(&query))
                 .map_err(fail_gc)?;
         }
         Ok(Val::undef())
@@ -603,7 +603,7 @@ impl<'gc> Interp<'gc> {
     fn params_update_url(&mut self, params: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
         let Some(url) = self
             .scope
-            .read_field(params, |cell| &cell.target)
+            .read_field(params, |cell| cell.target())
             .map_err(fail_gc)?
         else {
             return Ok(());
@@ -611,12 +611,12 @@ impl<'gc> Interp<'gc> {
         if self.kind(url)? != KIND_URL {
             return Ok(());
         }
-        let text = self.scope.get(params).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(params).map_err(fail_gc)?.text().to_owned();
         let mut parsed = self.url_parsed(url)?;
         parsed.set_search(&text);
         let href = parsed.href();
         self.scope
-            .mutate_cell(url, |cell, _| href.clone_into(&mut cell.text))
+            .mutate_cell(url, |cell, _| cell.assign_text(&href))
             .map_err(fail_gc)
     }
 

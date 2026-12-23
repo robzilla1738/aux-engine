@@ -208,10 +208,10 @@ impl RegexpStatics {
             && let Ok(cell) = heap.read_cell::<JsCell>(ptr)
         {
             let encoded;
-            let units: &[u16] = if !cell.code_units_slice().is_empty() || cell.text.is_empty() {
+            let units: &[u16] = if !cell.code_units_slice().is_empty() || cell.text().is_empty() {
                 cell.code_units_slice()
             } else {
-                encoded = cell.text.encode_utf16().collect::<Vec<u16>>();
+                encoded = cell.text().encode_utf16().collect::<Vec<u16>>();
                 &encoded
             };
             for (slot, dst) in out.iter_mut().enumerate() {
@@ -687,7 +687,7 @@ impl Realm {
         self.heap
             .mutate(|mut scope| {
                 let cell = scope.handle_from_named_root::<JsCell>(native::URL_BASE_ROOT)?;
-                scope.mutate_cell(cell, |cell, _| href.clone_into(&mut cell.text))
+                scope.mutate_cell(cell, |cell, _| cell.assign_text(&href))
             })
             .map_err(host_gc)
     }
@@ -2015,10 +2015,15 @@ impl Realm {
     fn release_dead_buffers(&mut self) {
         let records = self.heap.drain_finalization_registry(self.buffer_registry);
         for record in records {
+            // Entries with the high bit set belong to `wasm_api`'s collectable Arena.
+            if record.held_value & wasm_api::FINALIZER_TAG != 0 {
+                wasm_api::release_dead_entry(record.held_value & !wasm_api::FINALIZER_TAG);
+                continue;
+            }
             let Ok(raw) = u32::try_from(record.held_value) else {
                 continue;
             };
-            let _removed = self.heap.remove_external::<Vec<u8>>(
+            let _removed = self.heap.remove_external::<crate::buffer::DataBlock>(
                 ExternalHandle::from_raw(raw),
                 ExternalTypeTag::BACKING_STORE,
             );
@@ -2116,18 +2121,18 @@ fn array_buffer_entries(heap: &GcHeap) -> Result<Vec<(u32, Vec<u8>)>, VmError> {
     for ptr in heap.cells_of::<JsCell>() {
         let (kind, handle_raw) = {
             let cell = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?;
-            (cell.kind, cell.primitive_id)
+            (cell.kind(), cell.primitive_id())
         };
         if kind != KIND_ARRAY_BUFFER || handle_raw == 0 {
             continue;
         }
         let bytes = heap
-            .external::<Vec<u8>>(
+            .external::<crate::buffer::DataBlock>(
                 ExternalHandle::from_raw(handle_raw),
                 ExternalTypeTag::BACKING_STORE,
             )
             .map_err(host_gc)?
-            .clone();
+            .to_vec();
         entries.push((ptr.raw(), bytes));
     }
     Ok(entries)
@@ -2138,25 +2143,30 @@ fn rehydrate_buffers(
     entries: Vec<(u32, Vec<u8>)>,
 ) -> Result<FinalizationRegistryId, VmError> {
     for ptr in heap.cells_of::<JsCell>() {
-        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind;
+        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind();
         if kind == KIND_ARRAY_BUFFER {
-            heap.write_cell(ptr, |cell: &mut JsCell| cell.primitive_id = 0)
+            heap.write_cell(ptr, |cell: &mut JsCell| cell.set_primitive_id(0))
                 .map_err(host_gc)?;
         }
     }
     for (raw, bytes) in entries {
         let ptr = CompressedPtr::from_raw(raw);
-        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind;
+        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind();
         if kind != KIND_ARRAY_BUFFER {
             return Err(VmError::Host(
                 "snapshot buffer is not an ArrayBuffer".to_owned(),
             ));
         }
+        let len = bytes.len();
         let handle = heap
-            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
+            .insert_external_sized(
+                ExternalTypeTag::BACKING_STORE,
+                crate::buffer::DataBlock::owned(bytes),
+                len,
+            )
             .map_err(host_gc)?;
         heap.write_cell(ptr, |cell: &mut JsCell| {
-            cell.primitive_id = handle.raw();
+            cell.set_primitive_id(handle.raw());
         })
         .map_err(host_gc)?;
     }
@@ -2164,7 +2174,7 @@ fn rehydrate_buffers(
     for ptr in heap.cells_of::<JsCell>() {
         let (kind, handle) = {
             let cell = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?;
-            (cell.kind, cell.primitive_id)
+            (cell.kind(), cell.primitive_id())
         };
         if kind == KIND_ARRAY_BUFFER && handle != 0 {
             attached.push((ptr, handle));
@@ -2530,6 +2540,13 @@ struct TryRec {
     finally_pc: u32,
     end_pc: u32,
     env_len: usize,
+    /// Shared argument-stack and mark depths at the `Try` instruction. An
+    /// abrupt completion inside the region can strike between `ArgMark` and
+    /// the call that drains it, so entering the catch or finally handler
+    /// restores both depths — otherwise the leaked values surface as extra
+    /// leading arguments of the next call's `take_args`.
+    arg_len: usize,
+    mark_len: usize,
     phase: Phase,
 }
 
@@ -2539,6 +2556,8 @@ struct TryView {
     finally_pc: u32,
     end_pc: u32,
     env_len: usize,
+    arg_len: usize,
+    mark_len: usize,
     phase: Phase,
 }
 

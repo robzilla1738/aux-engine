@@ -135,7 +135,7 @@ impl<'gc> Interp<'gc> {
                 if !self.dom_collection_is_live(cell)? {
                     return Ok(None);
                 }
-                let shape = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+                let shape = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
                 Ok((shape == SHAPE_HTML_COLLECTION).then_some(LegacyShape::Collection))
             }
             KIND_DOM_ATTR_MAP => Ok(Some(LegacyShape::AttributeMap)),
@@ -153,7 +153,7 @@ impl<'gc> Interp<'gc> {
 
     /// The element a `DOMStringMap` belongs to.
     fn dom_string_map_element(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("DOMStringMap holds a corrupt element handle"))
     }
@@ -756,8 +756,8 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_STRING_MAP);
-            cell.proto = token.field(proto);
-            cell.text = element.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(element.to_string());
             cell
         })?;
         let value = Val::from_cell(cell);

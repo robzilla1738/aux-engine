@@ -194,6 +194,47 @@ fn continuous_timer_array_buffers_trigger_major_gc_and_reclaim_handles() -> Test
 }
 
 #[test]
+fn buffers_that_die_inside_one_script_are_freed_before_it_returns() -> TestResult {
+    let mut window = WindowProxy::with_config(GcConfig::default())?;
+    let before = window.gc_stats();
+    let made = window.eval(
+        "var made = 0; \
+         for (var i = 0; i < 400; i++) { \
+             new Uint8Array(new ArrayBuffer(4096)); \
+             made += 1; \
+             for (var j = 0; j < 400; j++) { ({ j: j, s: 'garbage-' + j }); } \
+         } \
+         made",
+    )?;
+    let after = window.gc_stats();
+
+    assert_eq!(made.value, "400");
+    assert!(
+        after.external_handles < before.external_handles + 200,
+        "dead buffers stayed allocated: {} -> {} external handles",
+        before.external_handles,
+        after.external_handles,
+    );
+    Ok(())
+}
+
+#[test]
+fn resizing_a_buffer_updates_what_the_collector_is_charged() -> TestResult {
+    const MIB: usize = 1 << 20;
+    let mut window = WindowProxy::with_config(GcConfig::default())?;
+    window.eval("var buf = new ArrayBuffer(0, { maxByteLength: 8 << 20 })")?;
+    let empty = window.gc_stats().external_bytes;
+    window.eval("buf.resize(8 << 20)")?;
+    let grown = window.gc_stats().external_bytes;
+    window.eval("buf.resize(0)")?;
+    let shrunk = window.gc_stats().external_bytes;
+
+    assert!(grown >= empty + 8 * MIB, "{empty} -> {grown} bytes");
+    assert!(shrunk + 7 * MIB < grown, "{grown} -> {shrunk} bytes");
+    Ok(())
+}
+
+#[test]
 fn continuous_animation_frame_allocations_trigger_major_gc_and_stay_bounded() -> TestResult {
     let mut window = WindowProxy::with_config(GcConfig::default())?;
     window.eval(

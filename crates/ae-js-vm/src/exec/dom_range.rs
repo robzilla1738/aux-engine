@@ -70,8 +70,8 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_RANGE);
-            cell.proto = token.field(proto);
-            cell.text = handle.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(handle.to_string());
             cell
         })?;
         let value = Val::from_cell(cell);
@@ -87,7 +87,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_RANGE {
             return Err(self.type_error("Illegal invocation"));
         }
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("Range wrapper holds a corrupt handle"))
     }
@@ -741,7 +741,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_RANGE {
             return Err(self.type_error("parameter 2 is not of type 'Range'"));
         }
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("Range wrapper holds a corrupt handle"))
     }
@@ -797,13 +797,13 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_STATIC_RANGE);
-            cell.proto = token.field(proto);
-            cell.extra_mut().keys = vec![
+            cell.set_proto(token.field(proto));
+            cell.extra_mut().set_keys(vec![
                 values[0].to_string(),
                 values[1].to_string(),
                 values[2].to_string(),
                 values[3].to_string(),
-            ];
+            ]);
             cell
         })?;
         crate::native::apply_new_target(self, Val::from_cell(cell), new_target)

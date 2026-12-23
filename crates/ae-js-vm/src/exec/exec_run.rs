@@ -58,7 +58,7 @@ pub(crate) fn element_edge(object: &JsCell, index: u32) -> &GcField<JsCell> {
 pub(crate) fn prop_value_edge(object: &JsCell, index: usize) -> &GcField<JsCell> {
     static ABSENT_PROP: GcField<JsCell> = GcField::null();
     object
-        .props
+        .props()
         .get(index)
         .map_or(&ABSENT_PROP, |prop| &prop.value.edge)
 }
@@ -103,7 +103,7 @@ pub(crate) fn prop_pos_pkey(object: &JsCell, want: &PKey) -> Option<usize> {
         PKey::Str(name) => object.prop_pos_name(name),
         PKey::Sym(sym) => object.prop_pos_sym(*sym),
         PKey::Index(index) => {
-            if object.prop_index.is_some() {
+            if object.has_prop_index() {
                 let mut buf = [0u8; 10];
                 let mut n = *index;
                 let mut pos = buf.len();
@@ -120,7 +120,7 @@ pub(crate) fn prop_pos_pkey(object: &JsCell, want: &PKey) -> Option<usize> {
                     .and_then(|text| object.prop_pos_str(text))
             } else {
                 object
-                    .props
+                    .props()
                     .iter()
                     .position(|prop| prop_matches(&prop.key, want))
             }
@@ -1060,19 +1060,21 @@ impl<'gc> Interp<'gc> {
             if self.arm_throw(value)? {
                 return Ok(());
             }
-            let (entry, dst, async_promise, async_suspended, generator_owner) = self
-                .frames
-                .last()
-                .map(|frame| {
-                    (
-                        frame.entry_envs,
-                        frame.return_dst,
-                        frame.async_promise,
-                        frame.async_suspended,
-                        frame.generator,
-                    )
-                })
-                .unwrap_or((0, NO_DST, None, false, None));
+            let (entry, dst, async_promise, async_suspended, generator_owner, arg_base, mark_base) =
+                self.frames
+                    .last()
+                    .map(|frame| {
+                        (
+                            frame.entry_envs,
+                            frame.return_dst,
+                            frame.async_promise,
+                            frame.async_suspended,
+                            frame.generator,
+                            frame.arg_base,
+                            frame.mark_base,
+                        )
+                    })
+                    .unwrap_or((0, NO_DST, None, false, None, 0, 0));
             if let Some(generator) = generator_owner {
                 if self.is_async_generator(generator)? {
                     // An exception crossing an async generator boundary
@@ -1083,6 +1085,8 @@ impl<'gc> Interp<'gc> {
                     // generators deliberately keep propagating so the resume
                     // call itself throws.
                     self.envs.truncate(entry);
+                    self.arg_stack.truncate(arg_base);
+                    self.marks.truncate(mark_base);
                     self.frames.pop();
                     self.exception = None;
                     self.agen_settle(generator, Err(value))?;
@@ -1095,6 +1099,8 @@ impl<'gc> Interp<'gc> {
                 // the caller (ECMA-262 §27.7.5.2).
                 self.async_reject_result(promise, value)?;
                 self.envs.truncate(entry);
+                self.arg_stack.truncate(arg_base);
+                self.marks.truncate(mark_base);
                 self.frames.pop();
                 self.exception = None;
                 if !async_suspended {
@@ -1103,6 +1109,11 @@ impl<'gc> Interp<'gc> {
                 return Ok(());
             }
             self.envs.truncate(entry);
+            // An abrupt pop drops the frame's unconsumed argument pushes with
+            // it — a throw mid-argument-list must not leave values for the
+            // caller's next `take_args`.
+            self.arg_stack.truncate(arg_base);
+            self.marks.truncate(mark_base);
             self.frames.pop();
         }
     }
@@ -1119,6 +1130,7 @@ impl<'gc> Interp<'gc> {
                 self.set_phase(index, Phase::InCatch)?;
                 self.exception = Some(value);
                 self.restore_env(info.env_len)?;
+                self.restore_args(info.arg_len, info.mark_len)?;
                 self.jump(info.catch_pc)?;
                 return Ok(true);
             }
@@ -1132,6 +1144,7 @@ impl<'gc> Interp<'gc> {
                 // instantly re-unwinding on the leftover value.
                 self.exception = None;
                 self.restore_env(info.env_len)?;
+                self.restore_args(info.arg_len, info.mark_len)?;
                 self.jump(info.finally_pc)?;
                 return Ok(true);
             }
@@ -1433,7 +1446,8 @@ impl<'gc> Interp<'gc> {
                 let key_val = self.read_reg(key)?;
                 if let Some(cell) = obj.cell
                     && let Some(idx) = fast_u32_index(key_val.bits)
-                    && self.scope.get(cell).map_err(fail_gc)?.kind == crate::cell::KIND_TYPED_ARRAY
+                    && self.scope.get(cell).map_err(fail_gc)?.kind()
+                        == crate::cell::KIND_TYPED_ARRAY
                 {
                     let value = self.typed_array_get_u32(cell, idx)?;
                     return self.write_reg(dst, value);
@@ -1515,7 +1529,8 @@ impl<'gc> Interp<'gc> {
                 // code throws from `set` (ECMA-262 §10.4.5.5, §13.15.1).
                 if let Some(cell) = obj.cell
                     && let Some(idx) = fast_u32_index(key_val.bits)
-                    && self.scope.get(cell).map_err(fail_gc)?.kind == crate::cell::KIND_TYPED_ARRAY
+                    && self.scope.get(cell).map_err(fail_gc)?.kind()
+                        == crate::cell::KIND_TYPED_ARRAY
                     && !self.typed_array_immutable(cell)?
                 {
                     return self.typed_array_set_u32(cell, idx, value);

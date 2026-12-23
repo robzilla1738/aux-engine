@@ -24,8 +24,10 @@ version = "0.1.0"
 dependencies = [
  "brotli-decompressor",
  "gif",
+ "heifer",
  "image-webp",
  "jpeg-decoder",
+ "jxl",
 ]
 
 [[package]]
@@ -55,6 +57,7 @@ dependencies = [
  "ae-gc",
  "ae-jit",
  "ae-js-vm",
+ "ae-net",
 ]
 
 [[package]]
@@ -78,9 +81,12 @@ dependencies = [
  "ae-base",
  "ae-devtools",
  "ae-dom",
+ "ae-ipc-schema",
  "ae-js-vm",
+ "ae-kernel",
  "ae-runtime",
  "ae-sandbox",
+ "ae-storage",
  "ae-url",
 ]
 
@@ -208,10 +214,14 @@ name = "ae-kernel"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-codec",
+ "ae-gpu",
  "ae-ipc",
  "ae-ipc-schema",
  "ae-net",
+ "ae-pdf",
  "ae-sandbox",
+ "ae-storage",
  "ae-url",
 ]
 
@@ -236,10 +246,33 @@ dependencies = [
  "aws-lc-rs",
  "bytes",
  "hickory-proto",
+ "mio",
  "quinn-proto",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+]
+
+[[package]]
+name = "ae-page"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-codec",
+ "ae-css",
+ "ae-dom",
+ "ae-embed",
+ "ae-encoding",
+ "ae-layout",
+ "ae-net",
+ "ae-paint",
+ "ae-raster",
+ "ae-render-tree",
+ "ae-runtime",
+ "ae-style",
+ "ae-text",
+ "ae-url",
+ "ae-xml",
 ]
 
 [[package]]
@@ -325,21 +358,11 @@ name = "ae-shell-headless"
 version = "0.1.0"
 dependencies = [
  "ae-base",
- "ae-codec",
- "ae-css",
- "ae-dom",
+ "ae-devtools",
  "ae-embed",
- "ae-encoding",
- "ae-layout",
- "ae-net",
- "ae-paint",
- "ae-raster",
- "ae-render-tree",
+ "ae-page",
  "ae-runtime",
- "ae-style",
- "ae-text",
  "ae-url",
- "ae-xml",
 ]
 
 [[package]]
@@ -388,14 +411,18 @@ dependencies = [
  "ae-js-vm",
  "ae-kernel",
  "ae-layout",
+ "ae-net",
  "ae-paint",
  "ae-raster",
  "ae-runtime",
  "ae-shell-headless",
  "ae-specgen",
+ "ae-text",
  "ae-url",
  "ae-wasm",
  "ae-webidl",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -469,6 +496,12 @@ name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+
+[[package]]
+name = "array-init"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d62b7694a562cdf5a74227903507c56ab2cc8bdd1f781ed5cb4cf9c9f810bfc"
 
 [[package]]
 name = "autocfg"
@@ -575,6 +608,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "byteorder-lite"
@@ -872,6 +911,28 @@ dependencies = [
  "smallvec",
  "yoke",
 ]
+
+[[package]]
+name = "heifer"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fd596f749713357287ec2ede6f2888d415afc2f5e5c8cbbf5b23517b273014d"
+dependencies = [
+ "heifer-av1-dec",
+ "heifer-isobmff",
+]
+
+[[package]]
+name = "heifer-av1-dec"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adf08e1c090904d1c3fd2b78a60d388357b6d5ee1740262483c915d24226a89a"
+
+[[package]]
+name = "heifer-isobmff"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1375363a85dc34bb6da467d07d532f05f5396ed4d56ee0ff1871966ddbe99e91"
 
 [[package]]
 name = "hickory-proto"
@@ -1421,6 +1482,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "jxl"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8379fc83d79477900c9aed78cb8370a556d834081bebcb771c6010381c4e230"
+dependencies = [
+ "array-init",
+ "byteorder",
+ "jxl_macros",
+ "jxl_simd",
+ "jxl_transforms",
+ "num-derive",
+ "num-traits",
+ "thiserror",
+]
+
+[[package]]
+name = "jxl_macros"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eeb27c06a9957bd9c8e65d0aeea0db6a555a9e1c85597e284f8304015c410c87"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "jxl_simd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a645451b4d34b4017caf24110a14eb737e275b5d3d121bc754e67727ee65af0e"
+
+[[package]]
+name = "jxl_transforms"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21c4b7f8957f5ba578b2e28cd5ebbc97dad58a3ad5ff26765da61e8dab8f1cad"
+dependencies = [
+ "jxl_simd",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1467,6 +1570,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "mio"
+version = "1.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
+dependencies = [
+ "libc",
+ "log",
+ "wasi",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1480,6 +1595,17 @@ checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
 dependencies = [
  "num-integer",
  "num-traits",
+]
+
+[[package]]
+name = "num-derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

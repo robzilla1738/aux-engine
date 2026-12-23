@@ -85,9 +85,9 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("iterator proto is not an object"))?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);
-            cell.proto = token.field(proto);
-            cell.target = token.field(target);
-            cell.primitive_id = mode;
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(target));
+            cell.set_primitive_id(mode);
             cell
         })?;
         Ok(Val::from_cell(cell))

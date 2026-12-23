@@ -418,9 +418,24 @@ impl Drop for ActiveTaskGuard<'_> {
     }
 }
 
+/// Whether `cmd` is sent with an `SCM_RIGHTS` descriptor attached.
+///
+/// A socket read can coalesce several frames, so a descriptor may already be
+/// queued while an earlier descriptor-less frame is decoded. Popping the fd
+/// queue only for the commands that carry one keeps each descriptor paired
+/// with its own frame.
+const fn command_carries_fd(cmd: &KernelToRenderer) -> bool {
+    matches!(
+        cmd,
+        KernelToRenderer::AttachRing { .. }
+            | KernelToRenderer::LoadDocumentShm { .. }
+            | KernelToRenderer::AttachFonts { .. }
+    )
+}
+
 fn reader_loop(mut channel: RendererChannel, wire: Wire, control: &ControlState) {
     loop {
-        let (payload, fd) = match channel.recv_raw_with_fd() {
+        let payload = match channel.recv_raw() {
             Ok(frame) => frame,
             Err(IpcError::Closed) => {
                 control.mark_closed(None);
@@ -441,6 +456,11 @@ fn reader_loop(mut channel: RendererChannel, wire: Wire, control: &ControlState)
                 control.mark_closed(Some(err.into()));
                 return;
             }
+        };
+        let fd = if command_carries_fd(&cmd) {
+            channel.take_fd()
+        } else {
+            None
         };
         match cmd {
             KernelToRenderer::Cancel { task } => control.handle_cancel(task),
@@ -655,6 +675,8 @@ struct State {
     views: HashMap<ViewId, Page>,
     /// Frame rings, kept across documents so a navigation does not re-map one.
     rings: HashMap<ViewId, ae_ipc::shm::Ring>,
+    /// Host-brokered read-only system font set shared across views (`R03`).
+    brokered_fonts: Option<std::sync::Arc<ae_text::FontSet>>,
     running: Option<(TaskId, u64)>,
 }
 
@@ -731,70 +753,115 @@ impl State {
                 scroll_y,
                 first_frame,
             } => {
-                let Some(blank) = self.views.remove(&view) else {
-                    return Self::fail_view(channel, wire, ErrorCode::UnknownView, view);
-                };
-                let (width, height, scale) = blank.geometry();
-                self.running = Some((task, request));
-                let trace = RendererPageTrace::start();
-                let started = Instant::now();
-                let parsed = Page::load(
+                self.dispatch_load_document(
+                    channel,
+                    wire,
+                    control,
                     view,
                     nav,
+                    task,
+                    request,
                     &url,
                     &html,
-                    width,
-                    height,
-                    scale,
                     (scroll_x, scroll_y),
                     first_frame,
-                    |flag| control.attach_interrupt(flag),
-                );
-                let cancelled = control.finish_active();
-                self.running = None;
-                if cancelled {
-                    let _ = started;
-                    self.views.insert(view, blank);
+                )?;
+            }
+            KernelToRenderer::LoadDocumentShm {
+                view,
+                nav,
+                task,
+                request,
+                url,
+                html_bytes,
+                scroll_x,
+                scroll_y,
+                first_frame,
+            } => {
+                let Some(fd) = fd else {
                     send(
                         channel,
                         wire,
-                        &RendererToKernel::Cancelled { task, request },
+                        &RendererToKernel::Error {
+                            code: ErrorCode::UnexpectedMessage,
+                            request,
+                            detail: "LoadDocumentShm missing SHM descriptor".to_owned(),
+                        },
                     )?;
-                    trace.finish(view, nav, request, &url);
                     return Ok(None);
+                };
+                let len = usize::try_from(html_bytes)
+                    .map_err(|_| Fail::new(ErrorCode::UnexpectedMessage, "HTML length overflow"))?;
+                let ring = ae_ipc::shm::Ring::from_fd_readonly(fd, len).map_err(|err| {
+                    Fail::new(
+                        ErrorCode::UnexpectedMessage,
+                        format!("failed mapping HTML SHM: {err}"),
+                    )
+                })?;
+                ring.check_magic().map_err(|err| {
+                    Fail::new(
+                        ErrorCode::UnexpectedMessage,
+                        format!("invalid HTML SHM header: {err}"),
+                    )
+                })?;
+                let html = std::str::from_utf8(&ring.slot()[..len]).map_err(|_| {
+                    Fail::new(
+                        ErrorCode::UnexpectedMessage,
+                        "HTML SHM payload is not valid UTF-8",
+                    )
+                })?;
+                self.dispatch_load_document(
+                    channel,
+                    wire,
+                    control,
+                    view,
+                    nav,
+                    task,
+                    request,
+                    &url,
+                    html,
+                    (scroll_x, scroll_y),
+                    first_frame,
+                )?;
+            }
+            KernelToRenderer::AttachFonts { bytes } => {
+                let Some(fd) = fd else {
+                    send(
+                        channel,
+                        wire,
+                        &RendererToKernel::Error {
+                            code: ErrorCode::UnexpectedMessage,
+                            request: 0,
+                            detail: "AttachFonts missing SHM descriptor".to_owned(),
+                        },
+                    )?;
+                    return Ok(None);
+                };
+                let len = usize::try_from(bytes)
+                    .map_err(|_| Fail::new(ErrorCode::UnexpectedMessage, "font bundle overflow"))?;
+                let ring = ae_ipc::shm::Ring::from_fd_readonly(fd, len).map_err(|err| {
+                    Fail::new(
+                        ErrorCode::UnexpectedMessage,
+                        format!("failed mapping font SHM: {err}"),
+                    )
+                })?;
+                ring.check_magic().map_err(|err| {
+                    Fail::new(
+                        ErrorCode::UnexpectedMessage,
+                        format!("invalid font SHM header: {err}"),
+                    )
+                })?;
+                let font_set = ae_text::unpack_font_bundle(&ring.slot()[..len]).map_err(|err| {
+                    Fail::new(
+                        ErrorCode::UnexpectedMessage,
+                        format!("invalid font bundle: {err}"),
+                    )
+                })?;
+                let shared = std::sync::Arc::new(font_set);
+                for page in self.views.values() {
+                    page.set_brokered_fonts(Some(std::sync::Arc::clone(&shared)));
                 }
-                match parsed {
-                    Ok((mut page, report)) => {
-                        page.put_ring(self.rings.remove(&view));
-                        send(
-                            channel,
-                            wire,
-                            &RendererToKernel::DocLoaded {
-                                view,
-                                nav,
-                                request,
-                                dom_mutations: report.dom_mutations,
-                                script_errors: page.script_error_count(),
-                                elapsed_us: report.elapsed_us,
-                            },
-                        )?;
-                        let seq = page.take_frame_seq();
-                        send_frame(channel, wire, &mut page, seq.raw(), &report.image)?;
-                        self.views.insert(view, page);
-                    }
-                    Err(err) => {
-                        send(
-                            channel,
-                            wire,
-                            &RendererToKernel::Error {
-                                code: err.code,
-                                request,
-                                detail: format!("{} [{url}]", err.detail),
-                            },
-                        )?;
-                    }
-                }
-                trace.finish(view, nav, request, &url);
+                self.brokered_fonts = Some(shared);
             }
             KernelToRenderer::Tick {
                 view,
@@ -1415,6 +1482,90 @@ impl State {
             KernelToRenderer::Hello { .. } | KernelToRenderer::InitRenderer { .. } => {}
         }
         Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_load_document(
+        &mut self,
+        channel: &mut RendererWriter,
+        wire: Wire,
+        control: &ControlState,
+        view: ViewId,
+        nav: NavId,
+        task: TaskId,
+        request: u64,
+        url: &str,
+        html: &str,
+        scroll: (i32, i32),
+        first_frame: u64,
+    ) -> Result<(), Fail> {
+        let Some(blank) = self.views.remove(&view) else {
+            let _ = Self::fail_view(channel, wire, ErrorCode::UnknownView, view)?;
+            return Ok(());
+        };
+        let (width, height, scale) = blank.geometry();
+        self.running = Some((task, request));
+        let trace = RendererPageTrace::start();
+        let started = Instant::now();
+        let parsed = Page::load(
+            view,
+            nav,
+            url,
+            html,
+            width,
+            height,
+            scale,
+            scroll,
+            first_frame,
+            self.brokered_fonts.clone(),
+            |flag| control.attach_interrupt(flag),
+        );
+        let cancelled = control.finish_active();
+        self.running = None;
+        if cancelled {
+            let _ = started;
+            self.views.insert(view, blank);
+            send(
+                channel,
+                wire,
+                &RendererToKernel::Cancelled { task, request },
+            )?;
+            trace.finish(view, nav, request, url);
+            return Ok(());
+        }
+        match parsed {
+            Ok((mut page, report)) => {
+                page.put_ring(self.rings.remove(&view));
+                send(
+                    channel,
+                    wire,
+                    &RendererToKernel::DocLoaded {
+                        view,
+                        nav,
+                        request,
+                        dom_mutations: report.dom_mutations,
+                        script_errors: page.script_error_count(),
+                        elapsed_us: report.elapsed_us,
+                    },
+                )?;
+                let seq = page.take_frame_seq();
+                send_frame(channel, wire, &mut page, seq.raw(), &report.image)?;
+                self.views.insert(view, page);
+            }
+            Err(err) => {
+                send(
+                    channel,
+                    wire,
+                    &RendererToKernel::Error {
+                        code: err.code,
+                        request,
+                        detail: format!("{} [{url}]", err.detail),
+                    },
+                )?;
+            }
+        }
+        trace.finish(view, nav, request, url);
+        Ok(())
     }
 
     /// Looks up the view and enforces that `nav` is still the live generation.

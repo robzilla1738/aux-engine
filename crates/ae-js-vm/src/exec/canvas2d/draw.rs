@@ -245,9 +245,9 @@ impl<'gc> Interp<'gc> {
             let proto = self.canvas_proto(BITMAP_RENDERER_PROTO_KEY)?;
             let cell = self.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_CANVAS_CONTEXT);
-                cell.proto = token.field(proto);
-                cell.primitive_id = BITMAP_RENDERER_FLAG;
-                cell.text = element.to_string();
+                cell.set_proto(token.field(proto));
+                cell.set_primitive_id(BITMAP_RENDERER_FLAG);
+                cell.set_text(element.to_string());
                 cell
             })?;
             let value = Val::from_cell(cell);
@@ -279,10 +279,10 @@ impl<'gc> Interp<'gc> {
         };
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_CANVAS_CONTEXT);
-            cell.proto = token.field(proto);
-            cell.primitive_id = space_id;
-            cell.text = element.to_string();
-            DEFAULT_FILL.clone_into(&mut cell.name);
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(space_id);
+            cell.set_text(element.to_string());
+            cell.assign_name(DEFAULT_FILL);
             cell
         })?;
         let value = Val::from_cell(cell);
@@ -386,7 +386,7 @@ impl<'gc> Interp<'gc> {
             let style = state.current.fill_style.clone();
             return self.new_string(&style);
         }
-        let style = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let style = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         self.new_string(&style)
     }
 
@@ -438,7 +438,7 @@ impl<'gc> Interp<'gc> {
             .fill_style
             .clone_from(&style);
         self.scope
-            .mutate_cell(cell, |cell, _| cell.name = style)
+            .mutate_cell(cell, |cell, _| cell.set_name(style))
             .map_err(fail_gc)?;
         Ok(Val::undef())
     }
@@ -462,7 +462,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         let display_p3 = self.context_is_display_p3(cell)?;
-        let fallback_style = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let fallback_style = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         let element = self.context_element(cell)?;
         let bitmap_width = self.bitmap_axis(element, "width", DEFAULT_WIDTH)?;
         let bitmap_height = self.bitmap_axis(element, "height", DEFAULT_HEIGHT)?;
@@ -757,13 +757,13 @@ impl<'gc> Interp<'gc> {
         // Overload 1: `new ImageData(Uint8ClampedArray, sw [, sh [, settings]])`.
         if let Some(first_cell) = first.cell
             && self.kind(first_cell)? == KIND_TYPED_ARRAY
-            && self.scope.get(first_cell).map_err(fail_gc)?.primitive_id == EL_UINT8_CLAMPED
+            && self.scope.get(first_cell).map_err(fail_gc)?.primitive_id() == EL_UINT8_CLAMPED
         {
             let sw = self.nonzero_image_edge(arg(args, 1))?;
             let data_len = usize::try_from(
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 {
-                    self.scope.get(first_cell).map_err(fail_gc)?.length as u64
+                    self.scope.get(first_cell).map_err(fail_gc)?.length() as u64
                 },
             )
             .unwrap_or(0);
@@ -861,7 +861,7 @@ impl<'gc> Interp<'gc> {
             let obj_val = obj_root.get(vm);
             if let (Some(obj_cell), Some(proto_cell)) = (obj_val.cell, proto_root.get(vm).cell) {
                 vm.scope
-                    .write_field(obj_cell, |c| &c.proto, Some(proto_cell))
+                    .write_field(obj_cell, |c| c.proto(), Some(proto_cell))
                     .map_err(fail_gc)?;
                 vm.def_val(
                     obj_cell,
@@ -987,7 +987,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_CANVAS_CONTEXT {
             return Err(self.type_error("Illegal invocation"));
         }
-        let primitive_id = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        let primitive_id = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
         if primitive_id & BITMAP_RENDERER_FLAG != 0 {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -995,15 +995,15 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(super) fn context_is_display_p3(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id & 1 == SPACE_DISPLAY_P3)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id() & 1 == SPACE_DISPLAY_P3)
     }
 
     pub(super) fn context_is_offscreen(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id & OFFSCREEN_CONTEXT_FLAG != 0)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id() & OFFSCREEN_CONTEXT_FLAG != 0)
     }
 
     pub(super) fn context_element(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("canvas context holds a corrupt element handle"))
     }
@@ -1032,7 +1032,7 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         self.scope
-            .mutate_cell(cell, |cell, _| DEFAULT_FILL.clone_into(&mut cell.name))
+            .mutate_cell(cell, |cell, _| cell.assign_name(DEFAULT_FILL))
             .map_err(fail_gc)?;
         Ok(())
     }
@@ -1047,7 +1047,7 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let obj = self.scope.get(cell).map_err(fail_gc)?;
-        let Some(prop) = obj.props.iter().find(|p| {
+        let Some(prop) = obj.props().iter().find(|p| {
             !p.accessor && matches!(&p.key, crate::cell::Key::Str(k) if k == PATH2D_ID_PROP)
         }) else {
             return Ok(None);
@@ -1125,7 +1125,7 @@ impl<'gc> Interp<'gc> {
             if let Some(cell) = obj.get(vm).cell {
                 if let Some(proto_cell) = proto.get(vm).cell {
                     vm.scope
-                        .write_field(cell, |c| &c.proto, Some(proto_cell))
+                        .write_field(cell, |c| c.proto(), Some(proto_cell))
                         .map_err(fail_gc)?;
                 }
                 #[allow(clippy::cast_precision_loss)]
@@ -1379,7 +1379,7 @@ impl<'gc> Interp<'gc> {
     fn canvas_save(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.context_cell(this)?;
         let element = self.context_element(cell)?;
-        let fill_cell_name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let fill_cell_name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         let st = self.c2d_state(element);
         if st.current.fill_style == DEFAULT_FILL && fill_cell_name != DEFAULT_FILL {
             st.current.fill_style = fill_cell_name;
@@ -1397,7 +1397,7 @@ impl<'gc> Interp<'gc> {
             let fill = saved.fill_style.clone();
             self.c2d_state(element).current = saved;
             self.scope
-                .mutate_cell(cell, |c, _| c.name = fill)
+                .mutate_cell(cell, |c, _| c.set_name(fill))
                 .map_err(fail_gc)?;
         }
         Ok(Val::undef())
@@ -1821,7 +1821,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.context_cell(this)?;
         let display_p3 = self.context_is_display_p3(cell)?;
         let element = self.context_element(cell)?;
-        let fallback = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let fallback = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         let (path_key, even_odd) = self.with_native_roots(|vm| {
             let first_root = args.first().copied().map(|v| vm.root_native(v));
             let second_root = args.get(1).copied().map(|v| vm.root_native(v));

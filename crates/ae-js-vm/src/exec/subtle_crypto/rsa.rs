@@ -593,7 +593,7 @@ fn big_integer_uint8_array<'gc>(
     if vm.kind(cell)? != KIND_TYPED_ARRAY {
         return Err(vm.type_error(&format!("{which} publicExponent must be a Uint8Array")));
     }
-    let element = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
+    let element = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
     if element != EL_UINT8 {
         return Err(vm.type_error(&format!("{which} publicExponent must be a Uint8Array")));
     }

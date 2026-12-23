@@ -695,8 +695,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.media_proto(key)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_MEDIA_OBJECT);
-            cell.proto = token.field(proto);
-            brand.clone_into(&mut cell.name);
+            cell.set_proto(token.field(proto));
+            cell.assign_name(brand);
             cell
         })?;
         Ok((cell, Val::from_cell(cell)))
@@ -717,8 +717,8 @@ impl<'gc> Interp<'gc> {
             .scope
             .get(cell)
             .map_err(|_| host("GC failure"))?
-            .name
-            .clone();
+            .name()
+            .to_owned();
         if !brands.contains(&name.as_str()) {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -1326,8 +1326,8 @@ impl<'gc> Interp<'gc> {
             .scope
             .get(cell)
             .map_err(|_| host("GC failure"))?
-            .name
-            .clone();
+            .name()
+            .to_owned();
         if !matches!(name.as_str(), "TextTrackCue" | "VTTCue") {
             return Err(self.type_error("parameter 1 is not of type 'TextTrackCue'"));
         }
@@ -1404,7 +1404,7 @@ impl<'gc> Interp<'gc> {
         };
         self.scope
             .mutate_cell(list_cell, |cell, _| {
-                cell.props.retain(|prop| {
+                cell.retain_props(|prop| {
                     !matches!(&prop.key, crate::cell::Key::Str(name) if name.parse::<u32>().is_ok())
                 });
             })

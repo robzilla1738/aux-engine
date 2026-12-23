@@ -152,6 +152,14 @@ fn sandboxed_renderer_stops_infinite_load_script_within_100ms() -> TestResult {
         IsolationMode::Site,
     )?;
     let stuck_frame = stuck.root_frame();
+    // The promise is about a renderer that runs. Starting the process reads its
+    // program from disk, which is not part of Stop; the test below covers that case.
+    stuck.load_in_frame(
+        stuck_frame,
+        "https://stuck.test/",
+        "<!doctype html><body><p>ready</p></body>",
+        &mut trace,
+    )?;
     let load_at = Instant::now();
     let load_id = stuck.submit_load(
         stuck_frame,
@@ -194,5 +202,46 @@ fn sandboxed_renderer_stops_infinite_load_script_within_100ms() -> TestResult {
     assert!(text.contains("recovered"), "unexpected text: {text:?}");
 
     stuck.shutdown()?;
+    Ok(())
+}
+
+/// A Stop that arrives before the script runs, or before the process is even up,
+/// must neither get lost nor leave the view unusable.
+#[test]
+fn stop_during_renderer_start_is_never_lost() -> TestResult {
+    for delay_ms in [0_u64, 1, 5, 10, 20, 40] {
+        let mut trace = trace(&format!("early-stop-{delay_ms}"))?;
+        let mut session = IsolatedSession::new(
+            renderer_binary(),
+            StoragePartitionId::new(1),
+            "https://early.test/",
+            IsolationMode::Site,
+        )?;
+        let frame = session.root_frame();
+        session.submit_load(
+            frame,
+            "https://early.test/loop",
+            "<!doctype html><body><script>while(true){}</script></body>",
+            &mut trace,
+            Instant::now(),
+        )?;
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        assert_eq!(session.stop_frame(frame, &mut trace), 1);
+        // Bounded by process start, not by the script, which would never end.
+        wait_for_cancel_ack(&mut session, frame, &mut trace, Duration::from_secs(10))
+            .map_err(|err| format!("Stop after {delay_ms} ms: {err}"))?;
+        session.load_in_frame(
+            frame,
+            "https://early.test/recovered",
+            "<!doctype html><body><p>recovered</p></body>",
+            &mut trace,
+        )?;
+        let (view, nav) = session
+            .frame_view(frame)
+            .ok_or("recovered frame missing view")?;
+        let text = session.visible_text_in_frame(frame, view, nav, &mut trace)?;
+        assert!(text.contains("recovered"), "after {delay_ms} ms: {text:?}");
+        session.shutdown()?;
+    }
     Ok(())
 }

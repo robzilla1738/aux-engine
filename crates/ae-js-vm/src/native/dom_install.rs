@@ -471,7 +471,7 @@ pub(crate) fn install_dom<'gc>(
         event_target_ctor,
     )?;
     if let Ok(perf_obj) = scope.handle_from_named_root::<JsCell>(PERF_OBJECT_ROOT)
-        && let Some(perf_proto) = scope.read_field(perf_obj, |cell| &cell.proto)?
+        && let Some(perf_proto) = scope.read_field(perf_obj, |cell| cell.proto())?
     {
         set_proto(scope, perf_proto, event_target_proto)?;
     }
@@ -719,7 +719,7 @@ pub(crate) fn install_dom<'gc>(
     )?;
     let ce_defs = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
-        cell.proto = token.field(array_proto);
+        cell.set_proto(token.field(array_proto));
         cell
     })?;
     let ce_elements = ordinary(scope)?;
@@ -753,8 +753,8 @@ pub(crate) fn install_dom<'gc>(
 
     let document = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_DOM_NODE);
-        cell.proto = token.field(document_proto);
-        cell.text = document_handle.to_string();
+        cell.set_proto(token.field(document_proto));
+        cell.set_text(document_handle.to_string());
         cell
     })?;
     // WHATWG HTML `Document.documentElement` and `Document.body` are prototype

@@ -301,7 +301,7 @@ impl<'gc> Interp<'gc> {
         let has_observers = self
             .scope
             .get(observers)
-            .map(|cell| cell.length > 0.0)
+            .map(|cell| cell.length() > 0.0)
             .unwrap_or(false);
         if !has_observers
             || self
@@ -351,7 +351,7 @@ impl<'gc> Interp<'gc> {
             return Err(host("reflected attribute accessor lost its metadata"));
         };
         let cell = self.scope.get(cell).map_err(fail_gc)?;
-        Ok((cell.text.clone(), cell.primitive_id, cell.number))
+        Ok((cell.text().to_owned(), cell.primitive_id(), cell.number()))
     }
 
     /// Reads the receiver element for a reflected property, applying the Web

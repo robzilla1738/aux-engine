@@ -181,10 +181,16 @@ impl<'gc> Interp<'gc> {
             (metrics.scroll_width - cw).max(0.0)
         };
         let clamped = n.clamp(0.0, max_scroll) + 0.0;
-        let key = if is_top {
-            "\0scrollTop"
+        let (key, other_key) = if is_top {
+            ("\0scrollTop", "\0scrollLeft")
         } else {
-            "\0scrollLeft"
+            ("\0scrollLeft", "\0scrollTop")
+        };
+        let other_stored = self.get_str(this, other_key)?;
+        let other = if self.is_undefined(other_stored) {
+            0.0
+        } else {
+            self.to_number(other_stored)?.max(0.0)
         };
         if let Some(cell) = this.cell {
             self.def_val(
@@ -196,6 +202,12 @@ impl<'gc> Interp<'gc> {
                 true,
             )?;
         }
+        let (next_x, next_y) = if is_top {
+            (other, clamped)
+        } else {
+            (clamped, other)
+        };
+        self.dom_host_call(|host| host.set_element_scroll_offset(element, next_x, next_y))?;
         Ok(Val::undef())
     }
 
@@ -420,8 +432,8 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_RECT_LIST);
-            cell.proto = token.field(proto);
-            cell.length = f64::from(length);
+            cell.set_proto(token.field(proto));
+            cell.set_length(f64::from(length));
             cell
         })?;
         self.with_native_roots(|vm| {
@@ -443,8 +455,8 @@ impl<'gc> Interp<'gc> {
     fn rect_list_length(&mut self, this: Val<'gc>) -> Result<f64, Fail<'gc>> {
         if let Some(cell) = this.cell {
             let list = self.scope.get(cell).map_err(fail_gc)?;
-            if list.kind == KIND_DOM_RECT_LIST {
-                return Ok(list.length);
+            if list.kind() == KIND_DOM_RECT_LIST {
+                return Ok(list.length());
             }
         }
         Err(self.type_error("Expected a DOMRectList"))

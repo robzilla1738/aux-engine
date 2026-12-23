@@ -222,6 +222,115 @@ class BaselineFeedTests(unittest.TestCase):
                     chrome_path=stale_chrome,
                 )
 
+    def test_full_suite_rows_group_by_source_and_strip_type_prefix(self) -> None:
+        # TRUTH-05 full-suite rows carry `id` like "testharness:/idb/get.any.html"
+        # plus the manifest `source` path; scoring must key on the source.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, corpora = _build_fixture(root)
+            aux_report = root / "aux-full-suite.json"
+            _write(
+                aux_report,
+                json.dumps(
+                    {
+                        "corpus": {"revision": HEX_A},
+                        "run": {
+                            "results": [
+                                {"id": "reftest:/css/css-grid/basic.html", "source": "css/css-grid/basic.html", "status": "pass"},
+                                {"id": "reftest:/css/css-nesting/rule.html", "source": "css/css-nesting/rule.html", "status": "pass"},
+                                {"id": "testharness:/idb/get.any.html", "source": "idb/get.any.js", "status": "pass"},
+                                {"id": "testharness:/idb/get.any.worker.html", "source": "idb/get.any.js", "status": "unmeasured"},
+                                {"id": "testharness:/idb/exp.html", "source": "idb/exp.html", "status": "pass"},
+                            ]
+                        },
+                    }
+                ),
+            )
+            feed = baseline_feed.build_feed(repo_root=repo, corpora_root=corpora, aux_path=aux_report)
+            # Union of grid+nesting sources: basic.html (pass), rule.html
+            # (pass), get.any.js (2 variants, 1 pass + 1 unmeasured) -> 3/4.
+            self.assertEqual(
+                feed["d2"]["baseline"]["all_baseline"]["aux"],
+                {"passed": 3, "total": 4, "rate": 0.75},
+            )
+            # The unmeasured worker variant stays in the denominator and
+            # blocks the 100% feature count for both features.
+            self.assertEqual(feed["d2"]["baseline"]["all_baseline"]["aux_features_passing_100"], 0)
+
+    def test_report_with_no_matching_sources_is_an_error_not_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, corpora = _build_fixture(root)
+            aux_report = root / "aux-mismatched.json"
+            _write(
+                aux_report,
+                json.dumps(
+                    {
+                        "corpus": {"revision": HEX_A},
+                        "run": {
+                            "results": [
+                                {"id": "weird-scheme-/css/css-grid/basic.html", "status": "pass"},
+                                {"id": "another/unknown/path.html", "status": "pass"},
+                            ]
+                        },
+                    }
+                ),
+            )
+            with self.assertRaisesRegex(baseline_feed.FeedError, "no result row matches"):
+                baseline_feed.build_feed(repo_root=repo, corpora_root=corpora, aux_path=aux_report)
+
+    def test_receipt_v2_dereferences_raw_samples_and_rejects_missing_or_corrupt(self) -> None:
+        import gzip as _gzip
+        import hashlib as _hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, corpora = _build_fixture(root)
+            samples_doc = {
+                "corpus": {"revision": HEX_A},
+                "run": {
+                    "results": [
+                        {"id": "reftest:/css/css-grid/basic.html", "source": "css/css-grid/basic.html", "status": "pass"},
+                        {"id": "testharness:/idb/get.any.html", "source": "idb/get.any.js", "status": "pass"},
+                        {"id": "testharness:/idb/exp.html", "source": "idb/exp.html", "status": "fail"},
+                    ]
+                },
+            }
+            samples_path = repo / "evidence" / "conformance" / "wpt-full-suite-2026-12-22.json.gz"
+            samples_path.parent.mkdir(parents=True, exist_ok=True)
+            with _gzip.open(samples_path, "wt", encoding="utf-8") as stream:
+                json.dump(samples_doc, stream)
+            sha = _hashlib.sha256(samples_path.read_bytes()).hexdigest()
+            receipt_path = repo / "evidence" / "conformance" / "wpt-full-suite-2026-12-22.receipt.json"
+            _write(
+                receipt_path,
+                json.dumps(
+                    {
+                        "schema": "aux-engine/receipt/2",
+                        "gate": "conformance/wpt-full-suite",
+                        "rawSamples": {"path": "wpt-full-suite-2026-12-22.json.gz", "sha256": sha},
+                    }
+                ),
+            )
+            # The default lookup finds the receipt and dereferences the samples.
+            feed = baseline_feed.build_feed(repo_root=repo, corpora_root=corpora)
+            self.assertEqual(
+                feed["receipts"]["aux"]["path"],
+                "evidence/conformance/wpt-full-suite-2026-12-22.json.gz",
+            )
+            self.assertIsNotNone(feed["d2"]["baseline"]["all_baseline"]["aux"])
+
+            # A corrupt raw-samples file is an error, never a zero score.
+            with _gzip.open(samples_path, "wt", encoding="utf-8") as stream:
+                json.dump({"tampered": True}, stream)
+            with self.assertRaisesRegex(baseline_feed.FeedError, "sha256 mismatch"):
+                baseline_feed.build_feed(repo_root=repo, corpora_root=corpora)
+
+            # A missing raw-samples file is an error too.
+            samples_path.unlink()
+            with self.assertRaisesRegex(baseline_feed.FeedError, "does not exist"):
+                baseline_feed.build_feed(repo_root=repo, corpora_root=corpora)
+
     def test_cli_check_rejects_unknown_interop_feature_and_stale_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

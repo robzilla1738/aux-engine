@@ -124,9 +124,9 @@ pub(super) fn install_weak_set<'gc>(
     )?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "WeakSet".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("WeakSet");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -164,9 +164,9 @@ pub(super) fn install_weak_ref<'gc>(
     )?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        "WeakRef".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("WeakRef");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -219,9 +219,9 @@ pub(super) fn install_final_reg<'gc>(
     )?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        "FinalizationRegistry".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("FinalizationRegistry");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -298,9 +298,9 @@ pub(super) fn install_disposable_stack<'gc>(
     def_getter(scope, proto, "disposed", disposed)?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        "DisposableStack".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("DisposableStack");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -381,9 +381,9 @@ pub(super) fn install_async_disposable_stack<'gc>(
     def_getter(scope, proto, "disposed", disposed)?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        "AsyncDisposableStack".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("AsyncDisposableStack");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -446,9 +446,9 @@ pub(super) fn install_weak_map<'gc>(
     )?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "WeakMap".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("WeakMap");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -550,9 +550,9 @@ pub(super) fn install_set<'gc>(
     def_getter(scope, proto, "size", size)?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "Set".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("Set");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -641,9 +641,9 @@ pub(super) fn install_map<'gc>(
     def_getter(scope, proto, "size", size)?;
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_STRING);
-        cell.extensible = false;
-        "Map".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text("Map");
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -663,5 +663,5 @@ pub(crate) fn set_proto<'gc>(
     obj: Gc<'gc, JsCell>,
     proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
-    scope.write_field(obj, |cell| &cell.proto, Some(proto))
+    scope.write_field(obj, |cell| cell.proto(), Some(proto))
 }

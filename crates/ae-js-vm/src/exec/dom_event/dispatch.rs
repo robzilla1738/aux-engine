@@ -45,7 +45,7 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(super) fn dom_event_flags(&mut self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id())
     }
 
     pub(super) fn dom_event_set_flags(
@@ -54,7 +54,7 @@ impl<'gc> Interp<'gc> {
         flags: u32,
     ) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell_payload(cell, |object| object.primitive_id = flags)
+            .mutate_cell_payload(cell, |object| object.set_primitive_id(flags))
             .map_err(fail_gc)
     }
 
@@ -124,7 +124,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, _| {
-                let keys = &mut object.extra_mut().keys;
+                let keys = object.extra_mut().keys_mut();
                 while keys.len() <= slot {
                     keys.push(String::new());
                 }
@@ -166,7 +166,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, token| {
-                write_slot(token, &mut object.extra_mut().promise_result, detail);
+                write_slot(token, object.extra_mut().promise_result_mut(), detail);
             })
             .map_err(fail_gc)
     }
@@ -250,10 +250,10 @@ impl<'gc> Interp<'gc> {
         let time_stamp = self.dom_event_next_time_stamp()?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = flags;
-            object.text = type_name;
-            object.number = time_stamp;
+            object.set_proto(token.field(proto));
+            object.set_primitive_id(flags);
+            object.set_text(type_name);
+            object.set_number(time_stamp);
             object
         })?;
         let event = Val::from_cell(cell);
@@ -404,7 +404,7 @@ impl<'gc> Interp<'gc> {
         }
         self.dom_event_set_flags(cell, flags)?;
         self.scope
-            .mutate_cell_payload(cell, |object| type_name.clone_into(&mut object.text))
+            .mutate_cell_payload(cell, |object| object.assign_text(type_name))
             .map_err(fail_gc)?;
         self.dom_event_set_target_key(cell, 0, None)
     }
@@ -466,7 +466,7 @@ impl<'gc> Interp<'gc> {
         if key.is_empty() {
             return Ok(array);
         }
-        let type_name = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let type_name = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         let composed = self.dom_event_flag(cell, FLAG_COMPOSED)?;
         let keys = self.dom_event_dispatch_keys_composed(&key, &type_name, composed)?;
         let current_key = self.dom_event_target_key(cell, 1)?;
@@ -632,7 +632,7 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn dom_event_type(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_event_cell(this)?;
-        let type_name = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let type_name = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         self.new_string(&type_name)
     }
 
@@ -691,7 +691,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.dom_event_cell(this)?;
         // Deterministic tier: there is no monotonic clock, so every event
         // reports the epoch-relative origin as 0 (documented in the lane).
-        let time_stamp = self.scope.get(cell).map_err(fail_gc)?.number;
+        let time_stamp = self.scope.get(cell).map_err(fail_gc)?.number();
         Ok(Val::number(time_stamp))
     }
 
@@ -939,7 +939,12 @@ impl<'gc> Interp<'gc> {
         }
         let target = self.dom_handle(this)?;
         let event_cell = self.dom_event_argument(event)?;
-        let type_name = self.scope.get(event_cell).map_err(fail_gc)?.text.clone();
+        let type_name = self
+            .scope
+            .get(event_cell)
+            .map_err(fail_gc)?
+            .text()
+            .to_owned();
         let composed = self.dom_event_flag(event_cell, FLAG_COMPOSED)?;
         let path =
             self.dom_event_dispatch_keys_composed(&target.to_string(), &type_name, composed)?;
@@ -1040,7 +1045,7 @@ impl<'gc> Interp<'gc> {
                     vm.dom_exception("InvalidStateError", "The event has not been initialized")
                 );
             }
-            let type_name = vm.scope.get(event_cell).map_err(fail_gc)?.text.clone();
+            let type_name = vm.scope.get(event_cell).map_err(fail_gc)?.text().to_owned();
             // Spec: WHATWG DOM §2.9 dispatch step 1 and §2.9 dispatchEvent step 2:
             // mark the event running, drop the trusted bit for a script dispatch
             // (a script dispatch is never trusted; host dispatch keeps it), and
@@ -1820,7 +1825,7 @@ impl<'gc> Interp<'gc> {
                 rewrote_type = true;
                 let ec = vm.dom_event_argument(event.get(vm))?;
                 vm.scope
-                    .mutate_cell(ec, |c, _| legacy_type.clone_into(&mut c.text))
+                    .mutate_cell(ec, |c, _| c.assign_text(legacy_type))
                     .map_err(fail_gc)?;
             }
             let current = vm
@@ -1839,9 +1844,7 @@ impl<'gc> Interp<'gc> {
                 );
                 if let Err(err) = handler_res {
                     if rewrote_type && let Ok(ec) = vm.dom_event_argument(event.get(vm)) {
-                        let _ = vm
-                            .scope
-                            .mutate_cell(ec, |c, _| type_name.clone_into(&mut c.text));
+                        let _ = vm.scope.mutate_cell(ec, |c, _| c.assign_text(type_name));
                     }
                     return Err(err);
                 }
@@ -1849,7 +1852,7 @@ impl<'gc> Interp<'gc> {
                 if vm.dom_event_flag(event_cell, FLAG_STOP_IMMEDIATE)? {
                     if rewrote_type {
                         vm.scope
-                            .mutate_cell(event_cell, |c, _| type_name.clone_into(&mut c.text))
+                            .mutate_cell(event_cell, |c, _| c.assign_text(type_name))
                             .map_err(fail_gc)?;
                     }
                     return Ok(());
@@ -1965,9 +1968,7 @@ impl<'gc> Interp<'gc> {
                     Err(Fail::Throw(value)) => vm.dom_record_listener_error(value)?,
                     Err(fail) => {
                         if rewrote_type && let Ok(ec) = vm.dom_event_argument(event.get(vm)) {
-                            let _ = vm
-                                .scope
-                                .mutate_cell(ec, |c, _| type_name.clone_into(&mut c.text));
+                            let _ = vm.scope.mutate_cell(ec, |c, _| c.assign_text(type_name));
                         }
                         return Err(fail);
                     }
@@ -1976,7 +1977,7 @@ impl<'gc> Interp<'gc> {
             if rewrote_type {
                 let ec = vm.dom_event_argument(event.get(vm))?;
                 vm.scope
-                    .mutate_cell(ec, |c, _| type_name.clone_into(&mut c.text))
+                    .mutate_cell(ec, |c, _| c.assign_text(type_name))
                     .map_err(fail_gc)?;
             }
             Ok(())
@@ -1997,7 +1998,7 @@ impl<'gc> Interp<'gc> {
             }
             cur = self
                 .scope
-                .read_field(c, |cell| &cell.proto)
+                .read_field(c, |cell| cell.proto())
                 .map_err(fail_gc)?;
         }
         Ok(false)
@@ -2050,10 +2051,10 @@ impl<'gc> Interp<'gc> {
                 let time_stamp = vm.dom_event_next_time_stamp()?;
                 let cell = vm.alloc_with(|token| {
                     let mut obj = JsCell::blank(KIND_DOM_EVENT);
-                    obj.proto = token.field(proto);
-                    obj.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_CANCELABLE;
-                    "error".clone_into(&mut obj.text);
-                    obj.number = time_stamp;
+                    obj.set_proto(token.field(proto));
+                    obj.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_CANCELABLE);
+                    obj.assign_text("error");
+                    obj.set_number(time_stamp);
                     obj
                 })?;
                 let err_ev = Val::from_cell(cell);

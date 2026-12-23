@@ -2504,8 +2504,8 @@ impl<'a, 'b> Painter<'a, 'b> {
                 self.pen += autospace;
                 self.first_cluster = false;
                 let cluster_baseline = self.baseline - shift;
-                content_top = content_top.min(cluster_baseline - cluster.ascent);
-                content_bottom = content_bottom.max(cluster_baseline + cluster.descent);
+                content_top = content_top.min(cluster_baseline - shaped.primary_content.0);
+                content_bottom = content_bottom.max(cluster_baseline + shaped.primary_content.1);
             }
             let cluster_start_x = self.pen;
             paint_cluster(

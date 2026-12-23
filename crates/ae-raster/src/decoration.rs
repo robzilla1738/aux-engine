@@ -670,12 +670,6 @@ impl LineSet {
         Ok(Self { shapes, entries })
     }
 
-    /// Whether the set paints nothing.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// Device bounds of everything the lines can paint across `span`.
     #[must_use]
     pub fn bounds(&self, span: &LineSpan) -> Option<Rect> {

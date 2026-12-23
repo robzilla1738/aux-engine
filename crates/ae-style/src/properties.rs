@@ -932,6 +932,11 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
             ],
         ),
         "font-kerning" => is_single_ident_in(trimmed, &["auto", "normal", "none"]),
+        // Spec: CSS Fonts 4 §6.14 — `normal | <string>`.
+        "font-language-override" => {
+            is_single_ident_in(trimmed, &["normal"])
+                || matches!(trimmed, [ComponentValue::PreservedToken(Token::String(_))])
+        }
         "display" => validate_display(trimmed),
         "reading-order" => is_integer(trimmed) || is_resolvable_integer_calc(trimmed),
         "display-visibility" => is_single_ident_in(trimmed, &["normal", "none"]),
@@ -2304,6 +2309,7 @@ mod features {
                 "'bad' 700",
             ),
             ("font-optical-sizing", "none", "auto none"),
+            ("font-language-override", "'DEU'", "DEU"),
             ("font-palette", "dark", "bright"),
             ("font-size-adjust", "ex-height 0.5", "0.5 ex-height"),
             (

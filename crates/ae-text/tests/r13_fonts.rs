@@ -407,6 +407,58 @@ fn wpt_variable_font_shaped_and_painted_geometry_track_every_axis() -> Result<()
 }
 
 #[test]
+fn shaped_advances_keep_fractional_variation_deltas() -> Result<(), TextError> {
+    // Fonts whose advances vary through `HVAR`, with and without `avar` 2, at
+    // axis values that fall between masters.
+    for path in [
+        "css/css-fonts/resources/avar/DesignSpaceWarpTestAvar2[opsz,wdth,wght].ttf",
+        "css/css-fonts/resources/avar/rvrnTestAvar1[opsz,wdth,wght].ttf",
+        "css/css-fonts/support/fonts/RobotoExtremo-VF.subset.ttf",
+        "css/css-fonts/variations/resources/Inter.var.subset.ttf",
+    ] {
+        let Some(bytes) = corpora_font(path) else {
+            continue;
+        };
+        let face = Face::from_bytes(&bytes, 0)?;
+        let set = FontSet::new(vec![face.clone()]);
+        for (tag, value) in [
+            ("wght", 451.7),
+            ("wght", 733.3),
+            ("wdth", 87.3),
+            ("opsz", 21.9),
+        ] {
+            let query = FontQuery {
+                size_px: 100.0,
+                variations: vec![(tag.to_owned(), value)],
+                optical_sizing: false,
+                ..FontQuery::default()
+            };
+            for ch in ["a", "H", "o"] {
+                let shaped = shape_text(ch, &query, &set)?;
+                let Some(cluster) = shaped.clusters.first().filter(|cluster| !cluster.missing)
+                else {
+                    continue;
+                };
+                let gid = cluster
+                    .glyphs
+                    .first()
+                    .ok_or(TextError::InvalidFont)?
+                    .glyph_id;
+                let instance = face
+                    .glyph_advance_px(gid, 100.0, &face.resolve_variations(&query))
+                    .ok_or(TextError::InvalidFont)?;
+                assert!(
+                    (cluster.advance - instance).abs() < 2.0e-3,
+                    "{path} {tag}={value} {ch}: shaped {} != instance {instance}",
+                    cluster.advance
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn macos_apple_color_emoji_exposes_sbix_bitmap_glyph() -> Result<(), TextError> {
     let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Color Emoji.ttc") else {
         return Ok(());

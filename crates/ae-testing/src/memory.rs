@@ -314,6 +314,24 @@ pub fn process_tree_pids(root: u32) -> Result<Vec<u32>, MemoryError> {
     }
 }
 
+/// Whether `pid`, still listed in the tree, has ended and only awaits its
+/// parent. Without `/proc` the tree walk is the whole check.
+fn has_exited(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit_once(')').is_some_and(|(_, rest)| {
+                matches!(rest.trim_start().chars().next(), Some('Z' | 'X'))
+            })
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// Parses the parent pid out of a `/proc/<pid>/stat` line.
 ///
 /// The second field (`comm`) may contain spaces and parentheses, so fields
@@ -809,6 +827,31 @@ impl AuxTabsSession {
             .and_then(|(_, bytes)| bytes.trim().parse::<u64>().ok())
             .ok_or_else(|| harness(format!("unparsable leak answer {line:?}")))?;
         Ok(retained)
+    }
+
+    /// Confirms that the renderer of every tab is still running. A renderer
+    /// that died takes its memory out of the tree, so a sample without this
+    /// check reads a crash as a saving.
+    ///
+    /// # Errors
+    /// Returns [`MemoryError::Harness`] naming a renderer that is gone.
+    pub fn every_renderer_runs(&self) -> Result<(), MemoryError> {
+        if self.renderer_pids.len() != self.tabs {
+            return Err(harness(format!(
+                "the browser named {} renderers for {} tabs",
+                self.renderer_pids.len(),
+                self.tabs
+            )));
+        }
+        let tree = process_tree_pids(self.shell_pid)?;
+        match self
+            .renderer_pids
+            .iter()
+            .find(|pid| !tree.contains(pid) || has_exited(**pid))
+        {
+            Some(pid) => Err(harness(format!("renderer {pid} died during the run"))),
+            None => Ok(()),
+        }
     }
 
     /// Asks the browser to shut down cleanly and reaps the process.
@@ -1318,6 +1361,7 @@ pub fn measure_aux_tabs(
         }
     }
     let settled = settle_tree_pss(session.shell_pid, settle)?;
+    session.every_renderer_runs()?;
     session.shutdown()?;
     Ok(MemoryRow {
         tabs,
@@ -1630,6 +1674,32 @@ mod tests {
             grown.bytes,
             leaked.bytes
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_renderer_that_died_fails_the_measurement() -> Result<(), MemoryError> {
+        let config = AuxBrowserConfig {
+            shell_bin: locate_workspace_binary("ae-shell")?,
+            renderer_bin: locate_workspace_binary("ae-renderer")?,
+        };
+        let server = FixtureServer::start(vec![(
+            "/memlab/article.html".to_owned(),
+            fixture_page_html(64 * 1024),
+        )])?;
+        let session = AuxTabsSession::launch(&config, &server.url("/memlab/article.html"), 1)?;
+        session.every_renderer_runs()?;
+        let killed = Command::new("kill")
+            .args(["-9", &session.renderer_pids[0].to_string()])
+            .status()
+            .map_err(|error| harness(format!("kill the renderer: {error}")))?;
+        assert!(killed.success());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while session.every_renderer_runs().is_ok() {
+            assert!(Instant::now() < deadline, "the dead renderer still counts");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         Ok(())
     }
 

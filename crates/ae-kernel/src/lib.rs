@@ -651,9 +651,24 @@ impl RendererHandle {
     /// # Errors
     /// Returns [`KernelError`] when the command cannot be written.
     pub fn destroy_view(&mut self, view: ViewId) -> Result<(), KernelError> {
-        self.bulk.forget_view(view);
         // The ring stays mapped: the view id survives the document swap.
-        Ok(self.channel.send(&KernelToRenderer::DestroyView { view })?)
+        self.drop_view(view, true)
+    }
+
+    /// [`Self::destroy_view`] for a view that will have no further document:
+    /// its frame ring goes too, here and in the renderer.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the command cannot be written.
+    pub fn close_view(&mut self, view: ViewId) -> Result<(), KernelError> {
+        self.rings.remove(&view);
+        self.drop_view(view, false)
+    }
+
+    fn drop_view(&mut self, view: ViewId, keep_ring: bool) -> Result<(), KernelError> {
+        self.bulk.forget_view(view);
+        let message = KernelToRenderer::DestroyView { view, keep_ring };
+        Ok(self.channel.send(&message)?)
     }
 
     /// Cancels a task without waiting for its outcome.

@@ -460,8 +460,9 @@ pub(crate) fn encode_kernel_v5(msg: &KernelToRenderer) -> Result<Vec<u8>, WireEr
             height: *height,
             scale_milli: *scale_milli,
         },
-        KernelToRenderer::DestroyView { view } => v5::LegacyKernel::DestroyView {
+        KernelToRenderer::DestroyView { view, keep_ring } => v5::LegacyKernel::DestroyView {
             view: to_gview(*view)?,
+            keep_ring: *keep_ring,
         },
         KernelToRenderer::LoadDocument {
             view,
@@ -744,8 +745,9 @@ pub(crate) fn decode_kernel_v5(bytes: &[u8]) -> Result<KernelToRenderer, WireErr
             height,
             scale_milli,
         },
-        v5::LegacyKernel::DestroyView { view } => KernelToRenderer::DestroyView {
+        v5::LegacyKernel::DestroyView { view, keep_ring } => KernelToRenderer::DestroyView {
             view: from_gview(view)?,
+            keep_ring,
         },
         v5::LegacyKernel::LoadDocument {
             view,

@@ -698,6 +698,9 @@ pub enum KernelToRenderer {
     DestroyView {
         /// View generation to drop.
         view: ViewId,
+        /// Whether the frame ring stays for the view's next document. `false`
+        /// when the view itself is closing.
+        keep_ring: bool,
     },
     /// Loads a document into a view and returns one frame.
     LoadDocument {
@@ -976,7 +979,7 @@ impl KernelToRenderer {
     pub const fn view(&self) -> Option<ViewId> {
         match self {
             Self::CreateView { view, .. }
-            | Self::DestroyView { view }
+            | Self::DestroyView { view, .. }
             | Self::LoadDocument { view, .. }
             | Self::LoadDocumentShm { view, .. }
             | Self::Tick { view, .. }
@@ -1653,7 +1656,10 @@ mod tests {
                 view: view()?,
                 frame: frame()?,
             },
-            KernelToRenderer::DestroyView { view: view()? },
+            KernelToRenderer::DestroyView {
+                view: view()?,
+                keep_ring: true,
+            },
             KernelToRenderer::Accessibility {
                 view: view()?,
                 nav: NavId::new(3),

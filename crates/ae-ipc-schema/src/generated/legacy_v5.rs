@@ -1917,10 +1917,13 @@ pub enum LegacyKernel {
         /// Field `frame`.
         frame: FrameSeq,
     },
-    /// Message `DestroyView`.
+    /// Drops the document of a view. The frame ring stays for the next
+    /// document unless the view itself is closing.
     DestroyView {
         /// Field `view`.
         view: ViewId,
+        /// Field `keep_ring`.
+        keep_ring: bool,
     },
     /// Message `Accessibility`.
     Accessibility {
@@ -2113,7 +2116,7 @@ pub trait LegacyKernelHandler {
     /// Handles [`LegacyKernel::FrameRelease`].
     fn on_frame_release(&mut self, view: ViewId, frame: FrameSeq) -> Result<(), Self::Error>;
     /// Handles [`LegacyKernel::DestroyView`].
-    fn on_destroy_view(&mut self, view: ViewId) -> Result<(), Self::Error>;
+    fn on_destroy_view(&mut self, view: ViewId, keep_ring: bool) -> Result<(), Self::Error>;
     /// Handles [`LegacyKernel::Accessibility`].
     fn on_accessibility(
         &mut self,
@@ -2386,9 +2389,10 @@ pub fn encode_legacy_kernel_into(
             view.encode(&mut w);
             frame.encode(&mut w);
         }
-        LegacyKernel::DestroyView { view } => {
+        LegacyKernel::DestroyView { view, keep_ring } => {
             w.write_legacy_header(INTERFACE_VERSION, 21);
             view.encode(&mut w);
+            w.write_bool(*keep_ring);
         }
         LegacyKernel::Accessibility { view, nav, request } => {
             w.write_legacy_header(INTERFACE_VERSION, 22);
@@ -2590,6 +2594,7 @@ pub fn decode_legacy_kernel(
         },
         21 => LegacyKernel::DestroyView {
             view: ViewId::decode(&mut r)?,
+            keep_ring: r.read_bool()?,
         },
         22 => LegacyKernel::Accessibility {
             view: ViewId::decode(&mut r)?,
@@ -2764,7 +2769,7 @@ pub fn dispatch_legacy_kernel<H: LegacyKernelHandler>(
             receiver.on_attach_ring(view, name, bytes)
         }
         LegacyKernel::FrameRelease { view, frame } => receiver.on_frame_release(view, frame),
-        LegacyKernel::DestroyView { view } => receiver.on_destroy_view(view),
+        LegacyKernel::DestroyView { view, keep_ring } => receiver.on_destroy_view(view, keep_ring),
         LegacyKernel::Accessibility { view, nav, request } => {
             receiver.on_accessibility(view, nav, request)
         }
@@ -3022,7 +3027,11 @@ pub fn trace_legacy_kernel(bytes: &[u8], handles: &[RawHandle]) -> Result<String
             view.trace(),
             frame.trace()
         ),
-        LegacyKernel::DestroyView { view } => format!("DestroyView {{ view={} }}", view.trace()),
+        LegacyKernel::DestroyView { view, keep_ring } => format!(
+            "DestroyView {{ view={}, keep_ring={} }}",
+            view.trace(),
+            format!("{}", keep_ring)
+        ),
         LegacyKernel::Accessibility { view, nav, request } => format!(
             "Accessibility {{ view={}, nav={}, request={} }}",
             view.trace(),
@@ -4594,6 +4603,7 @@ mod generated_tests {
             },
             LegacyKernel::DestroyView {
                 view: ViewId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                keep_ring: true,
             },
             LegacyKernel::Accessibility {
                 view: ViewId::new(1).ok_or(WireError::InvalidDomainValue)?,

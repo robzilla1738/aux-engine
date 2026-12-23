@@ -313,7 +313,7 @@ legacy_kernel_frame = {
         18 => { view: view_id, nav: nav_id, request: u64le, ime: legacy_ime_kind, text: utf8_bytes<len: u32le | { 0..=MAX_BULK_BYTES }> }, // Ime
         19 => { view: view_id, name: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>, bytes: u32le }, // AttachRing
         20 => { view: view_id, frame: frame_seq }, // FrameRelease
-        21 => { view: view_id }, // DestroyView
+        21 => { view: view_id, keep_ring: u8 | { 0..=1 } }, // DestroyView
         22 => { view: view_id, nav: nav_id, request: u64le }, // Accessibility
         23 => { view: view_id, nav: nav_id, request: u64le, op: legacy_dom_op }, // Dom
         24 => { bytes: u32le }, // AttachFonts

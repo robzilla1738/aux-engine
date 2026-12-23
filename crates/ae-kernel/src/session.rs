@@ -1216,8 +1216,10 @@ impl IsolatedSession {
                 guard.alloc_view().ok_or(KernelError::MissingView)?
             };
             let nav = guard.alloc_nav();
-            guard.set_frame_view(frame, Some(view_id));
-            Some(self.views.open_with_view(frame, process_id, view_id, nav))
+            let opened = self.views.open_with_view(frame, process_id, view_id, nav);
+            // A frame keeps its first view id; closing the tab must name that one.
+            guard.set_frame_view(frame, Some(opened.0));
+            Some(opened)
         } else {
             self.views.open(frame, process_id)
         };

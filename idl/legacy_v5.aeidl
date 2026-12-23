@@ -376,8 +376,11 @@ interface LegacyV5 @id(13) @version(6) @legacy_header {
             view: ViewId,
             frame: FrameSeq,
         }
+        /// Drops the document of a view. The frame ring stays for the next
+        /// document unless the view itself is closing.
         DestroyView = 21 {
             view: ViewId,
+            keep_ring: bool,
         }
         Accessibility = 22 {
             view: ViewId,

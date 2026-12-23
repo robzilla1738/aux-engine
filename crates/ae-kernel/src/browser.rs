@@ -477,12 +477,22 @@ impl SharedRenderer {
     }
 
     pub(crate) fn destroy_view(&mut self, view: ViewId) -> Result<(), KernelError> {
+        self.forget_view(view);
+        self.handle.destroy_view(view)
+    }
+
+    /// Destroys a view for good, with its frame ring.
+    pub(crate) fn close_view(&mut self, view: ViewId) -> Result<(), KernelError> {
+        self.forget_view(view);
+        self.handle.close_view(view)
+    }
+
+    fn forget_view(&mut self, view: ViewId) {
         while self.pop_queued(view).is_some() {}
         self.inbox.remove(&view);
         self.views.remove(&view);
         self.request_views.retain(|_, v| *v != view);
         self.task_views.retain(|_, v| *v != view);
-        self.handle.destroy_view(view)
     }
 
     pub(crate) fn cancel(&mut self, task: TaskId) -> Result<(), KernelError> {
@@ -1057,7 +1067,7 @@ impl BrowserKernel {
             && let Ok(mut guard) = shared.lock()
         {
             if let Some(view) = entry.view {
-                let _ = guard.destroy_view(view);
+                let _ = guard.close_view(view);
             }
             guard.ref_count = guard.ref_count.saturating_sub(1);
             guard.ref_count == 0

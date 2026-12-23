@@ -1516,11 +1516,16 @@ impl State {
                     }
                 }
             }
-            KernelToRenderer::DestroyView { view } => {
-                // The document goes; the ring is carried to the next one.
-                if let Some(mut page) = self.views.remove(&view)
-                    && let Some(ring) = page.take_ring()
-                {
+            KernelToRenderer::DestroyView { view, keep_ring } => {
+                // The document goes; the ring is carried to the next one,
+                // unless the view is closing.
+                let ring = self
+                    .views
+                    .remove(&view)
+                    .and_then(|mut page| page.take_ring());
+                if !keep_ring {
+                    self.rings.remove(&view);
+                } else if let Some(ring) = ring {
                     self.rings.insert(view, ring);
                 }
             }
@@ -1837,7 +1842,7 @@ const _: PixelFormat = FRAME_FORMAT;
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlState, KernelToRenderer, MAX_PENDING_COMMANDS};
+    use super::{ControlState, KernelToRenderer, MAX_PENDING_COMMANDS, QueuedCommand, State, Wire};
     use ae_ipc_schema::{NavId, ViewId};
 
     fn hit_test(view: u64, request: u64) -> Option<KernelToRenderer> {
@@ -1870,6 +1875,46 @@ mod tests {
         }
         let last = 1_000 + MAX_PENDING_COMMANDS as u64;
         assert_eq!(dropped_by_the_next_take(&control), Some(vec![last]));
+        Ok(())
+    }
+
+    #[test]
+    fn destroying_a_view_is_accepted_however_full_its_queue_is() -> Result<(), &'static str> {
+        let control = ControlState::new();
+        for request in 0..MAX_PENDING_COMMANDS as u64 {
+            control.push_command(hit_test(1, 1 + request).ok_or("view id")?, None);
+        }
+        let view = ViewId::new(1).ok_or("view id")?;
+        let destroy = KernelToRenderer::DestroyView {
+            view,
+            keep_ring: false,
+        };
+        control.push_command(destroy.clone(), None);
+        for _ in 0..MAX_PENDING_COMMANDS {
+            assert_eq!(dropped_by_the_next_take(&control), Some(Vec::new()));
+        }
+        let (last, dropped) = control.next_command().map_err(|_| "closed")?;
+        assert!(matches!(last, QueuedCommand::Command { cmd, .. } if cmd == destroy));
+        assert_eq!(dropped, Vec::<u64>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_closing_view_gives_up_its_ring() -> Result<(), Box<dyn std::error::Error>> {
+        let (_kernel, renderer) = ae_ipc::channel_pair()?;
+        let mut writer = renderer.split_writer()?;
+        let control = ControlState::new();
+        let view = ViewId::new(1).ok_or("view id")?;
+        let mut state = State::default();
+        let ring = ae_ipc::shm::Ring::create("renderer-test", 16)?;
+        state.rings.insert(view, ring);
+        for (keep_ring, kept) in [(true, 1), (false, 0)] {
+            let destroy = KernelToRenderer::DestroyView { view, keep_ring };
+            state
+                .dispatch(&mut writer, destroy, None, &control, Wire::Current)
+                .map_err(|_| "dispatch")?;
+            assert_eq!(state.rings.len(), kept, "keep_ring {keep_ring}");
+        }
         Ok(())
     }
 }

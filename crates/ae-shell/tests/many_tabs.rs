@@ -60,5 +60,22 @@ fn a_hundred_and_twenty_tabs_open_on_one_site() -> TestResult {
         "{added} descriptors for {} more tabs",
         TABS - 1
     );
+    // Closing a tab frees its ring, also after the tab has gone elsewhere.
+    for (index, tab) in tabs.iter_mut().enumerate() {
+        tab.navigate_root(
+            &format!("https://many.test/tab-{index}/next"),
+            &format!("<!doctype html><p id=mark>next {index}</p>"),
+        )?;
+    }
+    for tab in tabs.drain(1..) {
+        tab.shutdown()?;
+    }
+    let left = open_descriptors()?.saturating_sub(descriptors_after_first);
+    assert!(left < TABS / 10, "{left} descriptors left by closed tabs");
+    let root = tabs[0].root_frame();
+    assert_eq!(
+        tabs[0].evaluate_in_frame(root, "document.getElementById('mark').textContent")?,
+        "next 0"
+    );
     Ok(())
 }

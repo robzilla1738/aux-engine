@@ -36,6 +36,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Ubuntu 24.04 denies unprivileged user namespaces, which the engine's
+      # sandbox is built on.
+      - name: Allow the sandbox on the Linux runner
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:

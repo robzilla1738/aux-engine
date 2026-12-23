@@ -493,6 +493,19 @@ pub(crate) fn is_supported_image_mime(raw: &str) -> bool {
         || essence.eq_ignore_ascii_case("image/svg+xml")
 }
 
+/// Image cache key for one reference: the loader's resource key plus the
+/// URL fragment, because a fragment (`#svgView(...)`, `#xywh=...`, a `view`
+/// id) changes what the same resource decodes to.
+fn image_variant_key(resolved: String, raw: &str) -> String {
+    if resolved.contains('#') {
+        return resolved;
+    }
+    match raw.split_once('#') {
+        Some((_, fragment)) if !fragment.is_empty() => format!("{resolved}#{fragment}"),
+        _ => resolved,
+    }
+}
+
 /// Extracts an explicit pixel display size hint for an `<img>` element when
 /// both `width` and `height` HTML attributes are positive integers, scaled by
 /// `dppx`. Returns `None` when either axis is absent/auto.
@@ -553,7 +566,7 @@ pub(crate) fn load_page_images(
     let mut raw_by_key: HashMap<String, String> = HashMap::new();
     let mut record_url = |raw: &str| -> Option<String> {
         let loader = loader?;
-        let key = loader.resolve_key(raw)?;
+        let key = image_variant_key(loader.resolve_key(raw)?, raw);
         raw_by_key
             .entry(key.clone())
             .or_insert_with(|| raw.to_owned());
@@ -730,7 +743,12 @@ pub(crate) fn load_page_images(
             by_url: pixels,
             by_slot,
             natural: image_natural,
-            resolve_url: loader.map(PageLoader::url_resolver),
+            resolve_url: loader.map(|l| {
+                let resolve = l.url_resolver();
+                let wrapped: ae_paint::UrlResolver =
+                    Arc::new(move |raw: &str| Some(image_variant_key(resolve(raw)?, raw)));
+                wrapped
+            }),
             canvas,
             frames: HashMap::new(),
             svg: HashMap::new(),
@@ -836,6 +854,16 @@ fn svg_natural_intrinsic_px_for_fragment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn references_differing_only_in_fragment_are_separate_images() {
+        let key = "https://example.test/a.svg";
+        let first = image_variant_key(key.to_owned(), "a.svg#svgView(viewBox(0,0,1,1))");
+        let second = image_variant_key(key.to_owned(), "a.svg#svgView(viewBox(0,0,2,2))");
+        assert_ne!(first, second);
+        assert_eq!(image_variant_key(key.to_owned(), "a.svg#"), key);
+        assert_eq!(image_variant_key(first.clone(), "a.svg#other"), first);
+    }
 
     #[test]
     fn image_lru_cache_enforces_byte_budget_and_lru_order() -> Result<(), ae_raster::RasterError> {

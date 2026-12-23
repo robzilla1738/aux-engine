@@ -81,6 +81,7 @@ On a virtualized Linux host, so not a claim against the targets: warm start to t
 - A script task that runs longer than its budget is stopped.
 - IndexedDB is not available to pages, and pages have no workers.
 - Tier 2 and Tier 3 can return a wrong value for `x && true` and `x || false`.
+- Two `css-color` reftests that passed on December 21 fail: an underline is painted below the background of the text it belongs to, and `currentcolor` in a filter ignores `::first-line`.
 - Live pages do not meet the 2 ms limit on major garbage-collection steps (JS-05 is reopened).
 - Extremely deep markup can exhaust the native stack and end the process. HTML and CSS parsing, SVG, XSLT, layout and paint recurse without the stack check that script execution has.
 - Recursion that keeps a lot of data per level can use 1.5 to 3 GB before it reaches the limit.

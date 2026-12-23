@@ -347,13 +347,7 @@ fn execute() -> Result<(), String> {
 /// Applies `--enforce` and `--negative-control` exit semantics.
 fn finish(parsed: &LabArgs, inputs: &LabInputs, gates: &[Gate]) -> Result<(), String> {
     if parsed.negative_control() {
-        check_negative_controls(inputs)?;
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(
-            out,
-            "perf-lab: both negative controls turned their gates red (as they must)"
-        );
-        return Ok(());
+        return check_negative_controls(inputs);
     }
     if parsed.exit_policy == ExitPolicy::Enforce {
         let blocked: Vec<String> = gates
@@ -371,12 +365,33 @@ fn finish(parsed: &LabArgs, inputs: &LabInputs, gates: &[Gate]) -> Result<(), St
     Ok(())
 }
 
-/// Verifies both deliberate breaks turned their gates red.
+/// Verifies both deliberate breaks turned their gates red, judging each even
+/// when the other failed.
 fn check_negative_controls(inputs: &LabInputs) -> Result<(), String> {
-    let Some(memory) = &inputs.memory else {
-        return Err("negative control needs the memory lab to run".to_owned());
-    };
-    check_leak_control(memory)?;
+    let leak = inputs.memory.as_ref().map_or_else(
+        || Err("negative control needs the memory lab to run".to_owned()),
+        check_leak_control,
+    );
+    let delay = check_delay_control(inputs);
+    for (control, result) in [("leaked-document", &leak), ("delayed-page", &delay)] {
+        if result.is_ok() {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(
+                out,
+                "perf-lab: the {control} control turned its gate red (as it must)"
+            );
+        }
+    }
+    let failures: Vec<String> = [leak, delay].into_iter().filter_map(Result::err).collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// The delayed page has to slow the measured start and miss the budget.
+fn check_delay_control(inputs: &LabInputs) -> Result<(), String> {
     let Some(startup) = &inputs.startup else {
         return Err("negative control needs the startup lab to run".to_owned());
     };
@@ -1633,6 +1648,21 @@ mod tests {
         assert!(run(Err("at 10 tabs".to_owned()), Ok(verdict(true))).is_err());
         assert!(run(Ok(verdict(false)), Err("at 10 tabs".to_owned())).is_err());
         assert!(check_leak_control(&memory_outcome(Ok(verdict(true)))).is_err());
+    }
+
+    /// One control failing must not hide what the other showed.
+    #[test]
+    fn both_negative_controls_are_judged() {
+        let mut broken = inputs(false, Some(disturbed_outcome()));
+        let mut outcome = memory_outcome(Err("at 10 tabs".to_owned()));
+        outcome.clean = Some(CleanRun {
+            rows: Vec::new(),
+            verdict: Err("at 10 tabs".to_owned()),
+        });
+        broken.memory = Some(outcome);
+        let message = check_negative_controls(&broken).err().unwrap_or_default();
+        assert!(message.contains("at 10 tabs"), "{message}");
+        assert!(message.contains("delayed-page"), "{message}");
     }
 
     #[test]

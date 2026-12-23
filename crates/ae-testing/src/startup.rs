@@ -15,6 +15,12 @@
 //! page whose first paint is delayed by a synchronous script: a measurement
 //! that does not grow by that delay is broken, and the budget gate must turn
 //! red under it.
+//!
+//! No launch is ever discarded. The gate passes only when the median of every
+//! launch is inside the budget: a disturbed host can only add time. Whether a
+//! median over budget is the browser's doing is judged from host probes that
+//! run between launches, while no browser is running, because a browser can
+//! raise the hypervisor steal and scheduler delay seen during its own launch.
 
 use std::fmt;
 use std::io::{BufRead as _, BufReader};
@@ -39,19 +45,8 @@ pub const STARTUP_MIN_LAUNCHES: usize = 30;
 /// Synchronous first-paint delay of the negative-control page, milliseconds.
 pub const CONTROL_DELAY_MS: u64 = 400;
 
-/// Scheduler run delay above which a launch is unfit, nanoseconds.
-///
-/// Cloud hypervisors steal 0% to over 30% of CPU; a launch the host
-/// disturbed is repeated and its time never backs a verdict.
-pub const UNFIT_RUN_DELAY_NS: u64 = 20_000_000;
-
-/// Hypervisor steal above this fraction of the launch window's CPU time
-/// marks the launch unfit.
-pub const UNFIT_STEAL_CPU_FRACTION: f64 = 0.02;
-
-/// Hard cap on repeats while collecting undisturbed launches, as a multiple
-/// of the requested series length.
-pub const MAX_LAUNCH_ATTEMPT_FACTOR: usize = 5;
+/// How long one host probe keeps every CPU busy.
+pub const HOST_PROBE_WINDOW: Duration = Duration::from_millis(200);
 
 /// Page cache state of a launch series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,86 +106,110 @@ pub struct LaunchSample {
     /// event line carried one (cross-check only, never the gated figure).
     pub internal_ns: Option<u64>,
     /// Hypervisor CPU steal ticks across the launch window, when reported.
+    /// Recorded only: the browser's own load raises it.
     pub steal_ticks: Option<u64>,
     /// Steal as a fraction of the window's CPU time (ticks at `USER_HZ` 100
-    /// over wall time times CPU count), when reported.
+    /// over wall time times CPU count), when reported. Recorded only.
     pub steal_fraction: Option<f64>,
     /// The browser process's scheduler run delay at first frame, when
-    /// reported.
+    /// reported. Recorded only.
     pub run_delay_ns: Option<u64>,
 }
 
-impl LaunchSample {
-    /// Whether the host left this launch undisturbed: hypervisor steal
-    /// inside [`UNFIT_STEAL_CPU_FRACTION`] and scheduler run delay inside
-    /// [`UNFIT_RUN_DELAY_NS`]. A disturbed launch's time never backs a
-    /// verdict. Hosts that report neither counter (macOS) count as fit; the
-    /// lab host's discipline is recorded separately.
+/// What a launch series says about the startup budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupVerdict {
+    /// The median of every launch is inside the budget.
+    Pass,
+    /// The median is over budget, and stays over it after crediting the
+    /// browser with all the CPU the host probes saw withheld.
+    Fail,
+    /// The series cannot tell: there are too few launches, or the median is
+    /// over budget by no more than the host's disturbance could explain.
+    Unmeasured,
+}
+
+impl StartupVerdict {
+    /// Stable label for documents.
     #[must_use]
-    pub fn is_fit(&self) -> bool {
-        self.steal_fraction.unwrap_or(0.0) <= UNFIT_STEAL_CPU_FRACTION
-            && self.run_delay_ns.unwrap_or(0) <= UNFIT_RUN_DELAY_NS
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Unmeasured => "unmeasured",
+        }
     }
 }
 
-/// A full launch series in one page-cache mode. `samples` records every
-/// attempt with its interference counters; only undisturbed samples back
-/// percentiles and verdicts.
+/// A full launch series in one page-cache mode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartupRun {
     /// Cache mode of every launch in this run.
     pub mode: PageCacheMode,
-    /// Undisturbed launches the series asked for.
+    /// Launches the series asked for.
     pub requested: usize,
-    /// One sample per attempted launch, in order, fitness recorded.
+    /// One sample per launch, in order.
     pub samples: Vec<LaunchSample>,
+    /// [`probe_host_steal`] before the first launch and after every launch,
+    /// so launch `i` lies between probes `i` and `i + 1`.
+    pub host_probes: Vec<Option<f64>>,
 }
 
 impl StartupRun {
-    /// The undisturbed samples, in launch order.
-    #[must_use]
-    pub fn fit_samples(&self) -> Vec<&LaunchSample> {
-        self.samples.iter().filter(|s| s.is_fit()).collect()
-    }
-
-    /// Launches the host disturbed (their times back no verdict).
-    #[must_use]
-    pub fn unfit_discarded(&self) -> usize {
-        self.samples.len() - self.fit_samples().len()
-    }
-
-    /// Whether the host produced the requested undisturbed launches.
-    #[must_use]
-    pub fn host_fit(&self) -> bool {
-        self.fit_samples().len() >= self.requested
-    }
-
-    /// Sorted undisturbed wall-clock samples in nanoseconds.
+    /// Sorted wall-clock samples of every launch in nanoseconds.
     #[must_use]
     pub fn sorted_wall_ns(&self) -> Vec<u64> {
-        let mut sorted: Vec<u64> = self
-            .fit_samples()
-            .iter()
-            .map(|sample| sample.wall_ns)
-            .collect();
+        let mut sorted: Vec<u64> = self.samples.iter().map(|sample| sample.wall_ns).collect();
         sorted.sort_unstable();
         sorted
     }
 
-    /// Undisturbed wall-clock percentile in nanoseconds (nearest-rank).
+    /// Wall-clock percentile over every launch in nanoseconds (nearest-rank).
     #[must_use]
     pub fn percentile_wall_ns(&self, percent: u32) -> u64 {
         percentile_ns(&self.sorted_wall_ns(), percent)
     }
 
-    /// Percentile over every attempt, disturbed included: sensitivity
-    /// checks only (the negative control's injected delay dwarfs host
-    /// noise), never a budget verdict.
+    /// Median share of CPU the hypervisor withheld from the probes around
+    /// each launch; zero where the host reports no steal.
     #[must_use]
-    pub fn percentile_wall_ns_raw(&self, percent: u32) -> u64 {
-        let mut sorted: Vec<u64> = self.samples.iter().map(|sample| sample.wall_ns).collect();
-        sorted.sort_unstable();
-        percentile_ns(&sorted, percent)
+    pub fn host_withheld_fraction(&self) -> f64 {
+        let mut around: Vec<f64> = self
+            .host_probes
+            .windows(2)
+            .map(|pair| {
+                let reported: Vec<f64> = pair.iter().copied().flatten().collect();
+                let count = f64::from(u32::try_from(reported.len().max(1)).unwrap_or(u32::MAX));
+                reported.iter().sum::<f64>() / count
+            })
+            .collect();
+        around.sort_unstable_by(f64::total_cmp);
+        around.get(around.len() / 2).copied().unwrap_or(0.0)
+    }
+
+    /// Judges the series against [`COLD_START_BUDGET_NS`].
+    ///
+    /// A probe keeps every CPU busy, so it feels at least the steal a launch
+    /// does; crediting that whole share back favours the browser, and a
+    /// median still over budget is its own.
+    #[must_use]
+    pub fn verdict(&self) -> StartupVerdict {
+        if self.samples.len() < self.requested.max(1) {
+            return StartupVerdict::Unmeasured;
+        }
+        let median = self.percentile_wall_ns(50);
+        if median <= COLD_START_BUDGET_NS {
+            return StartupVerdict::Pass;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let own_share = median as f64 * (1.0 - self.host_withheld_fraction().clamp(0.0, 1.0));
+        #[allow(clippy::cast_precision_loss)]
+        let budget = COLD_START_BUDGET_NS as f64;
+        if own_share > budget {
+            StartupVerdict::Fail
+        } else {
+            StartupVerdict::Unmeasured
+        }
     }
 }
 
@@ -207,14 +226,10 @@ pub fn percentile_ns(sorted: &[u64], percent: u32) -> u64 {
     sorted[index]
 }
 
-/// Whether a launch series meets the 150 ms budget at its undisturbed
-/// median. A series the host disturbed out of its requested sample count
-/// fails closed (the gate reports it unmeasured, never a pass).
+/// Whether a launch series meets the 150 ms budget at its median.
 #[must_use]
 pub fn check_startup_budget(run: &StartupRun) -> bool {
-    run.host_fit()
-        && !run.fit_samples().is_empty()
-        && run.percentile_wall_ns(50) <= COLD_START_BUDGET_NS
+    run.verdict() == StartupVerdict::Pass
 }
 
 /// Builds the lab's plain startup page: small, with visible content.
@@ -387,12 +402,38 @@ pub fn measure_launch(config: &AuxBrowserConfig, url: &str) -> Result<LaunchSamp
 
 /// Steal ticks (`USER_HZ` 100) over the window's CPU time (wall times CPUs).
 fn steal_cpu_fraction(steal_ticks: u64, wall_ns: u64) -> f64 {
-    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     #[allow(clippy::cast_precision_loss)]
-    let cpu_time_ns = wall_ns.max(1) as f64 * cpus as f64;
+    let cpu_time_ns = wall_ns.max(1) as f64 * cpu_count() as f64;
     #[allow(clippy::cast_precision_loss)]
     let stolen_ns = steal_ticks as f64 * 10_000_000.0;
     stolen_ns / cpu_time_ns
+}
+
+fn cpu_count() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+/// Keeps every CPU busy for [`HOST_PROBE_WINDOW`] and returns the share of
+/// that time the hypervisor withheld (`None` where it reports no steal).
+///
+/// Call it only while no browser is running: the reading then depends on the
+/// host and its other tenants, never on what is being measured.
+#[must_use]
+pub fn probe_host_steal() -> Option<f64> {
+    let before = host_steal_ticks()?;
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..cpu_count() {
+            scope.spawn(|| {
+                while started.elapsed() < HOST_PROBE_WINDOW {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+    });
+    let window_ns = elapsed_ns(started);
+    let stolen = host_steal_ticks()?.saturating_sub(before);
+    Some(steal_cpu_fraction(stolen, window_ns).min(1.0))
 }
 
 fn abort_launch(child: &mut std::process::Child, message: String) -> StartupError {
@@ -402,16 +443,11 @@ fn abort_launch(child: &mut std::process::Child, message: String) -> StartupErro
 }
 
 /// Runs `launches` measured launches of the shipping browser against `url`
-/// in the given page-cache mode.
+/// in the given page-cache mode, probing the host between them.
 ///
 /// # Errors
 /// Returns [`StartupError`] when a launch fails, or cold cache dropping is
 /// unavailable in [`PageCacheMode::Cold`].
-/// Launches until `launches` undisturbed samples exist, repeating disturbed
-/// ones, capped at [`MAX_LAUNCH_ATTEMPT_FACTOR`] times the series length.
-/// Every attempt is recorded with its interference counters; when the cap is
-/// hit first, the run comes back with `host_fit() == false` and the gate
-/// reports the host unfit instead of gating on disturbed times.
 pub fn run_startup_series(
     config: &AuxBrowserConfig,
     url: &str,
@@ -422,20 +458,19 @@ pub fn run_startup_series(
         return Err(harness("a startup series needs at least one launch"));
     }
     let mut samples = Vec::with_capacity(launches);
-    let attempt_cap = launches.saturating_mul(MAX_LAUNCH_ATTEMPT_FACTOR);
-    let mut fit = 0usize;
-    while fit < launches && samples.len() < attempt_cap {
+    let mut host_probes = vec![probe_host_steal()];
+    while samples.len() < launches {
         if mode == PageCacheMode::Cold {
             drop_page_cache()?;
         }
-        let sample = measure_launch(config, url)?;
-        fit += usize::from(sample.is_fit());
-        samples.push(sample);
+        samples.push(measure_launch(config, url)?);
+        host_probes.push(probe_host_steal());
     }
     Ok(StartupRun {
         mode,
         requested: launches,
         samples,
+        host_probes,
     })
 }
 
@@ -540,30 +575,65 @@ mod tests {
         }
     }
 
+    fn series(walls: &[u64], probe: Option<f64>) -> StartupRun {
+        StartupRun {
+            mode: PageCacheMode::Warm,
+            requested: walls.len(),
+            samples: walls.iter().map(|wall| fit_sample(*wall)).collect(),
+            host_probes: vec![probe; walls.len() + 1],
+        }
+    }
+
+    /// A browser that makes itself slow also raises its own scheduler run
+    /// delay and the steal seen during its launch. Those launches count.
     #[test]
-    fn fitness_rejects_heavy_steal_and_heavy_run_delay() {
-        assert!(fit_sample(1).is_fit());
-        let stolen = LaunchSample {
-            steal_fraction: Some(UNFIT_STEAL_CPU_FRACTION * 2.0),
-            ..fit_sample(1)
+    fn a_launch_the_browser_slowed_itself_counts() {
+        let slowed = LaunchSample {
+            steal_fraction: Some(0.4),
+            run_delay_ns: Some(400_000_000),
+            ..fit_sample(600_000_000)
         };
-        assert!(!stolen.is_fit());
-        let delayed = LaunchSample {
-            run_delay_ns: Some(UNFIT_RUN_DELAY_NS + 1),
-            ..fit_sample(1)
-        };
-        assert!(!delayed.is_fit());
-        let unreported = LaunchSample {
-            wall_ns: 1,
-            internal_ns: None,
-            steal_ticks: None,
-            steal_fraction: None,
-            run_delay_ns: None,
-        };
-        assert!(unreported.is_fit());
-        // 40 steal ticks over a 140 ms launch on 8 CPUs is ~36% stolen.
-        let fraction = steal_cpu_fraction(40, 140_000_000);
-        assert!(fraction > UNFIT_STEAL_CPU_FRACTION);
+        let mut run = series(&[50_000_000; 10], Some(0.0));
+        run.samples[..6].fill(slowed);
+        assert_eq!(run.verdict(), StartupVerdict::Fail);
+        assert!(!check_startup_budget(&run));
+    }
+
+    #[test]
+    fn only_the_host_probes_can_excuse_a_median_over_budget() {
+        let slow = [600_000_000; 3];
+        let near = [240_000_000; 3];
+        assert_eq!(series(&slow, Some(0.5)).verdict(), StartupVerdict::Fail);
+        assert_eq!(series(&slow, None).verdict(), StartupVerdict::Fail);
+        assert_eq!(series(&near, Some(0.0)).verdict(), StartupVerdict::Fail);
+        assert_eq!(
+            series(&near, Some(0.5)).verdict(),
+            StartupVerdict::Unmeasured
+        );
+        assert_eq!(
+            series(&slow, Some(1.0)).verdict(),
+            StartupVerdict::Unmeasured
+        );
+        // A disturbed host only adds time, so a median inside budget stands.
+        assert_eq!(
+            series(&[100_000_000; 3], Some(0.9)).verdict(),
+            StartupVerdict::Pass
+        );
+        // One probe can report nothing while its neighbour reports steal.
+        let mut half = series(&near, Some(0.5));
+        half.host_probes = vec![None, Some(0.5), None, Some(0.5)];
+        assert!((half.host_withheld_fraction() - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_host_probe_reads_a_share_of_cpu_time() {
+        if let Some(share) = probe_host_steal() {
+            assert!((0.0..=1.0).contains(&share), "{share}");
+        }
+        // 40 steal ticks (400 ms) over a 140 ms window is more than a third
+        // of up to eight CPUs.
+        let share = steal_cpu_fraction(40, 140_000_000);
+        assert!(share * f64::from(u32::try_from(cpu_count()).unwrap_or(u32::MAX)) > 2.8);
     }
 
     #[test]
@@ -584,45 +654,18 @@ mod tests {
     }
 
     #[test]
-    fn budget_gate_uses_the_median_and_fails_empty_runs() {
-        let fast = StartupRun {
-            mode: PageCacheMode::Warm,
-            requested: 3,
-            samples: vec![
-                fit_sample(90_000_000),
-                fit_sample(100_000_000),
-                fit_sample(900_000_000),
-            ],
-        };
+    fn budget_gate_uses_the_median_and_fails_short_runs() {
+        let fast = series(&[90_000_000, 100_000_000, 900_000_000], Some(0.0));
         assert!(check_startup_budget(&fast));
-        let slow = StartupRun {
-            mode: PageCacheMode::Cold,
-            requested: 1,
-            samples: vec![fit_sample(COLD_START_BUDGET_NS + 1)],
-        };
-        assert!(!check_startup_budget(&slow));
-        let empty = StartupRun {
-            mode: PageCacheMode::Cold,
-            requested: 1,
-            samples: Vec::new(),
-        };
-        assert!(!check_startup_budget(&empty));
-        // A host that disturbed the series out of its requested count never
-        // passes, whatever the disturbed times say.
-        let unfit_host = StartupRun {
-            mode: PageCacheMode::Warm,
-            requested: 2,
-            samples: vec![
-                fit_sample(1_000_000),
-                LaunchSample {
-                    steal_fraction: Some(0.5),
-                    ..fit_sample(1_000_000)
-                },
-            ],
-        };
-        assert!(!unfit_host.host_fit());
-        assert!(!check_startup_budget(&unfit_host));
-        assert_eq!(unfit_host.unfit_discarded(), 1);
+        assert!(!check_startup_budget(&series(
+            &[COLD_START_BUDGET_NS + 1],
+            Some(0.0)
+        )));
+        let empty = series(&[], Some(0.0));
+        assert_eq!(empty.verdict(), StartupVerdict::Unmeasured);
+        let mut short = series(&[1_000_000], Some(0.0));
+        short.requested = 2;
+        assert_eq!(short.verdict(), StartupVerdict::Unmeasured);
     }
 
     #[test]
@@ -672,17 +715,14 @@ mod tests {
             2,
             PageCacheMode::Warm,
         )?;
-        // Sensitivity holds on raw attempts too: the injected delay dwarfs
-        // host noise, and a stolen-CPU host may never produce fit launches.
+        // The injected delay dwarfs host noise, on a disturbed host too.
         let injected_ns = CONTROL_DELAY_MS * 1_000_000;
         assert!(
-            control.percentile_wall_ns_raw(50)
-                >= plain
-                    .percentile_wall_ns_raw(50)
-                    .saturating_add(injected_ns / 2),
-            "control raw p50 {} did not grow over plain raw p50 {}",
-            control.percentile_wall_ns_raw(50),
-            plain.percentile_wall_ns_raw(50)
+            control.percentile_wall_ns(50)
+                >= plain.percentile_wall_ns(50).saturating_add(injected_ns / 2),
+            "control p50 {} did not grow over plain p50 {}",
+            control.percentile_wall_ns(50),
+            plain.percentile_wall_ns(50)
         );
         Ok(())
     }

@@ -21,6 +21,10 @@
 //! On a virtualized host every result is a smoke test: the tool refuses to
 //! record or print any claim against Chrome from such a host.
 //!
+//! `--enforce` exits non-zero when a gate fails or could not be measured.
+//! Only gates the operator switched off with `--skip-browser-labs` are
+//! skipped. The startup verdict is described in [`ae_testing::startup`].
+//!
 //! `--negative-control` runs the memory lab with one leaked document per tab
 //! and the startup lab against a page whose first paint is synchronously
 //! delayed, exiting zero only when both deliberate breaks turn their gates
@@ -51,9 +55,9 @@ use ae_testing::receipt::{
 };
 use ae_testing::startup::{
     COLD_START_BUDGET_NS, CONTROL_DELAY_MS, PageCacheMode, SPARE_ASSIGN_BUDGET_NS,
-    STARTUP_MIN_LAUNCHES, SpareAssignSample, StartupError, StartupRun, check_spare_assign,
-    check_startup_budget, control_page_html, locate_renderer_binary, run_startup_series,
-    sample_spare_assign, startup_page_html,
+    STARTUP_MIN_LAUNCHES, SpareAssignSample, StartupError, StartupRun, StartupVerdict,
+    check_spare_assign, check_startup_budget, control_page_html, locate_renderer_binary,
+    run_startup_series, sample_spare_assign, startup_page_html,
 };
 
 /// Stable schema identifier of the lab evidence document.
@@ -213,8 +217,11 @@ struct Gate {
 enum GateState {
     Pass,
     Fail(String),
+    /// The lab could not judge the gate; enforcement must not take that for
+    /// a pass.
+    Unmeasured(String),
+    /// The operator switched this gate off.
     Skipped(String),
-    Pending(String),
     /// Measured on a virtualized host: the comparison is recorded as a smoke
     /// test and never as a claim against the reference browser.
     Smoke(String),
@@ -225,8 +232,8 @@ impl GateState {
         let (result, detail) = match self {
             Self::Pass => return JsonValue::String("pass".to_owned()),
             Self::Fail(detail) => ("fail", detail),
+            Self::Unmeasured(detail) => ("unmeasured", detail),
             Self::Skipped(detail) => ("skipped", detail),
-            Self::Pending(detail) => ("pending_lab", detail),
             Self::Smoke(detail) => ("smoke_no_claim", detail),
         };
         JsonValue::Object(BTreeMap::from([
@@ -236,7 +243,7 @@ impl GateState {
     }
 
     const fn blocks(&self) -> bool {
-        matches!(self, Self::Fail(_))
+        matches!(self, Self::Fail(_) | Self::Unmeasured(_))
     }
 }
 
@@ -266,6 +273,8 @@ struct StartupLabOutcome {
 }
 
 struct LabInputs {
+    /// `--skip-browser-labs` was given.
+    browser_labs_skipped: bool,
     startup: Option<StartupLabOutcome>,
     startup_unavailable: Option<String>,
     spare: Option<SpareAssignSample>,
@@ -302,6 +311,7 @@ fn execute() -> Result<(), String> {
         energy.push(audit_tab_mix(active, occluded).map_err(|error| error.to_string())?);
     }
     let inputs = LabInputs {
+        browser_labs_skipped: parsed.skip_browser_labs,
         startup,
         startup_unavailable,
         spare,
@@ -336,10 +346,16 @@ fn finish(parsed: &LabArgs, inputs: &LabInputs, gates: &[Gate]) -> Result<(), St
         return Ok(());
     }
     if parsed.exit_policy == ExitPolicy::Enforce {
-        let blocked: Vec<&Gate> = gates.iter().filter(|gate| gate.state.blocks()).collect();
+        let blocked: Vec<String> = gates
+            .iter()
+            .filter(|gate| gate.state.blocks())
+            .map(|gate| match gate.state {
+                GateState::Unmeasured(_) => format!("{} (unmeasured)", gate.name),
+                _ => gate.name.to_owned(),
+            })
+            .collect();
         if !blocked.is_empty() {
-            let names: Vec<&str> = blocked.iter().map(|gate| gate.name).collect();
-            return Err(format!("lab gates blocked: {}", names.join(", ")));
+            return Err(format!("lab gates blocked: {}", blocked.join(", ")));
         }
     }
     Ok(())
@@ -368,15 +384,15 @@ fn check_negative_controls(inputs: &LabInputs) -> Result<(), String> {
              the startup budget"
         ));
     }
-    // Sensitivity over raw attempts: the injected delay dwarfs host noise,
-    // and a stolen-CPU host may never produce undisturbed launches.
-    let control_p50 = control.percentile_wall_ns_raw(50);
-    let warm_p50 = startup.warm.percentile_wall_ns_raw(50);
+    // Sensitivity holds on a disturbed host too: the injected delay dwarfs
+    // its noise.
+    let control_p50 = control.percentile_wall_ns(50);
+    let warm_p50 = startup.warm.percentile_wall_ns(50);
     let injected_ns = CONTROL_DELAY_MS.saturating_mul(1_000_000);
     if control_p50 < warm_p50.saturating_add(injected_ns / 2) {
         return Err(format!(
-            "negative control failed: delayed-page raw p50 {control_p50}ns grew less than \
-             half the injected {injected_ns}ns over the warm raw p50 {warm_p50}ns"
+            "negative control failed: delayed-page p50 {control_p50}ns grew less than \
+             half the injected {injected_ns}ns over the warm p50 {warm_p50}ns"
         ));
     }
     Ok(())
@@ -574,7 +590,7 @@ fn evaluate_gates(inputs: &LabInputs) -> Vec<Gate> {
         },
         None => Gate {
             name: "spare_assign_lt_5ms",
-            state: GateState::Skipped("ae-renderer binary not built".to_owned()),
+            state: GateState::Unmeasured("ae-renderer binary not built".to_owned()),
         },
     });
     push_memory_gates(&mut gates, inputs);
@@ -598,20 +614,27 @@ fn evaluate_gates(inputs: &LabInputs) -> Vec<Gate> {
     gates
 }
 
+/// The state of a browser lab gate that produced no measurement.
+fn absent_lab_state(inputs: &LabInputs, reason: String) -> GateState {
+    if inputs.browser_labs_skipped {
+        GateState::Skipped(reason)
+    } else {
+        GateState::Unmeasured(reason)
+    }
+}
+
 fn push_startup_gates(gates: &mut Vec<Gate>, inputs: &LabInputs) {
     let Some(startup) = &inputs.startup else {
         let reason = inputs
             .startup_unavailable
             .clone()
             .unwrap_or_else(|| "startup lab did not run".to_owned());
-        gates.push(Gate {
-            name: "startup_cold_p50_lt_150ms",
-            state: GateState::Skipped(reason.clone()),
-        });
-        gates.push(Gate {
-            name: "startup_warm_p50_lt_150ms",
-            state: GateState::Skipped(reason),
-        });
+        for name in ["startup_cold_p50_lt_150ms", "startup_warm_p50_lt_150ms"] {
+            gates.push(Gate {
+                name,
+                state: absent_lab_state(inputs, reason.clone()),
+            });
+        }
         return;
     };
     gates.push(Gate {
@@ -634,32 +657,28 @@ fn startup_gate_state(
     unavailable: Option<&str>,
 ) -> GateState {
     let Some(run) = run else {
-        return GateState::Skipped(unavailable.unwrap_or("series did not run").to_owned());
+        return GateState::Unmeasured(unavailable.unwrap_or("series did not run").to_owned());
     };
     if outcome.launches < STARTUP_MIN_LAUNCHES {
-        return GateState::Skipped(format!(
+        return GateState::Unmeasured(format!(
             "only {} launches; the gate needs at least {STARTUP_MIN_LAUNCHES}",
             outcome.launches
         ));
     }
-    if !run.host_fit() {
-        return GateState::Skipped(format!(
-            "host unfit: only {} of {} undisturbed launches in {} attempts \
-             (hypervisor steal or scheduler run delay); disturbed times back no verdict",
-            run.fit_samples().len(),
-            run.requested,
-            run.samples.len()
-        ));
-    }
-    if check_startup_budget(run) {
-        GateState::Pass
-    } else {
-        GateState::Fail(format!(
-            "{} undisturbed p50 {}ns exceeds the {COLD_START_BUDGET_NS}ns budget over {} launches",
-            run.mode.label(),
-            run.percentile_wall_ns(50),
-            run.fit_samples().len()
-        ))
+    let measured = format!(
+        "{} p50 {}ns over {} launches against the {COLD_START_BUDGET_NS}ns budget, \
+         with {:.1}% of CPU withheld from the host probes",
+        run.mode.label(),
+        run.percentile_wall_ns(50),
+        run.samples.len(),
+        run.host_withheld_fraction() * 100.0
+    );
+    match run.verdict() {
+        StartupVerdict::Pass => GateState::Pass,
+        StartupVerdict::Fail => GateState::Fail(measured),
+        StartupVerdict::Unmeasured => GateState::Unmeasured(format!(
+            "{measured}: the host disturbance could explain the excess"
+        )),
     }
 }
 
@@ -669,14 +688,12 @@ fn push_memory_gates(gates: &mut Vec<Gate>, inputs: &LabInputs) {
             .memory_unavailable
             .clone()
             .unwrap_or_else(|| "memory lab did not run".to_owned());
-        gates.push(Gate {
-            name: "memory_pss_per_tab_budget",
-            state: GateState::Skipped(reason.clone()),
-        });
-        gates.push(Gate {
-            name: "memory_pss_le_70pct_chrome",
-            state: GateState::Skipped(reason),
-        });
+        for name in ["memory_pss_per_tab_budget", "memory_pss_le_70pct_chrome"] {
+            gates.push(Gate {
+                name,
+                state: absent_lab_state(inputs, reason.clone()),
+            });
+        }
         return;
     };
     gates.push(Gate {
@@ -691,7 +708,7 @@ fn push_memory_gates(gates: &mut Vec<Gate>, inputs: &LabInputs) {
         },
     });
     let ratio_state = match (memory.verdict.within_ratio, is_virtualized(&inputs.host)) {
-        (None, _) => GateState::Pending(
+        (None, _) => GateState::Unmeasured(
             "needs the pinned Chrome (--chrome-bin, --chromedriver-bin) on this host".to_owned(),
         ),
         (Some(ok), true) => GateState::Smoke(format!(
@@ -727,7 +744,7 @@ fn emit_lab_receipt(
             GateState::Pass => pass += 1,
             GateState::Fail(_) => fail += 1,
             GateState::Skipped(_) | GateState::Smoke(_) => skip += 1,
-            GateState::Pending(_) => unrun += 1,
+            GateState::Unmeasured(_) => unrun += 1,
         }
     }
     let counts = ReceiptCounts::from_buckets(pass, fail, 0, 0, 0, skip, unrun, 0)
@@ -905,19 +922,22 @@ fn startup_run_json(run: &StartupRun) -> JsonValue {
             JsonValue::String(run.mode.label().to_owned()),
         ),
         ("requested".to_owned(), usize_number(run.requested)),
-        ("host_fit".to_owned(), JsonValue::Bool(run.host_fit())),
         (
-            "unfit_discarded".to_owned(),
-            usize_number(run.unfit_discarded()),
+            "verdict".to_owned(),
+            JsonValue::String(run.verdict().label().to_owned()),
         ),
         (
-            "fit".to_owned(),
+            "host_probe_steal".to_owned(),
             JsonValue::Array(
-                run.samples
+                run.host_probes
                     .iter()
-                    .map(|sample| JsonValue::Bool(sample.is_fit()))
+                    .map(|share| share.map_or(JsonValue::Null, JsonValue::Number))
                     .collect(),
             ),
+        ),
+        (
+            "host_withheld_fraction".to_owned(),
+            JsonValue::Number(run.host_withheld_fraction()),
         ),
         (
             "steal_cpu_fraction".to_owned(),
@@ -1262,8 +1282,8 @@ fn print_summary(report: &PerfReport, inputs: &LabInputs, gates: &[Gate]) {
         let state = match &gate.state {
             GateState::Pass => "pass".to_owned(),
             GateState::Fail(detail) => format!("FAIL {detail}"),
+            GateState::Unmeasured(detail) => format!("UNMEASURED ({detail})"),
             GateState::Skipped(detail) => format!("skipped ({detail})"),
-            GateState::Pending(detail) => format!("pending lab ({detail})"),
             GateState::Smoke(detail) => format!("smoke, no claim ({detail})"),
         };
         let _ = writeln!(stdout, "perf-lab: gate {}: {state}", gate.name);
@@ -1271,26 +1291,14 @@ fn print_summary(report: &PerfReport, inputs: &LabInputs, gates: &[Gate]) {
 }
 
 fn print_startup_run(stdout: &mut impl std::io::Write, run: &StartupRun) {
-    if run.host_fit() {
-        let _ = writeln!(
-            stdout,
-            "perf-lab: startup {} undisturbed p50 {} over {} launches (budget 150ms, {} disturbed discarded)",
-            run.mode.label(),
-            micros(u64_to_f64(run.percentile_wall_ns(50))),
-            run.fit_samples().len(),
-            run.unfit_discarded()
-        );
-    } else {
-        let _ = writeln!(
-            stdout,
-            "perf-lab: startup {} host unfit: {} of {} undisturbed in {} attempts; raw p50 {} recorded, backs no verdict",
-            run.mode.label(),
-            run.fit_samples().len(),
-            run.requested,
-            run.samples.len(),
-            micros(u64_to_f64(run.percentile_wall_ns_raw(50)))
-        );
-    }
+    let _ = writeln!(
+        stdout,
+        "perf-lab: startup {} p50 {} over {} launches (budget 150ms, {:.1}% of CPU withheld from the host probes)",
+        run.mode.label(),
+        micros(u64_to_f64(run.percentile_wall_ns(50))),
+        run.samples.len(),
+        run.host_withheld_fraction() * 100.0
+    );
 }
 
 fn print_memory_summary(stdout: &mut impl std::io::Write, inputs: &LabInputs) {
@@ -1348,6 +1356,7 @@ fn micros(nanoseconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ae_testing::startup::LaunchSample;
 
     #[test]
     fn rejects_unknown_arguments_and_bad_counts() {
@@ -1396,6 +1405,76 @@ mod tests {
             .ok_or_else(|| "chrome config should resolve".to_owned())?;
         assert!(chrome.headless);
         assert_eq!(chrome_flag_list(&chrome).len(), 2);
+        Ok(())
+    }
+
+    fn disturbed_outcome() -> StartupLabOutcome {
+        let sample = LaunchSample {
+            wall_ns: 240_000_000,
+            internal_ns: None,
+            steal_ticks: Some(100),
+            steal_fraction: Some(0.9),
+            run_delay_ns: Some(0),
+        };
+        StartupLabOutcome {
+            cold: None,
+            cold_unavailable: Some("no drop_caches".to_owned()),
+            warm: StartupRun {
+                mode: PageCacheMode::Warm,
+                requested: STARTUP_MIN_LAUNCHES,
+                samples: vec![sample; STARTUP_MIN_LAUNCHES],
+                host_probes: vec![Some(0.9); STARTUP_MIN_LAUNCHES + 1],
+            },
+            control: None,
+            launches: STARTUP_MIN_LAUNCHES,
+        }
+    }
+
+    fn inputs(browser_labs_skipped: bool, startup: Option<StartupLabOutcome>) -> LabInputs {
+        LabInputs {
+            browser_labs_skipped,
+            startup,
+            startup_unavailable: None,
+            spare: None,
+            memory: None,
+            memory_unavailable: None,
+            frames: Vec::new(),
+            energy: Vec::new(),
+            host: probe_host(),
+        }
+    }
+
+    #[test]
+    fn a_gate_that_could_not_measure_blocks_enforcement() -> Result<(), String> {
+        let outcome = disturbed_outcome();
+        assert!(startup_gate_state(&outcome, Some(&outcome.warm), None).blocks());
+        assert!(startup_gate_state(&outcome, None, Some("no drop_caches")).blocks());
+
+        let args = ["perf_lab", "--out", "o.json", "--enforce"].map(str::to_owned);
+        let parsed = parse_args(&args)?;
+        // Browser binaries missing: nothing was measured, so nothing passed.
+        let unmeasured = inputs(false, None);
+        let message = finish(&parsed, &unmeasured, &evaluate_gates(&unmeasured))
+            .err()
+            .ok_or("enforcement exited clean without measuring")?;
+        for name in [
+            "startup_cold_p50_lt_150ms (unmeasured)",
+            "startup_warm_p50_lt_150ms (unmeasured)",
+            "spare_assign_lt_5ms (unmeasured)",
+            "memory_pss_per_tab_budget (unmeasured)",
+            "memory_pss_le_70pct_chrome (unmeasured)",
+        ] {
+            assert!(message.contains(name), "{message}");
+        }
+        // Switching the browser labs off is the operator's choice.
+        let skipped = inputs(true, None);
+        let message = finish(&parsed, &skipped, &evaluate_gates(&skipped))
+            .err()
+            .ok_or("a missing renderer must still block")?;
+        assert_eq!(
+            message,
+            "lab gates blocked: spare_assign_lt_5ms (unmeasured)"
+        );
         Ok(())
     }
 }

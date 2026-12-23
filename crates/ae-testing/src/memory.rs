@@ -461,9 +461,9 @@ pub fn parse_footprint_bytes(text: &str) -> Option<u64> {
 
 /// Cumulative host CPU steal ticks from `/proc/stat` (`None` off Linux).
 ///
-/// Cloud hypervisors take 0% to over 30% of CPU away as steal; a timed lab
-/// run records the steal delta across its window and is marked unfit when
-/// the host interfered, instead of reporting a disturbed time.
+/// Cloud hypervisors take 0% to over 30% of CPU away as steal. The labs
+/// record it, and the startup gate reads it between launches to tell the
+/// host's disturbance from the browser's own.
 #[must_use]
 pub fn host_steal_ticks() -> Option<u64> {
     #[cfg(target_os = "linux")]

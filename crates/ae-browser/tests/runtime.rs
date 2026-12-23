@@ -537,3 +537,65 @@ fn a_text_response_is_shown_and_not_parsed() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn another_origin_gives_a_page_only_what_it_offers() -> TestResult {
+    let other = Server::start(|path| match path {
+        "/sheet.css" => Response::new("text/css", "body{background:rgb(0,128,0)}"),
+        "/code.js" => Response::new("text/javascript", "globalThis.CLASSIC = 1"),
+        "/dot.png" => Response::png([0, 0, 255, 255]),
+        "/closed.mjs" => Response::new("text/javascript", "globalThis.CLOSED = 1"),
+        "/open.mjs" => Response::new("text/javascript", "globalThis.OPEN = 1")
+            .header("Access-Control-Allow-Origin", "*"),
+        "/closed" => Response::new("application/json", "1"),
+        "/open" => Response::new("application/json", "2")
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Headers", "x-custom"),
+        _ => Response::missing(),
+    })?;
+    let base = other.url("");
+    let page = format!(
+        "<!doctype html><title>cross</title><link rel=stylesheet href={base}/sheet.css>\
+         <body style=margin:0><img src={base}/dot.png width=40 height=40>\
+         <script src={base}/code.js></script>\
+         <script type=module src={base}/closed.mjs></script>\
+         <script type=module src={base}/open.mjs></script>"
+    );
+    let own = Server::start(move |path| match path {
+        "/page" => Response::html(&page),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, sink) = fixture.view()?;
+    navigate(&view, &own.url("/page"))?;
+    assert_eq!(
+        evaluate(
+            &view,
+            "[globalThis.CLASSIC, globalThis.OPEN, globalThis.CLOSED].join()"
+        )?,
+        "1,1,"
+    );
+    let frame = sink.last()?;
+    assert_eq!(pixel(&frame, 10, 10)?, [0, 0, 255], "the image");
+    assert_eq!(pixel(&frame, 100, 100)?, [0, 128, 0], "the stylesheet");
+
+    evaluate(
+        &view,
+        &format!(
+            "const get = (path, init) => fetch('{base}' + path, init)\
+               .then(r => r.text().then(t => r.type + ':' + t), () => 'refused');\
+             Promise.all([get('/closed'), get('/open'),\
+               get('/open', {{ headers: {{ 'x-custom': '1' }} }}),\
+               get('/closed', {{ mode: 'no-cors' }}),\
+               get('/code.js', {{ mode: 'no-cors' }})])\
+             .then(all => globalThis.SEEN = all.join());"
+        ),
+    )?;
+    assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+    assert_eq!(
+        evaluate(&view, "globalThis.SEEN")?,
+        // JSON a page may not read is not fetched blind either.
+        "refused,cors:2,cors:2,refused,opaque:"
+    );
+    Ok(())
+}

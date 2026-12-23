@@ -219,10 +219,10 @@ impl FetchHost for NetworkServiceFetchHost {
                             }),
                         ));
                     }
+                    // The consumer grants credit for what it consumes
+                    // ([`FetchHost::credit`]), so no more than the window is
+                    // ever on its way to it.
                     Ok(LoadEvent::Data { chunk, .. }) => {
-                        // Return consumed bytes as credit so async fetch
-                        // bodies larger than the initial window keep flowing.
-                        let _ = self.service.credit(load.load_id, chunk.len());
                         ready.push((id, FetchEvent::Data(chunk)));
                     }
                     Ok(LoadEvent::End { .. }) => {

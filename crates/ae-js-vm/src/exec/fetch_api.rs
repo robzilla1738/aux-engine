@@ -3462,7 +3462,11 @@ impl<'gc> Interp<'gc> {
                 op.preflight_head = Some(head);
                 self.pending_fetches.ops.insert(id, op);
             }
-            FetchEvent::Data(_) => {
+            // A preflight's body is discarded, which consumes it.
+            FetchEvent::Data(chunk) => {
+                if let Some(host) = self.fetch_host.as_mut() {
+                    host.credit(id, chunk.len());
+                }
                 self.pending_fetches.ops.insert(id, op);
             }
             FetchEvent::End => {
@@ -3686,19 +3690,20 @@ impl<'gc> Interp<'gc> {
                 }
             },
             FetchEvent::Data(chunk) => {
-                if !chunk.is_empty() && op.head_resolved {
+                // Every byte is credited, kept or not.
+                let chunk_len = chunk.len();
+                if chunk_len > 0 && op.head_resolved {
                     let stream = self.get_str(task, "\0stream")?;
                     let ctrl = self.get_str(task, "\0streamCtrl")?;
-                    let chunk_len = chunk.len();
                     if self.is_readable_stream_value(stream)?
                         && self.string_property(stream, "\0state")? == "readable"
                     {
                         let u8_chunk = self.text_codec_new_uint8_array(chunk)?;
                         let _ = self.rs_ctrl_enqueue(ctrl, u8_chunk)?;
                     }
-                    if let Some(host) = self.fetch_host.as_mut() {
-                        host.credit(id, chunk_len);
-                    }
+                }
+                if let Some(host) = self.fetch_host.as_mut() {
+                    host.credit(id, chunk_len);
                 }
                 self.pending_fetches.ops.insert(id, op);
             }

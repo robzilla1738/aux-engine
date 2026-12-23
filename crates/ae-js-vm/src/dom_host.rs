@@ -2631,6 +2631,16 @@ pub trait DomHost {
         0
     }
 
+    /// Version of the tree that holds `scope`, for live-collection snapshots.
+    ///
+    /// Two equal versions mean that no node was linked or unlinked and no
+    /// attribute changed in that document in between, so the members of a
+    /// collection over it and their `id`/`name` are unchanged. `0` means
+    /// unknown: nothing may be cached.
+    fn dom_tree_version(&self, _scope: u64) -> u64 {
+        0
+    }
+
     /// Fast revision stamp covering everything that can affect `ResizeObserver`
     /// and `IntersectionObserver` geometry (DOM tree, CSSOM/styles, scroll,
     /// viewport size, and active CSS transitions/animations). Returning `None`

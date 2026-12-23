@@ -103,6 +103,7 @@ use crate::{DomHost, DomHostError};
 use ae_gc::Gc;
 
 mod element;
+mod members;
 mod node;
 mod wrap;
 

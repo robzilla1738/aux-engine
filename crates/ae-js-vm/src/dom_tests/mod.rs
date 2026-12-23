@@ -3,6 +3,7 @@ use super::{
     test_config,
 };
 
+mod collections;
 mod core;
 mod events;
 mod traversal;
@@ -53,6 +54,10 @@ pub(super) struct TestDom {
     ranges: Vec<TestRangeSlot>,
     layout_rev: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     metrics_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Reported by `dom_tree_version`; tests bump it where the real host would.
+    tree_version: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Counts the per-member host reads a collection costs.
+    collection_work: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 /// One live range in the test host: two boundary points, `(node, offset)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +90,8 @@ impl TestDom {
             ranges: Vec::new(),
             layout_rev: None,
             metrics_calls: None,
+            tree_version: None,
+            collection_work: std::sync::Arc::default(),
         }
     }
 
@@ -2014,6 +2021,8 @@ impl DomHost for TestDom {
     }
 
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError> {
+        self.collection_work
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let index = self.any(handle)?;
         if self.nodes[index].kind != 1 {
             return Err(DomHostError::TypeMismatch(
@@ -2053,11 +2062,19 @@ impl DomHost for TestDom {
         Ok(None)
     }
 
+    fn dom_tree_version(&self, _scope: u64) -> u64 {
+        self.tree_version.as_ref().map_or(0, |version| {
+            version.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     fn get_elements_by_tag_name(
         &mut self,
         scope: u64,
         name: &str,
     ) -> Result<Vec<u64>, DomHostError> {
+        self.collection_work
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let all = name == "*";
         Ok(self
             .descendant_elements_of(scope)
@@ -2233,6 +2250,8 @@ impl DomHost for TestDom {
     }
 
     fn namespace_uri(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
+        self.collection_work
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let index = self.require_element(handle)?;
         Ok(self.nodes[index].namespace.clone())
     }

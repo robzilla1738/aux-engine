@@ -595,8 +595,10 @@ impl<'gc> Interp<'gc> {
                 return Ok(Val::null());
             }
         }
-        let labels = self.forms_label_handles(handle)?;
-        self.dom_collection(&labels, DOM_NODE_LIST_PROTO_ROOT, 0)
+        self.dom_versioned_collection(handle, "labels", |vm| {
+            let labels = vm.forms_label_handles(handle)?;
+            vm.dom_collection(&labels, DOM_NODE_LIST_PROTO_ROOT, 0)
+        })
     }
 
     fn forms_select_length_set(
@@ -1086,8 +1088,10 @@ impl<'gc> Interp<'gc> {
 
     fn forms_datalist_options(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let datalist = self.forms_element(this, &["datalist"])?;
-        let options = self.forms_descendants(datalist, |local| local == "option")?;
-        self.dom_collection(&options, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_versioned_collection(datalist, "datalist", |vm| {
+            let options = vm.forms_descendants(datalist, |local| local == "option")?;
+            vm.dom_collection(&options, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        })
     }
 
     fn forms_option_form(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1201,13 +1205,15 @@ impl<'gc> Interp<'gc> {
 
     fn forms_fieldset_elements(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let fieldset = self.forms_element(this, &["fieldset"])?;
-        let controls = self.forms_descendants(fieldset, |local| {
-            matches!(
-                local,
-                "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
-            )
-        })?;
-        self.dom_collection(&controls, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_versioned_collection(fieldset, "fieldset", |vm| {
+            let controls = vm.forms_descendants(fieldset, |local| {
+                matches!(
+                    local,
+                    "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
+                )
+            })?;
+            vm.dom_collection(&controls, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        })
     }
 
     fn forms_related_root(&mut self, node: u64) -> Result<u64, Fail<'gc>> {
@@ -1307,8 +1313,10 @@ impl<'gc> Interp<'gc> {
 
     fn forms_map_areas(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let map = self.forms_element(this, &["map"])?;
-        let areas = self.forms_descendants(map, |local| local == "area")?;
-        self.dom_collection(&areas, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_versioned_collection(map, "areas", |vm| {
+            let areas = vm.forms_descendants(map, |local| local == "area")?;
+            vm.dom_collection(&areas, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        })
     }
 
     fn forms_style_disabled(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

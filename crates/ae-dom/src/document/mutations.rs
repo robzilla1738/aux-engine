@@ -1109,6 +1109,7 @@ impl Document {
     ) -> Result<(), DomError> {
         let parent_index = self.must(parent)?;
         let node_index = self.must(node)?;
+        self.touch_tree();
         self.columns.parent[node_index] = Some(parent);
         if let Some(child) = child {
             let child_index = self.must(child)?;
@@ -1149,6 +1150,7 @@ impl Document {
 
     fn unlink(&mut self, node: NodeSlot) -> Result<(), DomError> {
         let index = self.must(node)?;
+        self.touch_tree();
         if self.indexes.is_in_doc_tree(index) {
             self.index_subtree_removed(node);
         }
@@ -1314,6 +1316,7 @@ impl Document {
         index: usize,
         entries: Vec<AttrEntry>,
     ) {
+        self.touch_tree();
         let old = self.columns.attrs[index].take();
         let new = self.attr_store.intern(&mut self.atoms, entries);
         if self.indexes.is_in_doc_tree(index) {
@@ -1485,6 +1488,7 @@ impl Document {
                 }
             }
             self.columns.attrs[to] = Some(src);
+            self.touch_tree();
             return Ok(());
         }
         let element = self.node_slot_at(to).ok_or(DomError::InvalidNode)?;

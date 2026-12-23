@@ -314,6 +314,9 @@ pub struct Document {
     /// when a partial stylesheet-less cascade queries layout without external
     /// `<link>` sheets so it cannot corrupt real transitions/animations).
     suppress_transition_mutations: std::cell::Cell<bool>,
+    /// Stamp of the last change to a tree link or an attribute, unique across
+    /// documents.
+    pub(crate) tree_version: u64,
     /// Canvas 2D bitmaps keyed by the element that owns them.
     pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
     /// Monotonic revision bumped on every `<canvas>` bitmap mutation.

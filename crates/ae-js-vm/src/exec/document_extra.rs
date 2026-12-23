@@ -407,6 +407,18 @@ impl<'gc> Interp<'gc> {
         attribute: Option<(&str, bool)>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let document = self.doc_require(this)?;
+        let kind = format!("{tag}[{}]", attribute.map_or("", |(name, _)| name));
+        self.dom_versioned_collection(document, &kind, |vm| {
+            vm.doc_tag_members(document, tag, attribute)
+        })
+    }
+
+    fn doc_tag_members(
+        &mut self,
+        document: u64,
+        tag: &str,
+        attribute: Option<(&str, bool)>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let mut found = Vec::new();
         let mut stack = self.dom_host_call(|host| host.child_nodes(document))?;
         stack.reverse();

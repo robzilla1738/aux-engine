@@ -1174,6 +1174,11 @@ impl DomHost for RuntimeDomHost {
         self.read_at(index, |document| document.parent(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
+    fn dom_tree_version(&self, scope: u64) -> u64 {
+        let (index, _) = unpack(scope);
+        self.read_at(index, |document| Ok(document.tree_version()))
+            .unwrap_or(0)
+    }
     fn child_nodes(&mut self, handle: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, parent) = unpack(handle);
         self.read_at(index, |document| {
@@ -1421,7 +1426,7 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_caption(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_caption(slot))
+        self.read_at(index, |document| document.table_caption(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
     fn set_table_caption(&mut self, table: u64, caption: Option<u64>) -> Result<(), DomHostError> {
@@ -1453,7 +1458,7 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_head(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_head(slot))
+        self.read_at(index, |document| document.table_head(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
     fn set_table_head(&mut self, table: u64, head: Option<u64>) -> Result<(), DomHostError> {
@@ -1483,7 +1488,7 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_foot(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_foot(slot))
+        self.read_at(index, |document| document.table_foot(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
     fn set_table_foot(&mut self, table: u64, foot: Option<u64>) -> Result<(), DomHostError> {
@@ -1518,22 +1523,22 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_bodies(&mut self, table: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_bodies(slot))
+        self.read_at(index, |document| document.table_bodies(slot))
             .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
     fn table_rows(&mut self, table: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_rows(slot))
+        self.read_at(index, |document| document.table_rows(slot))
             .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
     fn table_section_rows(&mut self, section: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, slot) = unpack(section);
-        self.with_at_no_layout(index, |document| document.table_section_rows(slot))
+        self.read_at(index, |document| document.table_section_rows(slot))
             .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
     fn table_row_cells(&mut self, row: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, slot) = unpack(row);
-        self.with_at_no_layout(index, |document| document.table_row_cells(slot))
+        self.read_at(index, |document| document.table_row_cells(slot))
             .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
     fn table_insert_row(&mut self, table: u64, row_index: i32) -> Result<u64, DomHostError> {
@@ -1581,15 +1586,15 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_row_index(&mut self, row: u64) -> Result<i32, DomHostError> {
         let (index, slot) = unpack(row);
-        self.with_at_no_layout(index, |document| document.table_row_index(slot))
+        self.read_at(index, |document| document.table_row_index(slot))
     }
     fn table_row_section_index(&mut self, row: u64) -> Result<i32, DomHostError> {
         let (index, slot) = unpack(row);
-        self.with_at_no_layout(index, |document| document.table_row_section_index(slot))
+        self.read_at(index, |document| document.table_row_section_index(slot))
     }
     fn table_cell_index(&mut self, cell: u64) -> Result<i32, DomHostError> {
         let (index, slot) = unpack(cell);
-        self.with_at_no_layout(index, |document| document.table_cell_index(slot))
+        self.read_at(index, |document| document.table_cell_index(slot))
     }
     fn dialog_show(&mut self, dialog: u64) -> Result<(), DomHostError> {
         let (index, slot) = unpack(dialog);

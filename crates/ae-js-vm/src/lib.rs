@@ -80,6 +80,7 @@ mod bigint;
 mod bindings;
 mod buffer;
 mod cell;
+mod collection_snapshot;
 mod date;
 mod exec;
 pub mod frame;

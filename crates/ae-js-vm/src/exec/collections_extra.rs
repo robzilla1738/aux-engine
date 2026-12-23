@@ -588,7 +588,7 @@ impl<'gc> Interp<'gc> {
 
     fn radio_handles(&mut self, this: Val<'gc>) -> Result<Vec<u64>, Fail<'gc>> {
         let cell = self.collection_kind_cell(this, PRIMITIVE_RADIO)?;
-        self.dom_collection_handles(cell)
+        Ok(self.dom_collection_handles(cell)?.to_vec())
     }
 
     fn coll_radio_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -658,7 +658,7 @@ impl<'gc> Interp<'gc> {
         }
         let handles = self.dom_collection_handles(cell)?;
         let mut matches = Vec::new();
-        for handle in handles {
+        for &handle in handles.iter() {
             let id = self.dom_host_call(|host| host.get_attribute(handle, "id"))?;
             let mut matched = id.as_deref() == Some(target.as_str());
             if !matched {

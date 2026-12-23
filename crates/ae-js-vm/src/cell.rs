@@ -11,6 +11,7 @@ use ae_gc::snapshot::{SnapshotCodec, SnapshotEdgeBuilder};
 use ae_gc::{GcField, PointerUpdater, SnapshotError, Trace, Tracer};
 use ae_js_syntax::SourceText;
 
+use crate::collection_snapshot::CollectionSnapshot;
 use crate::name::Name;
 use crate::value;
 
@@ -962,9 +963,21 @@ pub(crate) struct CellExtra {
     /// The Temporal internal slots of a [`KIND_TEMPORAL`] object. The value
     /// owns no GC edges, so tracing has nothing to visit here.
     temporal: Option<Box<crate::temporal::TemporalSlot>>,
+    /// The members of a live DOM collection at one tree version. Node handles
+    /// only, so tracing has nothing to visit here.
+    snapshot: Option<Box<CollectionSnapshot>>,
 }
 
 impl CellExtra {
+    /// The remembered members of a live collection.
+    pub(crate) fn snapshot(&self) -> Option<&CollectionSnapshot> {
+        self.snapshot.as_deref()
+    }
+
+    pub(crate) fn set_snapshot(&mut self, snapshot: Option<Box<CollectionSnapshot>>) {
+        self.snapshot = snapshot;
+    }
+
     edge_accessors! {
         /// Promise result, or the value captured by an internal closure.
         promise_result: Slot;
@@ -1090,6 +1103,7 @@ impl CellExtra {
             capability_reject: Slot::undef(),
             code_units: Vec::new(),
             temporal: None,
+            snapshot: None,
         }
     }
 }
@@ -1983,6 +1997,16 @@ unsafe impl Trace for JsCell {
                         .saturating_mul(size_of::<MapEntry>()),
                 )
                 .saturating_add(extra.keys.capacity().saturating_mul(size_of::<String>()));
+            if let Some(snapshot) = &extra.snapshot {
+                bytes = bytes
+                    .saturating_add(snapshot.members.len().saturating_mul(size_of::<u64>()))
+                    .saturating_add(
+                        snapshot
+                            .names
+                            .as_ref()
+                            .map_or(0, |names| names.external_bytes()),
+                    );
+            }
         }
         bytes
     }

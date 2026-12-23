@@ -56,6 +56,8 @@ jobs:
         run: ./target/release/perf_lab --out target/perf-lab-report.json --enforce
 
       - name: Ratchet local workload against committed baseline
+        # Its own check: run it when the lab step above has failed, too.
+        if: ${{ !cancelled() }}
         run: |
           ./target/release/perf_harness \
             --out target/perf-local.json \

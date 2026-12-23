@@ -272,6 +272,8 @@ impl SharedTable {
 pub enum ImportValue {
     /// Host function. It cannot re-enter the store while the store is active.
     Func(HostFunc),
+    /// Cooperative host-call slot for re-entrant embedders (yields [`CallStep::HostCall`]).
+    HostSlot(u64),
     /// Function instance exported by another instance in the same store.
     SharedFunc(u32),
     /// Page-aligned memory image and optional maximum, in pages.
@@ -317,6 +319,7 @@ impl fmt::Debug for ImportValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Func(_) => formatter.write_str("Func(..)"),
+            Self::HostSlot(slot) => formatter.debug_tuple("HostSlot").field(slot).finish(),
             Self::SharedFunc(address) => {
                 formatter.debug_tuple("SharedFunc").field(address).finish()
             }
@@ -559,7 +562,63 @@ impl fmt::Debug for FuncInst {
 #[derive(Debug)]
 enum FuncInstKind {
     Host(HostFn),
+    HostSlot(u64),
     Wasm { env: usize, index: usize },
+}
+
+/// Abort signal returned when a cooperative host call throws or traps.
+#[derive(Clone, Debug)]
+pub enum HostAbort {
+    /// Immediate WebAssembly trap.
+    Trap(Trap),
+    /// Exception thrown by the host; Wasm `try_table` handlers may catch it.
+    Exception {
+        /// Linked tag identity in the store.
+        tag: u32,
+        /// Exception payload matching the tag's parameter types.
+        args: Vec<Value>,
+    },
+}
+
+/// Opaque suspended Wasm call frame stack yielded across a cooperative host call.
+#[derive(Debug)]
+pub struct CallSession {
+    activations: Vec<Activation>,
+    boundaries: Vec<ResumeBoundary>,
+}
+
+/// One `resume` handler boundary on the suspended activation stack.
+#[derive(Debug)]
+struct ResumeBoundary {
+    base: usize,
+    handlers: Vec<crate::validate::ResumeHandler>,
+}
+
+/// Outcome of starting or resuming a stepped Wasm invocation.
+#[derive(Debug)]
+pub enum CallStep {
+    /// Normal return values.
+    Done(Vec<Value>),
+    /// Uncaught Wasm or host exception that unwound past the entry frame.
+    Uncaught {
+        /// Linked store tag identity.
+        tag: u32,
+        /// Exception payload values.
+        args: Vec<Value>,
+        /// Store exception id if allocated by `throw`/`catch_ref`.
+        exn_id: Option<u32>,
+    },
+    /// Invocation yielded to the host to run `slot` without holding the store borrow.
+    HostCall {
+        /// Embedder-supplied slot id passed in [`ImportValue::HostSlot`].
+        slot: u64,
+        /// Arguments converted to Wasm values.
+        args: Vec<Value>,
+        /// Expected result value types of the imported function.
+        results: Vec<ValType>,
+        /// Continuation passed back to [`Store::resume_call`].
+        session: CallSession,
+    },
 }
 
 /// Runtime objects indexed by one module instance.

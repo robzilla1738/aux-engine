@@ -37,7 +37,7 @@ fn executes_the_curated_subset_deterministically() -> TestResult {
     assert_eq!(totals.subtests, 5, "one row per fixture");
     assert_eq!(totals.pass, 3, "arithmetic, module surface, include");
     assert_eq!(totals.fail, 1, "the deliberate assertion failure");
-    assert_eq!(totals.unsupported, 1, "compileStreaming is absent");
+    assert_eq!(totals.unsupported, 1, "promising is absent");
     assert_eq!(totals.error, 0);
     assert_eq!(
         totals.pass + totals.fail + totals.error + totals.unsupported,

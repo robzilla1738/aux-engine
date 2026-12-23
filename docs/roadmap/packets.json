@@ -3588,12 +3588,12 @@
       ],
       "wave": 1,
       "product_gate": "G3",
-      "status": "planned",
-      "owner": null,
-      "branch": null,
-      "base_commit": null,
+      "status": "active",
+      "owner": "js-lane",
+      "branch": "lane/js",
+      "base_commit": "c5b5f0f75",
       "receipt": null,
-      "blocker": null,
+      "blocker": "gate open: WPT /wasm/jsapi 924 of 1247 passing subtests against Chrome; host calls, shared memory, tags and exceptions are landed and independently checked",
       "old_nodes": [
         "N08",
         "N09"

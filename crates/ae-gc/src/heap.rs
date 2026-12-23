@@ -3078,6 +3078,34 @@ impl<'gc> GcScope<'gc> {
         self.heap.external_mut(handle, tag)
     }
 
+    /// Inserts an external resource with its heap byte charge. See
+    /// [`GcHeap::insert_external_sized`].
+    ///
+    /// # Errors
+    /// Returns [`GcError::External`] when table capacity is exhausted.
+    pub fn insert_external_sized<T: Send + 'static>(
+        &mut self,
+        tag: ExternalTypeTag,
+        value: T,
+        byte_len: usize,
+    ) -> Result<ExternalHandle, GcError> {
+        self.heap.insert_external_sized(tag, value, byte_len)
+    }
+
+    /// Updates the byte charge of a live external handle. See
+    /// [`GcHeap::update_external_bytes`].
+    ///
+    /// # Errors
+    /// Returns [`GcError::External`] for stale, forged, or type-confused handles.
+    pub fn update_external_bytes(
+        &mut self,
+        handle: ExternalHandle,
+        tag: ExternalTypeTag,
+        byte_len: usize,
+    ) -> Result<(), GcError> {
+        self.heap.update_external_bytes(handle, tag, byte_len)
+    }
+
     /// Removes an external resource. See [`GcHeap::remove_external`].
     ///
     /// # Errors

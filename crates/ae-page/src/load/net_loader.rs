@@ -179,7 +179,14 @@ impl NetworkProfile {
                     head = Some(h);
                 }
                 LoadEvent::Data { chunk, .. } => {
+                    // Return the consumed bytes as delivery credit: the
+                    // reactor stops reading the socket once the initial
+                    // credit window is spent, so without this grant any
+                    // body over `DEFAULT_INITIAL_CREDIT` stalls until the
+                    // navigation budget expires.
+                    let consumed = chunk.len();
                     body.extend_from_slice(&chunk);
+                    let _ = self.service.credit(id, consumed);
                 }
                 LoadEvent::End { .. } => {
                     let head = head.ok_or_else(|| {
@@ -475,6 +482,11 @@ fn drain_in_flight(
     loop {
         match active.rx.try_recv() {
             Ok(event) => {
+                // Consumed body bytes go straight back as delivery credit so
+                // subresources larger than the initial window keep streaming.
+                if let LoadEvent::Data { chunk, .. } = &event {
+                    let _ = service.credit(active.id, chunk.len());
+                }
                 if let Some(outcome) = apply_load_event(active, event) {
                     return Some(outcome);
                 }

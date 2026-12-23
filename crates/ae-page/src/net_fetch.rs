@@ -123,7 +123,7 @@ impl NetworkServiceFetchHost {
 impl FetchHost for NetworkServiceFetchHost {
     fn fetch(&mut self, request: &HostFetchRequest) -> Result<HostFetchResponse, String> {
         let desc = self.build_descriptor(request, false);
-        let (_load_id, rx) = self.service.start(desc).map_err(|err| err.to_string())?;
+        let (load_id, rx) = self.service.start(desc).map_err(|err| err.to_string())?;
         let mut url = request.url.clone();
         let mut status = 0u16;
         let mut status_text = String::new();
@@ -145,7 +145,11 @@ impl FetchHost for NetworkServiceFetchHost {
                     saw_head = true;
                 }
                 LoadEvent::Data { chunk, .. } => {
+                    // Return consumed bytes as credit so bodies larger than
+                    // the initial flow-control window keep streaming.
+                    let consumed = chunk.len();
                     body.extend_from_slice(&chunk);
+                    let _ = self.service.credit(load_id, consumed);
                 }
                 LoadEvent::End { .. } => {
                     if !saw_head {
@@ -216,6 +220,9 @@ impl FetchHost for NetworkServiceFetchHost {
                         ));
                     }
                     Ok(LoadEvent::Data { chunk, .. }) => {
+                        // Return consumed bytes as credit so async fetch
+                        // bodies larger than the initial window keep flowing.
+                        let _ = self.service.credit(load.load_id, chunk.len());
                         ready.push((id, FetchEvent::Data(chunk)));
                     }
                     Ok(LoadEvent::End { .. }) => {

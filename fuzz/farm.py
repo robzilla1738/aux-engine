@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import functools
 import hashlib
 import json
 import os
@@ -198,6 +199,22 @@ def record_run_stats(
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+@functools.cache
+def host_triple() -> str:
+    """The nightly toolchain's own target.
+
+    A prebuilt cargo-fuzz defaults to the target it was built for, which on
+    Linux is musl, where the address sanitizer cannot run.
+    """
+    version = subprocess.run(
+        ["rustc", "+nightly", "-vV"], capture_output=True, text=True, check=True
+    ).stdout
+    for line in version.splitlines():
+        if line.startswith("host: "):
+            return line.removeprefix("host: ").strip()
+    raise RuntimeError("rustc -vV names no host")
+
+
 def run_minimize(
     fuzz_dir: pathlib.Path,
     target: str,
@@ -212,6 +229,8 @@ def run_minimize(
         "+nightly",
         "fuzz",
         "tmin",
+        "--target",
+        host_triple(),
         "--fuzz-dir",
         str(fuzz_dir),
         target,
@@ -246,6 +265,8 @@ def triage_artifact(
                 "+nightly",
                 "fuzz",
                 "run",
+                "--target",
+                host_triple(),
                 "--fuzz-dir",
                 str(fuzz_dir),
                 target,
@@ -386,6 +407,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             "+nightly",
             "fuzz",
             "run",
+            "--target",
+            host_triple(),
             "--fuzz-dir",
             str(args.fuzz_dir),
             target,
@@ -427,6 +450,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         status = "ok" if proc.returncode == 0 and not new_artifacts else "fail"
         if status == "fail":
             any_failure = True
+        if proc.returncode != 0 and not new_artifacts:
+            # Nothing crashed, so this is Cargo's own complaint and holds no input.
+            for line in proc.stderr.splitlines():
+                if line.startswith("error"):
+                    print(f"run: target={target} did not run: {line}", file=sys.stderr)
         corpus_files = sum(1 for p in target_corpus.iterdir() if p.is_file())
         print(
             f"run: target={target} status={status} exit={proc.returncode} "
@@ -523,6 +551,8 @@ def cmd_cmin(args: argparse.Namespace) -> int:
         "+nightly",
         "fuzz",
         "run",
+        "--target",
+        host_triple(),
         "--fuzz-dir",
         str(args.fuzz_dir),
         args.target,
@@ -568,6 +598,8 @@ def cmd_coverage(args: argparse.Namespace) -> int:
             "+nightly",
             "fuzz",
             "coverage",
+            "--target",
+            host_triple(),
             "--fuzz-dir",
             str(args.fuzz_dir),
             args.target,

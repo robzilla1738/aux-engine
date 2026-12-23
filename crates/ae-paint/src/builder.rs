@@ -76,7 +76,7 @@ use ae_base::NodeSlot;
 use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_raster::{AffineTransform, Point, Rect};
 use ae_style::ComputedStyle;
-use ae_style::computed::PropertyValue;
+use ae_style::computed::{BoxPseudo, PropertyValue};
 
 use crate::display::{
     DisplayItem, DisplayItemKind, DisplayList, HitTestRegion, HitTestScene, PaintPropertyTrees,
@@ -910,7 +910,7 @@ impl Recorder<'_> {
                             })
                             .or_else(|| paint_rect(fragment.rect));
                         if !children_suppressed
-                            && fragment.box_pseudo.is_none()
+                            && targets_originating_element(fragment)
                             && let Some(dom_node) = fragment.node
                             && let Some(rect) = inline_bounds
                             && !rect.is_empty()
@@ -1504,7 +1504,7 @@ impl Recorder<'_> {
         is_sc_root: bool,
         scroll_container: Option<NodeSlot>,
     ) {
-        if fragment.box_pseudo.is_some() {
+        if !targets_originating_element(fragment) {
             return;
         }
         let Some(dom_node) = fragment.node else {
@@ -1548,7 +1548,7 @@ impl Recorder<'_> {
         context: effects::PropertyContext,
         scroll_container: Option<NodeSlot>,
     ) {
-        if !matches!(fragment.kind, FragmentKind::Text) || fragment.box_pseudo.is_some() {
+        if !matches!(fragment.kind, FragmentKind::Text) || !targets_originating_element(fragment) {
             return;
         }
         let Some(dom_node) = fragment.node else {
@@ -1788,6 +1788,15 @@ fn drain_range<T>(range: Range<usize>, pool: &mut [Option<T>], out: &mut Vec<T>)
             out.push(item);
         }
     }
+}
+
+/// Whether a hit on `fragment` targets its element. `::before` and `::after`
+/// boxes hit-test as their originating element (CSS Pseudo-Elements 4 §2).
+fn targets_originating_element(fragment: &Fragment) -> bool {
+    matches!(
+        fragment.box_pseudo,
+        None | Some(BoxPseudo::Before | BoxPseudo::After)
+    )
 }
 
 fn is_pointer_events_none(style: &ComputedStyle) -> bool {

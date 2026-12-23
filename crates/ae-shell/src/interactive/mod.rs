@@ -6,6 +6,8 @@ mod broker;
 mod geometry;
 mod input;
 mod input_edit;
+#[cfg(test)]
+mod journey_targets;
 mod navigation;
 mod query;
 mod replay;

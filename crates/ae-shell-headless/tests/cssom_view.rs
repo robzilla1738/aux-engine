@@ -109,3 +109,29 @@ fn scroll_top_inside_an_iframe_document_changes_pixels() -> Result<(), Box<dyn s
     assert_eq!(green, 400, "the green row must scroll into view");
     Ok(())
 }
+
+/// Spec: CSS Position 3 §3.5 and CSSOM View §5. A fixed box stays put under
+/// document scroll, and the rest moves with it.
+#[test]
+fn element_from_point_sees_fixed_and_scrolled_boxes_where_they_paint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut embed = ae_embed::Embed::empty()?;
+    embed.load_html(
+        r#"<!doctype html><body style="margin:0">
+        <div id="bar" style="position:fixed;left:0;top:0;width:100px;height:20px"></div>
+        <div style="height:100px"></div>
+        <div id="low" style="width:100px;height:50px"></div>
+        <div style="height:2000px"></div>"#,
+    )?;
+    embed.with_document_mut(|document| {
+        document.set_scroll_offset(0, 80);
+        Ok(())
+    })?;
+    assert_eq!(
+        embed.eval_js(
+            "[document.elementFromPoint(10, 10).id, document.elementFromPoint(10, 45).id].join()"
+        )?,
+        "bar,low"
+    );
+    Ok(())
+}

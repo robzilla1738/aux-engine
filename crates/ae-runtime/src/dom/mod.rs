@@ -142,6 +142,16 @@ type LayoutCacheKey = (u64, u64, Option<u64>, u64, u64);
 /// A layout with the styles it was built from.
 type StyledLayout = (Arc<ae_render_tree::StyleMap>, ae_layout::Fragment);
 
+/// Hit-test boxes built from one layout and the scroll state they were read at.
+#[derive(Debug)]
+struct HitScene {
+    /// Weak, so a replaced layout is not kept alive and its address not reused.
+    layout: std::sync::Weak<StyledLayout>,
+    scroll: (i32, i32),
+    element_scrolls: std::collections::HashMap<NodeSlot, (f32, f32)>,
+    scene: Arc<ae_paint::HitTestScene>,
+}
+
 #[derive(Debug)]
 pub(crate) struct SharedDocuments {
     documents: Vec<Rc<RefCell<Document>>>,
@@ -175,6 +185,7 @@ pub(crate) struct SharedDocuments {
     /// draws) that require repaint without invalidating DOM layout caches.
     paint_epoch: u64,
     cached_layout: Option<(LayoutCacheKey, Arc<StyledLayout>)>,
+    cached_hit_scene: Option<HitScene>,
     /// Classified layout/geometry impact of active `@keyframes` animations for
     /// `(delta_seq, style_epoch)`.
     layout_anim_impact: Option<(u64, u64, AnimationLayoutImpact)>,

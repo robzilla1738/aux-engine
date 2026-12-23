@@ -3,6 +3,8 @@
 //! Spec: Aux Engine SPEC §13 (cached per-box display items); CSS Geometry
 //! Interfaces 1 §5 (hit-test coordinate spaces).
 
+use std::ops::ControlFlow;
+
 use ae_base::NodeSlot;
 use ae_raster::cpu::sample_is_filled;
 use ae_raster::{FillRule, LinearColor, LinearGradient, Path, Point, Rect};
@@ -359,28 +361,79 @@ impl HitTestScene {
         point: Point,
         properties: &PaintPropertyTrees,
     ) -> Result<Option<HitTestRegion>, PaintError> {
+        let mut front = None;
+        self.visit_hits(point, properties, &mut |region| {
+            front = Some(*region);
+            ControlFlow::Break(())
+        })?;
+        Ok(front)
+    }
+
+    /// Every region under `point`, front-most first.
+    ///
+    /// Spec: CSSOM View §5 (`elementsFromPoint`).
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on non-finite coordinates or invalid property ids.
+    pub fn hit_test_all(&self, point: Point) -> Result<Vec<HitTestRegion>, PaintError> {
+        let mut hits = Vec::new();
+        self.visit_hits(point, &self.properties, &mut |region| {
+            hits.push(*region);
+            ControlFlow::Continue(())
+        })?;
+        Ok(hits)
+    }
+
+    /// Calls `visit` for each region under `point`, front to back: reverse
+    /// paint order, except that the boxes of one 3D rendering context are
+    /// ordered by their depth at the point.
+    ///
+    /// Spec: CSS Transforms 2 §4.1; CSS 2.2 Appendix E.
+    fn visit_hits(
+        &self,
+        point: Point,
+        properties: &PaintPropertyTrees,
+        visit: &mut dyn FnMut(&HitTestRegion) -> ControlFlow<()>,
+    ) -> Result<(), PaintError> {
         if !point.x.is_finite() || !point.y.is_finite() {
             return Err(PaintError::Validation(
                 "hit-test point coordinates must be finite".into(),
             ));
         }
+        let mut context = None;
+        let mut planes: Vec<(f32, &HitTestRegion)> = Vec::new();
         for region in self.regions.iter().rev() {
-            if region.pointer_events_none || region.visibility_hidden {
-                continue;
+            let next = properties
+                .transforms
+                .preserve_3d_context_root(region.transform)?;
+            if next != context {
+                for (_, plane) in planes.drain(..) {
+                    if visit(plane).is_break() {
+                        return Ok(());
+                    }
+                }
+                context = next;
             }
-            if !clips_contain_point_id(point, region.clip, properties)? {
-                continue;
-            }
-            let transform = properties.region_transform(region.transform, region.scroll)?;
-            let Some(inverse) = transform.inverse() else {
+            let Some(depth) = region_depth_at(point, region, properties)? else {
                 continue;
             };
-            let local = inverse.transform_point(point);
-            if region.rect.contains(local) {
-                return Ok(Some(*region));
+            if context.is_some() {
+                // Coplanar boxes keep reverse paint order.
+                let behind = planes
+                    .iter()
+                    .position(|(other, _)| *other < depth - COPLANAR_DEPTH)
+                    .unwrap_or(planes.len());
+                planes.insert(behind, (depth, region));
+            } else if visit(region).is_break() {
+                return Ok(());
             }
         }
-        Ok(None)
+        for (_, plane) in planes {
+            if visit(plane).is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Returns the transformed, clip-intersected document-space visual
@@ -490,6 +543,64 @@ impl HitTestScene {
         }
         Ok(None)
     }
+}
+
+/// Depth differences below this many CSS pixels count as one plane.
+const COPLANAR_DEPTH: f32 = 1.0e-2;
+
+/// The depth of `region` under `point`, or `None` when the point misses it.
+///
+/// A region under a 3D transform is unprojected onto its plane, so what is
+/// behind the viewer or shows a hidden back face is missed.
+fn region_depth_at(
+    point: Point,
+    region: &HitTestRegion,
+    trees: &PaintPropertyTrees,
+) -> Result<Option<f32>, PaintError> {
+    if region.pointer_events_none
+        || region.visibility_hidden
+        || !clips_contain_point_id(point, region.clip, trees)?
+    {
+        return Ok(None);
+    }
+    if !trees.transforms.has_3d(region.transform)? {
+        let transform = trees.region_transform(region.transform, region.scroll)?;
+        let hit = transform
+            .inverse()
+            .is_some_and(|inverse| region.rect.contains(inverse.transform_point(point)));
+        return Ok(hit.then_some(0.0));
+    }
+    let world = trees.transforms.context_depth_matrix(region.transform)?;
+    let Some(plane) = world.unproject_point(point) else {
+        return Ok(None);
+    };
+    let Some(scroll) = trees.scrolls.content_transform(region.scroll)?.inverse() else {
+        return Ok(None);
+    };
+    if !region.rect.contains(scroll.transform_point(plane))
+        || trees
+            .transforms
+            .is_hidden_backface_at(region.transform, plane.x, plane.y)?
+    {
+        return Ok(None);
+    }
+    Ok(world.project_point(plane.x, plane.y).map(|(_, _, z)| z))
+}
+
+/// `point` mapped into the local space of transform node `id`, or `None` when
+/// that plane cannot be hit there (singular, edge-on, or behind the viewer).
+fn local_point(
+    point: Point,
+    id: TransformNodeId,
+    trees: &PaintPropertyTrees,
+) -> Result<Option<Point>, PaintError> {
+    if trees.transforms.has_3d(id)? {
+        return Ok(trees.transforms.to_root_3d(id)?.unproject_point(point));
+    }
+    let transform = trees.transforms.to_root(id)?;
+    Ok(transform
+        .inverse()
+        .map(|inverse| inverse.transform_point(point)))
 }
 
 /// Computes the transformed and ancestor-clipped document-space AABB for one
@@ -685,69 +796,35 @@ fn clips_contain_point_id(
         return Ok(true);
     };
     for clip_node in trees.clips.chain(clip_id)? {
-        match clip_node.shape {
-            ClipShape::Rect(rect) => {
-                let transform = trees.transforms.to_root(clip_node.transform)?;
-                let Some(inverse) = transform.inverse() else {
-                    return Err(PaintError::Unsupported(
-                        "clip transform is not invertible, so exact hit testing is impossible"
-                            .into(),
-                    ));
-                };
-                if !rect.contains(inverse.transform_point(point)) {
-                    return Ok(false);
-                }
-            }
+        // Nothing shows through a degenerate clip, so nothing is hit there.
+        let Some(local) = local_point(point, clip_node.transform, trees)? else {
+            return Ok(false);
+        };
+        let inside = match clip_node.shape {
+            ClipShape::Rect(rect) => rect.contains(local),
             ClipShape::RoundedRect { rect, radius } => {
                 if radius < 0.0 || !radius.is_finite() {
                     return Err(PaintError::Validation(
                         "rounded clip radius must be finite and non-negative".into(),
                     ));
                 }
-                let transform = trees.transforms.to_root(clip_node.transform)?;
-                let Some(inverse) = transform.inverse() else {
-                    return Err(PaintError::Unsupported(
-                        "clip transform is not invertible, so exact hit testing is impossible"
-                            .into(),
-                    ));
-                };
-                let local = inverse.transform_point(point);
-                if !rounded_rect_contains(rect, [(radius, radius); 4], local) {
-                    return Ok(false);
-                }
+                rounded_rect_contains(rect, [(radius, radius); 4], local)
             }
             ClipShape::EllipticalRoundedRect { rect, radii } => {
-                let transform = trees.transforms.to_root(clip_node.transform)?;
-                let Some(inverse) = transform.inverse() else {
-                    return Err(PaintError::Unsupported(
-                        "clip transform is not invertible, so exact hit testing is impossible"
-                            .into(),
-                    ));
-                };
-                let local = inverse.transform_point(point);
-                if !rounded_rect_contains(rect, radii, local) {
-                    return Ok(false);
-                }
+                rounded_rect_contains(rect, radii, local)
             }
             ClipShape::Path { id, fill_rule } => {
                 let Some(path) = trees.clips.path(id) else {
                     return Err(PaintError::Validation(format!("invalid clip path {id}")));
                 };
-                let transform = trees.transforms.to_root(clip_node.transform)?;
-                let Some(inverse) = transform.inverse() else {
-                    return Err(PaintError::Unsupported(
-                        "clip transform is not invertible, so exact hit testing is impossible"
-                            .into(),
-                    ));
-                };
-                let local = inverse.transform_point(point);
                 let segments = path
                     .flatten(ae_raster::cpu::REFERENCE_FLATTEN_TOLERANCE)
                     .map_err(|e| PaintError::Raster(e.to_string()))?;
-                if !ae_raster::cpu::sample_is_filled(local.x, local.y, &segments, fill_rule) {
-                    return Ok(false);
-                }
+                ae_raster::cpu::sample_is_filled(local.x, local.y, &segments, fill_rule)
             }
+        };
+        if !inside {
+            return Ok(false);
         }
     }
     Ok(true)

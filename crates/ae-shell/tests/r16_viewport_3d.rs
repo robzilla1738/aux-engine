@@ -202,3 +202,38 @@ fn first_line_colour_matches_the_cold_render() -> Result<()> {
          <p>one two three four five six seven</p>";
     assert_matches_cold(&[("first_line", body.to_owned())])
 }
+
+/// Spec: CSS Transforms 2 §§3–4. The window's own hit test, used when there is
+/// no child frame, targets the plane that is painted under the pointer.
+#[test]
+fn window_hit_testing_follows_the_projection_and_depth() -> Result<()> {
+    let mut document = Document::new()?;
+    document.set_document_html(
+        "<!doctype html><style>body{margin:0}
+         .f{position:absolute;left:0;top:0;width:100px;height:100px}</style>
+         <div id=tilted style='position:absolute;left:100px;top:40px;width:400px;height:100px;
+             transform:perspective(400px) rotateY(80deg)'></div>
+         <div style='position:absolute;left:0;top:200px;width:100px;height:100px;perspective:500px'>
+           <div style='position:relative;width:100px;height:100px;transform-style:preserve-3d'>
+             <div id=near class=f style='transform:translateZ(30px)'></div>
+             <div id=far class=f style='transform:translateZ(-30px)'></div>
+           </div></div>",
+    )?;
+    let mut options = RenderOptions::new(640.0);
+    options.viewport_height = 320.0;
+    options.canvas_covers_viewport = true;
+    options.system_fonts = false;
+    let mut renderer = ViewportRenderer::new();
+    renderer.render_document_view(&document, &options)?;
+    let hit = |x, y| -> Result<Option<String>> {
+        let Some(slot) = renderer.hit_test_viewport_point(x, y)? else {
+            return Ok(None);
+        };
+        Ok(document.attribute(slot, "id")?.map(str::to_owned))
+    };
+    // Inside the projected plane, then inside only its unprojected box.
+    assert_eq!(hit(280.0, 90.0)?.as_deref(), Some("tilted"));
+    assert_ne!(hit(110.0, 90.0)?.as_deref(), Some("tilted"));
+    assert_eq!(hit(50.0, 250.0)?.as_deref(), Some("near"));
+    Ok(())
+}

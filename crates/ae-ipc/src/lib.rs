@@ -434,6 +434,40 @@ impl KernelChannel {
     }
 }
 
+/// Encodes `msg` into sealed shared memory and returns the command announcing it.
+///
+/// The caller sends the announcement with the ring's descriptor and may then
+/// drop the ring: the descriptor in flight keeps the memory alive.
+///
+/// # Errors
+/// Returns [`IpcError`] if the message is outside its bounds or shared memory
+/// cannot be created.
+pub fn seal_bulk_command(payload: &[u8]) -> Result<(KernelToRenderer, shm::Ring), IpcError> {
+    let bytes =
+        u32::try_from(payload.len()).map_err(|_| IpcError::Wire(WireError::FrameTooLarge))?;
+    let ring = shm::Ring::create_readonly("ae-bulk", payload)?;
+    Ok((KernelToRenderer::BulkCommand { bytes }, ring))
+}
+
+/// Decodes the command that [`seal_bulk_command`] stored behind `fd`.
+///
+/// # Errors
+/// Returns [`IpcError`] if the memory cannot be mapped or does not hold exactly
+/// one ordinary command.
+pub fn open_bulk_command(fd: OwnedFd, bytes: u32) -> Result<KernelToRenderer, IpcError> {
+    let len = usize::try_from(bytes).map_err(|_| IpcError::Wire(WireError::FrameTooLarge))?;
+    let ring = shm::Ring::from_fd_readonly(fd, len)?;
+    ring.check_magic()?;
+    let payload = ring
+        .slot()
+        .get(..len)
+        .ok_or(IpcError::Wire(WireError::UnexpectedEof))?;
+    match decode_kernel_message(payload)? {
+        KernelToRenderer::BulkCommand { .. } => Err(IpcError::Wire(WireError::InvalidDomainValue)),
+        command => Ok(command),
+    }
+}
+
 impl RendererChannel {
     /// Adopts the inherited IPC socket descriptor specified by [`INHERITED_IPC_ENV`].
     ///

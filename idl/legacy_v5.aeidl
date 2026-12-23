@@ -6,15 +6,20 @@ import types;
 /// interfaces, which remove every fixed cap listed in §4.5.
 interface LegacyV5 @id(13) @version(5) @legacy_header {
     const MAX_STRING_BYTES = 4096;
+    /// Longest URL either side may name (2 MiB).
+    const MAX_URL_BYTES = 2097152;
+    /// Largest markup sent inline; anything longer travels in shared memory.
     const MAX_HTML_BYTES = 262144;
-    const MAX_HTML_SHM_BYTES = 33554432;
+    /// Largest logical message, document or text value (512 MiB). A message
+    /// longer than one transport frame travels as `BulkCommand` shared memory
+    /// (kernel to renderer) or as a `BulkBegin`/`BulkChunk` stream (renderer to
+    /// kernel); the receiver bounds and accounts for both.
+    const MAX_BULK_BYTES = 536870912;
     const MAX_FONT_SHM_BYTES = 67108864;
-    const MAX_EXPR_BYTES = 65536;
     const MAX_FOCUS_STOPS = 512;
     const MAX_A11Y_NODES = 1024;
     const MAX_A11Y_TEXT_BYTES = 256;
     const MAX_FIND_MATCHES = 1024;
-    const MAX_FORM_BODY_BYTES = 65536;
     const MAX_CHUNK_BYTES = 65536;
     const MAX_RING_DAMAGE = 8;
 
@@ -105,8 +110,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
         focused_is_password: bool,
         focused_is_text_entry: bool,
         focused_is_editable: bool,
-        focused_value: bytes[MAX_EXPR_BYTES],
-        selected_text: bytes[MAX_EXPR_BYTES],
+        has_selected_text: bool,
         selected_fragments: u16,
         hovered_handle: option<u64>,
         active_transitions: bool,
@@ -131,8 +135,8 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
 
     struct LegacySelectionReport {
         changed: bool,
-        selected_text: bytes[MAX_EXPR_BYTES],
-        copied_text: bytes[MAX_EXPR_BYTES],
+        selected_text: bytes[MAX_BULK_BYTES],
+        copied_text: bytes[MAX_BULK_BYTES],
         highlighted_fragments: u16,
     }
 
@@ -155,24 +159,24 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
 
     struct LegacyControlWrite {
         handle: option<u64>,
-        value: bytes[MAX_EXPR_BYTES],
+        value: bytes[MAX_BULK_BYTES],
         reflect_attribute: bool,
     }
 
     struct LegacyLink {
-        href: string[MAX_STRING_BYTES],
+        href: string[MAX_URL_BYTES],
         target: option<string[MAX_STRING_BYTES]>,
     }
 
     struct LegacyForm {
-        action: string[MAX_STRING_BYTES],
+        action: string[MAX_URL_BYTES],
         method: u8,
         encoding: u8,
-        body: option<bytes[MAX_FORM_BODY_BYTES]>,
+        body: option<bytes[MAX_BULK_BYTES]>,
     }
 
     struct LegacyPendingNavigation {
-        url: string[MAX_STRING_BYTES],
+        url: string[MAX_URL_BYTES],
         replace: bool,
         reload: bool,
     }
@@ -212,8 +216,14 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
         Form(LegacyForm) = 3,
     }
 
+    enum LegacyTextSource {
+        FocusedValue = 0,
+        Selection = 1,
+        Document = 2,
+    }
+
     enum LegacyEditableOp {
-        InsertText(bytes[MAX_EXPR_BYTES]) = 0,
+        InsertText(bytes[MAX_BULK_BYTES]) = 0,
         Backspace = 1,
     }
 
@@ -227,6 +237,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
         ControlWrite(LegacyControlWrite) = 6,
         Editable(LegacyEditableOp) = 7,
         TakeNavigation = 8,
+        ReadText(LegacyTextSource) = 9,
     }
 
     enum LegacyDomResult {
@@ -237,7 +248,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
         Find(vec16<LegacyFindMatch>[MAX_FIND_MATCHES]) = 4,
         Activation(LegacyActivationResult) = 5,
         Ack(bool) = 6,
-        Text(bytes[MAX_EXPR_BYTES]) = 7,
+        Text(bytes[MAX_BULK_BYTES]) = 7,
         Navigation(option<LegacyPendingNavigation>) = 8,
     }
 
@@ -267,7 +278,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             nav: NavId,
             task: TaskId,
             request: u64,
-            url: string[MAX_STRING_BYTES],
+            url: string[MAX_URL_BYTES],
             html: bytes[MAX_HTML_BYTES],
             scroll_x: i32,
             scroll_y: i32,
@@ -307,7 +318,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             nav: NavId,
             task: TaskId,
             request: u64,
-            expr: bytes[MAX_EXPR_BYTES],
+            expr: bytes[MAX_BULK_BYTES],
         }
         HitTest = 13 {
             view: ViewId,
@@ -355,7 +366,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             nav: NavId,
             request: u64,
             ime: LegacyImeKind,
-            text: string[MAX_STRING_BYTES],
+            text: string[MAX_BULK_BYTES],
         }
         AttachRing = 19 {
             view: ViewId,
@@ -383,16 +394,22 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
         AttachFonts = 24 {
             bytes: u32,
         }
+        /// The shared memory holds the URL followed directly by the markup.
         LoadDocumentShm = 25 {
             view: ViewId,
             nav: NavId,
             task: TaskId,
             request: u64,
-            url: string[MAX_STRING_BYTES],
+            url_bytes: u32,
             html_bytes: u32,
             scroll_x: i32,
             scroll_y: i32,
             first_frame: u64,
+        }
+        /// One encoded command longer than a transport frame, held in the
+        /// sealed shared memory whose descriptor accompanies this message.
+        BulkCommand = 26 {
+            bytes: u32,
         }
     }
 
@@ -471,7 +488,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             request: u64,
             dom_mutations: u32,
             painted: bool,
-            value: bytes[MAX_EXPR_BYTES],
+            value: bytes[MAX_BULK_BYTES],
         }
         HitTestDone = 14 {
             view: ViewId,
@@ -481,7 +498,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             tag: string[MAX_STRING_BYTES],
             dom_id: string[MAX_STRING_BYTES],
             handle: u64,
-            href: string[MAX_STRING_BYTES],
+            href: string[MAX_URL_BYTES],
             x: f32,
             y: f32,
             width: f32,
@@ -497,7 +514,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             view: ViewId,
             nav: NavId,
             request: u64,
-            text: bytes[MAX_EXPR_BYTES],
+            text: bytes[MAX_BULK_BYTES],
         }
         InputDone = 17 {
             view: ViewId,
@@ -535,6 +552,16 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             nav: NavId,
             request: u64,
             result: LegacyDomResult,
+        }
+        /// Opens the stream carrying one encoded answer longer than a frame.
+        BulkBegin = 23 {
+            request: u64,
+            bytes: u32,
+        }
+        /// The next bytes of the open stream, in order.
+        BulkChunk = 24 {
+            request: u64,
+            bytes: bytes[MAX_CHUNK_BYTES],
         }
     }
 }

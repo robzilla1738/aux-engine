@@ -22,9 +22,9 @@ use ae_embed::Embed;
 use ae_ipc_schema::{
     A11yNode, ActivationResult, ActivationTarget, DamageRect, DocumentState, DomOp, DomResult,
     EditableOp, ErrorCode, FocusAction, FocusStop, FrameSeq, GeometryQuery, GeometryReport,
-    ImeKind, KeyKind, MAX_A11Y_NODES, MAX_A11Y_TEXT_BYTES, MAX_EXPR_BYTES, MAX_FIND_MATCHES,
-    MAX_FOCUS_STOPS, MAX_FORM_BODY_BYTES, MAX_STRING_BYTES, NavId, PendingNavigation, PixelFormat,
-    PointerKind, SelectionOp, SelectionReport, ViewId,
+    ImeKind, KeyKind, MAX_A11Y_NODES, MAX_A11Y_TEXT_BYTES, MAX_FIND_MATCHES, MAX_FOCUS_STOPS,
+    MAX_STRING_BYTES, MAX_URL_BYTES, NavId, PendingNavigation, PixelFormat, PointerKind,
+    SelectionOp, SelectionReport, TextSource, ViewId,
 };
 use ae_js_vm::DomHostError;
 use ae_page::render::{
@@ -953,8 +953,7 @@ impl Page {
                     focused_is_password: false,
                     focused_is_text_entry: false,
                     focused_is_editable: false,
-                    focused_value: String::new(),
-                    selected_text: String::new(),
+                    has_selected_text: false,
                     selected_fragments: 0,
                     hovered_handle: None,
                     active_transitions: false,
@@ -988,19 +987,10 @@ impl Page {
                             state.focused_is_text_entry =
                                 is_text_entry_control(document, slot).unwrap_or(false);
                             state.focused_is_editable = document.is_editable(slot).unwrap_or(false);
-                            let value = if matches!(tag.as_str(), "input" | "textarea" | "select") {
-                                document.control_value(slot).unwrap_or_else(|_| {
-                                    document.text_content(slot).unwrap_or_default()
-                                })
-                            } else {
-                                document.text_content(slot).unwrap_or_default()
-                            };
-                            state.focused_value = truncate_wire(&value, MAX_EXPR_BYTES);
                         }
-                        state.selected_text = truncate_wire(
-                            &document.extract_selection().unwrap_or_default(),
-                            MAX_EXPR_BYTES,
-                        );
+                        state.has_selected_text = document
+                            .extract_selection()
+                            .is_ok_and(|text| !text.is_empty());
                         state.hovered_handle = document.hovered_element().map(node_handle);
                         state.active_transitions = document.has_active_transitions();
                         state.pending_animation_events =
@@ -1130,6 +1120,12 @@ impl Page {
                 }))
             }
             DomOp::Selection(op) => {
+                // Dragging a selection runs this for every pointer move, so the
+                // text is extracted only for the operations that hand it out.
+                let reports_text = matches!(
+                    op,
+                    SelectionOp::SelectTextById { .. } | SelectionOp::Extract
+                );
                 let (changed, copied_text) = self
                     .embed
                     .with_document_mut(|document| -> Result<(bool, String), DomError> {
@@ -1202,16 +1198,16 @@ impl Page {
                         }
                     })
                     .map_err(|err| PageError::new(err.to_string()))?;
-                let selected_text = self
-                    .embed
-                    .document()
-                    .and_then(|document| document.extract_selection().ok())
-                    .unwrap_or_default();
+                let selected_text = if reports_text {
+                    self.read_text(TextSource::Selection)?
+                } else {
+                    String::new()
+                };
                 let highlighted_fragments = self.selection_highlight_count()?;
                 Ok(DomResult::Selection(SelectionReport {
                     changed,
-                    selected_text: truncate_wire(&selected_text, MAX_EXPR_BYTES),
-                    copied_text: truncate_wire(&copied_text, MAX_EXPR_BYTES),
+                    selected_text,
+                    copied_text,
                     highlighted_fragments,
                 }))
             }
@@ -1228,7 +1224,7 @@ impl Page {
             DomOp::Activate(target) => {
                 let to_activation =
                     |submission: ae_dom::FormSubmission| -> Result<ActivationResult, DomError> {
-                        if submission.action.len() > MAX_STRING_BYTES {
+                        if submission.action.len() > MAX_URL_BYTES {
                             return Err(DomError::InvalidState);
                         }
                         let method = match submission.method {
@@ -1240,17 +1236,11 @@ impl Page {
                             SubmitEncoding::TextPlain => 1,
                             SubmitEncoding::MultipartUnsupported => 2,
                         };
-                        let body = match submission.body {
-                            Some(body) if body.len() > MAX_FORM_BODY_BYTES => {
-                                return Err(DomError::InvalidState);
-                            }
-                            other => other,
-                        };
                         Ok(ActivationResult::Form {
                             action: submission.action,
                             method,
                             encoding,
-                            body,
+                            body: submission.body,
                         })
                     };
                 let result = self
@@ -1282,7 +1272,7 @@ impl Page {
                                     };
                                 }
                                 if let Some((href, target)) = link_target_at(document, slot)? {
-                                    if href.len() > MAX_STRING_BYTES
+                                    if href.len() > MAX_URL_BYTES
                                         || target
                                             .as_ref()
                                             .is_some_and(|value| value.len() > MAX_STRING_BYTES)
@@ -1377,22 +1367,43 @@ impl Page {
                         collect_element_text(document, slot)
                     })
                     .map_err(|err| PageError::new(err.to_string()))?;
-                Ok(DomResult::Text {
-                    text: truncate_wire(&text, MAX_EXPR_BYTES),
-                })
+                Ok(DomResult::Text { text })
             }
+            DomOp::ReadText(source) => Ok(DomResult::Text {
+                text: self.read_text(source)?,
+            }),
             DomOp::TakeNavigation => {
-                let pending =
-                    self.embed
-                        .take_pending_navigation()
-                        .map(|pending| PendingNavigation {
-                            url: truncate_wire(&pending.url, MAX_STRING_BYTES),
-                            replace: pending.replace,
-                            reload: pending.reload,
-                        });
+                // A URL past the limit cannot be fetched, and a shortened one
+                // would name a different resource.
+                let pending = self
+                    .embed
+                    .take_pending_navigation()
+                    .filter(|pending| pending.url.len() <= MAX_URL_BYTES)
+                    .map(|pending| PendingNavigation {
+                        url: pending.url,
+                        replace: pending.replace,
+                        reload: pending.reload,
+                    });
                 Ok(DomResult::Navigation { pending })
             }
         }
+    }
+
+    /// Reads one text of unbounded size out of the live document.
+    fn read_text(&mut self, source: TextSource) -> Result<String, PageError> {
+        self.embed
+            .with_document_mut(|document| match source {
+                TextSource::FocusedValue => match document.focused_element() {
+                    Some(slot) => document
+                        .control_value(slot)
+                        .or_else(|_| document.text_content(slot)),
+                    None => Ok(String::new()),
+                },
+                // No selection reads as no text.
+                TextSource::Selection => Ok(document.extract_selection().unwrap_or_default()),
+                TextSource::Document => document.session_html(),
+            })
+            .map_err(|err| PageError::new(err.to_string()))
     }
 
     fn selection_highlight_count(&self) -> Result<u16, PageError> {

@@ -5,8 +5,8 @@ use super::{
     Document, DocumentView, DomHit, DomOp, DomResult, EmbedError, FRAME_CENTER_RGBA, FocusStop,
     FrameId, FrameRaster, GeometryQuery, HostSurface, InteractionError, InteractiveBrowser,
     IsolatedSession, NodeSlot, ProcessId, Rc, SelectionOp, SharedSubresourceCache,
-    ShellDocumentView, StitchedA11yNode, TILE_EDGE_PX, TickOutcome, ViewportRenderer, a11y,
-    geometry, handle_from_slot, kernel_extent, pixel_offset, present_one_frame,
+    ShellDocumentView, StitchedA11yNode, TILE_EDGE_PX, TextSource, TickOutcome, ViewportRenderer,
+    a11y, geometry, handle_from_slot, kernel_extent, pixel_offset, present_one_frame,
     resolve_click_navigation,
 };
 
@@ -682,7 +682,7 @@ impl InteractiveBrowser {
             });
         }
         let root = self.root_frame();
-        let text = self.child_state(root)?.selected_text;
+        let text = self.read_child_text(root, TextSource::Selection)?;
         Ok(ClipboardCopyOutcome {
             text,
             blocked_secure: false,

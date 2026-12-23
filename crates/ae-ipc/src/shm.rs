@@ -477,9 +477,22 @@ impl Ring {
     ///
     /// # Errors
     /// Returns [`IpcError::Io`] when creation, sealing, or mapping fails.
-    pub fn create_readonly(_name_seed: &str, bytes: &[u8]) -> Result<Self, IpcError> {
+    pub fn create_readonly(name_seed: &str, bytes: &[u8]) -> Result<Self, IpcError> {
+        Self::create_readonly_from(name_seed, &[bytes])
+    }
+
+    /// [`Self::create_readonly`] over the concatenation of `parts`.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] when the object cannot be created, sized, mapped, or
+    /// sealed.
+    pub fn create_readonly_from(_name_seed: &str, parts: &[&[u8]]) -> Result<Self, IpcError> {
+        let slot_bytes = parts
+            .iter()
+            .try_fold(0_usize, |sum, part| sum.checked_add(part.len()))
+            .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
         let len = HEADER_BYTES
-            .checked_add(bytes.len())
+            .checked_add(slot_bytes)
             .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
         let (fd, name) = create_shm_fd()?;
         let mut ring = Self {
@@ -489,14 +502,19 @@ impl Ring {
             name,
             writable: true,
         };
-        ring.map(bytes.len())?;
-        ring.slot_mut()?.copy_from_slice(bytes);
+        ring.map(slot_bytes)?;
+        let mut rest = ring.slot_mut()?;
+        for part in parts {
+            let (head, tail) = rest.split_at_mut(part.len());
+            head.copy_from_slice(part);
+            rest = tail;
+        }
         // Tear down the writable mapping before applying `F_SEAL_WRITE` on Linux.
         ring.release(false);
         ring.writable = false;
         #[cfg(target_os = "linux")]
         seal_memfd(ring.fd, true)?;
-        ring.map(bytes.len())?;
+        ring.map(slot_bytes)?;
         Ok(ring)
     }
 

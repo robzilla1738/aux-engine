@@ -50,7 +50,7 @@ use ae_kernel::{
     ActivationResult, ActivationTarget, BfcachePolicy, ChildFrame, DocumentSnapshot, DomOp,
     DomResult, EditableOp, FocusAction, FocusStop, FocusTarget, FrameBox, GeometryQuery,
     HistoryError, HistoryEvent, HistoryOutcome, IsolatedSession, IsolationMode, KernelError,
-    NavigateDisposition, PendingNavigation, SelectionOp, SessionHistory, StaleReason,
+    NavigateDisposition, PendingNavigation, SelectionOp, SessionHistory, StaleReason, TextSource,
 };
 use ae_net::Headers;
 use ae_net::NetworkPartitionKey;

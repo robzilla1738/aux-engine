@@ -30,10 +30,10 @@ use std::time::Instant;
 use ae_base::{ProcessId, SiteKey};
 use ae_ipc::{IpcError, RendererChannel, RendererWriter};
 use ae_ipc_schema::{
-    ErrorCode, FrameSeq, KernelToRenderer, MAX_CHUNK_BYTES, MAX_LIVE_VIEWS, MAX_PENDING_COMMANDS,
-    NavId, PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION,
-    PROTOCOL_MISMATCH_EXIT, PROTOCOL_VERSION, PixelFormat, RendererToKernel, ShutdownReason,
-    TaskId, ViewId, negotiate_version,
+    ErrorCode, FrameSeq, KernelToRenderer, MAX_CHUNK_BYTES, MAX_INLINE_ANSWER_BYTES,
+    MAX_LIVE_VIEWS, MAX_PENDING_COMMANDS, NavId, PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION,
+    PROTOCOL_MIN_VERSION, PROTOCOL_MISMATCH_EXIT, PROTOCOL_VERSION, PixelFormat, RendererToKernel,
+    ShutdownReason, TaskId, ViewId, WireError, negotiate_version,
 };
 use ae_sandbox::{SandboxProfile, apply_current_process_sandbox, run_sandbox_self_test};
 use page::{FRAME_FORMAT, Page, stride};
@@ -192,6 +192,7 @@ fn run() -> Result<(), Fail> {
 const fn command_task(cmd: &KernelToRenderer) -> Option<TaskId> {
     match cmd {
         KernelToRenderer::LoadDocument { task, .. }
+        | KernelToRenderer::LoadDocumentShm { task, .. }
         | KernelToRenderer::Eval { task, .. }
         | KernelToRenderer::Tick {
             task,
@@ -202,14 +203,9 @@ const fn command_task(cmd: &KernelToRenderer) -> Option<TaskId> {
     }
 }
 
-/// Returns the request id paired with a cancellable command.
-const fn command_request(cmd: &KernelToRenderer) -> u64 {
-    match cmd {
-        KernelToRenderer::LoadDocument { request, .. }
-        | KernelToRenderer::Tick { request, .. }
-        | KernelToRenderer::Eval { request, .. } => *request,
-        _ => 0,
-    }
+/// The request a command opens, or 0 for commands without one.
+fn command_request(cmd: &KernelToRenderer) -> u64 {
+    cmd.request_route().map_or(0, |(request, _)| request)
 }
 
 /// Currently executing cancellable task and its JS VM interrupt handle.
@@ -430,6 +426,7 @@ const fn command_carries_fd(cmd: &KernelToRenderer) -> bool {
         KernelToRenderer::AttachRing { .. }
             | KernelToRenderer::LoadDocumentShm { .. }
             | KernelToRenderer::AttachFonts { .. }
+            | KernelToRenderer::BulkCommand { .. }
     )
 }
 
@@ -461,6 +458,18 @@ fn reader_loop(mut channel: RendererChannel, wire: Wire, control: &ControlState)
             channel.take_fd()
         } else {
             None
+        };
+        let (cmd, fd) = match (cmd, fd) {
+            (KernelToRenderer::BulkCommand { bytes }, Some(fd)) => {
+                match ae_ipc::open_bulk_command(fd, bytes) {
+                    Ok(cmd) => (cmd, None),
+                    Err(err) => {
+                        control.mark_closed(Some(err.into()));
+                        return;
+                    }
+                }
+            }
+            other => other,
         };
         match cmd {
             KernelToRenderer::Cancel { task } => control.handle_cancel(task),
@@ -610,18 +619,59 @@ fn send_handshake(
     Ok(())
 }
 
+/// Sends one message, streaming an answer longer than a frame.
+///
+/// An answer beyond the wire's own bounds becomes a `PayloadTooLarge` error for
+/// its request: a page can make a value of any size, and that must fail one
+/// query rather than the process.
 fn send(writer: &mut RendererWriter, wire: Wire, message: &RendererToKernel) -> Result<(), Fail> {
-    let payload = {
+    let encoded = {
         let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
         match wire {
             Wire::Legacy => {
-                ae_ipc_schema::encode_renderer_message_at(PROTOCOL_LEGACY_VERSION, message)?
+                ae_ipc_schema::encode_renderer_message_at(PROTOCOL_LEGACY_VERSION, message)
             }
-            Wire::Current => ae_ipc_schema::encode_renderer_message(message)?,
+            Wire::Current => ae_ipc_schema::encode_renderer_message(message),
         }
     };
+    let payload = match (encoded, message.answered_request()) {
+        (Ok(payload), _) => payload,
+        (
+            Err(
+                err
+                @ (WireError::BlobTooLong | WireError::StringTooLong | WireError::FrameTooLarge),
+            ),
+            Some(request),
+        ) => ae_ipc_schema::encode_renderer_message(&RendererToKernel::Error {
+            code: ErrorCode::PayloadTooLarge,
+            request,
+            detail: err.to_string(),
+        })?,
+        (Err(err), _) => return Err(err.into()),
+    };
     let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
-    writer.send_raw(&payload)?;
+    match message.answered_request() {
+        Some(request) if payload.len() > MAX_INLINE_ANSWER_BYTES => {
+            stream_answer(writer, request, &payload)
+        }
+        _ => Ok(writer.send_raw(&payload)?),
+    }
+}
+
+/// Streams one encoded answer in frame-sized chunks. The socket paces it: each
+/// write waits until the kernel has taken the earlier ones.
+fn stream_answer(writer: &mut RendererWriter, request: u64, payload: &[u8]) -> Result<(), Fail> {
+    let bytes = u32::try_from(payload.len()).map_err(|_| WireError::FrameTooLarge)?;
+    let mut write = |message: &RendererToKernel| -> Result<(), Fail> {
+        Ok(writer.send_raw(&ae_ipc_schema::encode_renderer_message(message)?)?)
+    };
+    write(&RendererToKernel::BulkBegin { request, bytes })?;
+    for chunk in payload.chunks(MAX_CHUNK_BYTES) {
+        write(&RendererToKernel::BulkChunk {
+            request,
+            bytes: chunk.to_vec(),
+        })?;
+    }
     Ok(())
 }
 
@@ -666,6 +716,51 @@ impl Drop for RendererPageTrace {
         if self.session.is_some() {
             ae_base::phase_trace::clear_session();
         }
+    }
+}
+
+/// A document URL and its markup, read in place from sealed shared memory.
+struct DocumentSlot {
+    ring: ae_ipc::shm::Ring,
+    url_bytes: usize,
+    total_bytes: usize,
+}
+
+impl DocumentSlot {
+    fn map(fd: OwnedFd, url_bytes: u32, html_bytes: u32) -> Result<Self, Fail> {
+        let refuse = |what: &str| Fail::new(ErrorCode::UnexpectedMessage, what);
+        let url_bytes = usize::try_from(url_bytes).map_err(|_| refuse("URL length overflow"))?;
+        let total_bytes = usize::try_from(html_bytes)
+            .ok()
+            .and_then(|html| html.checked_add(url_bytes))
+            .ok_or_else(|| refuse("document length overflow"))?;
+        let ring = ae_ipc::shm::Ring::from_fd_readonly(fd, total_bytes)?;
+        ring.check_magic()?;
+        Ok(Self {
+            ring,
+            url_bytes,
+            total_bytes,
+        })
+    }
+
+    fn texts(&self) -> Result<(&str, &str), Fail> {
+        let parts = self
+            .ring
+            .slot()
+            .get(..self.total_bytes)
+            .and_then(|bytes| bytes.split_at_checked(self.url_bytes));
+        let texts = parts.and_then(|(url, html)| {
+            Some((
+                std::str::from_utf8(url).ok()?,
+                std::str::from_utf8(html).ok()?,
+            ))
+        });
+        texts.ok_or_else(|| {
+            Fail::new(
+                ErrorCode::UnexpectedMessage,
+                "document SHM payload is not valid UTF-8",
+            )
+        })
     }
 }
 
@@ -772,7 +867,7 @@ impl State {
                 nav,
                 task,
                 request,
-                url,
+                url_bytes,
                 html_bytes,
                 scroll_x,
                 scroll_y,
@@ -790,26 +885,8 @@ impl State {
                     )?;
                     return Ok(None);
                 };
-                let len = usize::try_from(html_bytes)
-                    .map_err(|_| Fail::new(ErrorCode::UnexpectedMessage, "HTML length overflow"))?;
-                let ring = ae_ipc::shm::Ring::from_fd_readonly(fd, len).map_err(|err| {
-                    Fail::new(
-                        ErrorCode::UnexpectedMessage,
-                        format!("failed mapping HTML SHM: {err}"),
-                    )
-                })?;
-                ring.check_magic().map_err(|err| {
-                    Fail::new(
-                        ErrorCode::UnexpectedMessage,
-                        format!("invalid HTML SHM header: {err}"),
-                    )
-                })?;
-                let html = std::str::from_utf8(&ring.slot()[..len]).map_err(|_| {
-                    Fail::new(
-                        ErrorCode::UnexpectedMessage,
-                        "HTML SHM payload is not valid UTF-8",
-                    )
-                })?;
+                let slot = DocumentSlot::map(fd, url_bytes, html_bytes)?;
+                let (url, html) = slot.texts()?;
                 self.dispatch_load_document(
                     channel,
                     wire,
@@ -818,7 +895,7 @@ impl State {
                     nav,
                     task,
                     request,
-                    &url,
+                    url,
                     html,
                     (scroll_x, scroll_y),
                     first_frame,
@@ -1479,6 +1556,14 @@ impl State {
                 let _ = view;
             }
             // Handled before the loop body.
+            // The reader replaces this with the command it announces, unless
+            // the descriptor that carries it is missing.
+            KernelToRenderer::BulkCommand { .. } => {
+                return Err(Fail::new(
+                    ErrorCode::UnexpectedMessage,
+                    "bulk command without its shared memory",
+                ));
+            }
             KernelToRenderer::Hello { .. } | KernelToRenderer::InitRenderer { .. } => {}
         }
         Ok(None)

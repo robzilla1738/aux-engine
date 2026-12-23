@@ -22,6 +22,7 @@ use ae_ipc_schema::{
 use ae_url::Url;
 
 use crate::assign::{AgentClusterKey, IsolationMode};
+use crate::bulk::{MAX_QUEUED_ANSWER_BYTES, answer_bytes};
 use crate::inbound::InboundFrame;
 use crate::partition::PartitionRegistry;
 use crate::{KernelError, PoolBackend, RendererHandle, RendererPool};
@@ -216,6 +217,8 @@ impl KernelServices {
 pub(crate) struct SharedRenderer {
     handle: RendererHandle,
     inbox: HashMap<ViewId, VecDeque<RendererToKernel>>,
+    /// Approximate bytes held in `inbox`.
+    queued_bytes: usize,
     request_views: HashMap<u64, ViewId>,
     task_views: HashMap<TaskId, ViewId>,
     ref_count: usize,
@@ -226,6 +229,7 @@ impl SharedRenderer {
         Self {
             handle,
             inbox: HashMap::new(),
+            queued_bytes: 0,
             request_views: HashMap::new(),
             task_views: HashMap::new(),
             ref_count: 0,
@@ -277,41 +281,36 @@ impl SharedRenderer {
     }
 
     fn record_route(&mut self, msg: &KernelToRenderer) {
-        match msg {
-            KernelToRenderer::LoadDocument {
-                view,
-                task,
-                request,
-                ..
+        if let Some((request, view)) = msg.request_route() {
+            self.request_views.insert(request, view);
+            if let Some(task) = msg.task() {
+                self.task_views.insert(task, view);
             }
-            | KernelToRenderer::Tick {
-                view,
-                task,
-                request,
-                ..
-            }
-            | KernelToRenderer::Eval {
-                view,
-                task,
-                request,
-                ..
-            } => {
-                self.request_views.insert(*request, *view);
-                self.task_views.insert(*task, *view);
-            }
-            KernelToRenderer::Scroll { view, request, .. }
-            | KernelToRenderer::HitTest { view, request, .. }
-            | KernelToRenderer::Focusables { view, request, .. }
-            | KernelToRenderer::VisibleText { view, request, .. }
-            | KernelToRenderer::Accessibility { view, request, .. }
-            | KernelToRenderer::Dom { view, request, .. }
-            | KernelToRenderer::Pointer { view, request, .. }
-            | KernelToRenderer::Key { view, request, .. }
-            | KernelToRenderer::Ime { view, request, .. } => {
-                self.request_views.insert(*request, *view);
-            }
-            _ => {}
         }
+    }
+
+    /// Takes the oldest message already queued for `view`.
+    fn pop_queued(&mut self, view: ViewId) -> Option<RendererToKernel> {
+        let msg = self.inbox.get_mut(&view)?.pop_front()?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(answer_bytes(&msg));
+        Some(msg)
+    }
+
+    /// Queues a message for another tab, within this renderer's budget.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::ProtocolViolation`] after terminating a renderer
+    /// whose unread messages exceed the budget.
+    fn queue_for(&mut self, view: ViewId, msg: RendererToKernel) -> Result<(), KernelError> {
+        self.queued_bytes = self.queued_bytes.saturating_add(answer_bytes(&msg));
+        if self.queued_bytes > MAX_QUEUED_ANSWER_BYTES {
+            self.handle.kill_and_reap();
+            return Err(KernelError::ProtocolViolation(
+                "renderer queued too many unread answers",
+            ));
+        }
+        self.inbox.entry(view).or_default().push_back(msg);
+        Ok(())
     }
 
     fn route_reply(&mut self, msg: &RendererToKernel) -> Option<ViewId> {
@@ -341,25 +340,14 @@ impl SharedRenderer {
     }
 
     fn cleanup_terminal(&mut self, msg: &RendererToKernel) {
-        use RendererToKernel as M;
-        match msg {
-            M::Cancelled { task, request } => {
-                self.request_views.remove(request);
-                self.task_views.remove(task);
-            }
-            M::DocLoaded { request, .. }
-            | M::TickDone { request, .. }
-            | M::EvalDone { request, .. }
-            | M::HitTestDone { request, .. }
-            | M::FocusablesDone { request, .. }
-            | M::VisibleTextDone { request, .. }
-            | M::AccessibilityDone { request, .. }
-            | M::InputDone { request, .. }
-            | M::DomDone { request, .. }
-            | M::Error { request, .. } => {
-                self.request_views.remove(request);
-            }
-            _ => {}
+        if let Some(request) = msg.answered_request() {
+            self.request_views.remove(&request);
+        }
+        if let RendererToKernel::Cancelled { task, .. }
+        | RendererToKernel::TickDone { task, .. }
+        | RendererToKernel::EvalDone { task, .. } = msg
+        {
+            self.task_views.remove(task);
         }
     }
 
@@ -367,7 +355,7 @@ impl SharedRenderer {
         &mut self,
         view: ViewId,
     ) -> Result<Option<RendererToKernel>, KernelError> {
-        if let Some(msg) = self.inbox.get_mut(&view).and_then(VecDeque::pop_front) {
+        if let Some(msg) = self.pop_queued(view) {
             return Ok(Some(msg));
         }
         loop {
@@ -378,7 +366,7 @@ impl SharedRenderer {
             self.cleanup_terminal(&msg);
             match owner {
                 Some(target) if target != view => {
-                    self.inbox.entry(target).or_default().push_back(msg);
+                    self.queue_for(target, msg)?;
                 }
                 _ => return Ok(Some(msg)),
             }
@@ -390,7 +378,7 @@ impl SharedRenderer {
         view: ViewId,
         deadline: Duration,
     ) -> Result<Option<RendererToKernel>, KernelError> {
-        if let Some(msg) = self.inbox.get_mut(&view).and_then(VecDeque::pop_front) {
+        if let Some(msg) = self.pop_queued(view) {
             return Ok(Some(msg));
         }
         let started = Instant::now();
@@ -406,7 +394,7 @@ impl SharedRenderer {
             self.cleanup_terminal(&msg);
             match owner {
                 Some(target) if target != view => {
-                    self.inbox.entry(target).or_default().push_back(msg);
+                    self.queue_for(target, msg)?;
                 }
                 _ => return Ok(Some(msg)),
             }
@@ -456,6 +444,7 @@ impl SharedRenderer {
     }
 
     pub(crate) fn destroy_view(&mut self, view: ViewId) -> Result<(), KernelError> {
+        while self.pop_queued(view).is_some() {}
         self.inbox.remove(&view);
         self.request_views.retain(|_, v| *v != view);
         self.task_views.retain(|_, v| *v != view);

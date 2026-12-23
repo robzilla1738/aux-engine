@@ -226,6 +226,8 @@ enum Grammar {
     /// `<length>{1,2}` (`border-spacing`: one axis or horizontal + vertical).
     BorderSpacing,
     Keywords(&'static [&'static str]),
+    /// One of the keywords, or a `<length-percentage>`.
+    KeywordOrLengthPercentage(&'static [&'static str]),
     /// `normal | italic | oblique <angle [-90deg,90deg]>?` (CSS Fonts 4 §2.4).
     FontStyle,
     /// `<font-stretch-keyword> | <percentage [0,inf]>` (CSS Fonts 4 §2.3).
@@ -568,7 +570,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         ),
         "table-layout" => (Keywords(&["auto", "fixed"]), full),
         "vertical-align" => (
-            Keywords(&[
+            Grammar::KeywordOrLengthPercentage(&[
                 "baseline",
                 "sub",
                 "super",
@@ -1346,6 +1348,9 @@ fn numeric_grammar(grammar: Grammar, trimmed: &[ComponentValue]) -> Option<bool>
             is_single_ident_in(trimmed, FONT_SIZE_KEYWORDS)
                 || is_non_negative_length_percentage(trimmed)
         }
+        Grammar::KeywordOrLengthPercentage(keywords) => {
+            is_single_ident_in(trimmed, keywords) || is_length_percentage(trimmed)
+        }
         Grammar::LineHeight => {
             is_single_ident_in(trimmed, &["normal"])
                 || is_non_negative_number(trimmed)
@@ -1911,6 +1916,18 @@ mod tests {
 
     fn valid(name: &str, value: &str) -> bool {
         validate_declaration_value(name, &parse_component_values_str(value))
+    }
+
+    /// Spec: CSS 2.2 §10.8.1 — `vertical-align` takes a keyword, a length or
+    /// a percentage, negative ones lowering the box.
+    #[test]
+    fn vertical_align_accepts_lengths_and_percentages() {
+        for value in ["middle", "text-top", "10px", "-10px", "0", "-50%", "calc(1em - 2px)"] {
+            assert!(valid("vertical-align", value), "{value}");
+        }
+        for value in ["10", "auto", "middle top", "10px 10px"] {
+            assert!(!valid("vertical-align", value), "{value}");
+        }
     }
 
     #[test]

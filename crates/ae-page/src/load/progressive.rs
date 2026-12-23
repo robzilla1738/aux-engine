@@ -38,6 +38,7 @@ use ae_net::navigation::{
     NavigationFailure, NavigationMethod, NavigationStage, NavigationToken, redact_url_for_trace,
 };
 use ae_net::partition::NetworkPartitionKey;
+use ae_net::service::RequestDestination;
 use ae_url::Url;
 
 use super::net_loader::{
@@ -110,6 +111,15 @@ pub enum ProgressiveResourceKind {
     Stylesheet,
     /// Any other subresource.
     Other,
+}
+
+fn destination_of(kind: ProgressiveResourceKind) -> RequestDestination {
+    match kind {
+        ProgressiveResourceKind::Image => RequestDestination::Image,
+        ProgressiveResourceKind::Font => RequestDestination::Font,
+        ProgressiveResourceKind::Stylesheet => RequestDestination::Style,
+        ProgressiveResourceKind::Other => RequestDestination::Element,
+    }
 }
 
 /// Targeted cache invalidation hint for [`crate::render::LiveRenderCache`].
@@ -514,6 +524,7 @@ impl ProgressiveNavigation {
                 .into_iter()
                 .map(|item| BatchJob {
                     cors: item.kind == ProgressiveResourceKind::Font,
+                    destination: destination_of(item.kind),
                     key: item.url,
                     module_depth: None,
                 })
@@ -797,6 +808,7 @@ fn run_background_subresource_pool(
             .into_iter()
             .map(|item| BatchJob {
                 cors: item.kind == ProgressiveResourceKind::Font,
+                destination: destination_of(item.kind),
                 key: item.url,
                 module_depth: None,
             })
@@ -1146,6 +1158,7 @@ fn fetch_critical_resources(
             key: url.clone(),
             module_depth: None,
             cors: false,
+            destination: RequestDestination::Style,
         });
     }
     for url in initial_scripts
@@ -1159,6 +1172,7 @@ fn fetch_critical_resources(
             key: url.clone(),
             module_depth: Some(0),
             cors: inline_module_imports.contains(url),
+            destination: RequestDestination::Script,
         });
     }
     if initial_jobs.is_empty() {
@@ -1216,6 +1230,7 @@ fn fetch_critical_resources(
                                     key: resolved,
                                     module_depth: None,
                                     cors: false,
+                                    destination: RequestDestination::Style,
                                 });
                             }
                         }
@@ -1253,6 +1268,7 @@ fn fetch_critical_resources(
                                         key: resolved,
                                         module_depth: Some(depth + 1),
                                         cors: true,
+                                        destination: RequestDestination::Script,
                                     });
                                 }
                             }

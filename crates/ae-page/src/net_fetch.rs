@@ -134,6 +134,7 @@ impl FetchHost for NetworkServiceFetchHost {
         let mut headers = Vec::new();
         let mut body = Vec::new();
         let mut saw_head = false;
+        let mut response_type = None;
         while let Ok(event) = rx.recv() {
             match event {
                 LoadEvent::Redirect { .. } => {}
@@ -146,6 +147,7 @@ impl FetchHost for NetworkServiceFetchHost {
                         .iter()
                         .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.as_str()?.to_owned())))
                         .collect();
+                    response_type = head.response_type;
                     saw_head = true;
                 }
                 LoadEvent::Data { chunk, .. } => {
@@ -162,6 +164,7 @@ impl FetchHost for NetworkServiceFetchHost {
                         headers,
                         body,
                         redirected: false,
+                        response_type,
                     });
                 }
                 LoadEvent::Failed { error, .. } => {
@@ -216,6 +219,7 @@ impl FetchHost for NetworkServiceFetchHost {
                                 status_text: head.status_text,
                                 headers,
                                 redirected: false,
+                                response_type: head.response_type,
                             }),
                         ));
                     }

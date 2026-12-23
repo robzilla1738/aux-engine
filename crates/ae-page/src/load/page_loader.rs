@@ -117,6 +117,17 @@ pub(crate) trait PageLoader: StylesheetLoader {
     fn permits(&self, _use_as: ResourceUse, _href: &str) -> bool {
         true
     }
+    /// Says what the document names `href` for, before a wave that fetches it.
+    fn expect(&self, _use_as: ResourceUse, _href: &str) {}
+    /// [`Self::permits`] for a script an element names: its `nonce` counts, and
+    /// an element without one gets nothing a nonce would have given.
+    fn permits_script_element(&self, _src: &str, _nonce: Option<&str>) -> bool {
+        true
+    }
+    /// Whether the document's policy lets the inline script `source` run.
+    fn permits_inline_script(&self, _nonce: Option<&str>, _source: &str) -> bool {
+        true
+    }
     /// Pre-decoded raster image cached off the window thread by a progressive
     /// loader, keyed by canonical resolved URL (`resolve_key`).
     fn read_decoded_image(&self, _key: &str) -> Option<Arc<ae_raster::scene::Image>> {

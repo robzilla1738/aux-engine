@@ -55,7 +55,7 @@ fn empty(status: u16, response_type: wire::ResponseType, url: String) -> wire::R
 
 /// Spec: WHATWG Fetch §2.2.6 (opaque filtered response), with what an element
 /// needs to decode it.
-pub(super) fn opaque(head: &ResponseHead) -> wire::ResponseHead {
+pub(super) fn opaque(head: &ResponseHead, told: String) -> wire::ResponseHead {
     let headers = head
         .headers
         .iter()
@@ -65,7 +65,11 @@ pub(super) fn opaque(head: &ResponseHead) -> wire::ResponseHead {
             (name.as_str().to_owned(), value)
         })
         .collect();
-    head_to_wire(head.clone(), wire::ResponseType::Opaque, headers)
+    let head = ResponseHead {
+        url: told,
+        ..head.clone()
+    };
+    head_to_wire(head, wire::ResponseType::Opaque, headers)
 }
 
 fn head_to_wire(

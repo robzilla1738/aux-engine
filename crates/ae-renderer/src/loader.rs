@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use ae_fetch::ResponseType;
 use ae_ipc::{IpcError, RendererChannel};
 use ae_ipc_schema::generated::loader as wire;
 use ae_ipc_schema::generated::types::LoadId as WireLoadId;
@@ -282,13 +283,7 @@ fn request_to_wire(desc: &RequestDescriptor) -> Result<wire::RequestDescriptor, 
         url: desc.url.clone(),
         method,
         headers,
-        destination: match desc.destination {
-            RequestDestination::Fetch => wire::RequestDestination::Fetch,
-            RequestDestination::Element if desc.is_top_level_navigation => {
-                wire::RequestDestination::Document
-            }
-            RequestDestination::Element => wire::RequestDestination::Empty,
-        },
+        destination: destination_to_wire(desc),
         mode: match desc.mode {
             RequestMode::Cors => wire::RequestMode::Cors,
             RequestMode::NoCors => wire::RequestMode::NoCors,
@@ -313,6 +308,22 @@ fn request_to_wire(desc: &RequestDescriptor) -> Result<wire::RequestDescriptor, 
         keepalive: false,
         policy_container: None,
     })
+}
+
+fn destination_to_wire(desc: &RequestDescriptor) -> wire::RequestDestination {
+    match desc.destination {
+        RequestDestination::Element if desc.is_top_level_navigation => {
+            wire::RequestDestination::Document
+        }
+        RequestDestination::Element => wire::RequestDestination::Empty,
+        RequestDestination::Script => wire::RequestDestination::Script,
+        RequestDestination::Style => wire::RequestDestination::Style,
+        RequestDestination::Image => wire::RequestDestination::Image,
+        RequestDestination::Font => wire::RequestDestination::Font,
+        RequestDestination::Frame => wire::RequestDestination::Iframe,
+        RequestDestination::Object => wire::RequestDestination::Object,
+        RequestDestination::Fetch => wire::RequestDestination::Fetch,
+    }
 }
 
 fn event_from_wire(message: wire::NetworkToClient) -> (LoadId, LoadEvent) {
@@ -350,6 +361,13 @@ fn event_from_wire(message: wire::NetworkToClient) -> (LoadId, LoadEvent) {
                     protocol: NegotiatedProtocol::Http11,
                     from_cache: head.from_cache,
                     address_space: None,
+                    response_type: match head.response_type {
+                        wire::ResponseType::Basic => Some(ResponseType::Basic),
+                        wire::ResponseType::Cors => Some(ResponseType::Cors),
+                        wire::ResponseType::Opaque => Some(ResponseType::Opaque),
+                        wire::ResponseType::OpaqueRedirect => Some(ResponseType::OpaqueRedirect),
+                        wire::ResponseType::Default | wire::ResponseType::Error => None,
+                    },
                 },
             };
             (id, event)

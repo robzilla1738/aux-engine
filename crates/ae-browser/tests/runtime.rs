@@ -173,6 +173,135 @@ fn a_policy_allows_what_it_names_and_nothing_else() -> TestResult {
 }
 
 #[test]
+fn a_script_the_policy_blocks_is_never_requested() -> TestResult {
+    const PAGE: &str = "<!doctype html><title>csp</title>\
+         <link rel=preload as=script href=/preload.js>\
+         <link rel=modulepreload href=/modulepreload.mjs>\
+         <script src=/classic.js></script>\
+         <script type=module src=/module.mjs></script>\
+         <script type=module>import '/imported.mjs'</script>\
+         <script nonce=wrong src=/misnamed.js></script>\
+         <script nonce=n0 src=/named.js></script>\
+         <script nonce=n0 type=module src=/named.mjs></script>";
+    let server = Server::start(|path| match path {
+        "/nonce" => Response::html(PAGE).header("Content-Security-Policy", "script-src 'nonce-n0'"),
+        "/dynamic" => Response::html(PAGE).header(
+            "Content-Security-Policy",
+            "script-src 'nonce-n0' 'strict-dynamic' 'self'",
+        ),
+        "/named.js" => Response::new("text/javascript", "globalThis.CLASSIC = 1"),
+        "/named.mjs" => Response::new("text/javascript", "import './dependency.mjs'"),
+        "/dependency.mjs" => Response::new("text/javascript", "globalThis.DEPENDENCY = 1"),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    for page in ["/nonce", "/dynamic"] {
+        let (view, _) = fixture.view()?;
+        navigate(&view, &server.url(page))?;
+        assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+        assert_eq!(
+            evaluate(&view, "[globalThis.CLASSIC, globalThis.DEPENDENCY].join()")?,
+            "1,1",
+            "{page}: a named script and what it imports run"
+        );
+        for blocked in [
+            "/preload.js",
+            "/modulepreload.mjs",
+            "/classic.js",
+            "/module.mjs",
+            "/imported.mjs",
+            "/misnamed.js",
+        ] {
+            assert!(!server.saw(blocked), "{page} asked for {blocked}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn script_sees_the_response_type_the_browser_decided() -> TestResult {
+    // Out to another origin and back again, with and without permission.
+    let other = Server::start(|path| {
+        let (route, back) = path.split_once("?back=").unwrap_or((path, ""));
+        let reply = Response::redirect(back);
+        match route {
+            "/open" => reply.header("Access-Control-Allow-Origin", "*"),
+            _ => reply,
+        }
+    })?;
+    let out = other.url("");
+    let own = Server::start(move |path| match path {
+        "/page" => Response::html("<!doctype html><title>types</title>"),
+        "/kept" => Response::new("text/plain", "kept"),
+        "/landed" => {
+            Response::new("text/plain", "landed").header("Access-Control-Allow-Origin", "*")
+        }
+        _ => match path.split_once("?via=") {
+            Some(("/out", via)) => Response::redirect(via),
+            _ => Response::missing(),
+        },
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &own.url("/page"))?;
+    let blind = format!("/out?via={out}/shut?back={}", own.url("/kept"));
+    let seen = format!("/out?via={out}/open?back={}", own.url("/landed"));
+    evaluate(
+        &view,
+        &format!(
+            "const read = r => r.text().then(t => r.type + ':' + r.status + ':' + t);\
+             Promise.all([\
+               fetch('{blind}', {{ mode: 'no-cors' }}).then(read),\
+               fetch('{seen}').then(read)])\
+             .then(all => globalThis.SEEN = all.join(), e => globalThis.SEEN = String(e));"
+        ),
+    )?;
+    assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+    assert_eq!(
+        evaluate(&view, "globalThis.SEEN")?,
+        "opaque:0:,cors:200:landed"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_redirect_the_policy_blocks_is_never_followed() -> TestResult {
+    let other = Server::start(|_| Response::png([255, 0, 0, 255]))?;
+    let away = other.url("");
+    let own = Server::start(move |path| match path {
+        "/page" => Response::html(
+            "<!doctype html><title>csp</title>\
+             <link rel=stylesheet href=/sheet><script src=/script></script>\
+             <img src=/image>",
+        )
+        .header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'",
+        ),
+        "/sheet" | "/script" | "/image" | "/data" => Response::redirect(&format!("{away}{path}")),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &own.url("/page"))?;
+    evaluate(
+        &view,
+        "fetch('/data', { mode: 'no-cors' })\
+           .then(() => globalThis.SEEN = 'fetched', () => globalThis.SEEN = 'refused');",
+    )?;
+    assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+    assert_eq!(evaluate(&view, "globalThis.SEEN")?, "refused");
+    for path in ["/sheet", "/script", "/image", "/data"] {
+        assert!(own.saw(path), "{path} was not asked for");
+        assert!(
+            !other.saw(path),
+            "{path} was followed to where it may not go"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_download_is_not_rendered_as_a_page() -> TestResult {
     let server = Server::start(|path| match path {
         "/page" => Response::html("<!doctype html><title>page</title>"),

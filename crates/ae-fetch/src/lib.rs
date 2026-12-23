@@ -18,4 +18,4 @@ pub use protocol::{
     FetchHopState, HeadDecision, HopPlan, evaluate_delegated_head, evaluate_fetch_head,
     prepare_delegated_hop, prepare_fetch_hop, verify_cors_preflight, verify_cors_response,
 };
-pub use records::{HeaderList, HostFetchHead, HostFetchRequest, HostFetchResponse};
+pub use records::{HeaderList, HostFetchHead, HostFetchRequest, HostFetchResponse, ResponseType};

@@ -120,9 +120,22 @@ pub enum RequestMode {
 /// Spec: WHATWG Fetch §2.2.5 (request destination).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RequestDestination {
-    /// An element or the document loader, which fails on a blocked response.
+    /// The document loader, or an element whose kind is not said. Like the
+    /// kinds below, it fails on a blocked response.
     #[default]
     Element,
+    /// A classic or module script.
+    Script,
+    /// A style sheet.
+    Style,
+    /// An image.
+    Image,
+    /// A web font.
+    Font,
+    /// A frame's document.
+    Frame,
+    /// An `object` or `embed` resource.
+    Object,
     /// A script's `fetch()`, `XMLHttpRequest` or beacon, whose destination is
     /// the empty string.
     Fetch,
@@ -220,6 +233,9 @@ pub struct ResponseHead {
     pub from_cache: bool,
     /// Address space of the peer that sent it; `None` when no connection did.
     pub address_space: Option<AddressSpace>,
+    /// What a loader endpoint, which runs the Fetch protocol, handed over.
+    /// The network service itself filters nothing and leaves it `None`.
+    pub response_type: Option<ae_fetch::ResponseType>,
 }
 
 /// Terminal error for a load managed by [`NetworkService`].

@@ -67,7 +67,7 @@ mod storage;
 pub use ae_jit::{ScriptTier, host_can_publish_native};
 pub use ae_js_vm::{
     FetchEvent, FetchHost, FetchId, HostFetchHead, HostFetchRequest, HostFetchResponse,
-    PendingLocationNavigation,
+    PendingLocationNavigation, ResponseType,
 };
 pub use event_loop::{EventLoopPolicy, EventLoopTrace, FrameTrace, PumpReport, PumpTurn};
 

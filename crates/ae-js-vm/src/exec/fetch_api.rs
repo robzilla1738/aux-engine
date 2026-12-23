@@ -19,7 +19,7 @@ use ae_fetch::{
 pub(crate) use ae_fetch::{
     HeaderList, is_forbidden_request_header, is_valid_header_name, parse_simple_mime_essence,
 };
-pub use ae_fetch::{HostFetchHead, HostFetchRequest, HostFetchResponse};
+pub use ae_fetch::{HostFetchHead, HostFetchRequest, HostFetchResponse, ResponseType};
 
 use super::exec_run::fail_gc;
 use super::streams_blob::normalize_blob_mime;
@@ -3673,6 +3673,7 @@ impl<'gc> Interp<'gc> {
                         status_text: resp.status_text,
                         headers: resp.headers,
                         redirected: resp.redirected,
+                        response_type: resp.response_type,
                     };
                     match self.judge_head(&ready_hop, &host_req, &head) {
                         HeadDecision::Redirect { next_hop } => hop = next_hop,

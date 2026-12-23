@@ -267,6 +267,7 @@ impl NetworkProfile {
                     let redirected = !redirect_chain.is_empty();
                     return Ok(ServiceResponse {
                         address_space: head.address_space,
+                        response_type: head.response_type,
                         url: head.url,
                         status: head.status,
                         status_text: head.status_text,
@@ -414,6 +415,7 @@ impl NetworkProfile {
             let mut desc = RequestDescriptor::get(&job.key, partition.clone());
             desc.client_origin = Some(partition.origin.clone());
             desc.timeouts = bounded_timeouts(budget);
+            desc.destination = job.destination;
             if job.cors {
                 require_cors(&mut desc);
             }
@@ -471,6 +473,9 @@ pub(crate) struct BatchJob {
     /// Fonts and modules are fetched with CORS (WHATWG HTML §4.6.7.9 and
     /// CSS Fonts §4.9); everything else an element names is not.
     pub(crate) cors: bool,
+    /// What it is fetched for, which whoever follows its redirects asks the
+    /// document's policy about.
+    pub(crate) destination: RequestDestination,
 }
 
 /// Marks `desc` as a CORS request with same-origin credentials, as fonts and
@@ -497,6 +502,7 @@ struct InFlightLoad {
 
 struct ServiceResponse {
     address_space: Option<AddressSpace>,
+    response_type: Option<ae_runtime::ResponseType>,
     url: String,
     status: u16,
     status_text: String,
@@ -1178,6 +1184,8 @@ pub(crate) struct NetLoader {
     parsed_sheets: RefCell<HashMap<ParsedSheetCacheKey, ParsedSheetCacheEntry>>,
     shared_cache: Option<SharedSubresourceCache>,
     failures: RefCell<Vec<ResourceFailure>>,
+    /// What the document names each URL for, ahead of a wave that fetches them.
+    expected: RefCell<HashMap<String, ResourceUse>>,
     /// When `true`, cache misses never perform synchronous network I/O on the
     /// render thread; instead they record pending misses for the background
     /// progressive fetcher.
@@ -1254,6 +1262,7 @@ impl NetLoader {
             parsed_sheets: RefCell::new(HashMap::new()),
             shared_cache,
             failures: RefCell::new(Vec::new()),
+            expected: RefCell::new(HashMap::new()),
             non_blocking: false,
             document_policy: None,
         })
@@ -1301,7 +1310,7 @@ impl NetLoader {
         Some(self.policy.resource_timeout.min(remaining))
     }
 
-    fn load(&self, href: &str, cors: bool) -> Result<ReadyBody, ResourceFailure> {
+    fn load(&self, href: &str, use_as: ResourceUse) -> Result<ReadyBody, ResourceFailure> {
         let key = match resolve_reference(&self.base, href) {
             Ok(key) => key,
             Err(failure) => {
@@ -1353,7 +1362,14 @@ impl NetLoader {
             self.record(failure.clone());
             return Err(failure);
         };
-        let outcome = fetch_body(&self.profile, &self.partition, href, &key, budget, cors);
+        let outcome = fetch_body(
+            &self.profile,
+            &self.partition,
+            href,
+            &key,
+            budget,
+            destination_of(use_as),
+        );
         match outcome {
             Ok(body) => {
                 self.store_ready(&key, &body);
@@ -1398,12 +1414,25 @@ impl NetLoader {
                 .into_iter()
                 .filter(|key| !module_keys.contains(key))
                 .map(|key| BatchJob {
+                    destination: if cors {
+                        RequestDestination::Font
+                    } else {
+                        self.expected_destination(&key)
+                    },
                     key,
                     module_depth: None,
                     cors,
                 }),
         );
         self.run_jobs(jobs);
+    }
+
+    fn expected_destination(&self, key: &str) -> RequestDestination {
+        self.expected
+            .try_borrow()
+            .ok()
+            .and_then(|expected| expected.get(key).copied())
+            .map_or(RequestDestination::Element, destination_of)
     }
 
     /// Follows the graphs of `roots` through the resources already prefetched
@@ -1438,6 +1467,7 @@ impl NetLoader {
                     key,
                     module_depth: Some(depth),
                     cors: true,
+                    destination: RequestDestination::Script,
                 }),
             }
         }
@@ -1491,6 +1521,7 @@ impl NetLoader {
                             key,
                             module_depth: Some(depth + 1),
                             cors: true,
+                            destination: RequestDestination::Script,
                         });
                     }
                     next
@@ -1633,7 +1664,7 @@ impl NetLoader {
             blocked();
             return None;
         }
-        let body = self.load(href, use_as == ResourceUse::Font).ok()?;
+        let body = self.load(href, use_as).ok()?;
         // A redirect has to be allowed as well.
         if !self.permits(use_as, &body.final_url) {
             blocked();
@@ -1762,18 +1793,31 @@ impl PageLoader for NetLoader {
         )
     }
 
+    fn expect(&self, use_as: ResourceUse, href: &str) {
+        if let Ok(key) = resolve_reference(&self.base, href)
+            && let Ok(mut expected) = self.expected.try_borrow_mut()
+        {
+            expected.insert(key, use_as);
+        }
+    }
+
+    fn permits_script_element(&self, src: &str, nonce: Option<&str>) -> bool {
+        self.document_policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows_script_element(src, nonce, true))
+    }
+
+    fn permits_inline_script(&self, nonce: Option<&str>, source: &str) -> bool {
+        self.document_policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows_inline_script(nonce, source))
+    }
+
     fn permits(&self, use_as: ResourceUse, href: &str) -> bool {
         let Some(policy) = &self.document_policy else {
             return true;
         };
-        match use_as {
-            ResourceUse::Style => policy.allows_url("style-src-elem", href),
-            ResourceUse::Script => policy.allows_script_fetch(href),
-            ResourceUse::Image => policy.allows_url("img-src", href),
-            ResourceUse::Font => policy.allows_url("font-src", href),
-            ResourceUse::Frame => policy.allows_url("frame-src", href),
-            ResourceUse::Object => policy.allows_url("object-src", href),
-        }
+        policy.allows_resource(destination_of(use_as), href)
     }
 
     fn read_decoded_image(&self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
@@ -2269,6 +2313,7 @@ pub fn fetch_scripts_batch(
             key: url.clone(),
             module_depth: None,
             cors: false,
+            destination: RequestDestination::Element,
         })
         .collect();
     profile
@@ -2391,7 +2436,19 @@ fn execute_script_fetch(
         url: response.url,
         headers,
         body: response.body,
+        response_type: response.response_type,
     })
+}
+
+fn destination_of(use_as: ResourceUse) -> RequestDestination {
+    match use_as {
+        ResourceUse::Style => RequestDestination::Style,
+        ResourceUse::Script => RequestDestination::Script,
+        ResourceUse::Image => RequestDestination::Image,
+        ResourceUse::Font => RequestDestination::Font,
+        ResourceUse::Frame => RequestDestination::Frame,
+        ResourceUse::Object => RequestDestination::Object,
+    }
 }
 
 /// Resolves `href` against `base` to an `http` or `https` URL without a fragment.
@@ -2472,11 +2529,12 @@ pub(crate) fn fetch_body(
     reference: &str,
     url: &str,
     budget: Duration,
-    cors: bool,
+    destination: RequestDestination,
 ) -> Result<ReadyBody, ResourceFailure> {
     let mut request = RequestDescriptor::get(url, partition.clone());
     request.client_origin = Some(partition.origin.clone());
-    if cors {
+    request.destination = destination;
+    if destination == RequestDestination::Font {
         require_cors(&mut request);
     }
     request.timeouts = bounded_timeouts(budget);

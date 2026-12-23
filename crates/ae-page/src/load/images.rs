@@ -582,6 +582,9 @@ pub(crate) fn load_page_images(
             });
         }
         if !hrefs.is_empty() {
+            for href in &hrefs {
+                loader.expect(ResourceUse::Image, href);
+            }
             loader.prefetch(&hrefs);
         }
     }

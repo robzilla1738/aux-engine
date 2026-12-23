@@ -95,7 +95,7 @@ mod value;
 pub use exec::{
     CodePolicy, ConsoleHost, ConsoleLevel, ConsoleRecord, EvalOutcome, FetchEvent, FetchHost,
     FetchId, HostFetchHead, HostFetchRequest, HostFetchResponse, HostMouseEvent, Realm,
-    RealmSnapshot, TimerOutcome, VmError,
+    RealmSnapshot, ResponseType, TimerOutcome, VmError,
 };
 
 pub use exec::jit;

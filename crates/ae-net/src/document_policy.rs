@@ -13,6 +13,7 @@ use crate::security::{
     ContentSecurityPolicy, CspSourceList, SecurityOrigin, csp_directive_for, csp_source_allows,
     parse_csp, parse_integrity_metadata, sri_matches,
 };
+use crate::service::RequestDestination;
 
 /// The enforced policies of one document.
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +141,24 @@ impl DocumentPolicy {
                 || list.strict_dynamic
                 || url.as_ref().is_some_and(|url| self.matches(list, url))
         })
+    }
+
+    /// Whether a request for `destination` may be made to `reference`, without
+    /// the element that names it: the check a redirect gets.
+    ///
+    /// Spec: CSP3 §4.1.3 (response checks).
+    #[must_use]
+    pub fn allows_resource(&self, destination: RequestDestination, reference: &str) -> bool {
+        match destination {
+            RequestDestination::Element => true,
+            RequestDestination::Script => self.allows_script_fetch(reference),
+            RequestDestination::Style => self.allows_url("style-src-elem", reference),
+            RequestDestination::Image => self.allows_url("img-src", reference),
+            RequestDestination::Font => self.allows_url("font-src", reference),
+            RequestDestination::Frame => self.allows_url("frame-src", reference),
+            RequestDestination::Object => self.allows_url("object-src", reference),
+            RequestDestination::Fetch => self.allows_url("connect-src", reference),
+        }
     }
 
     /// Whether an inline `<script>` with `source` may run.

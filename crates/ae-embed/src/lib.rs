@@ -2412,6 +2412,7 @@ mod tests {
                     redirected: false,
                     headers: vec![("content-type".to_owned(), "application/json".to_owned())],
                     body: br#"{"latest":"19.3"}"#.to_vec(),
+                    response_type: None,
                 })
             } else {
                 Err(format!("unexpected fetch {}", req.url))

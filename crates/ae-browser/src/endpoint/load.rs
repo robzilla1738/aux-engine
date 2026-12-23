@@ -8,7 +8,7 @@ use ae_fetch::{
 use ae_ipc_schema::generated::loader as wire;
 use ae_ipc_schema::generated::types::LoadId as WireLoadId;
 use ae_net::client::ClientError;
-use ae_net::service::{LoadError, ResponseHead};
+use ae_net::service::{LoadError, RequestDestination, ResponseHead};
 use ae_url::Url;
 
 /// Why a load ends without a response.
@@ -55,6 +55,12 @@ impl Stop {
         Self::new(code, error.to_string())
     }
 
+    /// Drops what the detail says, where it could say where a redirect went.
+    pub(super) fn withheld(mut self) -> Self {
+        "the request failed".clone_into(&mut self.detail);
+        self
+    }
+
     pub(super) fn message(&self, load_id: WireLoadId) -> wire::NetworkToClient {
         wire::NetworkToClient::Failed {
             load_id,
@@ -69,8 +75,9 @@ pub(super) struct Asked {
     pub(super) request: AskedRequest,
     pub(super) body: Vec<u8>,
     pub(super) priority: wire::RequestPriority,
-    /// A script's `fetch()` or XHR, not an element or the document loader.
-    pub(super) from_script: bool,
+    /// What the request is for, which decides what a blocked response looks
+    /// like and which directive a redirect has to satisfy.
+    pub(super) destination: RequestDestination,
 }
 
 /// The parts of a wire request the protocol reads.
@@ -126,8 +133,12 @@ impl Asked {
             },
             body: Vec::new(),
             priority: request.priority,
-            from_script: request.destination == wire::RequestDestination::Fetch,
+            destination: destination(request.destination),
         })
+    }
+
+    pub(super) fn url(&self) -> &str {
+        &self.request.url
     }
 
     /// The first hop of the chain, for a document at `origin`.
@@ -196,6 +207,30 @@ pub(super) fn fetch_head(head: &ResponseHead) -> HostFetchHead {
             })
             .collect(),
         redirected: false,
+        response_type: None,
+    }
+}
+
+const fn destination(destination: wire::RequestDestination) -> RequestDestination {
+    use wire::RequestDestination as Wire;
+    match destination {
+        Wire::Script => RequestDestination::Script,
+        Wire::Style => RequestDestination::Style,
+        Wire::Image => RequestDestination::Image,
+        Wire::Font => RequestDestination::Font,
+        Wire::Iframe => RequestDestination::Frame,
+        Wire::Object => RequestDestination::Object,
+        Wire::Fetch => RequestDestination::Fetch,
+        Wire::Empty
+        | Wire::Document
+        | Wire::Worker
+        | Wire::SharedWorker
+        | Wire::ServiceWorker
+        | Wire::Audio
+        | Wire::Video
+        | Wire::Manifest
+        | Wire::Track
+        | Wire::Xslt => RequestDestination::Element,
     }
 }
 

@@ -3030,6 +3030,7 @@ pub use dom_event::HostMouseEvent;
 pub(crate) use exec_run::{fail_gc, write_slot};
 pub use fetch_api::{
     FetchEvent, FetchHost, FetchId, HostFetchHead, HostFetchRequest, HostFetchResponse,
+    ResponseType,
 };
 pub(crate) use promise::CombinatorKind;
 pub use timers::TimerOutcome;

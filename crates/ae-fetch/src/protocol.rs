@@ -6,7 +6,7 @@
 use ae_url::Url;
 
 use crate::headers::{is_bad_port, is_cors_safelisted_method, is_cors_safelisted_request_header};
-use crate::records::{HeaderList, HostFetchHead, HostFetchRequest};
+use crate::records::{HeaderList, HostFetchHead, HostFetchRequest, ResponseType};
 
 /// One hop of a fetch: the request as it stands after the redirects so far.
 ///
@@ -129,31 +129,32 @@ pub fn prepare_delegated_hop(mut hop: FetchHopState) -> HopPlan {
 }
 
 /// [`evaluate_fetch_head`] for a transport that runs the protocol itself: what
-/// it hands over is already checked, followed and filtered, so only the kind of
-/// response is left to tell.
+/// it hands over is already checked, followed and filtered, and it says what
+/// kind of response that is. Nothing here second-guesses it: the URL alone no
+/// longer tells where a redirected request has been.
 #[must_use]
 pub fn evaluate_delegated_head(hop: &FetchHopState, head: &HostFetchHead) -> HeadDecision {
-    let final_url = if head.url.is_empty() {
-        hop.url.clone()
-    } else {
-        head.url.clone()
+    let resp_type = match head.response_type {
+        Some(ResponseType::Basic) => "basic",
+        Some(ResponseType::Cors) => "cors",
+        Some(ResponseType::Opaque) => return HeadDecision::Opaque,
+        Some(ResponseType::OpaqueRedirect) => {
+            return HeadDecision::OpaqueRedirect {
+                url: hop.url.clone(),
+            };
+        }
+        None => {
+            return HeadDecision::Error("the loader did not say what it handed over".to_owned());
+        }
     };
-    // An opaque redirect arrives with no status of its own.
-    if hop.redirect == "manual" && head.status == 0 {
-        return HeadDecision::OpaqueRedirect {
-            url: hop.url.clone(),
-        };
-    }
-    let cross_origin = !hop.is_same_origin()
-        || Url::parse(&final_url)
-            .map_or(true, |url| hop.doc_origin.as_ref() != Some(&url.origin()));
-    if cross_origin && hop.mode == "no-cors" {
-        return HeadDecision::Opaque;
-    }
     HeadDecision::Response {
-        resp_type: if cross_origin { "cors" } else { "basic" },
+        resp_type,
         redirected: head.redirected,
-        final_url,
+        final_url: if head.url.is_empty() {
+            hop.url.clone()
+        } else {
+            head.url.clone()
+        },
         status: head.status,
         status_text: head.status_text.clone(),
         headers: filter_response_headers(&head.headers, false, false),

@@ -434,8 +434,14 @@ impl View {
             .root_process()
             .map_err(|err| failed(err.to_string()))?;
         let budget = self.host.telemetry.budget_of(process);
-        let (endpoint, hold) = endpoint::open(Arc::clone(&self.host.network), key, space, &budget)
-            .map_err(|err| failed(err.to_string()))?;
+        let policy = document_policy(&document.policy, &document.url);
+        let (endpoint, hold) = endpoint::open(
+            Arc::clone(&self.host.network),
+            key,
+            (space, policy),
+            &budget,
+        )
+        .map_err(|err| failed(err.to_string()))?;
         let loader = DocumentLoader {
             endpoint,
             policy: document.policy.clone(),

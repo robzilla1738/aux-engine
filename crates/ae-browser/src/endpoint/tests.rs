@@ -272,7 +272,7 @@ impl Hostile {
         let url = Url::parse(document)?;
         let key = NetworkPartitionKey::from_urls(StoragePartitionId::new(1), &url, &url)
             .ok_or("no partition for the document")?;
-        let (endpoint, revoker) = super::open(Arc::clone(network), key, space, renderer)?;
+        let (endpoint, revoker) = super::open(Arc::clone(network), key, (space, None), renderer)?;
         let stream = UnixStream::from(endpoint);
         Ok(Self {
             channel: KernelChannel::from_stream(stream),
@@ -941,5 +941,32 @@ fn a_request_body_arrives_whole_however_it_is_written() -> TestResult {
         }
     }
     assert_eq!(own.seen()[0].received, 2 << 20);
+    Ok(())
+}
+
+#[test]
+fn where_a_no_cors_load_is_redirected_stays_with_the_browser() -> TestResult {
+    let (own, other, mut renderer) = two_origins(|_| answer("image/png", PNG))?;
+    let target = other.url("/picture?token=1");
+    let away = target.clone();
+    let start = Server::start(move |seen| {
+        let to = if seen.path == "/first" {
+            "/second".to_owned()
+        } else {
+            away.clone()
+        };
+        answer("text/plain", "")
+            .status("302 Found")
+            .header("Location", to)
+    })?;
+    let mut mine = Hostile::open(&network()?, &start.url("/"), AddressSpace::Loopback)?;
+    let got = mine.load(&claim(start.url("/first"), wire::RequestMode::NoCors))?;
+    got.delivered(PNG)?;
+    // The redirect within the origin is told, the one out of it is not.
+    assert_eq!(got.redirects, [start.url("/second")]);
+    assert_eq!(got.head.ok_or("no head")?.final_url, start.url("/second"));
+    // A load that starts on another origin is told nothing past its own URL.
+    let got = renderer.load(&claim(own.url("/a.png"), wire::RequestMode::NoCors))?;
+    assert_eq!(got.redirects, Vec::<String>::new());
     Ok(())
 }

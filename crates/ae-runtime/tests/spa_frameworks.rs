@@ -170,6 +170,7 @@ fn nextjs_ssr_data_hydration_client_link_navigation_fetch_and_popstate() -> Test
                 headers: vec![("content-type".to_owned(), "application/json".to_owned())],
                 body: br#"{"pageProps":{"title":"Client Routing","slug":"routing"}}"#.to_vec(),
                 redirected: false,
+                response_type: None,
             })
         } else {
             Ok(HostFetchResponse {
@@ -179,6 +180,7 @@ fn nextjs_ssr_data_hydration_client_link_navigation_fetch_and_popstate() -> Test
                 headers: Vec::new(),
                 body: b"{}".to_vec(),
                 redirected: false,
+                response_type: None,
             })
         }
     });
@@ -470,6 +472,7 @@ fn navigation_and_fetch_keep_the_document_origin() -> TestResult {
                 ],
                 body: b"allowed-cors".to_vec(),
                 redirected: false,
+                response_type: None,
             });
         }
         let target_url = if request.url == "https://app.example.test/redirect" {
@@ -484,6 +487,7 @@ fn navigation_and_fetch_keep_the_document_origin() -> TestResult {
             headers: Vec::new(),
             body: b"private".to_vec(),
             redirected: request.url == "https://app.example.test/redirect",
+            response_type: None,
         })
     });
     window.eval(
@@ -546,6 +550,7 @@ fn cross_origin_redirect_rechecks_credentials_and_preflight() -> TestResult {
             headers: Vec::new(),
             body: Vec::new(),
             redirected: false,
+            response_type: None,
         };
         if req.url == "https://app.example.test/start" {
             response.status = 307;

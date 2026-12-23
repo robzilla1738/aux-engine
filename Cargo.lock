@@ -404,6 +404,7 @@ dependencies = [
  "ae-base",
  "ae-dom",
  "ae-embed",
+ "ae-fetch",
  "ae-ipc",
  "ae-ipc-schema",
  "ae-js-vm",

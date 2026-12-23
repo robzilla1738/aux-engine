@@ -16,6 +16,7 @@ use ae_ipc_schema::generated::loader as wire;
 use ae_ipc_schema::generated::types::LoadId as WireLoadId;
 use ae_net::address::AddressSpace;
 use ae_net::client::ClientError;
+use ae_net::document_policy::DocumentPolicy;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::service::{LoadEvent, LoadId, NetworkService, RequestDescriptor, RequestPriority};
 
@@ -49,6 +50,9 @@ pub(super) struct Shared {
     pub(super) key: NetworkPartitionKey,
     /// Where on the network the document came from.
     pub(super) space: AddressSpace,
+    /// The document's Content Security Policy, which its redirects meet here:
+    /// the renderer is not told where all of them go.
+    pub(super) policy: Option<Arc<DocumentPolicy>>,
     pub(super) writer: KernelChannel,
     /// The renderer can no longer be written to.
     pub(super) gone: bool,
@@ -66,14 +70,16 @@ impl Shared {
     pub(super) fn new(
         network: Arc<NetworkService>,
         key: NetworkPartitionKey,
-        space: AddressSpace,
+        document: (AddressSpace, Option<Arc<DocumentPolicy>>),
         writer: KernelChannel,
         events: Sender<LoadEvent>,
     ) -> Self {
+        let (space, policy) = document;
         Self {
             network,
             key,
             space,
+            policy,
             writer,
             gone: false,
             events,
@@ -357,8 +363,7 @@ impl Pump {
             Ok(Flow::Done) => self.remove(id),
             Err(stop) => {
                 if let Some(load) = self.loads.get(&id) {
-                    let message = stop.message(load.id());
-                    self.shared.send(message);
+                    self.shared.send(load.failure(stop));
                 }
                 self.remove(id);
             }

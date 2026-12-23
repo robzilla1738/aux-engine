@@ -2183,6 +2183,7 @@ impl Reactor {
                     protocol: NegotiatedProtocol::Http2,
                     from_cache: false,
                     address_space: Some(AddressSpace::of(h2.peer_addr.ip())),
+                    response_type: None,
                 };
                 if let LoadStage::H2Stream {
                     head: head_slot,
@@ -3191,6 +3192,7 @@ fn deliver_cached_entry(load: &mut ActiveLoad, entry: &CachedResponse, now: u64)
         protocol: NegotiatedProtocol::Http11,
         from_cache: true,
         address_space: entry.address_space,
+        response_type: None,
     };
     let _ = load.event_tx.send(LoadEvent::Head { id: load.id, head });
     let offset = flush_cached_slice(load, &entry.body, 0);
@@ -3716,6 +3718,7 @@ fn handle_304_revalidation(
         // The body is the origin server's, the headers the revalidating one's:
         // the document is as public as the more public of the two.
         address_space: updated.address_space.into_iter().chain(peer_space).min(),
+        response_type: None,
     };
     let _ = load.event_tx.send(LoadEvent::Head { id: load.id, head });
     Some(updated.body)
@@ -3838,6 +3841,7 @@ fn feed_h1(
             protocol: NegotiatedProtocol::Http11,
             from_cache: false,
             address_space: st.transport.address_space(),
+            response_type: None,
         };
         st.head = Some(head.clone());
         st.body_queue = Some(body_queue);

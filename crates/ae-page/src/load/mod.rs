@@ -462,9 +462,11 @@ pub(crate) fn open_loader_with_profile(
 /// replacements; script sources are not collected because execution order is
 /// the load order.
 /// Collects external `<script src>` URLs from `document` into `out`, and the
-/// modules its module scripts are or import into `modules`.
+/// modules its module scripts are or import into `modules`. A script the
+/// document's policy blocks is left out, with all it would have imported.
 fn collect_script_hrefs(
     document: &Document,
+    loader: &dyn PageLoader,
     out: &mut Vec<String>,
     modules: &mut Vec<String>,
 ) -> Result<(), DomError> {
@@ -509,22 +511,34 @@ fn collect_script_hrefs(
         if !is_module && document.attribute(node, "nomodule")?.is_some() {
             return Ok(());
         }
+        let nonce = document.attribute(node, "nonce")?;
         if let Some(src) = document.attribute(node, "src")? {
             let trimmed = src.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && loader.permits_script_element(trimmed, nonce) {
                 let hrefs = if is_module { &mut *modules } else { &mut *out };
                 hrefs.push(trimmed.to_owned());
             }
         } else if is_module {
             let source = document.text_content(node)?;
-            modules.extend(
-                progressive::extract_static_module_specifiers(&source)
-                    .into_iter()
-                    .filter(|specifier| net_loader::names_a_url(specifier)),
-            );
+            if loader.permits_inline_script(nonce, &source) {
+                modules.extend(
+                    progressive::extract_static_module_specifiers(&source)
+                        .into_iter()
+                        .filter(|specifier| {
+                            net_loader::names_a_url(specifier)
+                                && loader.permits(ResourceUse::Script, specifier)
+                        }),
+                );
+            }
         }
         Ok(())
     })
+}
+
+fn expect_all(loader: &dyn PageLoader, use_as: ResourceUse, hrefs: &[String]) {
+    for href in hrefs {
+        loader.expect(use_as, href);
+    }
 }
 
 /// Prefetches external `<script src>` resources in parallel into `loader`'s
@@ -534,21 +548,27 @@ pub(crate) fn prefetch_scripts(
     loader: &dyn PageLoader,
 ) -> Result<(), DomError> {
     let (mut srcs, mut modules) = (Vec::new(), Vec::new());
-    collect_script_hrefs(document, &mut srcs, &mut modules)?;
-    srcs.retain(|href| loader.permits(ResourceUse::Script, href));
-    modules.retain(|href| loader.permits(ResourceUse::Script, href));
+    collect_script_hrefs(document, loader, &mut srcs, &mut modules)?;
+    expect_all(loader, ResourceUse::Script, &srcs);
     loader.prefetch_with_modules(&srcs, &modules);
     Ok(())
 }
 
-/// Collects `<link rel="stylesheet">` URLs, and with `preloaded_modules` also
-/// `<link rel="preload">` ones and, into that list, `<link rel="modulepreload">`.
+/// Where [`collect_link_hrefs`] puts module preloads, and whose policy says
+/// which scripts a `<link>` may ask for.
+pub(crate) struct Preloads<'a> {
+    loader: &'a dyn PageLoader,
+    modules: &'a mut Vec<String>,
+}
+
+/// Collects `<link rel="stylesheet">` URLs, and with `preloads` also
+/// `<link rel="preload">` ones and, into its list, `<link rel="modulepreload">`.
 ///
 /// Spec: WHATWG HTML §4.6.7.9 (`rel=modulepreload`), §4.6.7.12 (`rel=preload`) and
 /// §4.6.7.14 (`rel=stylesheet`).
 pub(crate) fn collect_link_hrefs(
     document: &Document,
-    mut preloaded_modules: Option<&mut Vec<String>>,
+    mut preloads: Option<Preloads<'_>>,
     out: &mut Vec<String>,
 ) -> Result<(), DomError> {
     document.visit_shadow_including_elements(|node, _| {
@@ -565,11 +585,14 @@ pub(crate) fn collect_link_hrefs(
             if let Some(href) = document.attribute(node, "href")?
                 && !href.trim().is_empty()
             {
+                if let Some(preloads) = preloads.as_ref() {
+                    preloads.loader.expect(ResourceUse::Style, href);
+                }
                 out.push(href.to_owned());
             }
             return Ok(());
         }
-        if let Some(modules) = preloaded_modules.as_deref_mut()
+        if let Some(preloads) = preloads.as_mut()
             && rel
                 .split_ascii_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("modulepreload"))
@@ -578,12 +601,16 @@ pub(crate) fn collect_link_hrefs(
             // ahead of evaluation so sequential module links read from cache).
             if let Some(href) = document.attribute(node, "href")?
                 && !href.trim().is_empty()
+                && preloads
+                    .loader
+                    .permits_script_element(href, document.attribute(node, "nonce")?)
             {
-                modules.push(href.to_owned());
+                preloads.loader.expect(ResourceUse::Script, href);
+                preloads.modules.push(href.to_owned());
             }
             return Ok(());
         }
-        if preloaded_modules.is_some()
+        if let Some(preloads) = preloads.as_ref()
             && rel
                 .split_ascii_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("preload"))
@@ -598,7 +625,21 @@ pub(crate) fn collect_link_hrefs(
             if preloadable
                 && let Some(href) = document.attribute(node, "href")?
                 && !href.trim().is_empty()
+                && (!matches!(as_attr.as_deref(), None | Some("" | "script"))
+                    || preloads
+                        .loader
+                        .permits_script_element(href, document.attribute(node, "nonce")?))
             {
+                let named = match as_attr.as_deref() {
+                    Some("script") => Some(ResourceUse::Script),
+                    Some("style") => Some(ResourceUse::Style),
+                    Some("image") => Some(ResourceUse::Image),
+                    Some("font") => Some(ResourceUse::Font),
+                    _ => None,
+                };
+                if let Some(use_as) = named {
+                    preloads.loader.expect(use_as, href);
+                }
                 out.push(href.to_owned());
             }
         }
@@ -615,19 +656,23 @@ pub(crate) fn prefetch_initial_resources(
     loader: &dyn PageLoader,
 ) -> Result<(), DomError> {
     let (mut hrefs, mut modules) = (Vec::new(), Vec::new());
-    collect_script_hrefs(document, &mut hrefs, &mut modules)?;
-    hrefs.retain(|href| loader.permits(ResourceUse::Script, href));
+    collect_script_hrefs(document, loader, &mut hrefs, &mut modules)?;
+    expect_all(loader, ResourceUse::Script, &hrefs);
     let mut links = Vec::new();
-    collect_link_hrefs(document, Some(&mut modules), &mut links)?;
+    let preloads = Preloads {
+        loader,
+        modules: &mut modules,
+    };
+    collect_link_hrefs(document, Some(preloads), &mut links)?;
     // A link may name a sheet or a preload of any kind; one is fetched ahead
     // only if the policy would let it be either of the usual two.
     links.retain(|href| {
         loader.permits(ResourceUse::Style, href) && loader.permits(ResourceUse::Script, href)
     });
     hrefs.extend(links);
-    modules.retain(|href| loader.permits(ResourceUse::Script, href));
     let mut images = img_references(document, media)?;
     images.retain(|href| loader.permits(ResourceUse::Image, href));
+    expect_all(loader, ResourceUse::Image, &images);
     hrefs.extend(images);
     loader.prefetch_with_modules(&hrefs, &modules);
     Ok(())
@@ -640,6 +685,7 @@ pub(crate) fn prefetch_sheets(
     let mut hrefs = Vec::new();
     collect_link_hrefs(document, None, &mut hrefs)?;
     hrefs.retain(|href| loader.permits(ResourceUse::Style, href));
+    expect_all(loader, ResourceUse::Style, &hrefs);
     loader.prefetch(&hrefs);
     Ok(())
 }
@@ -672,8 +718,10 @@ pub(crate) fn fetch_subresources(
     let mut hrefs = Vec::new();
     collect_link_hrefs(document, None, &mut hrefs).map_err(RenderError::Html)?;
     hrefs.retain(|href| loader.permits(ResourceUse::Style, href));
+    expect_all(loader, ResourceUse::Style, &hrefs);
     let mut images = img_references(document, &media).map_err(RenderError::Html)?;
     images.retain(|href| loader.permits(ResourceUse::Image, href));
+    expect_all(loader, ResourceUse::Image, &images);
     hrefs.extend(images);
     loader.prefetch(&hrefs);
     let collected = loader

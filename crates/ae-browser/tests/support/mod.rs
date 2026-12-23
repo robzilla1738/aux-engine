@@ -166,6 +166,15 @@ impl Response {
         }
     }
 
+    pub(crate) fn redirect(location: &str) -> Self {
+        Self {
+            status: "302 Found",
+            content_type: "text/plain",
+            headers: vec![("Location", location.to_owned())],
+            body: Vec::new(),
+        }
+    }
+
     pub(crate) fn missing() -> Self {
         Self {
             status: "404 Not Found",

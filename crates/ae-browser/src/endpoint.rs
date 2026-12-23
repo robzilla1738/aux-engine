@@ -32,6 +32,7 @@ use ae_ipc::{IpcError, KernelChannel};
 use ae_ipc_schema::generated::loader as wire;
 use ae_ipc_schema::generated::wire::RawHandle;
 use ae_net::address::AddressSpace;
+use ae_net::document_policy::DocumentPolicy;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::service::{LoadEvent, NetworkService, RequestPriority};
 
@@ -56,7 +57,8 @@ impl Drop for Revoker {
 
 /// Opens an endpoint bound to `key` and serves it until the renderer lets go or
 /// the [`Revoker`] is dropped. What it holds counts against `renderer`, which
-/// the endpoints of one renderer process share.
+/// the endpoints of one renderer process share. `document` says where on the
+/// network the document came from and the policy its redirects have to meet.
 ///
 /// Returns the renderer's end.
 ///
@@ -65,7 +67,7 @@ impl Drop for Revoker {
 pub(crate) fn open(
     network: Arc<NetworkService>,
     key: NetworkPartitionKey,
-    space: AddressSpace,
+    document: (AddressSpace, Option<Arc<DocumentPolicy>>),
     renderer: &Arc<RendererBudget>,
 ) -> Result<(OwnedFd, Revoker), IpcError> {
     let (ours, theirs) = UnixStream::pair()?;
@@ -76,7 +78,7 @@ pub(crate) fn open(
     let reader = KernelChannel::from_shared(Arc::clone(&ours));
     let (events, arriving) = mpsc::channel();
     let (commands, said) = mpsc::sync_channel(COMMANDS_AHEAD);
-    let shared = Shared::new(network, key, space, writer, events.clone());
+    let shared = Shared::new(network, key, document, writer, events.clone());
     let pump = Pump::new(shared, Arc::clone(renderer));
     std::thread::Builder::new()
         .name("ae-browser-loader".to_owned())

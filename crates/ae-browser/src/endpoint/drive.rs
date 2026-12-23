@@ -16,7 +16,9 @@ use ae_net::client::{ClientError, RedirectMode};
 use ae_net::headers::Headers;
 use ae_net::orb::{HeadVerdict, OpaqueResponse, SNIFF_BYTES, StartVerdict};
 use ae_net::security::is_potentially_trustworthy_host;
-use ae_net::service::{LoadError, LoadEvent, LoadId, RequestDescriptor, ResponseHead};
+use ae_net::service::{
+    LoadError, LoadEvent, LoadId, RequestDescriptor, RequestDestination, ResponseHead,
+};
 use ae_url::Url;
 
 use super::budget::Held;
@@ -104,7 +106,13 @@ pub(super) struct Load {
     /// Credit granted to end a pause, to be kept back from the next given back.
     advance: usize,
     paused: bool,
-    from_script: bool,
+    destination: RequestDestination,
+    /// The last URL of the chain the renderer knows: what it asked for, or a
+    /// redirect it was told of.
+    told: String,
+    /// A `no-cors` chain has left the origin: nothing further along it is the
+    /// document's to see.
+    hidden: bool,
     /// Spec: RFC 6265bis §5.2.1: a chain that left the site stays cross-site.
     same_site_so_far: bool,
     /// A redirect the renderer has yet to be told of.
@@ -130,7 +138,9 @@ impl Load {
         Self {
             id,
             priority: asked.priority,
-            from_script: asked.from_script,
+            destination: asked.destination,
+            told: asked.url().to_owned(),
+            hidden: false,
             stage: match pipe {
                 Some((pipe, slot)) => Stage::Body {
                     asked: Box::new(asked),
@@ -152,8 +162,10 @@ impl Load {
         }
     }
 
-    pub(super) fn id(&self) -> WireLoadId {
-        self.id
+    /// What the renderer is told when `stop` ends this load.
+    pub(super) fn failure(&self, stop: Stop) -> wire::NetworkToClient {
+        let stop = if self.hidden { stop.withheld() } else { stop };
+        stop.message(self.id)
     }
 
     pub(super) fn is_reading_body(&self) -> bool {
@@ -356,7 +368,7 @@ impl Load {
                     .ok()
                     .and_then(|url| url.as_site_key())
                     .is_some_and(|site| site == shared.key.top_level_site);
-                self.redirect = Some((head.status, next_hop.url.clone()));
+                self.follow(shared, head.status, &next_hop)?;
                 self.advance_to(shared, next_hop)
             }
             HeadDecision::OpaqueRedirect { url } => {
@@ -375,17 +387,37 @@ impl Load {
         }
     }
 
+    /// Takes a redirect on, if the document's policy lets it go there, and
+    /// decides whether the renderer may be told of it.
+    fn follow(&mut self, shared: &Shared, status: u16, next: &FetchHopState) -> Result<(), Stop> {
+        if let Some(policy) = &shared.policy
+            && !policy.allows_resource(self.destination, &next.url)
+        {
+            return Err(Stop::refused(
+                "the document's Content Security Policy does not allow the redirect",
+            ));
+        }
+        let leaves = Url::parse(&next.url)
+            .map_or(true, |url| next.doc_origin.as_ref() != Some(&url.origin()));
+        self.hidden |= next.mode == "no-cors" && leaves;
+        if !self.hidden {
+            self.told.clone_from(&next.url);
+            self.redirect = Some((status, next.url.clone()));
+        }
+        Ok(())
+    }
+
     /// Hands over an opaque response only if opaque-response blocking lets it
     /// through, holding its first bytes if they have to say.
     fn judge(&mut self, shared: &mut Shared, head: ResponseHead) -> Step {
         let response = OpaqueResponse::new(head.status, &head.headers);
         match response.on_head() {
             HeadVerdict::Allow => {
-                shared.send_head(self.id, reply::opaque(&head));
+                shared.send_head(self.id, reply::opaque(&head, self.told.clone()));
                 self.stage = Stage::Stream { total: 0 };
                 Ok(Flow::Continue)
             }
-            HeadVerdict::Block => self.block(shared, head.url),
+            HeadVerdict::Block => self.block(shared),
             HeadVerdict::Sniff => {
                 self.stage = Stage::Sniff(Box::new(Sniffing {
                     response,
@@ -400,14 +432,14 @@ impl Load {
     /// A blocked response fails an element's load; a script's `fetch()`, which
     /// could read nothing either way, gets an empty one instead, so that a
     /// beacon to a server that answers with data still counts as sent.
-    fn block(&mut self, shared: &mut Shared, url: String) -> Step {
-        if !self.from_script {
+    fn block(&mut self, shared: &mut Shared) -> Step {
+        if self.destination != RequestDestination::Fetch {
             return Err(Stop::new(
                 wire::LoadErrorCode::BlockedByOrb,
                 "blocked by opaque-response blocking",
             ));
         }
-        shared.send_head(self.id, reply::empty_opaque(url));
+        shared.send_head(self.id, reply::empty_opaque(self.told.clone()));
         Ok(self.send_end(shared, 0))
     }
 
@@ -424,9 +456,9 @@ impl Load {
         match response.on_start(first, whole, known) {
             StartVerdict::Allow => {}
             StartVerdict::Media => shared.remember_media(head.url.clone()),
-            StartVerdict::Block => return self.block(shared, head.url),
+            StartVerdict::Block => return self.block(shared),
         }
-        shared.send_head(self.id, reply::opaque(&head));
+        shared.send_head(self.id, reply::opaque(&head, self.told.clone()));
         self.forward(shared, &start);
         let total = start.len() as u64;
         if complete {

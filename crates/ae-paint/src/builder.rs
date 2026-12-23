@@ -388,6 +388,7 @@ impl<'a> DisplayListBuilder<'a> {
             inline_line_spans,
             decorators: &self.decorators,
             ancestor_lines: HashMap::new(),
+            shared_lines: text::SharedLines::default(),
             current_line: None,
             next_line: 0,
         };
@@ -616,6 +617,8 @@ struct Recorder<'a> {
     decorators: &'a decorators::TextDecorators,
     /// Resolved ancestor lines, built once per chain of decorating boxes.
     ancestor_lines: HashMap<decorators::LineKey, Arc<[text::TextDecoration]>>,
+    /// The lists themselves, shared by chains that draw alike.
+    shared_lines: text::SharedLines,
     /// Pre-order index and baseline of the enclosing `FragmentKind::Line`
     /// during `walk`.
     current_line: Option<(u32, f32)>,
@@ -1374,11 +1377,10 @@ impl Recorder<'_> {
             });
         let above = self.decorators.key(slot).map(|key| {
             let (decorators, diagnostics) = (self.decorators, &mut self.text);
-            Arc::clone(
-                self.ancestor_lines
-                    .entry(key)
-                    .or_insert_with(|| text::ancestor_lines(&decorators.boxes(key), diagnostics)),
-            )
+            let shared = &mut self.shared_lines;
+            Arc::clone(self.ancestor_lines.entry(key).or_insert_with(|| {
+                text::ancestor_lines(&decorators.boxes(key), shared, diagnostics)
+            }))
         });
         text::emit_text(
             fragment,

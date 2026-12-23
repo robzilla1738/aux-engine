@@ -83,6 +83,8 @@
 //! CSS Color 4 §3.1 and §4.4 (initial color, `currentcolor`), CSS 2.2 §11.2
 //! (`visibility`), and Aux Engine SPEC §13.
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
@@ -569,6 +571,7 @@ fn propagated_decorations(
 /// Spec: CSS Text Decoration 4 §2 and §5.1.
 pub(super) fn ancestor_lines(
     boxes: &[Decorating],
+    shared: &mut SharedLines,
     diagnostics: &mut TextDiagnostics,
 ) -> Arc<[TextDecoration]> {
     let mut lines = Vec::new();
@@ -577,17 +580,73 @@ pub(super) fn ancestor_lines(
         let resolved = face_id(&decorating.metrics).and_then(|face| {
             let color = text_fill_color(style, text_color(style)?)?;
             let resolved = decorations(style, color, face_id(style)?.size_px)?;
-            Ok((Arc::new(face), resolved))
+            Ok((face, resolved))
         });
         match resolved {
-            Ok((face, resolved)) => lines.extend(resolved.into_iter().map(|line| TextDecoration {
-                face: Some(Arc::clone(&face)),
-                ..line
-            })),
+            Ok((_, resolved)) if resolved.is_empty() => {}
+            Ok((face, resolved)) => {
+                let face = shared.face(face);
+                lines.extend(resolved.into_iter().map(|line| TextDecoration {
+                    face: Some(Arc::clone(&face)),
+                    ..line
+                }));
+            }
             Err(Unresolved) => diagnostics.unresolved_decorations += 1,
         }
     }
-    lines.into()
+    shared.list(lines)
+}
+
+/// Faces and lists of lines already built, so boxes that draw alike share them
+/// however many chains of boxes there are.
+#[derive(Default)]
+pub(super) struct SharedLines {
+    faces: HashMap<FaceBits, Arc<FontFaceId>>,
+    /// Lists by the hash of their lines.
+    lists: HashMap<u64, Vec<Arc<[TextDecoration]>>>,
+}
+
+/// Every field of a [`FontFaceId`], with its numbers as bits.
+type FaceBits = (Vec<String>, u16, bool, u32, u32, Option<usize>);
+
+impl SharedLines {
+    fn face(&mut self, face: FontFaceId) -> Arc<FontFaceId> {
+        let key = (
+            face.families.clone(),
+            face.weight,
+            face.italic,
+            face.stretch.to_bits(),
+            face.size_px.to_bits(),
+            face.face_index,
+        );
+        Arc::clone(self.faces.entry(key).or_insert_with(|| Arc::new(face)))
+    }
+
+    fn list(&mut self, lines: Vec<TextDecoration>) -> Arc<[TextDecoration]> {
+        let mut hasher = DefaultHasher::new();
+        for line in &lines {
+            std::mem::discriminant(&line.line).hash(&mut hasher);
+            std::mem::discriminant(&line.style).hash(&mut hasher);
+            [line.color.r, line.color.g, line.color.b, line.color.a]
+                .map(f32::to_bits)
+                .hash(&mut hasher);
+            for metric in [line.thickness, line.offset] {
+                match metric {
+                    DecorationMetric::Auto => None,
+                    DecorationMetric::Px(px) => Some(px.to_bits()),
+                }
+                .hash(&mut hasher);
+            }
+            line.face.as_ref().map(Arc::as_ptr).hash(&mut hasher);
+        }
+        let known = self.lists.entry(hasher.finish()).or_default();
+        if let Some(list) = known.iter().find(|list| list[..] == lines[..]) {
+            return Arc::clone(list);
+        }
+        let list: Arc<[TextDecoration]> = lines.into();
+        known.push(Arc::clone(&list));
+        list
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1406,8 +1465,8 @@ mod tests {
     use ae_text::{FontSet, builtin_face};
 
     use super::{
-        DecorationMetric, GlyphRun, LineOrientation, TextDecorationLine, TextDecorationStyle,
-        TextDiagnostics,
+        DecorationMetric, GlyphRun, LineOrientation, SharedLines, TextDecoration,
+        TextDecorationLine, TextDecorationStyle, TextDiagnostics,
     };
     use crate::builder::{DisplayListBuilder, StyleMap, build_display_list, fragment_slot};
     use crate::display::{DisplayItem, DisplayItemKind};
@@ -1573,6 +1632,23 @@ mod tests {
             return Err(format!("expected exactly one item, got {}", items.len()));
         };
         run_of(item)
+    }
+
+    /// Boxes that decorate alike give one list, whichever chain they are in.
+    #[test]
+    fn chains_that_draw_alike_share_one_list() {
+        let line = |px| TextDecoration {
+            line: TextDecorationLine::Underline,
+            style: TextDecorationStyle::Solid,
+            color: LinearColor::BLACK,
+            thickness: DecorationMetric::Px(px),
+            offset: DecorationMetric::Auto,
+            face: None,
+        };
+        let mut shared = SharedLines::default();
+        let first = shared.list(vec![line(1.0); 3]);
+        assert!(Arc::ptr_eq(&first, &shared.list(vec![line(1.0); 3])));
+        assert!(!Arc::ptr_eq(&first, &shared.list(vec![line(2.0); 3])));
     }
 
     /// Spec: CSS Text Decoration 4 §2. The lines of one chain of boxes are

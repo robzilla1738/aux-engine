@@ -1,0 +1,10 @@
+{
+  "schema": "aux-engine/page-archive-profiles/1",
+  "comment": "Fixed network shapes for the replay proxy. Committed before measuring; a run names exactly one profile and the receipt records it.",
+  "profiles": {
+    "cable": { "latency_ms": 14, "download_kbps": 40000, "upload_kbps": 8000 },
+    "4g": { "latency_ms": 60, "download_kbps": 12000, "upload_kbps": 3000 },
+    "3g-fast": { "latency_ms": 150, "download_kbps": 1600, "upload_kbps": 768 },
+    "unthrottled": { "latency_ms": 0, "download_kbps": 0, "upload_kbps": 0 }
+  }
+}

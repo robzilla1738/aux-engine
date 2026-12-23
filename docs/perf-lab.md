@@ -14,7 +14,7 @@ same class run one at a time across workflow runs. Different classes can
 run in parallel. The workflow leaves active runs in progress.
 
 Each job builds the release versions of `perf_lab`, `perf_harness`,
-`ae-shell-headless` and `ae-renderer` together. The lab finds the
+`ae-shell-headless`, `ae-shell` and `ae-renderer` together. The lab finds the
 [renderer beside its executable](../crates/ae-testing/src/startup.rs)
 and measures assignment to a pre-warmed process separately from spawning
 it. The workflow runs `perf_lab --enforce` and uses `perf_harness` to
@@ -22,10 +22,13 @@ compare the [local workload](../crates/ae-testing/src/perf.rs) with the
 [development baseline](../evidence/perf-lab-local-baseline.json).
 Each scenario verifies its operation count. The workflow uploads available
 reports and comparison results for 90 days. Serialization does not pin the
-physical machine, power state or background load. Hosted macOS runners vary the most: three
-runs of commit `69d468f` on December 22, 2026 measured a cold start of 51, 160 and
-239 ms against the 150 ms budget. Rerun a failed gate on the same commit before
-calling it a regression. Use these results to investigate regressions. Reserve browser comparisons for the lab below.
+physical machine, power state or background load.
+
+`--enforce` fails on a gate that fails and on a gate that could not be
+measured. The hosted jobs do not provide the pinned Chrome, so the memory
+ratio gate is unmeasured there and the lab step fails until they do. Use
+these results to investigate regressions. Reserve browser comparisons for
+the lab below.
 
 ## Pinned hardware (authoritative runs only)
 
@@ -65,9 +68,9 @@ compared with a Speedometer score.
 | Corpus | Shape | Gate |
 | --- | --- | --- |
 | `speedometer-local` | dom-create / dom-update / dom-query / dom-events over the real DOM bridge | Throughput ratchet (median+MAD) + p99 tail gate |
-| Startup | `Embed::empty` boot + first `eval_js` + `render_html` first paint | Cold start to first paint **< 150 ms** |
+| Startup | `ae-shell perf-lab` process launch to the first presented frame, 30 launches per series, cold and warm page cache, delayed-page negative control; no launch is discarded (see below) | Cold and warm p50 **< 150 ms** |
 | Spare pool | Pre-warmed `RendererPool` `assign_site` IPC (spawn excluded) | Site-locked assign **< 5 ms** |
-| Memory 10/50/200 tabs | Synthetic top-site-shaped docs, N live documents | Per-tab and total RSS **<= 70% of Chromium** with full site isolation |
+| Memory 1/10/50 tabs | Real kernel tabs in the shipping multi-process browser, content laid out and painted in every tab, whole-tree PSS (`smaps_rollup`; `footprint` on macOS) settled by event; pinned Chrome measured by the same sampler through WebDriver; leak-one-document-per-tab negative control | Marginal PSS/tab inside the committed budget, and **<= 70% of Chromium** on the same host (claims from bare metal only) |
 | Power | Idle / video / scroll capture model + timer-coalescing audit | Energy draw **<= Safari** on Apple Silicon (lab meter; local proxy is informational) |
 | Scroll / interaction | `FrameSchedule` at 60/120/240 Hz + `TileGrid` prefetch | **Zero dropped frames** at 120–240 Hz VRR/ProMotion (scheduler accounting; display trace in lab) |
 | Agent loop | `ae-agent` semantic tree + diff latency | Tree + diff **< 0.5 ms** (planned, absent from the current report) |
@@ -79,6 +82,35 @@ builds on generated local pages, and
 [recorded page corpus](../tools/perf/replay-corpus/). Neither measures live
 sites.
 
+## Startup verdict
+
+A disturbed host can only add time to a launch, so the startup gate passes
+when the median of all launches is inside the budget, however disturbed the
+host was. A browser can raise the hypervisor steal and scheduler delay seen
+during its own launch, so those never remove a launch. Between launches,
+while no browser runs, the lab keeps every CPU busy for 200 ms and reads how
+much of that time the hypervisor withheld. A median that is still over budget
+after crediting that share back fails; otherwise the series is unmeasured,
+which `--enforce` also rejects. The virtualized lab VM withholds a large and
+varying share under load, so a near-budget result there stays unmeasured.
+
+## Memory lab workarounds
+
+Two engine limits shape the memory lab. Tabs are spread 12 to a storage
+partition, because one renderer holds at most 16 live views. The page builds
+its content by script after load, because large document markup cannot be
+loaded. The report lists both under `memory_lab.workarounds`, and its receipt
+names them in `selection.expression`. Both live in
+[the memory lab](../crates/ae-testing/src/memory.rs); remove each with its
+list entry once the limit is gone.
+
+## Memory verdict
+
+A browser that does not complete the workload fails the per-tab budget gate;
+the report keeps the rows it did complete and says where it stopped. The
+negative control runs the series without the leak first. It succeeds only if
+that run is inside the budget and the leaked run is over it.
+
 ## Noise-aware gating
 
 Throughput uses a median absolute deviation multiplier of 3.0 and a
@@ -86,8 +118,8 @@ relative floor of 0.5%. The p99 latency check uses a 5% relative floor.
 A regression beyond the band fails the comparison. Renaming a scenario
 or changing its operation count also fails the check and requires a
 deliberate baseline update. [The lab binary](../crates/ae-testing/src/bin/perf_lab.rs)
-enforces the 150 ms startup budget and the 5 ms spare assignment budget
-when those measurements are available.
+enforces the 150 ms startup budget, the 5 ms spare assignment budget and the
+memory budgets.
 
 ## Anti-gaming rules (binding)
 
@@ -104,32 +136,28 @@ when those measurements are available.
 
 ## Saved development run
 
-The [committed report](../evidence/perf-lab-report.json) records these
-results on macOS arm64 with enforcement enabled.
+The [committed report](../evidence/perf-lab-report.json) and its
+[receipt](../evidence/perf-lab-report.receipt.json) are a run on the
+virtualized Linux x86-64 lab VM. They are a smoke test: no figure in them is
+a claim against another browser. The report names the commit's gates, every
+launch and every memory row; read the numbers there, not here.
 
-| Gate | Result |
-| --- | --- |
-| `speedometer-local` proxy | 24,205 ops/s total (evidence file has per-scenario p50/p99) |
-| Cold start to first paint | 14.74 ms of the 150 ms budget |
-| Spare `assign_site` IPC (pre-warmed) | 19.50 µs of the 5 ms budget (spawn took 132.61 ms) |
-| Memory linear scaling 10/50/200 tabs | pass (2,390–2,426 bytes/tab synthetic source) |
-| RSS <= 70% of Chromium | pending pinned lab (both RSS figures must come from the same host) |
-| Zero scheduler drops 60/120/240 Hz | pass, 240 frames each |
-| Background throttling audit | pass (1 active + 199 occluded mix) |
-
-Browser benchmark parity, real RSS comparisons, display timing and power
-comparisons with Safari remain open. Record the first pinned baseline and
-lab report in the same commit with machine metadata.
+Browser benchmark parity, real RSS comparisons on pinned hardware, display
+timing and power comparisons with Safari remain open.
 
 ## Entry points
 
-For local runs, build the release renderer first with
-`cargo build --release -p ae-renderer`. Without the renderer the lab skips
-spare assignment even with `--enforce`. The hosted workflow includes the
-renderer in its release build. Check the report for skipped and pending gates.
+Build `ae-shell` and `ae-renderer` in release first, or the browser labs are
+unmeasured and `--enforce` fails.
 
 - `cargo run --release -p ae-testing --bin perf_lab -- --out <json> [--enforce]`
-- `cargo xtask perf [--enforce] [--out <path>]`
-- `tools/perf/lab.sh --out target/lab.json` writes the report and host metadata locally
+  (add `--chrome-bin`/`--chromedriver-bin` from the pinned oracles for the
+  Chrome comparison, and `--negative-control` to prove the deliberate breaks
+  turn the memory and startup gates red; `--skip-browser-labs` switches the
+  browser gates off; a virtualized host is recorded as such and never backs a
+  claim against Chrome)
+- `cargo xtask perf [--enforce] [--out <path>] [--chrome-bin <path> --chromedriver-bin <path>]`
+- `tools/perf/lab.sh --out target/lab.json` writes the report and host metadata
+  locally and takes the same Chrome flags
 - See the [tuning runbook](perf-tuning.md) for [PGO](../tools/perf/pgo.sh)
   and [BOLT](../tools/perf/bolt.sh).

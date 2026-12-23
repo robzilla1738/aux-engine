@@ -46,6 +46,7 @@ pub use ae_ipc_schema::{
     FocusAction, FocusStop, GeometryQuery, GeometryReport, ImeKind, KeyKind, PendingNavigation,
     PointerKind, SelectionOp, SelectionReport,
 };
+pub use ae_storage::IdbLimits;
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
 pub use browser::{
     BrowserKernel, BrowserKernelStats, KernelServices, MemoryPressure, SparePolicy, TabId, TabInfo,

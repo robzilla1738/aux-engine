@@ -19,6 +19,7 @@ use ae_ipc_schema::{
     KernelToRenderer, NavId, PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, RendererToKernel, TaskId,
     ViewId,
 };
+use ae_storage::IdbLimits;
 use ae_url::Url;
 
 use crate::assign::{AgentClusterKey, IsolationMode};
@@ -759,6 +760,13 @@ impl BrowserKernel {
             spare_pool: AsyncSparePool::start(backend, target),
             databases: DatabaseBroker::in_memory(),
         }
+    }
+
+    /// Bounds what one renderer's pages can make the database server hold, for
+    /// the databases this process keeps in memory. A profile's storage process
+    /// applies the defaults.
+    pub fn limit_databases(&mut self, limits: IdbLimits) {
+        self.databases.limit(limits);
     }
 
     /// Keeps the databases of every renderer assigned from now on under

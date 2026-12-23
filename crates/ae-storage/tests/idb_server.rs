@@ -9,8 +9,8 @@ use ae_storage::idb::{
     Want,
 };
 use ae_storage::{
-    ArrayEntry, Graph, IdbKey, IdbKeyPath, IdbKeyRange, MAX_KEY_GENERATOR_VALUE, StorageBucketKey,
-    StorageError, StorageService, ValueNode, deserialize, serialize,
+    ArrayEntry, Graph, IdbKey, IdbKeyPath, IdbKeyRange, IdbLimits, MAX_KEY_GENERATOR_VALUE,
+    StorageBucketKey, StorageError, StorageService, ValueNode, deserialize, serialize,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -866,4 +866,138 @@ fn databases_upgraded_at_the_same_time_keep_their_own_records() -> TestResult {
         page.commit(&mut service, tx)?;
     }
     Ok(())
+}
+
+/// A page of renderer process `process`, numbered as the browser numbers it.
+fn page_of(process: u64, origin: &str) -> TestResult<Page> {
+    let mut page = Page::new(origin)?;
+    page.client |= process << 32;
+    Ok(page)
+}
+
+#[test]
+fn a_process_is_refused_handles_beyond_its_share_and_others_are_not() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    service.set_idb_limits(IdbLimits {
+        handles: 4,
+        ..IdbLimits::default()
+    });
+    // Two pages of one process share the account: a connection each, and two
+    // transactions that are never committed.
+    let mut first = page_of(7, "https://idb.example")?;
+    let mut second = page_of(7, "https://idb.example")?;
+    let held = first.open(&mut service, "db", 1, vec![store("s", None, false)?])?;
+    let other = second.open(&mut service, "db", 1, Vec::new())?;
+    let one = first.begin(&mut service, held, &["s"], Mode::ReadOnly);
+    let two = second.begin(&mut service, other, &["s"], Mode::ReadOnly);
+    let three = first.begin(&mut service, held, &["s"], Mode::ReadOnly);
+    assert!(first.take(&mut service).contains(&Event::Aborted {
+        txn: three,
+        error: Some(ErrorKind::QuotaExceeded),
+    }));
+    let mut neighbour = page_of(8, "https://idb.example")?;
+    neighbour.open(&mut service, "db", 1, Vec::new())?;
+    let mut embedder = Page::new("https://idb.example")?;
+    embedder.open(&mut service, "db", 1, Vec::new())?;
+    // What ends is given back.
+    first.commit(&mut service, one)?;
+    second.commit(&mut service, two)?;
+    let again = first.begin(&mut service, held, &["s"], Mode::ReadOnly);
+    first.commit(&mut service, again)
+}
+
+#[test]
+fn queued_writes_of_a_blocked_process_are_bounded() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    service.set_idb_limits(IdbLimits {
+        held_bytes: 64 * 1024,
+        ..IdbLimits::default()
+    });
+    let mut page = page_of(7, "https://idb.example")?;
+    let db = page.open(&mut service, "db", 1, vec![store("s", None, false)?])?;
+    // Writes queued behind a transaction that never ends.
+    let blocker = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let waiting = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    for at in 0..8 {
+        let value = string("x".repeat(10_000))?;
+        page.request(
+            &mut service,
+            waiting,
+            put("s", value, Some(number(f64::from(at))?), true),
+        );
+    }
+    assert!(page.take(&mut service).contains(&Event::Aborted {
+        txn: waiting,
+        error: Some(ErrorKind::QuotaExceeded),
+    }));
+    page.commit(&mut service, blocker)?;
+    let after = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let value = string("x".repeat(10_000))?;
+    let stored = page.run(
+        &mut service,
+        after,
+        put("s", value, Some(number(1.0)?), true),
+    )?;
+    assert!(stored.is_ok(), "{stored:?}");
+    page.commit(&mut service, after)
+}
+
+#[test]
+fn results_wait_to_be_taken_instead_of_piling_up() -> TestResult {
+    const BACKLOG: usize = 25_000;
+    let mut service = StorageService::in_memory(QUOTA);
+    service.set_idb_limits(IdbLimits {
+        result_backlog: BACKLOG,
+        ..IdbLimits::default()
+    });
+    let mut page = page_of(7, "https://idb.example")?;
+    let db = page.open(&mut service, "db", 1, vec![store("s", None, false)?])?;
+    let write = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let value = string("x".repeat(10_000))?;
+    let record = put("s", value.clone(), Some(number(1.0)?), true);
+    page.run(&mut service, write, record)?
+        .map_err(ErrorKind::name)?;
+    page.commit(&mut service, write)?;
+
+    let read = page.id();
+    let mut commands = vec![Command::Begin {
+        txn: read,
+        connection: db,
+        scope: vec![name("s")],
+        mode: Mode::ReadOnly,
+        durability: Durability::Default,
+    }];
+    for request in 1..=10 {
+        commands.push(Command::Request {
+            txn: read,
+            request,
+            op: get("s", number(1.0)?),
+        });
+    }
+    commands.push(Command::Commit { txn: read });
+    let mut batches = Vec::new();
+    let (mut events, mut more) = service.idb_step(&page.key, page.client, commands);
+    loop {
+        batches.push(events.len());
+        let held: usize = events.iter().map(result_length).sum();
+        assert!(held <= BACKLOG + value.len(), "{held} bytes held");
+        if events.contains(&Event::Committed { txn: read }) {
+            break;
+        }
+        assert!(more, "stalled with requests left: {batches:?}");
+        (events, more) = service.idb_step(&page.key, page.client, Vec::new());
+    }
+    assert!(batches.len() > 3, "{batches:?}");
+    assert_eq!(batches.iter().sum::<usize>(), 11);
+    Ok(())
+}
+
+fn result_length(event: &Event) -> usize {
+    match event {
+        Event::Done {
+            result: Ok(Output::Value(bytes)),
+            ..
+        } => bytes.len(),
+        _ => 0,
+    }
 }

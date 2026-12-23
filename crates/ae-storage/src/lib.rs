@@ -55,7 +55,7 @@ pub use idb_key::{
     convert_value_to_multi_entry_keys,
 };
 pub use idb_range::IdbKeyRange;
-pub use idb_server::{IdbServer, proto as idb, wire as idb_wire};
+pub use idb_server::{IdbLimits, IdbServer, proto as idb, wire as idb_wire};
 pub use opfs::{OpfsEntry, OpfsStat, SyncHandle};
 pub use quota::{StorageEstimate, StorageManager};
 pub use service::{DEFAULT_BUCKET_NAME, DEFAULT_STORAGE_QUOTA, StorageBucketKey, StorageService};

@@ -482,8 +482,36 @@ impl StorageService {
         client: u64,
         commands: Vec<idb::Command>,
     ) -> Vec<idb::Event> {
+        let (mut events, mut more) = self.idb_step(key, client, commands);
+        while more {
+            let (next, again) = self.idb_step(key, client, Vec::new());
+            events.extend(next);
+            more = again;
+        }
+        events
+    }
+
+    /// [`Self::idb`] taking no more results at once than the server holds for a
+    /// page. The flag says that more are waiting.
+    pub fn idb_step(
+        &mut self,
+        key: &StorageBucketKey,
+        client: u64,
+        commands: Vec<idb::Command>,
+    ) -> (Vec<idb::Event>, bool) {
         self.idb_submit(key, client, commands);
-        self.idb.take(client)
+        let mut server = std::mem::take(&mut self.idb);
+        let events = server.take(client);
+        server.resume(self, client);
+        let more = server.has_events(client);
+        self.idb = server;
+        (events, more)
+    }
+
+    /// Whether events wait for `client`.
+    #[must_use]
+    pub fn idb_has_events(&self, client: u64) -> bool {
+        self.idb.has_events(client)
     }
 
     /// [`Self::idb`] leaving the events queued for a later call.
@@ -491,6 +519,11 @@ impl StorageService {
         let mut server = std::mem::take(&mut self.idb);
         server.submit(self, key, client, commands);
         self.idb = server;
+    }
+
+    /// Bounds what one renderer process's pages can make the server hold.
+    pub fn set_idb_limits(&mut self, limits: crate::IdbLimits) {
+        self.idb.set_limits(limits);
     }
 
     /// Committed `IndexedDB` data of `key`; empty if nothing was ever written.

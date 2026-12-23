@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use ae_base::StoragePartitionId;
 use ae_embed::sdk::HostSurface;
 use ae_kernel::BrowserKernel;
+use ae_kernel::IdbLimits;
 use ae_shell::{InteractiveBrowser, ProcessLauncher, locate_renderer_binary};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -130,5 +131,40 @@ fn a_database_written_in_a_renderer_survives_a_browser_restart() -> TestResult {
 
     let (_kernel, mut browser) = browser_on(&profile, &launcher)?;
     assert_eq!(run(&mut browser, READ)?, "existing kept");
+    Ok(())
+}
+
+/// Writes `count` one-mebibyte records in one transaction and reports how it
+/// ended, then checks that what was held is free again.
+const BULK: &str = "window.__r='pending';\
+    var r=indexedDB.open('bulk',1);\
+    r.onupgradeneeded=function(){r.result.createObjectStore('s')};\
+    r.onsuccess=function(){var db=r.result,value='x'.repeat(524288),runs=[];\
+    function write(count,done){var t=db.transaction('s','readwrite'),s=t.objectStore('s');\
+    for(var i=0;i<count;i++)s.put(value,i);\
+    t.oncomplete=function(){done('complete')};t.onabort=function(){done(t.error.name)}}\
+    write(8,function(a){write(2,function(b){write(2,function(c){write(2,function(d){\
+    var t=db.transaction('s'),s=t.objectStore('s'),read=0;\
+    for(var i=0;i<8;i++)s.get(i%2).onsuccess=function(e){read+=e.target.result.length};\
+    t.oncomplete=function(){db.close();window.__r=[a,b,c,d,read].join(' ')}})})})})};'started'";
+
+#[test]
+fn a_renderer_cannot_make_the_database_server_hold_more_than_its_share() -> TestResult {
+    let launcher = ProcessLauncher::SandboxedRenderer(locate_renderer_binary()?);
+    let ProcessLauncher::SandboxedRenderer(bin) = &launcher;
+    let mut kernel = BrowserKernel::new(bin.clone());
+    kernel.limit_databases(IdbLimits {
+        held_bytes: 4 * 1024 * 1024,
+        handles: 64,
+        result_backlog: 1024 * 1024,
+    });
+    let kernel = Arc::new(Mutex::new(kernel));
+    let mut browser = open(&kernel, &launcher)?;
+    // One transaction over the share is refused. Several under it, and more
+    // results than are held at once, are not.
+    assert_eq!(
+        run(&mut browser, BULK)?,
+        "QuotaExceededError complete complete complete 4194304"
+    );
     Ok(())
 }

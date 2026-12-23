@@ -13,6 +13,7 @@ use crate::service::{StorageBucketKey, StorageService};
 use super::catalog::{
     DATABASE_PREFIX, DatabaseMeta, NEXT_DATABASE_KEY, data_prefixes, database_key, database_name,
 };
+use super::limits::{Accounts, IdbLimits, Usage, event_bytes, handle_of, op_bytes, process_of};
 use super::proto::{Command, Durability, ErrorKind, Event, Mode, Name, Op};
 use super::records::{OpResult, backend};
 use super::transaction::Transaction;
@@ -72,6 +73,11 @@ pub struct IdbServer {
     connections: BTreeMap<Handle, Place>,
     transactions: BTreeMap<Handle, Place>,
     outboxes: BTreeMap<u64, Vec<Event>>,
+    /// Bytes waiting in each outbox.
+    outbox_bytes: BTreeMap<u64, usize>,
+    /// Pages whose requests wait for their results to be taken.
+    stalled: BTreeSet<u64>,
+    accounts: Accounts,
 }
 
 /// The committed data of a storage key, empty if it has never been written.
@@ -98,8 +104,13 @@ impl IdbServer {
         client: u64,
         commands: Vec<Command>,
     ) {
+        self.accounts.new_batch();
         for command in commands {
-            for place in self.apply(service, key, client, command) {
+            let places = match self.refuse(key, client, &command) {
+                Some(unblocked) => unblocked,
+                None => self.apply(service, key, client, command),
+            };
+            for place in places {
                 self.drive(service, &place);
             }
         }
@@ -107,11 +118,123 @@ impl IdbServer {
 
     /// The events waiting for `client`.
     pub(crate) fn take(&mut self, client: u64) -> Vec<Event> {
+        self.outbox_bytes.remove(&client);
         self.outboxes.remove(&client).unwrap_or_default()
     }
 
+    /// Whether events wait for `client`.
+    pub(crate) fn has_events(&self, client: u64) -> bool {
+        self.outboxes.contains_key(&client)
+    }
+
+    /// Runs the requests of `client` that waited for its results to be taken.
+    pub(crate) fn resume(&mut self, service: &mut StorageService, client: u64) {
+        if !self.stalled.remove(&client) {
+            return;
+        }
+        let waiting: Vec<Place> = self
+            .databases
+            .iter()
+            .filter(|(_, database)| {
+                database
+                    .transactions
+                    .iter()
+                    .any(|one| one.client == client && !one.queue.is_empty())
+            })
+            .map(|(place, _)| place.clone())
+            .collect();
+        for place in waiting {
+            self.drive(service, &place);
+        }
+    }
+
+    pub(crate) const fn set_limits(&mut self, limits: IdbLimits) {
+        self.accounts.limits = limits;
+    }
+
     fn emit(&mut self, client: u64, event: Event) {
+        *self.outbox_bytes.entry(client).or_default() += event_bytes(&event);
         self.outboxes.entry(client).or_default().push(event);
+    }
+
+    /// What the pages of one process make the server hold.
+    fn held_by(&self, process: u64) -> Usage {
+        let theirs = |client: u64| process_of(client) == Some(process);
+        let mut held = Usage::default();
+        for database in self.databases.values() {
+            for _ in database
+                .connections
+                .keys()
+                .filter(|handle| theirs(handle.0))
+            {
+                held.add(Usage::handle(0));
+            }
+            for _ in database.opens.iter().filter(|job| theirs(job.client)) {
+                held.add(Usage::handle(0));
+            }
+            for one in database
+                .transactions
+                .iter()
+                .filter(|one| theirs(one.client))
+            {
+                held.add(Usage::handle(one.queued.saturating_add(one.written)));
+            }
+        }
+        for (_, bytes) in self
+            .outbox_bytes
+            .iter()
+            .filter(|(client, _)| theirs(**client))
+        {
+            held.bytes = held.bytes.saturating_add(*bytes as u64);
+        }
+        held
+    }
+
+    fn within_share(&mut self, process: u64, more: Usage) -> bool {
+        let mut accounts = std::mem::take(&mut self.accounts);
+        let admitted = accounts.admit(process, more, || self.held_by(process));
+        self.accounts = accounts;
+        admitted
+    }
+
+    /// Refuses a command that does not fit the share of its page's process,
+    /// with `QuotaExceededError`: the open request fails, or the transaction
+    /// aborts and so releases what it held. Returns the databases that may move
+    /// now, or `None` for a command to carry out.
+    fn refuse(
+        &mut self,
+        key: &StorageBucketKey,
+        client: u64,
+        command: &Command,
+    ) -> Option<Vec<Place>> {
+        let process = process_of(client)?;
+        let error = ErrorKind::QuotaExceeded;
+        if let Command::Request { txn, op, .. } = command {
+            // A request for a transaction that is gone holds nothing.
+            let place = Self::place(&self.transactions, (client, *txn), key)?;
+            if self.within_share(process, Usage::request(op)) {
+                return None;
+            }
+            self.abort(&place, (client, *txn), Some(error));
+            return Some(vec![place]);
+        }
+        if self.within_share(process, handle_of(command)?) {
+            return None;
+        }
+        match command {
+            Command::Open { request, .. }
+            | Command::DeleteDatabase { request, .. }
+            | Command::ListDatabases { request } => self.emit(
+                client,
+                Event::Failed {
+                    request: *request,
+                    error,
+                },
+            ),
+            Command::Begin { txn, .. } => self.emit_aborted((client, *txn), Some(error)),
+            _ => {}
+        }
+        Some(Vec::new())
     }
 
     /// The database of a handle, provided it belongs to `key`.
@@ -169,6 +292,7 @@ impl IdbServer {
             }
             Command::Request { txn, request, op } => {
                 self.with_transaction(key, (client, txn), |transaction| {
+                    transaction.queued = transaction.queued.saturating_add(op_bytes(&op));
                     transaction.queue.push_back((request, op));
                 })
             }
@@ -389,6 +513,8 @@ impl IdbServer {
         self.connections.retain(|handle, _| handle.0 != client);
         self.transactions.retain(|handle, _| handle.0 != client);
         self.outboxes.remove(&client);
+        self.outbox_bytes.remove(&client);
+        self.stalled.remove(&client);
         touched.into_iter().collect()
     }
 
@@ -719,6 +845,8 @@ impl IdbServer {
         handle: Handle,
     ) -> OpResult<bool> {
         let quota = service.total_quota();
+        let backlog = self.outbox_bytes.get(&handle.0).copied().unwrap_or(0);
+        let backlog_limit = self.accounts.limits.result_backlog;
         let Some(transaction) = self.databases.get_mut(place).and_then(|database| {
             database
                 .transactions
@@ -737,7 +865,16 @@ impl IdbServer {
         }
         let mut done = Vec::new();
         let mut failed = None;
+        let mut untaken = backlog;
+        let mut stalled = false;
         while let Some((request, op)) = transaction.queue.pop_front() {
+            // At least one request runs once the outbox is empty.
+            if untaken > 0 && untaken >= backlog_limit {
+                transaction.queue.push_front((request, op));
+                stalled = true;
+                break;
+            }
+            transaction.queued = transaction.queued.saturating_sub(op_bytes(&op));
             if let Op::Put { value, .. } = &op {
                 // An unbounded overlay must not outgrow what could ever commit.
                 transaction.written = transaction.written.saturating_add(value.len() as u64);
@@ -753,20 +890,23 @@ impl IdbServer {
                     break;
                 }
                 (0, Ok(_)) => {}
-                (request, result) => done.push((request, result)),
+                (request, result) => {
+                    let event = Event::Done {
+                        txn: handle.1,
+                        request,
+                        result,
+                    };
+                    untaken += event_bytes(&event);
+                    done.push(event);
+                }
             }
         }
-        let commit = transaction.commit_requested;
-        let (client, txn) = handle;
-        for (request, result) in done {
-            self.emit(
-                client,
-                Event::Done {
-                    txn,
-                    request,
-                    result,
-                },
-            );
+        let commit = transaction.commit_requested && !stalled;
+        if stalled {
+            self.stalled.insert(handle.0);
+        }
+        for event in done {
+            self.emit(handle.0, event);
         }
         failed.map_or(Ok(commit), Err)
     }

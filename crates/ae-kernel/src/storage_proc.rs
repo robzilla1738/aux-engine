@@ -269,19 +269,40 @@ impl StorageProcessClient {
     }
 
     /// Runs one batch of `IndexedDB` commands for page `page` and returns the
-    /// encoded event batches waiting for it, in order. A batch of commands is
+    /// encoded event batches waiting for it, in order.
+    ///
+    /// # Errors
+    /// As [`Self::idb_step`].
+    pub fn idb_exchange(
+        &mut self,
+        scope: &StorageScopeHeader,
+        page: u64,
+        mut commands: Vec<u8>,
+    ) -> Result<Vec<Vec<u8>>, KernelError> {
+        let mut replies = Vec::new();
+        loop {
+            let (events, more) = self.idb_step(scope, page, std::mem::take(&mut commands))?;
+            replies.push(events);
+            if !more {
+                return Ok(replies);
+            }
+        }
+    }
+
+    /// One round trip of [`Self::idb_exchange`]: one event batch, and whether
+    /// an empty batch of commands would fetch another. A batch of commands is
     /// never replayed: after a transport failure the outcome is unknown, so the
     /// child is restarted and the error returned.
     ///
     /// # Errors
     /// Returns [`KernelError`] on invalid scope, wire error, or child failure.
-    pub fn idb_exchange(
+    pub fn idb_step(
         &mut self,
         scope: &StorageScopeHeader,
         page: u64,
         commands: Vec<u8>,
-    ) -> Result<Vec<Vec<u8>>, KernelError> {
-        let result = self.idb_round_trips(scope, page, commands);
+    ) -> Result<(Vec<u8>, bool), KernelError> {
+        let result = self.idb_round_trip(scope, page, commands);
         // Whatever broke the exchange, the channel cannot be trusted to be in
         // step: start over.
         if matches!(result, Err(KernelError::Ipc(_))) {
@@ -290,35 +311,27 @@ impl StorageProcessClient {
         result
     }
 
-    fn idb_round_trips(
+    fn idb_round_trip(
         &mut self,
         scope: &StorageScopeHeader,
         page: u64,
-        mut commands: Vec<u8>,
-    ) -> Result<Vec<Vec<u8>>, KernelError> {
+        commands: Vec<u8>,
+    ) -> Result<(Vec<u8>, bool), KernelError> {
         let req_id = StorageReqId::new(page.max(1))
             .ok_or(KernelError::ProtocolViolation("invalid page number"))?;
-        let mut replies = Vec::new();
-        loop {
-            let encoded = encode_client_to_storage(ClientToStorage::Idb {
-                req_id,
-                page,
-                batch: std::mem::take(&mut commands),
-            })
-            .map_err(|err| KernelError::Ipc(IpcError::Wire(err)))?;
-            let envelope = scope.encode_with_payload(&encoded.bytes)?;
-            match self.exchange(&envelope)? {
-                StorageToClient::IdbEvents { events, more, .. } => {
-                    replies.push(events);
-                    if !more {
-                        return Ok(replies);
-                    }
-                }
-                StorageToClient::Failed { .. } => {
-                    return Err(KernelError::ProtocolViolation("IndexedDB batch refused"));
-                }
-                _ => return Err(KernelError::ProtocolViolation("unexpected IndexedDB reply")),
+        let encoded = encode_client_to_storage(ClientToStorage::Idb {
+            req_id,
+            page,
+            batch: commands,
+        })
+        .map_err(|err| KernelError::Ipc(IpcError::Wire(err)))?;
+        let envelope = scope.encode_with_payload(&encoded.bytes)?;
+        match self.exchange(&envelope)? {
+            StorageToClient::IdbEvents { events, more, .. } => Ok((events, more)),
+            StorageToClient::Failed { .. } => {
+                Err(KernelError::ProtocolViolation("IndexedDB batch refused"))
             }
+            _ => Err(KernelError::ProtocolViolation("unexpected IndexedDB reply")),
         }
     }
 
@@ -649,11 +662,14 @@ impl StorageServer {
             self.unsent.remove(&slot);
         }
         let mut events = self.unsent.remove(&slot).unwrap_or_default();
-        events.extend(self.service.idb(key, page, commands));
+        // What did not fit last time goes first, and nothing is added to it.
+        if events.is_empty() || !commands.is_empty() {
+            events.extend(self.service.idb_step(key, page, commands).0);
+        }
         let (bytes, taken) = idb_wire::encode_events_within(&mut events, MAX_IDB_BATCH_BYTES);
         let rest = events.split_off(taken);
-        let more = !rest.is_empty();
-        if more {
+        let more = !rest.is_empty() || self.service.idb_has_events(page);
+        if !rest.is_empty() {
             self.unsent.insert(slot, rest);
         }
         StorageToClient::IdbEvents {

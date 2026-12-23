@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ae_base::{StoragePartitionId, stack};
 use ae_ipc::KernelChannel;
-use ae_storage::{DEFAULT_STORAGE_QUOTA, StorageBucketKey, StorageService, idb, idb_wire};
+use ae_storage::{
+    DEFAULT_STORAGE_QUOTA, IdbLimits, StorageBucketKey, StorageService, idb, idb_wire,
+};
 use ae_url::Url;
 
 use crate::KernelError;
@@ -27,10 +29,15 @@ const MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = MAX_MESSAGE_BYTES - 64 * 1024;
 /// View and page numbers ahead of the commands.
 const REQUEST_HEADER_BYTES: usize = 16;
-/// Status, server generation and number of event batches.
-const REPLY_HEADER_BYTES: usize = 13;
-const CARRIED_OUT: u8 = 0;
-const REFUSED: u8 = 1;
+/// Status and server generation ahead of an event batch.
+const REPLY_HEADER_BYTES: usize = 9;
+/// The last reply to a request, and one followed by another.
+const DONE: u8 = 0;
+const MORE: u8 = 1;
+const REFUSED: u8 = 2;
+/// Documents of one renderer that may use databases at once: far more than its
+/// views and frames can hold.
+const MAX_DOCUMENTS: usize = 4096;
 
 /// Where the databases live.
 #[derive(Debug)]
@@ -41,22 +48,28 @@ enum Store {
     Closed,
 }
 
-/// Encoded event batches, and how often their server has been restarted.
-type Answer = (u64, Vec<Vec<u8>>);
+/// Encoded event batches, how often their server has been restarted, and
+/// whether more wait.
+struct Step {
+    generation: u64,
+    batches: Vec<Vec<u8>>,
+    more: bool,
+}
 
 /// One profile's database server.
 #[derive(Debug)]
 pub struct DatabaseBroker {
     store: Mutex<Store>,
-    /// Page numbers as the server knows them; renderers number their own.
-    next_page: Mutex<u64>,
+    /// Renderers connected so far. The server's page numbers carry the
+    /// renderer, which is how it accounts for what each holds.
+    renderers: Mutex<u64>,
 }
 
 impl DatabaseBroker {
     fn with(store: Store) -> Arc<Self> {
         Arc::new(Self {
             store: Mutex::new(store),
-            next_page: Mutex::new(0),
+            renderers: Mutex::new(0),
         })
     }
 
@@ -95,18 +108,31 @@ impl DatabaseBroker {
         }
     }
 
-    fn new_page(&self) -> u64 {
-        let mut next = self
-            .next_page
+    /// Bounds what one renderer can make in-memory databases hold.
+    pub(crate) fn limit(&self, limits: IdbLimits) {
+        if let Ok(mut store) = self.store.lock()
+            && let Store::Memory(service) = &mut *store
+        {
+            service.set_idb_limits(limits);
+        }
+    }
+
+    /// A number for the next renderer, from 1: page numbers below it shifted
+    /// up are the embedder's own, which are not accounted.
+    fn new_renderer(&self) -> u64 {
+        let mut renderers = self
+            .renderers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *next += 1;
-        *next
+        *renderers += 1;
+        *renderers
     }
 
     /// Carries out one encoded command batch for `page`; an empty one asks what
-    /// is waiting. `None` if it could not be, and the outcome is unknown.
-    fn exchange(&self, key: &StorageBucketKey, page: u64, commands: Vec<u8>) -> Option<Answer> {
+    /// is waiting. `None` if it could not be, and the outcome is unknown. The
+    /// databases are free again when this returns, so a renderer that does not
+    /// read its answer holds nobody else up.
+    fn step(&self, key: &StorageBucketKey, page: u64, commands: Vec<u8>) -> Option<Step> {
         match &mut *self.store.lock().ok()? {
             Store::Memory(service) => {
                 let commands = if commands.is_empty() {
@@ -114,15 +140,19 @@ impl DatabaseBroker {
                 } else {
                     idb_wire::decode_commands(&commands).ok()?
                 };
-                let mut events = service.idb(key, page, commands);
+                let (mut events, more) = service.idb_step(key, page, commands);
                 let mut batches = Vec::new();
                 while !events.is_empty() {
                     let (bytes, taken) =
-                        idb_wire::encode_events_within(&mut events, MAX_MESSAGE_BYTES);
+                        idb_wire::encode_events_within(&mut events, MAX_COMMAND_BYTES);
                     batches.push(bytes);
                     events.drain(..taken);
                 }
-                Some((0, batches))
+                Some(Step {
+                    generation: 0,
+                    batches,
+                    more,
+                })
             }
             Store::Process(client) => {
                 let scope = StorageScopeHeader::from_parts(
@@ -132,8 +162,12 @@ impl DatabaseBroker {
                     &key.bucket,
                 )
                 .ok()?;
-                let batches = client.idb_exchange(&scope, page, commands).ok()?;
-                Some((client.restart_count(), batches))
+                let (events, more) = client.idb_step(&scope, page, commands).ok()?;
+                Some(Step {
+                    generation: client.restart_count(),
+                    batches: vec![events],
+                    more,
+                })
             }
             Store::Closed => None,
         }
@@ -220,14 +254,20 @@ struct Renderer {
     documents: RendererDocuments,
     /// By the renderer's page number.
     pages: BTreeMap<u64, Document>,
+    /// This renderer's number, and how many documents it has had.
+    number: u64,
+    documents_seen: u64,
 }
 
 impl Renderer {
     fn new(broker: Arc<DatabaseBroker>, documents: RendererDocuments) -> Self {
+        let number = broker.new_renderer();
         Self {
             broker,
             documents,
             pages: BTreeMap::new(),
+            number,
+            documents_seen: 0,
         }
     }
 
@@ -235,71 +275,117 @@ impl Renderer {
     /// held.
     fn serve(mut self, mut channel: KernelChannel) {
         while let Ok(request) = channel.recv_long(MAX_MESSAGE_BYTES, None) {
-            let answer = self.answer(request);
-            if send_answer(&mut channel, answer).is_err() {
+            if self.answer(&mut channel, request).is_err() {
                 break;
             }
         }
         for document in std::mem::take(&mut self.pages).into_values() {
             let gone = idb_wire::encode_commands(&[idb::Command::Disconnect]);
-            let _ = self.broker.exchange(&document.key, document.page, gone);
+            let _ = self.broker.step(&document.key, document.page, gone);
         }
     }
 
-    fn answer(&mut self, mut request: Vec<u8>) -> Option<Answer> {
-        let header: [u8; REQUEST_HEADER_BYTES] =
-            request.get(..REQUEST_HEADER_BYTES)?.try_into().ok()?;
-        let (view, page) = header.split_at(8);
-        let view = u64::from_le_bytes(view.try_into().ok()?);
-        let renderer_page = u64::from_le_bytes(page.try_into().ok()?);
+    /// Sends the replies to one request, one batch of results at a time.
+    fn answer(
+        &mut self,
+        channel: &mut KernelChannel,
+        mut request: Vec<u8>,
+    ) -> Result<(), ae_ipc::IpcError> {
+        let Some((view, page)) = request_header(&request) else {
+            return send_reply(channel, REFUSED, 0, &[]);
+        };
         request.drain(..REQUEST_HEADER_BYTES);
+        // More would not fit the storage process's envelope.
         if request.len() > MAX_COMMAND_BYTES {
+            return send_reply(channel, REFUSED, 0, &[]);
+        }
+        let leaving = request == idb_wire::encode_commands(&[idb::Command::Disconnect]);
+        let Some((key, server_page)) = self.document(view, page, &request) else {
+            // Nothing is known of a page that has sent no commands.
+            let status = if request.is_empty() || leaving {
+                DONE
+            } else {
+                REFUSED
+            };
+            return send_reply(channel, status, 0, &[]);
+        };
+        let mut commands = request;
+        loop {
+            let Some(step) = self
+                .broker
+                .step(&key, server_page, std::mem::take(&mut commands))
+            else {
+                return send_reply(channel, REFUSED, 0, &[]);
+            };
+            if leaving {
+                self.pages.remove(&page);
+            }
+            let last = step.batches.len().saturating_sub(1);
+            for (at, batch) in step.batches.iter().enumerate() {
+                let status = if step.more || at < last { MORE } else { DONE };
+                send_reply(channel, status, step.generation, batch)?;
+            }
+            if !step.more {
+                if step.batches.is_empty() {
+                    send_reply(channel, DONE, step.generation, &[])?;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// The storage key and server page number of the renderer's page `page` in
+    /// `view`, known from its first commands on.
+    fn document(
+        &mut self,
+        view: u64,
+        page: u64,
+        commands: &[u8],
+    ) -> Option<(StorageBucketKey, u64)> {
+        if let Some(document) = self.pages.get(&page) {
+            return (document.view == view).then(|| (document.key.clone(), document.page));
+        }
+        let leaving = commands == idb_wire::encode_commands(&[idb::Command::Disconnect]);
+        if commands.is_empty() || leaving || self.pages.len() >= MAX_DOCUMENTS {
             return None;
         }
-        let leaving = !request.is_empty()
-            && idb_wire::decode_commands(&request)
-                .ok()?
-                .contains(&idb::Command::Disconnect);
-        if !self.pages.contains_key(&renderer_page) {
-            if leaving {
-                return Some((0, Vec::new()));
-            }
-            let document = Document {
+        let key = self.documents.key(view)?;
+        self.documents_seen += 1;
+        let server_page = self.number << 32 | (self.documents_seen & u64::from(u32::MAX));
+        self.pages.insert(
+            page,
+            Document {
                 view,
-                key: self.documents.key(view)?,
-                page: self.broker.new_page(),
-            };
-            self.pages.insert(renderer_page, document);
-        }
-        let document = self
-            .pages
-            .get(&renderer_page)
-            .filter(|document| document.view == view)?;
-        let answer = self.broker.exchange(&document.key, document.page, request);
-        if leaving {
-            self.pages.remove(&renderer_page);
-        }
-        answer
+                key: key.clone(),
+                page: server_page,
+            },
+        );
+        Some((key, server_page))
     }
 }
 
-fn send_answer(
+/// The view and page numbers ahead of a request's commands.
+fn request_header(request: &[u8]) -> Option<(u64, u64)> {
+    let header: [u8; REQUEST_HEADER_BYTES] =
+        request.get(..REQUEST_HEADER_BYTES)?.try_into().ok()?;
+    let (view, page) = header.split_at(8);
+    Some((
+        u64::from_le_bytes(view.try_into().ok()?),
+        u64::from_le_bytes(page.try_into().ok()?),
+    ))
+}
+
+fn send_reply(
     channel: &mut KernelChannel,
-    answer: Option<Answer>,
+    status: u8,
+    generation: u64,
+    batch: &[u8],
 ) -> Result<(), ae_ipc::IpcError> {
-    let (status, generation, batches) = match answer {
-        Some((generation, batches)) => (CARRIED_OUT, generation, batches),
-        None => (REFUSED, 0, Vec::new()),
-    };
-    let count = u32::try_from(batches.len()).unwrap_or(u32::MAX);
-    let mut header = vec![status];
-    header.extend_from_slice(&generation.to_le_bytes());
-    header.extend_from_slice(&count.to_le_bytes());
-    channel.send_long(&header, MAX_MESSAGE_BYTES)?;
-    for batch in &batches {
-        channel.send_long(batch, MAX_MESSAGE_BYTES)?;
-    }
-    Ok(())
+    let mut reply = Vec::with_capacity(REPLY_HEADER_BYTES + batch.len());
+    reply.push(status);
+    reply.extend_from_slice(&generation.to_le_bytes());
+    reply.extend_from_slice(batch);
+    channel.send_long(&reply, MAX_MESSAGE_BYTES)
 }
 
 /// The renderer's end of its storage socket.
@@ -332,25 +418,99 @@ impl BrokerClient {
         request.extend_from_slice(&view.to_le_bytes());
         request.extend_from_slice(&page.to_le_bytes());
         request.extend_from_slice(commands);
-        self.channel.send_long(&request, MAX_MESSAGE_BYTES)?;
-        let header: [u8; REPLY_HEADER_BYTES] = self
-            .channel
-            .recv_long(MAX_MESSAGE_BYTES, None)?
-            .try_into()
-            .map_err(|_| KernelError::ProtocolViolation("malformed database reply"))?;
-        let malformed = KernelError::ProtocolViolation("malformed database reply");
-        let [status, rest @ ..] = header;
-        let (generation, count) = rest.split_at(8);
-        let (Ok(generation), Ok(count)) = (generation.try_into(), count.try_into()) else {
-            return Err(malformed);
-        };
+        self.channel.send_long(&request, MAX_COMMAND_BYTES)?;
         let mut batches = Vec::new();
-        for _ in 0..u32::from_le_bytes(count) {
-            batches.push(self.channel.recv_long(MAX_MESSAGE_BYTES, None)?);
+        loop {
+            let mut reply = self.channel.recv_long(MAX_MESSAGE_BYTES, None)?;
+            let header: Option<[u8; REPLY_HEADER_BYTES]> = reply
+                .get(..REPLY_HEADER_BYTES)
+                .and_then(|header| header.try_into().ok());
+            let Some([status, generation @ ..]) = header else {
+                return Err(KernelError::ProtocolViolation("malformed database reply"));
+            };
+            reply.drain(..REPLY_HEADER_BYTES);
+            if !reply.is_empty() {
+                batches.push(reply);
+            }
+            match status {
+                MORE => {}
+                DONE => return Ok((u64::from_le_bytes(generation), batches)),
+                _ => return Err(KernelError::ProtocolViolation("database batch refused")),
+            }
         }
-        if status != CARRIED_OUT {
-            return Err(KernelError::ProtocolViolation("database batch refused"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const URL: &str = "https://app.example/page";
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn renderer(broker: &Arc<DatabaseBroker>) -> TestResult<(RendererDocuments, BrokerClient)> {
+        let (documents, socket) = broker.connect(StoragePartitionId::new(1))?;
+        Ok((documents, BrokerClient::new(socket)))
+    }
+
+    fn open(version: u64) -> Vec<u8> {
+        idb_wire::encode_commands(&[idb::Command::Open {
+            request: 1,
+            connection: 2,
+            upgrade: 3,
+            name: "db".encode_utf16().collect(),
+            version: Some(version),
+        }])
+    }
+
+    fn events(answer: (u64, Vec<Vec<u8>>)) -> TestResult<Vec<idb::Event>> {
+        let mut events = Vec::new();
+        for batch in answer.1 {
+            events.extend(idb_wire::decode_events(&batch)?);
         }
-        Ok((u64::from_le_bytes(generation), batches))
+        Ok(events)
+    }
+
+    #[test]
+    fn a_renderer_reaches_only_what_the_browser_sent_to_its_views() -> TestResult {
+        let broker = DatabaseBroker::in_memory();
+        let (documents, mut client) = renderer(&broker)?;
+        documents.bind(1, URL, URL);
+        documents.bind(2, "https://other.example/", URL);
+        let (_elsewhere, mut stranger) = renderer(&broker)?;
+        assert!(stranger.exchange(1, 1, &open(1)).is_err());
+        assert!(client.exchange(9, 1, &open(1)).is_err());
+        let opened = events(client.exchange(1, 1, &open(1))?)?;
+        assert!(matches!(opened[..], [idb::Event::UpgradeNeeded { .. }]));
+        // A page stays in the view, and so under the key, it started in.
+        assert!(client.exchange(2, 1, &open(1)).is_err());
+        assert_eq!(events(client.exchange(9, 2, &[])?)?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_gone_renderer_held_is_released() -> TestResult {
+        let broker = DatabaseBroker::in_memory();
+        let (documents, mut holder) = renderer(&broker)?;
+        documents.bind(1, URL, URL);
+        // An upgrade nobody finishes keeps every later open waiting.
+        holder.exchange(1, 1, &open(1))?;
+        let (documents, mut waiter) = renderer(&broker)?;
+        documents.bind(1, URL, URL);
+        assert_eq!(events(waiter.exchange(1, 1, &open(1))?)?, []);
+        drop(holder);
+        let started = Instant::now();
+        loop {
+            let seen = events(waiter.exchange(1, 1, &[])?)?;
+            if matches!(seen[..], [idb::Event::UpgradeNeeded { .. }]) {
+                return Ok(());
+            }
+            assert!(seen.is_empty(), "{seen:?}");
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }

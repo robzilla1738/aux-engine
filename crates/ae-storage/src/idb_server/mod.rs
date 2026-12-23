@@ -7,6 +7,7 @@
 
 mod bounds;
 mod catalog;
+mod limits;
 pub mod proto;
 mod read;
 mod records;
@@ -15,4 +16,5 @@ mod transaction;
 mod view;
 pub mod wire;
 
+pub use limits::IdbLimits;
 pub use server::IdbServer;

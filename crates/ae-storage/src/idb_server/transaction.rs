@@ -31,6 +31,8 @@ pub(super) struct Transaction {
     pub(super) meta: Option<DatabaseMeta>,
     /// Bytes this transaction has been asked to write.
     pub(super) written: u64,
+    /// Bytes its queued operations hold.
+    pub(super) queued: u64,
     pub(super) commit_requested: bool,
 }
 
@@ -47,6 +49,7 @@ impl Transaction {
             overlay: Overlay::new(),
             meta: None,
             written: 0,
+            queued: 0,
             commit_requested: false,
         }
     }

@@ -32,6 +32,12 @@ pub(crate) enum Container {
     Jxl,
 }
 
+/// Whether `bytes` start like an image [`decode_image`] reads.
+#[must_use]
+pub fn is_image_signature(bytes: &[u8]) -> bool {
+    sniff(bytes).is_some()
+}
+
 /// Identifies a supported container without decoding it.
 pub(crate) fn sniff(bytes: &[u8]) -> Option<Container> {
     if bytes.starts_with(&PNG_SIGNATURE) {

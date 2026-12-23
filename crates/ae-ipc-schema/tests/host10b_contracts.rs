@@ -131,12 +131,8 @@ impl storage::ClientToStorageHandler for StorageSink {
         &mut self,
         _req_id: StorageReqId,
         _page: u64,
-        _chunk: Vec<u8>,
-        _last: bool,
+        _batch: Vec<u8>,
     ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn on_idb_more(&mut self, _req_id: StorageReqId) -> Result<(), Self::Error> {
         Ok(())
     }
 }
@@ -192,8 +188,8 @@ impl storage::StorageToClientHandler for StorageSink {
     fn on_idb_events(
         &mut self,
         _req_id: StorageReqId,
-        _chunk: Vec<u8>,
-        _last: bool,
+        _events: Vec<u8>,
+        _more: bool,
     ) -> Result<(), Self::Error> {
         Ok(())
     }

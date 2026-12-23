@@ -185,13 +185,21 @@ fn exchange(client: &Mutex<StorageProcessClient>, job: &Job) -> Option<Vec<Event
         &job.key.bucket,
     )
     .ok()?;
-    let commands = idb_wire::encode_commands(&job.commands);
-    let events = client
+    let commands = if job.commands.is_empty() {
+        Vec::new()
+    } else {
+        idb_wire::encode_commands(&job.commands)
+    };
+    let replies = client
         .lock()
         .ok()?
-        .idb_exchange(&scope, job.page, &commands)
+        .idb_exchange(&scope, job.page, commands)
         .ok()?;
-    idb_wire::decode_events(&events).ok()
+    let mut events = Vec::new();
+    for reply in replies {
+        events.extend(idb_wire::decode_events(&reply).ok()?);
+    }
+    Some(events)
 }
 
 /// What the page hears when the outcome of a batch is unknown: every request

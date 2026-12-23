@@ -42,6 +42,34 @@ pub fn encode_events(events: &[Event]) -> Vec<u8> {
     encode_batch(events)
 }
 
+/// Encodes as many of `events`, from the front, as fit in `limit` bytes, and
+/// returns how many that was. A result too large to carry at all becomes an
+/// `UnknownError` for its request, so it cannot block what follows.
+#[must_use]
+pub fn encode_events_within(events: &mut [Event], limit: usize) -> (Vec<u8>, usize) {
+    let mut body = Vec::new();
+    let mut taken = 0_usize;
+    for event in events {
+        let start = body.len();
+        event.put(&mut body);
+        if body.len() + 4 > limit {
+            body.truncate(start);
+            if taken > 0 {
+                break;
+            }
+            if let Event::Done { result, .. } = event {
+                *result = Err(ErrorKind::Unknown);
+            }
+            event.put(&mut body);
+        }
+        taken += 1;
+    }
+    let mut out = Vec::with_capacity(4 + body.len());
+    put_len(taken, &mut out);
+    out.append(&mut body);
+    (out, taken)
+}
+
 /// Decodes a batch of events.
 ///
 /// # Errors
@@ -490,6 +518,28 @@ mod tests {
             assert!(decode_commands(&bytes[..end]).is_err(), "prefix {end}");
         }
         assert!(decode_commands(&u32::MAX.to_le_bytes()).is_err());
+
+        // A result too large to carry shrinks to an error, and what follows
+        // it still goes out.
+        let error = Event::Done {
+            txn: 1,
+            request: 2,
+            result: Err(ErrorKind::Unknown),
+        };
+        let mut waiting = events.clone();
+        let (small, taken) = encode_events_within(&mut waiting, 1_000);
+        assert_eq!(taken, 2);
+        assert_eq!(
+            decode_events(&small)?,
+            vec![error.clone(), events[1].clone()]
+        );
+        let mut waiting = events.clone();
+        let (alone, taken) = encode_events_within(&mut waiting, 30);
+        assert_eq!(taken, 1);
+        assert_eq!(decode_events(&alone)?, vec![error]);
+        let (both, taken) = encode_events_within(&mut events.clone(), 1 << 20);
+        assert_eq!(taken, 2);
+        assert_eq!(decode_events(&both)?, events);
         Ok(())
     }
 }

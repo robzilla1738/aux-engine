@@ -812,3 +812,58 @@ fn a_transaction_over_quota_aborts_and_keeps_nothing() -> TestResult {
     );
     page.commit(&mut service, tx)
 }
+
+#[test]
+fn databases_upgraded_at_the_same_time_keep_their_own_records() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut page = Page::new("https://idb.example")?;
+    let mut upgrades = Vec::new();
+    for db in ["one", "two"] {
+        let (request, connection, upgrade) = (page.id(), page.id(), page.id());
+        page.send(
+            &mut service,
+            vec![Command::Open {
+                request,
+                connection,
+                upgrade,
+                name: name(db),
+                version: Some(1),
+            }],
+        );
+        upgrades.push((connection, upgrade));
+    }
+    let _ = page.take(&mut service);
+    // Both upgrades are live before either commits.
+    for (at, (_, upgrade)) in upgrades.iter().enumerate() {
+        let create = Command::Request {
+            txn: *upgrade,
+            request: 0,
+            op: store("s", None, false)?,
+        };
+        page.send(&mut service, vec![create]);
+        for key in 0..=at {
+            let value = string(format!("database {at}"))?;
+            let write = put(
+                "s",
+                value,
+                Some(number(f64::from(u8::try_from(key)?))?),
+                true,
+            );
+            assert!(page.run(&mut service, *upgrade, write)?.is_ok());
+        }
+    }
+    for (_, upgrade) in &upgrades {
+        page.commit(&mut service, *upgrade)?;
+        let _ = page.take(&mut service);
+    }
+    for (at, (connection, _)) in upgrades.iter().enumerate() {
+        let tx = page.begin(&mut service, *connection, &["s"], Mode::ReadOnly);
+        assert_eq!(
+            page.run(&mut service, tx, count("s"))?,
+            Ok(Output::Count(at as u64 + 1)),
+            "database {at}"
+        );
+        page.commit(&mut service, tx)?;
+    }
+    Ok(())
+}

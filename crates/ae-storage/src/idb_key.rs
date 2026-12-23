@@ -357,13 +357,6 @@ impl IdbKeyPath {
         }
     }
 
-    /// Injects a generated key into `graph` at `root` along a single non-empty key path.
-    ///
-    /// Spec: W3C `IndexedDB` 3.0 §7.2 (creates missing intermediate objects).
-    ///
-    /// # Errors
-    /// Returns [`StorageError::DataClone`] if the path is invalid for injection or
-    /// traverses a non-object value.
     /// Whether [`Self::inject`] can write a key into `root`: every value on the
     /// way is an object, or is absent and will be created.
     ///
@@ -389,6 +382,13 @@ impl IdbKeyPath {
         matches!(graph.get(cursor), Some(ValueNode::Object(_)))
     }
 
+    /// Injects a generated key into `graph` at `root` along a single non-empty key path.
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §7.2 (creates missing intermediate objects).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DataClone`] if the path is invalid for injection or
+    /// traverses a non-object value.
     pub fn inject(
         &self,
         graph: &mut Graph,

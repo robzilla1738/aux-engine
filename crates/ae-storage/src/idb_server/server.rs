@@ -641,13 +641,13 @@ impl IdbServer {
         let mut meta = existing.unwrap_or_default();
         let old_version = meta.version;
         meta.version = version;
+        if is_new {
+            meta.id = allocate_database(service, &place.0)?;
+        }
         let mut view = View {
             committed: &snapshot,
             overlay: &mut transaction.overlay,
         };
-        if is_new {
-            meta.id = allocate_database(&mut view)?;
-        }
         view.put(database_key(&place.1), super::wire::encode_meta(&meta));
         let schema = meta.schema();
         transaction.meta = Some(meta);
@@ -801,13 +801,22 @@ impl IdbServer {
     }
 }
 
-fn allocate_database(view: &mut View<'_>) -> OpResult<u32> {
-    let next = match backend(view.get(&NEXT_DATABASE_KEY))? {
+/// A number for a new database, stored before it is used: upgrades of other
+/// databases run alongside, and two databases must never share one.
+fn allocate_database(service: &mut StorageService, key: &StorageBucketKey) -> OpResult<u32> {
+    let next = match committed(service, key)?
+        .try_get(&NEXT_DATABASE_KEY)
+        .map_err(|_| ErrorKind::Unknown)?
+    {
         Some(bytes) => u32::from_be_bytes(bytes.try_into().map_err(|_| ErrorKind::Unknown)?),
         None => 1,
     };
     let following = next.checked_add(1).ok_or(ErrorKind::Unknown)?;
-    view.put(NEXT_DATABASE_KEY.to_vec(), following.to_be_bytes().to_vec());
+    let counter = (
+        NEXT_DATABASE_KEY.to_vec(),
+        Some(following.to_be_bytes().to_vec()),
+    );
+    backend(service.idb_commit(key, [counter].into(), false))?;
     Ok(next)
 }
 

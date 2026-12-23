@@ -1,19 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! Pinned-lab runner: one deterministic pass over every perf-lab proxy with
-//! budget gates, writing a single evidence document.
+//! Pinned-lab runner: drives the shipping multi-process browser (and the
+//! pinned Chrome through the TRUTH-06 `WebDriver` path) for the perf-lab
+//! gates, writing one evidence document plus a v2 receipt.
 //!
-//! Spec: Aux Engine SPEC §1 and §23. See `docs/perf-lab.md` for the pinned
-//! hardware, corpora, noise bands, and anti-gaming rules behind this binary.
+//! Spec: Aux Engine SPEC §1 and §23; roadmap §9.1 (hosts, settle, PSS over
+//! the process tree) and §9.3 (negative controls, claim rules). See
+//! `docs/perf-lab.md`.
 //!
 //! Usage:
 //! `perf_lab --out <json> [--enforce] [--iterations N] [--warmup N]`
-//! `         [--aux-rss-mb <f> --reference-rss-mb <f>]`
+//! `         [--shell-bin <ae-shell>] [--renderer-bin <ae-renderer>]`
+//! `         [--chrome-bin <chrome>] [--chromedriver-bin <chromedriver>]`
+//! `         [--chrome-headless] [--skip-browser-labs] [--negative-control]`
 //!
-//! `--enforce` exits nonzero when any measured gate fails. The spare gate is
-//! evaluated only when the `ae-renderer` binary is present; otherwise it is
-//! recorded as skipped. The memory-ratio gate is evaluated only when both RSS
-//! figures are supplied from lab host tooling; otherwise it is pending.
+//! The memory lab launches `ae-shell perf-lab` with 1, 10 and 50 real tabs,
+//! settles by event, and sums PSS over the whole process tree. When the
+//! Chrome binaries are supplied, the pinned Chrome is measured the same way.
+//! On a virtualized host every result is a smoke test: the tool refuses to
+//! record or print any claim against Chrome from such a host.
+//!
+//! `--negative-control` runs the memory lab with one leaked document per tab
+//! and exits zero only when that deliberate break turns the gate red.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -27,12 +35,16 @@ use ae_testing::frame::{
     FRAME_TRACE_FRAMES, FRAME_TRACE_RATES_HZ, FrameTrace, check_zero_drops, run_scroll_trace,
 };
 use ae_testing::memory::{
-    MEMORY_TAB_COUNTS, TabMemorySample, check_memory_ratio, run_memory_corpus,
+    AUX_PER_TAB_PSS_BUDGET_BYTES, AuxBrowserConfig, ChromeConfig, FIXTURE_PAGE_BYTES,
+    FixtureServer, MEMORY_TAB_COUNTS, MemoryError, MemoryGateVerdict, MemoryRow, SettleConfig,
+    evaluate_memory_gate, fixture_page_html, locate_workspace_binary, measure_aux_tabs,
+    measure_chrome_tabs,
 };
 use ae_testing::perf::{PerfReport, PerfRunOptions, local_workload, run_workload};
 use ae_testing::receipt::{
-    CorpusInfo, DesignInfo, EmitReceiptParams, ReceiptCounts, SelectionInfo, SelectionKind,
-    now_rfc3339_utc, probe_git, write_receipt_for_report,
+    CorpusInfo, DesignInfo, EmitReceiptParams, HostInfo, ReceiptCounts, ReferenceInfo,
+    SelectionInfo, SelectionKind, now_rfc3339_utc, probe_git, probe_host, sha256_file,
+    write_receipt_for_report,
 };
 use ae_testing::startup::{
     COLD_START_BUDGET_NS, ColdStartSample, SPARE_ASSIGN_BUDGET_NS, SpareAssignSample,
@@ -41,14 +53,36 @@ use ae_testing::startup::{
 };
 
 /// Stable schema identifier of the lab evidence document.
-const LAB_SCHEMA: &str = "aux-engine-perf-lab/1";
+const LAB_SCHEMA: &str = "aux-engine-perf-lab/2";
+
+/// Path the memory fixture page is served at.
+const MEMORY_PAGE_PATH: &str = "/memlab/article.html";
+
+/// How the run exits: report only, enforce gates, or prove the deliberate
+/// break turns the gates red.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitPolicy {
+    Report,
+    Enforce,
+    NegativeControl,
+}
 
 struct LabArgs {
     out: PathBuf,
-    enforce: bool,
+    exit_policy: ExitPolicy,
     options: PerfRunOptions,
-    aux_rss_mb: Option<f64>,
-    reference_rss_mb: Option<f64>,
+    shell_bin: Option<PathBuf>,
+    renderer_bin: Option<PathBuf>,
+    chrome_bin: Option<PathBuf>,
+    chromedriver_bin: Option<PathBuf>,
+    chrome_headless: bool,
+    skip_browser_labs: bool,
+}
+
+impl LabArgs {
+    const fn negative_control(&self) -> bool {
+        matches!(self.exit_policy, ExitPolicy::NegativeControl)
+    }
 }
 
 fn main() {
@@ -58,13 +92,18 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_args(args: &[String]) -> Result<LabArgs, String> {
     let mut out = None;
-    let mut enforce = false;
+    let mut exit_policy = ExitPolicy::Report;
     let mut iterations = PerfRunOptions::default().iterations;
     let mut warmup = PerfRunOptions::default().warmup;
-    let mut aux_rss_mb = None;
-    let mut reference_rss_mb = None;
+    let mut shell_bin = None;
+    let mut renderer_bin = None;
+    let mut chrome_bin = None;
+    let mut chromedriver_bin = None;
+    let mut chrome_headless = false;
+    let mut skip_browser_labs = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -73,7 +112,9 @@ fn parse_args(args: &[String]) -> Result<LabArgs, String> {
                 out = Some(PathBuf::from(args.get(index).ok_or("missing --out value")?));
             }
             "--enforce" => {
-                enforce = true;
+                if exit_policy == ExitPolicy::Report {
+                    exit_policy = ExitPolicy::Enforce;
+                }
             }
             "--iterations" => {
                 index += 1;
@@ -86,30 +127,47 @@ fn parse_args(args: &[String]) -> Result<LabArgs, String> {
                 index += 1;
                 warmup = parse_count(args.get(index).ok_or("missing --warmup value")?, "--warmup")?;
             }
-            "--aux-rss-mb" => {
+            "--shell-bin" => {
                 index += 1;
-                aux_rss_mb = Some(parse_metric(
-                    args.get(index).ok_or("missing --aux-rss-mb value")?,
-                    "--aux-rss-mb",
-                )?);
+                shell_bin = Some(PathBuf::from(
+                    args.get(index).ok_or("missing --shell-bin value")?,
+                ));
             }
-            "--reference-rss-mb" => {
+            "--renderer-bin" => {
                 index += 1;
-                reference_rss_mb = Some(parse_metric(
-                    args.get(index).ok_or("missing --reference-rss-mb value")?,
-                    "--reference-rss-mb",
-                )?);
+                renderer_bin = Some(PathBuf::from(
+                    args.get(index).ok_or("missing --renderer-bin value")?,
+                ));
             }
+            "--chrome-bin" => {
+                index += 1;
+                chrome_bin = Some(PathBuf::from(
+                    args.get(index).ok_or("missing --chrome-bin value")?,
+                ));
+            }
+            "--chromedriver-bin" => {
+                index += 1;
+                chromedriver_bin = Some(PathBuf::from(
+                    args.get(index).ok_or("missing --chromedriver-bin value")?,
+                ));
+            }
+            "--chrome-headless" => chrome_headless = true,
+            "--skip-browser-labs" => skip_browser_labs = true,
+            "--negative-control" => exit_policy = ExitPolicy::NegativeControl,
             other => return Err(format!("unknown argument '{other}'")),
         }
         index += 1;
     }
     Ok(LabArgs {
         out: out.ok_or("missing --out")?,
-        enforce,
+        exit_policy,
         options: PerfRunOptions { iterations, warmup },
-        aux_rss_mb,
-        reference_rss_mb,
+        shell_bin,
+        renderer_bin,
+        chrome_bin,
+        chromedriver_bin,
+        chrome_headless,
+        skip_browser_labs,
     })
 }
 
@@ -127,16 +185,6 @@ fn parse_count(value: &str, flag: &str) -> Result<usize, String> {
         .map_err(|_| format!("{flag} must be a non-negative integer"))
 }
 
-fn parse_metric(value: &str, flag: &str) -> Result<f64, String> {
-    let metric: f64 = value
-        .parse()
-        .map_err(|_| format!("{flag} must be a number"))?;
-    if !metric.is_finite() || metric < 0.0 {
-        return Err(format!("{flag} must be a finite non-negative number"));
-    }
-    Ok(metric)
-}
-
 struct Gate {
     name: &'static str,
     state: GateState,
@@ -147,28 +195,24 @@ enum GateState {
     Fail(String),
     Skipped(String),
     Pending(String),
+    /// Measured on a virtualized host: the comparison is recorded as a smoke
+    /// test and never as a claim against the reference browser.
+    Smoke(String),
 }
 
 impl GateState {
     fn json(&self) -> JsonValue {
-        match self {
-            Self::Pass => JsonValue::String("pass".to_owned()),
-            Self::Fail(detail) => JsonValue::Object(BTreeMap::from([
-                ("result".to_owned(), JsonValue::String("fail".to_owned())),
-                ("detail".to_owned(), JsonValue::String(detail.clone())),
-            ])),
-            Self::Skipped(detail) => JsonValue::Object(BTreeMap::from([
-                ("result".to_owned(), JsonValue::String("skipped".to_owned())),
-                ("detail".to_owned(), JsonValue::String(detail.clone())),
-            ])),
-            Self::Pending(detail) => JsonValue::Object(BTreeMap::from([
-                (
-                    "result".to_owned(),
-                    JsonValue::String("pending_lab".to_owned()),
-                ),
-                ("detail".to_owned(), JsonValue::String(detail.clone())),
-            ])),
-        }
+        let (result, detail) = match self {
+            Self::Pass => return JsonValue::String("pass".to_owned()),
+            Self::Fail(detail) => ("fail", detail),
+            Self::Skipped(detail) => ("skipped", detail),
+            Self::Pending(detail) => ("pending_lab", detail),
+            Self::Smoke(detail) => ("smoke_no_claim", detail),
+        };
+        JsonValue::Object(BTreeMap::from([
+            ("result".to_owned(), JsonValue::String(result.to_owned())),
+            ("detail".to_owned(), JsonValue::String(detail.clone())),
+        ]))
     }
 
     const fn blocks(&self) -> bool {
@@ -176,12 +220,25 @@ impl GateState {
     }
 }
 
+/// Everything the memory lab measured, for the document and the receipt.
+struct MemoryLabOutcome {
+    aux_rows: Vec<MemoryRow>,
+    chrome_rows: Option<Vec<MemoryRow>>,
+    chrome_flags: Vec<String>,
+    chrome_version: Option<String>,
+    chrome_sha256: Option<String>,
+    verdict: MemoryGateVerdict,
+    leaked: bool,
+}
+
 struct LabInputs {
     cold: ColdStartSample,
     spare: Option<SpareAssignSample>,
-    memory: Vec<TabMemorySample>,
+    memory: Option<MemoryLabOutcome>,
+    memory_unavailable: Option<String>,
     frames: Vec<FrameTrace>,
     energy: Vec<EnergySample>,
+    host: HostInfo,
 }
 
 fn execute() -> Result<(), String> {
@@ -190,6 +247,7 @@ fn execute() -> Result<(), String> {
     let git_state = probe_git(std::path::Path::new("."))
         .map_err(|error| format!("probe git state: {error}"))?;
     let started_at = now_rfc3339_utc();
+    let host = probe_host();
 
     let workload = local_workload();
     let report = run_workload(&workload, parsed.options).map_err(|error| error.to_string())?;
@@ -198,7 +256,7 @@ fn execute() -> Result<(), String> {
         Ok(binary) => Some(sample_spare_assign(&binary).map_err(|error| error.to_string())?),
         Err(_) => None,
     };
-    let memory = run_memory_corpus(&MEMORY_TAB_COUNTS).map_err(|error| error.to_string())?;
+    let (memory, memory_unavailable) = run_memory_lab(&parsed)?;
     let mut frames = Vec::with_capacity(FRAME_TRACE_RATES_HZ.len());
     for hz in FRAME_TRACE_RATES_HZ {
         frames.push(run_scroll_trace(hz, FRAME_TRACE_FRAMES).map_err(|error| error.to_string())?);
@@ -212,58 +270,36 @@ fn execute() -> Result<(), String> {
         cold,
         spare,
         memory,
+        memory_unavailable,
         frames,
         energy,
+        host,
     };
 
-    let gates = evaluate_gates(&inputs, parsed.aux_rss_mb, parsed.reference_rss_mb);
+    let gates = evaluate_gates(&inputs);
     let ended_at = now_rfc3339_utc();
     let document = lab_json(&parsed, &report, &inputs, &gates);
     write_json(&parsed.out, &document)?;
-    let (mut pass, mut fail, mut skip, mut unrun) = (0_u64, 0_u64, 0_u64, 0_u64);
-    for gate in &gates {
-        match gate.state {
-            GateState::Pass => pass += 1,
-            GateState::Fail(_) => fail += 1,
-            GateState::Skipped(_) => skip += 1,
-            GateState::Pending(_) => unrun += 1,
-        }
-    }
-    let counts = ReceiptCounts::from_buckets(pass, fail, 0, 0, 0, skip, unrun, 0)
-        .map_err(|error| error.to_string())?;
-    write_receipt_for_report(
-        &parsed.out,
-        EmitReceiptParams {
-            gate: "perf-lab/local".to_owned(),
-            argv: args,
-            started_at,
-            ended_at,
-            corpus: CorpusInfo::named("perf-lab-local"),
-            selection: SelectionInfo {
-                kind: SelectionKind::Full,
-                expression: None,
-                inventory_count: Some(counts.total),
-            },
-            counts,
-            tolerance: JsonValue::Null,
-            timeout_ms: None,
-            process_model: "mixed".to_owned(),
-            reference: None,
-            design: Some(DesignInfo {
-                runs: Some(u64::try_from(parsed.options.iterations).unwrap_or(1)),
-                launches: Some(1),
-                order: Some("fixed".to_owned()),
-                seed: None,
-            }),
-            estimate: None,
-            aa: None,
-            git_state: Some(git_state),
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    emit_lab_receipt(
+        &parsed, &inputs, &gates, args, started_at, ended_at, git_state,
+    )?;
     print_summary(&report, &inputs, &gates);
 
-    if parsed.enforce {
+    finish(&parsed, &inputs, &gates)
+}
+
+/// Applies `--enforce` and `--negative-control` exit semantics.
+fn finish(parsed: &LabArgs, inputs: &LabInputs, gates: &[Gate]) -> Result<(), String> {
+    if parsed.negative_control() {
+        check_negative_controls(inputs)?;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "perf-lab: the negative control turned the memory gate red (as it must)"
+        );
+        return Ok(());
+    }
+    if parsed.exit_policy == ExitPolicy::Enforce {
         let blocked: Vec<&Gate> = gates.iter().filter(|gate| gate.state.blocks()).collect();
         if !blocked.is_empty() {
             let names: Vec<&str> = blocked.iter().map(|gate| gate.name).collect();
@@ -273,11 +309,144 @@ fn execute() -> Result<(), String> {
     Ok(())
 }
 
-fn evaluate_gates(
-    inputs: &LabInputs,
-    aux_rss_mb: Option<f64>,
-    reference_rss_mb: Option<f64>,
-) -> Vec<Gate> {
+/// Verifies the deliberate break turned the memory gate red.
+fn check_negative_controls(inputs: &LabInputs) -> Result<(), String> {
+    let Some(memory) = &inputs.memory else {
+        return Err("negative control needs the memory lab to run".to_owned());
+    };
+    if !memory.verdict.red {
+        return Err(
+            "negative control failed: one leaked document per tab did not turn the memory gate red"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Runs the real multi-tab memory lab; `Ok((None, Some(reason)))` records an
+/// unmeasured lab with its reason instead of silently passing.
+fn run_memory_lab(parsed: &LabArgs) -> Result<(Option<MemoryLabOutcome>, Option<String>), String> {
+    if parsed.skip_browser_labs {
+        return Ok((None, Some("--skip-browser-labs".to_owned())));
+    }
+    let aux = match resolve_aux_config(parsed) {
+        Ok(config) => config,
+        Err(error) => {
+            if parsed.negative_control() {
+                return Err(error.to_string());
+            }
+            return Ok((None, Some(error.to_string())));
+        }
+    };
+    let server = FixtureServer::start(vec![(
+        MEMORY_PAGE_PATH.to_owned(),
+        fixture_page_html(FIXTURE_PAGE_BYTES),
+    )])
+    .map_err(|error| error.to_string())?;
+    let url = server.url(MEMORY_PAGE_PATH);
+    let settle = SettleConfig::default();
+    let leak = parsed.negative_control();
+
+    let mut aux_rows = Vec::with_capacity(MEMORY_TAB_COUNTS.len());
+    for tabs in MEMORY_TAB_COUNTS {
+        aux_rows.push(
+            measure_aux_tabs(&aux, &url, tabs, &settle, leak).map_err(|error| error.to_string())?,
+        );
+    }
+
+    let chrome_config = resolve_chrome_config(parsed);
+    let mut chrome_rows = None;
+    let mut chrome_flags = Vec::new();
+    let mut chrome_version = None;
+    let mut chrome_sha256 = None;
+    if let Some(config) = &chrome_config
+        && !leak
+    {
+        let mut rows = Vec::with_capacity(MEMORY_TAB_COUNTS.len());
+        for tabs in MEMORY_TAB_COUNTS {
+            rows.push(
+                measure_chrome_tabs(config, &url, tabs, &settle)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        chrome_rows = Some(rows);
+        chrome_flags = chrome_flag_list(config);
+        chrome_version = probe_chrome_version(&config.chrome_bin);
+        chrome_sha256 = sha256_file(&config.chrome_bin).ok();
+    }
+    let verdict = evaluate_memory_gate(
+        &aux_rows,
+        chrome_rows.as_deref(),
+        AUX_PER_TAB_PSS_BUDGET_BYTES,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok((
+        Some(MemoryLabOutcome {
+            aux_rows,
+            chrome_rows,
+            chrome_flags,
+            chrome_version,
+            chrome_sha256,
+            verdict,
+            leaked: leak,
+        }),
+        None,
+    ))
+}
+
+fn resolve_aux_config(parsed: &LabArgs) -> Result<AuxBrowserConfig, MemoryError> {
+    let shell_bin = match &parsed.shell_bin {
+        Some(path) => path.clone(),
+        None => locate_workspace_binary("ae-shell")?,
+    };
+    let renderer_bin = match &parsed.renderer_bin {
+        Some(path) => path.clone(),
+        None => locate_workspace_binary("ae-renderer")?,
+    };
+    Ok(AuxBrowserConfig {
+        shell_bin,
+        renderer_bin,
+    })
+}
+
+fn resolve_chrome_config(parsed: &LabArgs) -> Option<ChromeConfig> {
+    match (&parsed.chrome_bin, &parsed.chromedriver_bin) {
+        (Some(chrome_bin), Some(chromedriver_bin)) => Some(ChromeConfig {
+            chrome_bin: chrome_bin.clone(),
+            chromedriver_bin: chromedriver_bin.clone(),
+            headless: parsed.chrome_headless,
+        }),
+        _ => None,
+    }
+}
+
+fn chrome_flag_list(config: &ChromeConfig) -> Vec<String> {
+    let mut flags = vec!["--disable-field-trial-config".to_owned()];
+    if config.headless {
+        flags.push("--headless=new".to_owned());
+    }
+    flags
+}
+
+fn probe_chrome_version(chrome_bin: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new(chrome_bin)
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn is_virtualized(host: &HostInfo) -> bool {
+    host.virtualized.unwrap_or(false)
+}
+
+fn evaluate_gates(inputs: &LabInputs) -> Vec<Gate> {
     let mut gates = Vec::new();
     gates.push(Gate {
         name: "cold_start_lt_150ms",
@@ -301,30 +470,7 @@ fn evaluate_gates(
             state: GateState::Skipped("ae-renderer binary not built".to_owned()),
         },
     });
-    gates.push(Gate {
-        name: "memory_linear_scaling",
-        state: if memory_scales_linearly(&inputs.memory) {
-            GateState::Pass
-        } else {
-            GateState::Fail("per-tab bytes diverge across 10/50/200 rows".to_owned())
-        },
-    });
-    gates.push(match (aux_rss_mb, reference_rss_mb) {
-        (Some(aux), Some(reference)) => Gate {
-            name: "memory_rss_le_70pct",
-            state: if check_memory_ratio(aux, reference) {
-                GateState::Pass
-            } else {
-                GateState::Fail(format!("{aux}MiB exceeds 70% of {reference}MiB"))
-            },
-        },
-        _ => Gate {
-            name: "memory_rss_le_70pct",
-            state: GateState::Pending(
-                "needs pinned-lab RSS for aux and reference on the same host".to_owned(),
-            ),
-        },
-    });
+    push_memory_gates(&mut gates, inputs);
     let dropped: u64 = inputs.frames.iter().map(|trace| trace.dropped).sum();
     gates.push(Gate {
         name: "frames_zero_drops_60_120_240hz",
@@ -345,26 +491,119 @@ fn evaluate_gates(
     gates
 }
 
-fn memory_scales_linearly(memory: &[TabMemorySample]) -> bool {
-    if memory.is_empty() {
-        return false;
-    }
-    let mut floor = u64::MAX;
-    let mut ceiling = 0_u64;
-    for row in memory {
-        if row.bytes_per_tab == 0 {
-            return false;
-        }
-        floor = floor.min(row.bytes_per_tab);
-        ceiling = ceiling.max(row.bytes_per_tab);
-    }
-    if floor == 0 {
-        return false;
-    }
-    let Some(scaled) = floor.checked_mul(105) else {
-        return false;
+fn push_memory_gates(gates: &mut Vec<Gate>, inputs: &LabInputs) {
+    let Some(memory) = &inputs.memory else {
+        let reason = inputs
+            .memory_unavailable
+            .clone()
+            .unwrap_or_else(|| "memory lab did not run".to_owned());
+        gates.push(Gate {
+            name: "memory_pss_per_tab_budget",
+            state: GateState::Skipped(reason.clone()),
+        });
+        gates.push(Gate {
+            name: "memory_pss_le_70pct_chrome",
+            state: GateState::Skipped(reason),
+        });
+        return;
     };
-    ceiling.checked_mul(100).is_some_and(|top| top <= scaled)
+    gates.push(Gate {
+        name: "memory_pss_per_tab_budget",
+        state: if memory.verdict.within_budget {
+            GateState::Pass
+        } else {
+            GateState::Fail(format!(
+                "marginal {} bytes/tab exceeds the {AUX_PER_TAB_PSS_BUDGET_BYTES}-byte budget",
+                memory.verdict.aux_marginal_per_tab
+            ))
+        },
+    });
+    let ratio_state = match (memory.verdict.within_ratio, is_virtualized(&inputs.host)) {
+        (None, _) => GateState::Pending(
+            "needs the pinned Chrome (--chrome-bin, --chromedriver-bin) on this host".to_owned(),
+        ),
+        (Some(ok), true) => GateState::Smoke(format!(
+            "virtualized host: raw aux={} chrome={:?} bytes/tab recorded, \
+             within_ratio={ok}, no claim",
+            memory.verdict.aux_marginal_per_tab, memory.verdict.chrome_marginal_per_tab
+        )),
+        (Some(true), false) => GateState::Pass,
+        (Some(false), false) => GateState::Fail(format!(
+            "aux marginal {} bytes/tab exceeds 70% of chrome marginal {:?}",
+            memory.verdict.aux_marginal_per_tab, memory.verdict.chrome_marginal_per_tab
+        )),
+    };
+    gates.push(Gate {
+        name: "memory_pss_le_70pct_chrome",
+        state: ratio_state,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_lab_receipt(
+    parsed: &LabArgs,
+    inputs: &LabInputs,
+    gates: &[Gate],
+    argv: Vec<String>,
+    started_at: String,
+    ended_at: String,
+    git_state: ae_testing::receipt::GitState,
+) -> Result<(), String> {
+    let (mut pass, mut fail, mut skip, mut unrun) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for gate in gates {
+        match gate.state {
+            GateState::Pass => pass += 1,
+            GateState::Fail(_) => fail += 1,
+            GateState::Skipped(_) | GateState::Smoke(_) => skip += 1,
+            GateState::Pending(_) => unrun += 1,
+        }
+    }
+    let counts = ReceiptCounts::from_buckets(pass, fail, 0, 0, 0, skip, unrun, 0)
+        .map_err(|error| error.to_string())?;
+    let reference = inputs.memory.as_ref().and_then(|memory| {
+        memory.chrome_rows.as_ref().map(|_| ReferenceInfo {
+            name: "chrome-for-testing".to_owned(),
+            version: memory.chrome_version.clone(),
+            sha256: memory.chrome_sha256.clone(),
+            flags: memory.chrome_flags.clone(),
+        })
+    });
+    let gate_name = if parsed.negative_control() {
+        "perf-lab/memory-negative-control"
+    } else {
+        "perf-lab/local"
+    };
+    write_receipt_for_report(
+        &parsed.out,
+        EmitReceiptParams {
+            gate: gate_name.to_owned(),
+            argv,
+            started_at,
+            ended_at,
+            corpus: CorpusInfo::named("perf-lab-local"),
+            selection: SelectionInfo {
+                kind: SelectionKind::Full,
+                expression: None,
+                inventory_count: Some(counts.total),
+            },
+            counts,
+            tolerance: JsonValue::Null,
+            timeout_ms: None,
+            process_model: "multi-process".to_owned(),
+            reference,
+            design: Some(DesignInfo {
+                runs: Some(u64::try_from(parsed.options.iterations).unwrap_or(1)),
+                launches: Some(1),
+                order: Some("fixed".to_owned()),
+                seed: None,
+            }),
+            estimate: None,
+            aa: None,
+            git_state: Some(git_state),
+        },
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
 }
 
 fn lab_json(parsed: &LabArgs, report: &PerfReport, inputs: &LabInputs, gates: &[Gate]) -> String {
@@ -383,6 +622,13 @@ fn lab_json(parsed: &LabArgs, report: &PerfReport, inputs: &LabInputs, gates: &[
             (
                 "arch".to_owned(),
                 JsonValue::String(std::env::consts::ARCH.to_owned()),
+            ),
+            (
+                "virtualized".to_owned(),
+                inputs
+                    .host
+                    .virtualized
+                    .map_or(JsonValue::Null, JsonValue::Bool),
             ),
         ])),
     );
@@ -428,10 +674,7 @@ fn lab_json(parsed: &LabArgs, report: &PerfReport, inputs: &LabInputs, gates: &[
             },
         ),
     );
-    root.insert(
-        "memory".to_owned(),
-        JsonValue::Array(inputs.memory.iter().map(memory_json).collect()),
-    );
+    root.insert("memory_lab".to_owned(), memory_lab_json(inputs));
     root.insert(
         "frames".to_owned(),
         JsonValue::Array(inputs.frames.iter().map(frame_json).collect()),
@@ -449,8 +692,118 @@ fn lab_json(parsed: &LabArgs, report: &PerfReport, inputs: &LabInputs, gates: &[
                 .collect(),
         ),
     );
-    root.insert("enforce".to_owned(), JsonValue::Bool(parsed.enforce));
+    root.insert(
+        "enforce".to_owned(),
+        JsonValue::Bool(parsed.exit_policy == ExitPolicy::Enforce),
+    );
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
+}
+
+fn memory_lab_json(inputs: &LabInputs) -> JsonValue {
+    let Some(memory) = &inputs.memory else {
+        return JsonValue::Object(BTreeMap::from([
+            ("measured".to_owned(), JsonValue::Bool(false)),
+            (
+                "reason".to_owned(),
+                JsonValue::String(
+                    inputs
+                        .memory_unavailable
+                        .clone()
+                        .unwrap_or_else(|| "memory lab did not run".to_owned()),
+                ),
+            ),
+        ]));
+    };
+    let mut object = BTreeMap::from([
+        ("measured".to_owned(), JsonValue::Bool(true)),
+        ("page_bytes".to_owned(), usize_number(FIXTURE_PAGE_BYTES)),
+        (
+            "page_path".to_owned(),
+            JsonValue::String(MEMORY_PAGE_PATH.to_owned()),
+        ),
+        (
+            "budget_per_tab_bytes".to_owned(),
+            number_u64(AUX_PER_TAB_PSS_BUDGET_BYTES),
+        ),
+        (
+            "negative_control_leak".to_owned(),
+            JsonValue::Bool(memory.leaked),
+        ),
+        (
+            "aux_rows".to_owned(),
+            JsonValue::Array(memory.aux_rows.iter().map(memory_row_json).collect()),
+        ),
+        (
+            "aux_marginal_per_tab_bytes".to_owned(),
+            number_u64(memory.verdict.aux_marginal_per_tab),
+        ),
+        (
+            "within_budget".to_owned(),
+            JsonValue::Bool(memory.verdict.within_budget),
+        ),
+        ("red".to_owned(), JsonValue::Bool(memory.verdict.red)),
+    ]);
+    if let Some(rows) = &memory.chrome_rows {
+        object.insert(
+            "chrome_rows".to_owned(),
+            JsonValue::Array(rows.iter().map(memory_row_json).collect()),
+        );
+        object.insert(
+            "chrome_marginal_per_tab_bytes".to_owned(),
+            memory
+                .verdict
+                .chrome_marginal_per_tab
+                .map_or(JsonValue::Null, number_u64),
+        );
+        object.insert(
+            "within_ratio".to_owned(),
+            memory
+                .verdict
+                .within_ratio
+                .map_or(JsonValue::Null, JsonValue::Bool),
+        );
+        object.insert(
+            "chrome_flags".to_owned(),
+            JsonValue::Array(
+                memory
+                    .chrome_flags
+                    .iter()
+                    .map(|flag| JsonValue::String(flag.clone()))
+                    .collect(),
+            ),
+        );
+        object.insert(
+            "chrome_version".to_owned(),
+            memory
+                .chrome_version
+                .clone()
+                .map_or(JsonValue::Null, JsonValue::String),
+        );
+        object.insert(
+            "claim".to_owned(),
+            JsonValue::String(if is_virtualized(&inputs.host) {
+                "refused-virtualized-host".to_owned()
+            } else {
+                "bare-metal".to_owned()
+            }),
+        );
+    }
+    JsonValue::Object(object)
+}
+
+fn memory_row_json(row: &MemoryRow) -> JsonValue {
+    JsonValue::Object(BTreeMap::from([
+        ("tabs".to_owned(), usize_number(row.tabs)),
+        ("pss_bytes".to_owned(), number_u64(row.pss_bytes)),
+        (
+            "settle_samples".to_owned(),
+            JsonValue::Array(row.samples.iter().map(|&s| number_u64(s)).collect()),
+        ),
+        (
+            "host_steal_ticks".to_owned(),
+            row.steal_ticks.map_or(JsonValue::Null, number_u64),
+        ),
+    ]))
 }
 
 fn workload_json(report: &PerfReport) -> JsonValue {
@@ -492,22 +845,6 @@ fn workload_json(report: &PerfReport) -> JsonValue {
             JsonValue::Number(report.totals.p99_ns),
         ),
         ("scenarios".to_owned(), JsonValue::Array(scenarios)),
-    ]))
-}
-
-fn memory_json(row: &TabMemorySample) -> JsonValue {
-    JsonValue::Object(BTreeMap::from([
-        ("tabs".to_owned(), usize_number(row.tabs)),
-        ("html_bytes".to_owned(), number_u64(row.html_bytes)),
-        ("bytes_per_tab".to_owned(), number_u64(row.bytes_per_tab)),
-        (
-            "rss_pages_before".to_owned(),
-            row.rss_pages_before.map_or(JsonValue::Null, number_u64),
-        ),
-        (
-            "rss_pages_after".to_owned(),
-            row.rss_pages_after.map_or(JsonValue::Null, number_u64),
-        ),
     ]))
 }
 
@@ -594,15 +931,15 @@ fn print_summary(report: &PerfReport, inputs: &LabInputs, gates: &[Gate]) {
     let _ = writeln!(
         stdout,
         "perf-lab: cold start {} (budget 150ms)",
-        micros(u64_to_ms(inputs.cold.total_ns))
+        micros(u64_to_f64(inputs.cold.total_ns))
     );
     match &inputs.spare {
         Some(sample) => {
             let _ = writeln!(
                 stdout,
                 "perf-lab: spare assign {} (spawn {} reported, budget 5ms)",
-                micros(u64_to_ms(sample.assign_ns)),
-                micros(u64_to_ms(sample.spawn_ns))
+                micros(u64_to_f64(sample.assign_ns)),
+                micros(u64_to_f64(sample.spawn_ns))
             );
         }
         None => {
@@ -612,6 +949,7 @@ fn print_summary(report: &PerfReport, inputs: &LabInputs, gates: &[Gate]) {
             );
         }
     }
+    print_memory_summary(&mut stdout, inputs);
     for trace in &inputs.frames {
         let _ = writeln!(
             stdout,
@@ -628,13 +966,57 @@ fn print_summary(report: &PerfReport, inputs: &LabInputs, gates: &[Gate]) {
             GateState::Fail(detail) => format!("FAIL {detail}"),
             GateState::Skipped(detail) => format!("skipped ({detail})"),
             GateState::Pending(detail) => format!("pending lab ({detail})"),
+            GateState::Smoke(detail) => format!("smoke, no claim ({detail})"),
         };
         let _ = writeln!(stdout, "perf-lab: gate {}: {state}", gate.name);
     }
 }
 
+fn print_memory_summary(stdout: &mut impl std::io::Write, inputs: &LabInputs) {
+    let Some(memory) = &inputs.memory else {
+        let _ = writeln!(
+            stdout,
+            "perf-lab: memory lab unmeasured ({})",
+            inputs
+                .memory_unavailable
+                .as_deref()
+                .unwrap_or("did not run")
+        );
+        return;
+    };
+    for row in &memory.aux_rows {
+        let _ = writeln!(
+            stdout,
+            "perf-lab: aux {} tabs -> {} MiB tree PSS",
+            row.tabs,
+            row.pss_bytes >> 20
+        );
+    }
+    if let Some(rows) = &memory.chrome_rows {
+        for row in rows {
+            let _ = writeln!(
+                stdout,
+                "perf-lab: chrome {} tabs -> {} MiB tree PSS",
+                row.tabs,
+                row.pss_bytes >> 20
+            );
+        }
+    }
+    let _ = writeln!(
+        stdout,
+        "perf-lab: aux marginal {} MiB/tab (budget {} MiB/tab){}",
+        memory.verdict.aux_marginal_per_tab >> 20,
+        AUX_PER_TAB_PSS_BUDGET_BYTES >> 20,
+        if is_virtualized(&inputs.host) {
+            "; virtualized host: smoke only, no Chrome claim"
+        } else {
+            ""
+        }
+    );
+}
+
 #[allow(clippy::cast_precision_loss)]
-fn u64_to_ms(value: u64) -> f64 {
+fn u64_to_f64(value: u64) -> f64 {
     value as f64
 }
 
@@ -669,24 +1051,30 @@ mod tests {
     }
 
     #[test]
-    fn memory_scales_linearly_for_even_rows() {
-        let rows = [
-            TabMemorySample {
-                tabs: 10,
-                html_bytes: 10_000,
-                bytes_per_tab: 1000,
-                rss_pages_before: None,
-                rss_pages_after: None,
-            },
-            TabMemorySample {
-                tabs: 50,
-                html_bytes: 51_000,
-                bytes_per_tab: 1020,
-                rss_pages_before: None,
-                rss_pages_after: None,
-            },
+    fn parses_browser_lab_flags() -> Result<(), String> {
+        let args = [
+            "perf_lab".to_owned(),
+            "--out".to_owned(),
+            "o.json".to_owned(),
+            "--shell-bin".to_owned(),
+            "/x/ae-shell".to_owned(),
+            "--renderer-bin".to_owned(),
+            "/x/ae-renderer".to_owned(),
+            "--chrome-bin".to_owned(),
+            "/x/chrome".to_owned(),
+            "--chromedriver-bin".to_owned(),
+            "/x/chromedriver".to_owned(),
+            "--chrome-headless".to_owned(),
+            "--negative-control".to_owned(),
         ];
-        assert!(memory_scales_linearly(&rows));
-        assert!(!memory_scales_linearly(&[]));
+        let parsed = parse_args(&args)?;
+        assert!(parsed.chrome_headless);
+        assert!(parsed.negative_control());
+        assert_eq!(parsed.shell_bin, Some(PathBuf::from("/x/ae-shell")));
+        let chrome = resolve_chrome_config(&parsed)
+            .ok_or_else(|| "chrome config should resolve".to_owned())?;
+        assert!(chrome.headless);
+        assert_eq!(chrome_flag_list(&chrome).len(), 2);
+        Ok(())
     }
 }

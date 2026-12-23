@@ -67,7 +67,7 @@ compared with a Speedometer score.
 | `speedometer-local` | dom-create / dom-update / dom-query / dom-events over the real DOM bridge | Throughput ratchet (median+MAD) + p99 tail gate |
 | Startup | `Embed::empty` boot + first `eval_js` + `render_html` first paint | Cold start to first paint **< 150 ms** |
 | Spare pool | Pre-warmed `RendererPool` `assign_site` IPC (spawn excluded) | Site-locked assign **< 5 ms** |
-| Memory 10/50/200 tabs | Synthetic top-site-shaped docs, N live documents | Per-tab and total RSS **<= 70% of Chromium** with full site isolation |
+| Memory 1/10/50 tabs | Real kernel tabs in the shipping multi-process browser, whole-tree PSS (`smaps_rollup`; `footprint` on macOS) settled by event; pinned Chrome measured by the same sampler through WebDriver; leak-one-document-per-tab negative control | Marginal PSS/tab inside the committed budget, and **<= 70% of Chromium** on the same host (claims from bare metal only) |
 | Power | Idle / video / scroll capture model + timer-coalescing audit | Energy draw **<= Safari** on Apple Silicon (lab meter; local proxy is informational) |
 | Scroll / interaction | `FrameSchedule` at 60/120/240 Hz + `TileGrid` prefetch | **Zero dropped frames** at 120–240 Hz VRR/ProMotion (scheduler accounting; display trace in lab) |
 | Agent loop | `ae-agent` semantic tree + diff latency | Tree + diff **< 0.5 ms** (planned, absent from the current report) |
@@ -129,6 +129,11 @@ spare assignment even with `--enforce`. The hosted workflow includes the
 renderer in its release build. Check the report for skipped and pending gates.
 
 - `cargo run --release -p ae-testing --bin perf_lab -- --out <json> [--enforce]`
+  (build `ae-shell` and `ae-renderer` release binaries first so the browser
+  labs run; add `--chrome-bin`/`--chromedriver-bin` from the pinned oracles
+  for the Chrome comparison, and `--negative-control` to prove the deliberate
+  break turns the memory gate red; a virtualized host is
+  recorded as such and never backs a claim against Chrome)
 - `cargo xtask perf [--enforce] [--out <path>]`
 - `tools/perf/lab.sh --out target/lab.json` writes the report and host metadata locally
 - See the [tuning runbook](perf-tuning.md) for [PGO](../tools/perf/pgo.sh)

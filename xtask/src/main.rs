@@ -111,8 +111,16 @@ fn run_perf(root: &Path) -> Result<(), String> {
             "--release",
             "-p",
             "ae-testing",
+            "-p",
+            "ae-shell",
+            "-p",
+            "ae-renderer",
             "--bin",
             "perf_lab",
+            "--bin",
+            "ae-shell",
+            "--bin",
+            "ae-renderer",
         ],
     )?;
     let bin = target_dir(root)

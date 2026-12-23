@@ -17,7 +17,8 @@ while [ $# -gt 0 ]; do
 done
 
 cd "$ROOT"
-cargo build --release -p ae-testing --bin perf_lab -p ae-shell-headless
+cargo build --release -p ae-testing -p ae-shell-headless -p ae-shell -p ae-renderer \
+  --bin perf_lab --bin ae-shell --bin ae-renderer
 mkdir -p "$(dirname "$OUT")"
 ./target/release/perf_lab --out "$OUT" $ENFORCE
 

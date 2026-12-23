@@ -211,6 +211,16 @@ class SharedLinkTests(unittest.TestCase):
         self.assertEqual(archive.entries[0].status, 302)
         self.assertEqual(self.check()["problems"], [])
 
+    def test_a_url_is_recorded_as_a_browser_requests_it(self) -> None:
+        self.assertEqual(
+            pa.normalized_url("HTTPS://Example.ORG:443/a?b=1#c"),
+            "https://example.org/a?b=1",
+        )
+        self.assertEqual(pa.normalized_url("http://[::1]:8080"), "http://[::1]:8080/")
+        with Origin() as origin:
+            archive = pa.record_page(origin.url, self.dir, "self-made")
+        self.assertEqual(archive.entries[0].url, f"{origin.url}/")
+
     def test_other_methods_are_recorded_and_compared(self) -> None:
         archive, _ = self.record(
             ("POST", "/a", b"one", ()),

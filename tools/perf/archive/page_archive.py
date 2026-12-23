@@ -44,7 +44,6 @@ from proxies import (  # noqa: E402
     proxied_request,
     recording_proxy,
     replay_proxy,
-    request_key,
 )
 
 MANIFEST_SCHEMA = "aux-engine/page-archive/2"
@@ -325,6 +324,19 @@ class PageArchive:
 # ---------------------------------------------------------------------------
 
 
+def normalized_url(url: str) -> str:
+    """`url` as a browser requests it, which is how the proxy records it: no
+    fragment, a lower-case scheme and host, no default port, a path."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if parts.port is not None and parts.port != {"http": 80, "https": 443}.get(scheme):
+        host = f"{host}:{parts.port}"
+    return urllib.parse.urlunsplit((scheme, host, parts.path or "/", parts.query, ""))
+
+
 class _SubresourceParser(html.parser.HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -346,9 +358,9 @@ def discover_subresources(base_url: str, document: bytes) -> list[str]:
     parser.feed(document.decode("utf-8", errors="replace"))
     resolved = []
     for reference in parser.references:
-        absolute = urllib.parse.urldefrag(urllib.parse.urljoin(base_url, reference))[0]
-        if absolute.startswith(("http://", "https://")):
-            resolved.append(absolute)
+        absolute = urllib.parse.urljoin(base_url, reference)
+        if absolute.lower().startswith(("http://", "https://")):
+            resolved.append(normalized_url(absolute))
     return resolved
 
 
@@ -357,7 +369,7 @@ def _redirect_target(url: str, status: int, headers) -> str | None:
         return None
     for name, value in headers:
         if name.lower() == "location":
-            return urllib.parse.urldefrag(urllib.parse.urljoin(url, value))[0]
+            return normalized_url(urllib.parse.urljoin(url, value))
     return None
 
 
@@ -449,9 +461,7 @@ def record_page(
 ) -> PageArchive:
     """Records `url` through the proxy: with `browser`, what it loads;
     without, the document and the subresources its markup names."""
-    url = urllib.parse.urldefrag(url)[0]
-    if urllib.parse.urlsplit(url).path == "":
-        url += "/"
+    url = normalized_url(url)
     archive = PageArchive.create(out_dir, page, url)
     with recording_proxy(archive, origin_ca=origin_ca) as proxy:
         if browser is not None:

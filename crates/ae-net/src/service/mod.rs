@@ -24,7 +24,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::ThreadId;
 
 use ae_base::phase_trace::{self, RequestTrace};
@@ -478,15 +478,27 @@ impl NetworkService {
         &self,
         desc: RequestDescriptor,
     ) -> Result<(LoadId, Receiver<LoadEvent>), ClientError> {
-        let id = LoadId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (event_tx, event_rx) = mpsc::channel();
+        Ok((self.start_into(desc, event_tx)?, event_rx))
+    }
+
+    /// [`Self::start`] sending this load's events on the caller's channel.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the reactor has stopped.
+    pub fn start_into(
+        &self,
+        desc: RequestDescriptor,
+        event_tx: Sender<LoadEvent>,
+    ) -> Result<LoadId, ClientError> {
+        let id = LoadId(self.next_id.fetch_add(1, Ordering::Relaxed));
         self.reactor.send_msg(ReactorMsg::Start {
             id,
             desc,
             event_tx,
             trace: phase_trace::current_session().map(RequestTrace::new),
         })?;
-        Ok((id, event_rx))
+        Ok(id)
     }
 
     /// Sends a control command (`Cancel`, `SetPriority`, `Credit`, `Pause`).

@@ -369,7 +369,15 @@ impl View {
             self.open_session(&document.url)?;
             self.site = Some(site);
         }
-        let loader = self.loader_for(&document)?;
+        // Whatever the document before this one could load, it no longer can.
+        self.loader = None;
+        let loader = match self.loader_for(&document)? {
+            Some((loader, hold)) => {
+                self.loader = Some(hold);
+                Some(loader)
+            }
+            None => None,
+        };
         self.told = self.extent;
         self.ticking = false;
         self.next_tick = None;
@@ -401,7 +409,10 @@ impl View {
 
     /// The loader endpoint of a network document, bound to its origin and this
     /// view's partition before the renderer sees it.
-    fn loader_for(&self, document: &FetchedDocument) -> Result<Option<DocumentLoader>, EmbedError> {
+    fn loader_for(
+        &mut self,
+        document: &FetchedDocument,
+    ) -> Result<Option<(DocumentLoader, endpoint::Revoker)>, EmbedError> {
         let Some(key) = Url::parse(&document.url)
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https"))
@@ -416,12 +427,20 @@ impl View {
             &document.url,
             document.address_space,
         );
-        let endpoint = endpoint::open(Arc::clone(&self.host.network), key, space)
+        let process = self
+            .session
+            .as_mut()
+            .ok_or_else(|| failed("no process for the document"))?
+            .root_process()
             .map_err(|err| failed(err.to_string()))?;
-        Ok(Some(DocumentLoader {
+        let budget = self.host.telemetry.budget_of(process);
+        let (endpoint, hold) = endpoint::open(Arc::clone(&self.host.network), key, space, &budget)
+            .map_err(|err| failed(err.to_string()))?;
+        let loader = DocumentLoader {
             endpoint,
             policy: document.policy.clone(),
-        }))
+        };
+        Ok(Some((loader, hold)))
     }
 
     /// Moves the view to the renderer of `url`'s site.

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ struct Seen {
     method: String,
     path: String,
     headers: HashMap<String, String>,
+    received: usize,
 }
 
 /// What a route answers.
@@ -45,6 +47,10 @@ enum Then {
     Done,
     /// Nothing for a long while, with the response unfinished.
     Stall,
+    /// Nothing until the client goes, which is counted.
+    Watched(Arc<AtomicUsize>),
+    /// The body again and again until the client goes, counting what it took.
+    Endless(Arc<AtomicUsize>),
 }
 
 fn answer(content_type: &str, body: impl Into<Vec<u8>>) -> Answer {
@@ -135,11 +141,12 @@ fn serve(stream: TcpStream, route: &Route, log: &Mutex<Vec<Seen>>) -> std::io::R
         .get("content-length")
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    reader.take(length).read_to_end(&mut Vec::new())?;
+    let received = reader.take(length).read_to_end(&mut Vec::new())?;
     let seen = Seen {
         method,
         path,
         headers,
+        received,
     };
     let reply = route(&seen);
     log.lock()
@@ -165,6 +172,17 @@ fn serve(stream: TcpStream, route: &Route, log: &Mutex<Vec<Seen>>) -> std::io::R
             std::thread::sleep(Duration::from_secs(30));
             Ok(())
         }
+        Then::Watched(gone) => {
+            stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+            if stream.read(&mut [0; 64])? == 0 {
+                gone.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        Then::Endless(taken) => loop {
+            stream.write_all(&reply.body)?;
+            taken.fetch_add(reply.body.len(), Ordering::Relaxed);
+        },
     }
 }
 
@@ -204,6 +222,8 @@ impl Got {
 struct Hostile {
     /// Framing is the same at both ends, and this end has a receive deadline.
     channel: KernelChannel,
+    /// Dropping it is the browser taking the endpoint back.
+    revoker: super::Revoker,
     next: u64,
 }
 
@@ -239,13 +259,24 @@ impl Hostile {
         document: &str,
         space: AddressSpace,
     ) -> TestResult<Self> {
+        Self::open_in(network, document, space, &Arc::default())
+    }
+
+    /// An endpoint of the renderer process that `renderer` counts.
+    fn open_in(
+        network: &Arc<NetworkService>,
+        document: &str,
+        space: AddressSpace,
+        renderer: &Arc<super::RendererBudget>,
+    ) -> TestResult<Self> {
         let url = Url::parse(document)?;
         let key = NetworkPartitionKey::from_urls(StoragePartitionId::new(1), &url, &url)
             .ok_or("no partition for the document")?;
-        let endpoint = super::open(Arc::clone(network), key, space)?;
+        let (endpoint, revoker) = super::open(Arc::clone(network), key, space, renderer)?;
         let stream = UnixStream::from(endpoint);
         Ok(Self {
             channel: KernelChannel::from_stream(stream),
+            revoker,
             next: 1,
         })
     }
@@ -699,5 +730,216 @@ fn a_response_is_judged_by_its_first_bytes_and_never_held_whole() -> TestResult 
         renderer.receive()?,
         wire::NetworkToClient::Data { .. }
     ));
+    Ok(())
+}
+
+#[test]
+fn the_browser_chooses_how_much_it_takes_in_ahead_of_the_renderer() -> TestResult {
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&taken);
+    let (_own, other, mut renderer) = two_origins(move |_| {
+        answer("text/css", vec![b' '; 64 * 1024])
+            .header("Access-Control-Allow-Origin", "*")
+            .then(Then::Endless(Arc::clone(&count)))
+    })?;
+    let id = renderer.next_id()?;
+    let claim = claim(other.url("/endless"), wire::RequestMode::NoCors);
+    renderer.send(Hostile::start(&claim, id, false))?;
+    // Once the load is running, claims to have taken everything and reads no more.
+    renderer.receive()?;
+    for _ in 0..8 {
+        renderer.send(wire::ClientToNetwork::Credit {
+            load_id: id,
+            bytes: u64::MAX,
+        })?;
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let taken = taken.load(Ordering::Relaxed);
+    assert!(taken < 32 << 20, "the browser took in {taken} bytes");
+    Ok(())
+}
+
+#[test]
+fn a_load_id_in_use_ends_the_endpoint() -> TestResult {
+    let (own, _other, mut renderer) = two_origins(|_| answer("text/plain", ""))?;
+    let slow = Server::start(|_| answer("text/css", "p{}").then(Then::Stall))?;
+    let id = renderer.next_id()?;
+    let slow_claim = claim(slow.url("/a"), wire::RequestMode::NoCors);
+    renderer.send(Hostile::start(&slow_claim, id, false))?;
+    let again = claim(own.url("/again"), wire::RequestMode::NoCors);
+    renderer.send(Hostile::start(&again, id, false))?;
+    // Whatever the first load had already said, the channel then ends.
+    loop {
+        match renderer.receive() {
+            Ok(_) => {}
+            Err(end) => {
+                assert!(!end.to_string().contains("timed out"), "still open: {end}");
+                break;
+            }
+        }
+    }
+    assert!(!own.seen().iter().any(|seen| seen.path == "/again"));
+    Ok(())
+}
+
+#[test]
+fn a_body_that_never_arrives_holds_up_nothing_else() -> TestResult {
+    let (own, _other, mut renderer) = two_origins(|_| answer("text/plain", ""))?;
+    let (unwritten, keep) = std::io::pipe()?;
+    let id = renderer.next_id()?;
+    let mut post = claim(own.url("/post"), wire::RequestMode::SameOrigin);
+    post.method = wire::HttpMethod::Post;
+    let start = wire::encode_client_to_network(Hostile::start(&post, id, true))
+        .map_err(|err| format!("encode: {err:?}"))?;
+    renderer
+        .channel
+        .send_raw_with_fd(&start.bytes, std::os::fd::AsRawFd::as_raw_fd(&unwritten))?;
+    let other = claim(own.url("/other"), wire::RequestMode::SameOrigin);
+    renderer.load(&other)?.delivered(b"own")?;
+    drop(keep);
+    Ok(())
+}
+
+/// Waits until `done`, for as long as a loaded machine could need.
+fn until(what: &str, mut done: impl FnMut() -> bool) -> TestResult {
+    let started = std::time::Instant::now();
+    while !done() {
+        if started.elapsed() > Duration::from_secs(20) {
+            return Err(format!("still not {what}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// A server whose responses never end, counting the clients that went.
+fn watched() -> TestResult<(Server, Arc<AtomicUsize>)> {
+    let gone = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&gone);
+    let server = Server::start(move |_| {
+        answer("text/css", "p{}")
+            .header("Access-Control-Allow-Origin", "*")
+            .then(Then::Watched(Arc::clone(&count)))
+    })?;
+    Ok((server, gone))
+}
+
+#[test]
+fn a_renderer_has_only_so_many_loads_at_once_whatever_it_calls_them() -> TestResult {
+    let (server, _gone) = watched()?;
+    let network = network()?;
+    let renderer = Arc::default();
+    let document = server.url("/");
+    let mut first = Hostile::open_in(&network, &document, AddressSpace::Loopback, &renderer)?;
+    let mut second = Hostile::open_in(&network, &document, AddressSpace::Loopback, &renderer)?;
+    let held = claim(server.url("/held"), wire::RequestMode::NoCors);
+    // The first of the second document's ids are those of the first one's.
+    for _ in 0..200 {
+        let id = first.next_id()?;
+        first.send(Hostile::start(&held, id, false))?;
+    }
+    // A renderer that reads nothing would stop its own endpoint.
+    let mut heads = 0;
+    while heads < 200 {
+        heads += usize::from(matches!(
+            first.receive()?,
+            wire::NetworkToClient::Head { .. }
+        ));
+    }
+    for _ in 0..3896 {
+        let id = second.next_id()?;
+        second.send(Hostile::start(&held, id, false))?;
+    }
+    let one_more = second.next_id()?;
+    second.send(Hostile::start(&held, one_more, false))?;
+    // All that is refused is the one past what a renderer may hold.
+    loop {
+        match second.receive()? {
+            wire::NetworkToClient::Failed { load_id, code, .. } => {
+                assert_eq!(load_id, one_more);
+                assert_eq!(code, wire::LoadErrorCode::BlockedByPolicy);
+                break;
+            }
+            wire::NetworkToClient::Head { .. } | wire::NetworkToClient::Data { .. } => {}
+            other => return Err(format!("unexpected {other:?}").into()),
+        }
+    }
+    until("256 requests", || server.seen().len() >= 256)?;
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.seen().len(), 256, "the rest wait their turn");
+    // One ending lets the next begin, in whichever document it is.
+    first.send(wire::ClientToNetwork::Cancel {
+        load_id: LoadId::new(1).ok_or("no load id")?,
+    })?;
+    until("the next one started", || server.seen().len() == 257)
+}
+
+#[test]
+fn what_a_document_had_goes_when_its_endpoint_is_revoked() -> TestResult {
+    let (server, gone) = watched()?;
+    let mut renderer = Hostile::open(&network()?, &server.url("/"), AddressSpace::Loopback)?;
+    let id = renderer.next_id()?;
+    let held = claim(server.url("/held"), wire::RequestMode::NoCors);
+    renderer.send(Hostile::start(&held, id, false))?;
+    until("the request", || server.seen().len() == 1)?;
+    drop(renderer.revoker);
+    until("given up", || gone.load(Ordering::Relaxed) == 1)?;
+    loop {
+        if let Err(end) = renderer.channel.recv_raw_within(Duration::from_secs(10)) {
+            assert!(!end.to_string().contains("timed out"), "still open: {end}");
+            return Ok(());
+        }
+    }
+}
+
+#[test]
+fn what_a_renderer_had_goes_with_it_a_body_still_unwritten_included() -> TestResult {
+    let (server, gone) = watched()?;
+    let mut renderer = Hostile::open(&network()?, &server.url("/"), AddressSpace::Loopback)?;
+    let held = claim(server.url("/held"), wire::RequestMode::NoCors);
+    let id = renderer.next_id()?;
+    renderer.send(Hostile::start(&held, id, false))?;
+    until("the request", || server.seen().len() == 1)?;
+    let (unwritten, keep) = std::io::pipe()?;
+    let id = renderer.next_id()?;
+    let mut post = claim(server.url("/post"), wire::RequestMode::SameOrigin);
+    post.method = wire::HttpMethod::Post;
+    let start = wire::encode_client_to_network(Hostile::start(&post, id, true))
+        .map_err(|err| format!("encode: {err:?}"))?;
+    renderer
+        .channel
+        .send_raw_with_fd(&start.bytes, std::os::fd::AsRawFd::as_raw_fd(&unwritten))?;
+    drop(renderer.channel);
+    until("given up", || gone.load(Ordering::Relaxed) == 1)?;
+    drop(keep);
+    Ok(())
+}
+
+#[test]
+fn a_request_body_arrives_whole_however_it_is_written() -> TestResult {
+    let (own, _other, mut renderer) = two_origins(|_| answer("text/plain", ""))?;
+    let (read, mut write) = std::io::pipe()?;
+    let id = renderer.next_id()?;
+    let mut post = claim(own.url("/post"), wire::RequestMode::SameOrigin);
+    post.method = wire::HttpMethod::Post;
+    let start = wire::encode_client_to_network(Hostile::start(&post, id, true))
+        .map_err(|err| format!("encode: {err:?}"))?;
+    renderer
+        .channel
+        .send_raw_with_fd(&start.bytes, std::os::fd::AsRawFd::as_raw_fd(&read))?;
+    drop(read);
+    // Far more than a pipe holds, with a pause in the middle.
+    write.write_all(&vec![b'a'; 1 << 20])?;
+    std::thread::sleep(Duration::from_millis(100));
+    write.write_all(&vec![b'b'; 1 << 20])?;
+    drop(write);
+    loop {
+        match renderer.receive()? {
+            wire::NetworkToClient::End { .. } => break,
+            wire::NetworkToClient::Failed { detail, .. } => return Err(detail.into()),
+            _ => {}
+        }
+    }
+    assert_eq!(own.seen()[0].received, 2 << 20);
     Ok(())
 }

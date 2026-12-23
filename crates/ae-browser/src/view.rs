@@ -240,6 +240,9 @@ pub(crate) struct View {
     visible: bool,
     session: Option<IsolatedSession>,
     site: Option<String>,
+    /// The endpoint of the document the renderer was last given. Another one
+    /// taking its place, or the renderer going, ends it.
+    loader: Option<endpoint::Revoker>,
     trace: Trace,
     /// URL the renderer's document was loaded from.
     committed_url: String,
@@ -321,6 +324,7 @@ impl View {
             visible: true,
             session: None,
             site: None,
+            loader: None,
             trace: Trace::sink(),
             committed_url: String::new(),
             policy: None,
@@ -404,6 +408,7 @@ impl View {
     /// Lets go of the renderer. Its script is interrupted first, so that a page
     /// that loops does not hold up its own goodbye.
     fn end_session(&mut self) {
+        self.loader = None;
         if let Some(mut session) = self.session.take() {
             session.stop_frame(session.root_frame(), &mut self.trace);
             let _ = session.shutdown();

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 
 use ae_agent::ReadOptions;
@@ -42,6 +42,7 @@ use crate::contract::{
     PartitionSpec, PendingResult, ResultSender, ScriptWorld, SemanticTree, SnapshotOptions,
     Timestamp, TreeOptions, ViewInput,
 };
+use crate::endpoint::RendererBudget;
 use crate::network::AddressSpaces;
 use crate::view::{View, ViewCommand, ViewHost};
 
@@ -92,6 +93,8 @@ pub(crate) struct Telemetry {
     /// Processes that have the system fonts, by the kernel's own identifiers,
     /// which are not reused the way the OS's are.
     fonted: Mutex<BTreeSet<ProcessId>>,
+    /// What each process's loader endpoints count against, together.
+    loading: Mutex<BTreeMap<ProcessId, Weak<RendererBudget>>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -110,6 +113,18 @@ impl Telemetry {
     /// Whether `process` still has to be given the fonts.
     pub(crate) fn needs_fonts(&self, process: ProcessId) -> bool {
         locked(&self.fonted).insert(process)
+    }
+
+    /// The budget the endpoints of `process` share.
+    pub(crate) fn budget_of(&self, process: ProcessId) -> Arc<RendererBudget> {
+        let mut loading = locked(&self.loading);
+        loading.retain(|_, budget| budget.strong_count() > 0);
+        if let Some(budget) = loading.get(&process).and_then(Weak::upgrade) {
+            return budget;
+        }
+        let budget = Arc::default();
+        loading.insert(process, Arc::downgrade(&budget));
+        budget
     }
 }
 

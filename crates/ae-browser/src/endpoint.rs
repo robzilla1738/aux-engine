@@ -8,227 +8,117 @@
 //! the local network. What a response may not give the document does not leave
 //! this process.
 //!
+//! An endpoint is one event loop and a thread reading for it, however many loads
+//! it has. What it holds counts against the renderer process it serves, and it
+//! lasts no longer than the document or the renderer does.
+//!
 //! Spec: `idl/loader.aeidl`; WHATWG Fetch §4.
 
+mod budget;
+mod drive;
 mod load;
+mod pump;
 mod reply;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Sender, SyncSender};
 
 use ae_ipc::{IpcError, KernelChannel};
 use ae_ipc_schema::generated::loader as wire;
-use ae_ipc_schema::generated::types::LoadId as WireLoadId;
 use ae_ipc_schema::generated::wire::RawHandle;
 use ae_net::address::AddressSpace;
 use ae_net::partition::NetworkPartitionKey;
-use ae_net::service::{LoadId, NetworkService, RequestPriority};
+use ae_net::service::{LoadEvent, NetworkService, RequestPriority};
 
-use load::{Asked, Load, Stop};
+pub(crate) use budget::RendererBudget;
+use pump::{Command, Pump, Shared, WAKE};
 
 /// Token the renderer uses for the one descriptor a `Start` can carry.
 const BODY_HANDLE: RawHandle = 1;
-/// Largest request body an endpoint buffers.
-const MAX_REQUEST_BODY_BYTES: u64 = 256 * 1024 * 1024;
-/// Loads one document may have in flight.
-const MAX_ACTIVE_LOADS: usize = 1024;
+/// Messages of a renderer read ahead of the loop that acts on them.
+const COMMANDS_AHEAD: usize = 1024;
 
-/// Opens an endpoint bound to `key` and serves it until the renderer lets go.
+/// The browser's hold on an endpoint. Dropping it ends the endpoint: its loads
+/// are cancelled and the renderer's end is closed.
+#[derive(Debug)]
+pub(crate) struct Revoker(Arc<UnixStream>);
+
+impl Drop for Revoker {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+/// Opens an endpoint bound to `key` and serves it until the renderer lets go or
+/// the [`Revoker`] is dropped. What it holds counts against `renderer`, which
+/// the endpoints of one renderer process share.
 ///
 /// Returns the renderer's end.
 ///
 /// # Errors
-/// Returns [`IpcError`] when the socket pair or the thread cannot be created.
+/// Returns [`IpcError`] when the socket pair or a thread cannot be created.
 pub(crate) fn open(
     network: Arc<NetworkService>,
     key: NetworkPartitionKey,
     space: AddressSpace,
-) -> Result<OwnedFd, IpcError> {
+    renderer: &Arc<RendererBudget>,
+) -> Result<(OwnedFd, Revoker), IpcError> {
     let (ours, theirs) = UnixStream::pair()?;
-    let endpoint = Endpoint {
-        context: Arc::new(Context {
-            network,
-            key,
-            space,
-            writer: Mutex::new(KernelChannel::from_stream(ours.try_clone()?)),
-            active: Mutex::new(HashMap::new()),
-            media: Mutex::new(HashSet::new()),
-        }),
-        socket: ours.try_clone()?,
-    };
-    let reader = KernelChannel::from_stream(ours);
+    // Everything here shares it: a document costs the browser one descriptor.
+    let ours = Arc::new(ours);
+    let revoker = Revoker(Arc::clone(&ours));
+    let writer = KernelChannel::from_shared(Arc::clone(&ours));
+    let reader = KernelChannel::from_shared(Arc::clone(&ours));
+    let (events, arriving) = mpsc::channel();
+    let (commands, said) = mpsc::sync_channel(COMMANDS_AHEAD);
+    let shared = Shared::new(network, key, space, writer, events.clone());
+    let pump = Pump::new(shared, Arc::clone(renderer));
     std::thread::Builder::new()
         .name("ae-browser-loader".to_owned())
-        .spawn(move || endpoint.serve(reader))?;
-    Ok(OwnedFd::from(theirs))
+        .spawn(move || pump.run(&arriving, &said, &ours))?;
+    std::thread::Builder::new()
+        .name("ae-browser-loader-read".to_owned())
+        .spawn(move || listen(reader, commands, &events))?;
+    Ok((OwnedFd::from(theirs), revoker))
 }
 
-/// What the loads of one endpoint share.
-struct Context {
-    network: Arc<NetworkService>,
-    /// The document's origin, sites and storage partition.
-    key: NetworkPartitionKey,
-    /// Where on the network the document came from.
-    space: AddressSpace,
-    writer: Mutex<KernelChannel>,
-    /// Loads in flight, by the renderer's id.
-    active: Mutex<HashMap<u64, Arc<Control>>>,
-    /// URLs handed over as audio or video, whose later ranges may follow.
-    media: Mutex<HashSet<String>>,
-}
-
-impl Context {
-    fn send(&self, message: wire::NetworkToClient) -> Result<(), IpcError> {
-        let encoded = wire::encode_network_to_client(message)
-            .map_err(|_| IpcError::Wire(ae_ipc_schema::WireError::BlobTooLong))?;
-        locked(&self.writer).send_raw(&encoded.bytes)
-    }
-}
-
-/// The renderer's handle on one load: the network load it is at now.
-#[derive(Default)]
-struct Control {
-    current: Mutex<Option<LoadId>>,
-    cancelled: AtomicBool,
-}
-
-impl Control {
-    fn cancel(&self, network: &NetworkService) {
-        let mut current = locked(&self.current);
-        self.cancelled.store(true, Ordering::Release);
-        if let Some(id) = current.take() {
-            let _ = network.cancel(id);
+/// Hands the renderer's messages to the loop, and wakes it for each.
+fn listen(mut reader: KernelChannel, commands: SyncSender<Command>, events: &Sender<LoadEvent>) {
+    let wake = || events.send(LoadEvent::End { id: WAKE }).is_ok();
+    while let Ok(payload) = reader.recv_raw() {
+        // An empty frame is the renderer's goodbye.
+        if payload.is_empty() {
+            break;
         }
-    }
-}
-
-struct Endpoint {
-    context: Arc<Context>,
-    socket: UnixStream,
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Endpoint {
-    fn serve(&self, mut reader: KernelChannel) {
-        while let Ok(payload) = reader.recv_raw() {
-            // An empty frame is the renderer's goodbye.
-            if payload.is_empty() {
-                break;
-            }
-            // Handles are out of band: a message that names one brought it.
-            let message = wire::decode_client_to_network(&payload, &[])
-                .or_else(|_| wire::decode_client_to_network(&payload, &[BODY_HANDLE]));
-            let Ok(message) = message else {
-                // A renderer that breaks the protocol loses the network.
-                break;
-            };
-            match message {
-                wire::ClientToNetwork::Start {
-                    load_id,
-                    request,
-                    request_body,
-                    initial_credit,
-                } => {
-                    // A request that names a body has to bring it.
-                    let body = match request_body.map(|_| reader.take_fd()) {
-                        Some(None) => break,
-                        body => body.flatten(),
-                    };
-                    self.start(load_id, &request, body, initial_credit);
-                }
-                wire::ClientToNetwork::Cancel { load_id } => {
-                    if let Some(control) = locked(&self.context.active).remove(&load_id.raw()) {
-                        control.cancel(&self.context.network);
-                    }
-                }
-                wire::ClientToNetwork::Credit { load_id, bytes } => {
-                    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-                    self.on_load(load_id, |network, id| {
-                        let _ = network.credit(id, bytes);
-                    });
-                }
-                wire::ClientToNetwork::Pause { load_id, paused } => {
-                    self.on_load(load_id, |network, id| {
-                        let _ = if paused {
-                            network.pause(id)
-                        } else {
-                            network.credit(id, 1)
-                        };
-                    });
-                }
-                wire::ClientToNetwork::SetPriority { load_id, priority } => {
-                    self.on_load(load_id, |network, id| {
-                        let _ = network.set_priority(id, network_priority(priority));
-                    });
-                }
-            }
-        }
-        for (_, control) in locked(&self.context.active).drain() {
-            control.cancel(&self.context.network);
-        }
-        // Ends the renderer's reader too.
-        let _ = self.socket.shutdown(Shutdown::Both);
-    }
-
-    /// Applies `command` to the network load behind the renderer's `load_id`.
-    fn on_load(&self, load_id: WireLoadId, command: impl FnOnce(&NetworkService, LoadId)) {
-        let control = locked(&self.context.active).get(&load_id.raw()).cloned();
-        if let Some(id) = control.and_then(|control| *locked(&control.current)) {
-            command(&self.context.network, id);
-        }
-    }
-
-    fn start(
-        &self,
-        load_id: WireLoadId,
-        request: &wire::RequestDescriptor,
-        body: Option<OwnedFd>,
-        initial_credit: u64,
-    ) {
-        let context = Arc::clone(&self.context);
-        // The body is read whatever becomes of the request: the renderer is
-        // writing it, and would not get to hear a refusal otherwise.
-        let body = body.map(read_body).transpose();
-        let asked = Asked::vet(request, initial_credit)
-            .and_then(|asked| asked.with_body(body))
-            .and_then(|asked| {
-                if locked(&context.active).len() >= MAX_ACTIVE_LOADS {
-                    return Err(Stop::refused("too many loads at once"));
-                }
-                Ok(asked)
-            });
-        let asked = match asked {
-            Ok(asked) => asked,
-            Err(stop) => {
-                let _ = context.send(stop.message(load_id));
-                return;
-            }
+        // Handles are out of band: a message that names one brought it.
+        let message = wire::decode_client_to_network(&payload, &[])
+            .or_else(|_| wire::decode_client_to_network(&payload, &[BODY_HANDLE]));
+        let Ok(message) = message else {
+            // A renderer that breaks the protocol loses the network.
+            break;
         };
-        let control = Arc::new(Control::default());
-        locked(&context.active).insert(load_id.raw(), Arc::clone(&control));
-        let load = Load {
-            context: Arc::clone(&context),
-            control,
-            id: load_id,
+        // A request that names a body has to bring it.
+        let body = match &message {
+            wire::ClientToNetwork::Start {
+                request_body: Some(_),
+                ..
+            } => match reader.take_fd() {
+                Some(body) => Some(body),
+                None => break,
+            },
+            _ => None,
         };
-        let driver = std::thread::Builder::new()
-            .name("ae-browser-load".to_owned())
-            .spawn(move || load.run(asked));
-        if driver.is_err() {
-            locked(&context.active).remove(&load_id.raw());
-            let _ = context.send(Stop::refused("no thread for the load").message(load_id));
+        if commands.send((message, body)).is_err() || !wake() {
+            break;
         }
     }
+    drop(commands);
+    wake();
 }
 
 /// Spec: RFC 9218 §4.1 (urgency, 0 highest).
@@ -241,13 +131,4 @@ const fn network_priority(priority: wire::RequestPriority) -> RequestPriority {
         wire::RequestPriority::Lowest => 7,
     };
     RequestPriority::new(urgency, false)
-}
-
-/// The body a `Start` brought, up to the size an endpoint buffers.
-fn read_body(body: OwnedFd) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::from(body)
-        .take(MAX_REQUEST_BODY_BYTES)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
 }

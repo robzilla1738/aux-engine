@@ -230,8 +230,16 @@ const CMSG_SPACE_RIGHTS: ControlLen = 24;
 const CMSG_LEVEL_OFFSET: usize = CMSG_LEN_BYTES;
 const CMSG_TYPE_OFFSET: usize = CMSG_LEN_BYTES + 4;
 const CMSG_DATA_OFFSET: usize = CMSG_TYPE_OFFSET + 4;
-const CMSG_SPACE_BYTES: usize = 24;
+/// Room for every descriptor one message may carry (Linux `SCM_MAX_FD` is
+/// 253): one that did not fit would stay open in this process, unnamed.
+const CMSG_SPACE_BYTES: usize = 1032;
 const _: () = assert!(CMSG_LEN_RIGHTS <= CMSG_SPACE_BYTES);
+/// [`CMSG_SPACE_BYTES`] as the platform's `msg_controllen`.
+#[cfg(target_os = "linux")]
+const CMSG_SPACE_RECEIVE: ControlLen = CMSG_SPACE_BYTES;
+/// [`CMSG_SPACE_BYTES`] as the platform's `msg_controllen`.
+#[cfg(not(target_os = "linux"))]
+const CMSG_SPACE_RECEIVE: ControlLen = 1032;
 
 /// Sends `payload` with `fd` attached as `SCM_RIGHTS`.
 ///
@@ -242,15 +250,32 @@ pub fn send_fd(
     payload: &[u8],
     fd: std::os::fd::RawFd,
 ) -> Result<(), IpcError> {
+    send_fds(stream, payload, &[fd])
+}
+
+/// [`send_fd`] with one or two descriptors in the message.
+pub(crate) fn send_fds(
+    stream: &std::os::unix::net::UnixStream,
+    payload: &[u8],
+    fds: &[std::os::fd::RawFd],
+) -> Result<(), IpcError> {
     let mut iov = IoVec {
         base: payload.as_ptr().cast_mut().cast::<c_void>(),
         len: payload.len(),
     };
     let mut control = [0_u8; CMSG_SPACE_BYTES];
-    control[..CMSG_LEN_BYTES].copy_from_slice(&CMSG_LEN_RIGHTS_U64.to_le_bytes()[..CMSG_LEN_BYTES]);
+    let length = CMSG_LEN_RIGHTS_U64 + 4 * (fds.len() as u64 - 1);
+    control[..CMSG_LEN_BYTES].copy_from_slice(&length.to_le_bytes()[..CMSG_LEN_BYTES]);
     control[CMSG_LEVEL_OFFSET..CMSG_LEVEL_OFFSET + 4].copy_from_slice(&SOL_SOCKET.to_le_bytes());
     control[CMSG_TYPE_OFFSET..CMSG_TYPE_OFFSET + 4].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
-    control[CMSG_DATA_OFFSET..CMSG_DATA_OFFSET + 4].copy_from_slice(&fd.to_le_bytes());
+    for (slot, fd) in control[CMSG_DATA_OFFSET..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(fds)
+    {
+        *slot = fd.to_le_bytes();
+    }
     let msg = MsgHdr {
         name: ptr::null_mut(),
         namelen: 0,
@@ -269,16 +294,17 @@ pub fn send_fd(
     Ok(())
 }
 
-/// Receives `payload` plus at most one descriptor, non-blocking.
+/// Receives `payload` and the descriptors that came with it, non-blocking. The
+/// caller owns every one returned.
 ///
-/// Returns the byte count (possibly 0) and the descriptor, if one arrived.
+/// Returns the byte count (possibly 0) and the descriptors.
 ///
 /// # Errors
 /// Returns [`IpcError::Io`] on failure; `Timeout` when nothing is readable.
-pub fn recv_fd(
+pub fn recv_fds(
     stream: &std::os::unix::net::UnixStream,
     payload: &mut [u8],
-) -> Result<(usize, Option<std::os::fd::RawFd>), IpcError> {
+) -> Result<(usize, Vec<std::os::fd::RawFd>), IpcError> {
     let mut iov = IoVec {
         base: payload.as_mut_ptr().cast::<c_void>(),
         len: payload.len(),
@@ -290,7 +316,7 @@ pub fn recv_fd(
         iov: &raw mut iov,
         iovlen: 1,
         control: control.as_mut_ptr().cast::<c_void>(),
-        controllen: CMSG_SPACE_RIGHTS,
+        controllen: CMSG_SPACE_RECEIVE,
         flags: 0,
     };
     // SAFETY: `msg` points at a live iovec and a control buffer of the declared
@@ -299,7 +325,7 @@ pub fn recv_fd(
     if read < 0 {
         return Err(IpcError::from(io::Error::last_os_error()));
     }
-    let mut received = None;
+    let mut received = Vec::new();
     let filled = control_len_usize(msg.controllen);
     if filled >= CMSG_LEN_RIGHTS {
         // The kernel reported at least one complete cmsg; validate the header
@@ -320,10 +346,13 @@ pub fn recv_fd(
             && level == SOL_SOCKET
             && kind == SCM_RIGHTS
         {
-            let fd_bytes: [u8; 4] = control[CMSG_DATA_OFFSET..CMSG_DATA_OFFSET + 4]
-                .try_into()
-                .unwrap_or([0; 4]);
-            received = Some(c_int::from_le_bytes(fd_bytes));
+            let length = usize::try_from(cmsg_len).unwrap_or(0);
+            received = control[CMSG_DATA_OFFSET..length]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|fd| c_int::from_le_bytes(*fd))
+                .collect();
         }
     }
     Ok((usize::try_from(read).unwrap_or(0), received))

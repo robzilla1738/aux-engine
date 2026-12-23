@@ -153,7 +153,8 @@ impl From<WireError> for IpcError {
 /// Framed byte transport with a retained partial frame.
 #[derive(Debug)]
 struct Wire {
-    stream: UnixStream,
+    /// Shared so that one descriptor can serve a reader and a writer.
+    stream: std::sync::Arc<UnixStream>,
     /// Descriptors received with the last frames, oldest first.
     fds: VecDeque<std::os::fd::OwnedFd>,
     buffered: Vec<u8>,
@@ -164,6 +165,10 @@ struct Wire {
 
 impl Wire {
     fn new(stream: UnixStream) -> Self {
+        Self::shared(std::sync::Arc::new(stream))
+    }
+
+    fn shared(stream: std::sync::Arc<UnixStream>) -> Self {
         Self {
             stream,
             fds: VecDeque::new(),
@@ -206,7 +211,7 @@ impl Wire {
                 // The socket no longer accepts options; treat it as gone.
                 return true;
             }
-            match (&self.stream).read(&mut sink) {
+            match (&*self.stream).read(&mut sink) {
                 Ok(0) => return true,
                 Ok(_) => {}
                 Err(err)
@@ -263,7 +268,7 @@ impl Wire {
     }
 
     fn write_frame(&mut self, payload: &[u8]) -> Result<(), IpcError> {
-        write_frame_to(&mut self.stream, payload)
+        write_frame_to(&self.stream, payload)
     }
 
     /// Length of the next frame once its 4-byte header is complete.
@@ -334,9 +339,9 @@ impl Wire {
             // boxed, and one allocation per wakeup is cheaper than a 64 KiB
             // stack frame.
             let mut chunk = vec![0_u8; READ_CHUNK];
-            match crate::shm::recv_fd(&self.stream, &mut chunk) {
-                Ok((count, fd)) => {
-                    if let Some(fd) = fd {
+            match crate::shm::recv_fds(&self.stream, &mut chunk) {
+                Ok((count, fds)) => {
+                    for fd in fds {
                         self.push_fd(fd);
                     }
                     if count == 0 {
@@ -385,7 +390,7 @@ pub struct RendererWriter {
     stream: UnixStream,
 }
 
-fn write_frame_to(stream: &mut UnixStream, payload: &[u8]) -> Result<(), IpcError> {
+fn write_frame_to(mut stream: &UnixStream, payload: &[u8]) -> Result<(), IpcError> {
     if payload.len() > MAX_MESSAGE_BYTES {
         return Err(IpcError::Wire(WireError::FrameTooLarge));
     }
@@ -402,7 +407,7 @@ impl RendererWriter {
     /// # Errors
     /// Returns [`IpcError`] on socket write failure or an oversized payload.
     pub fn send_raw(&mut self, payload: &[u8]) -> Result<(), IpcError> {
-        write_frame_to(&mut self.stream, payload)
+        write_frame_to(&self.stream, payload)
     }
 }
 
@@ -423,6 +428,15 @@ pub fn channel_pair() -> Result<(KernelChannel, RendererChannel), IpcError> {
 }
 
 impl KernelChannel {
+    /// [`Self::from_stream`] on a socket a second channel of this process also
+    /// uses, so that the two cost one descriptor.
+    #[must_use]
+    pub fn from_shared(stream: std::sync::Arc<UnixStream>) -> Self {
+        Self {
+            wire: Wire::shared(stream),
+        }
+    }
+
     /// Wraps an already-connected Unix stream as the kernel side.
     #[must_use]
     pub fn from_stream(stream: UnixStream) -> Self {
@@ -694,6 +708,25 @@ pub type PendingCommands = VecDeque<KernelToRenderer>;
 mod tests {
     use super::*;
     use ae_ipc_schema::{PROTOCOL_VERSION, ViewId};
+
+    #[test]
+    fn every_descriptor_a_message_brings_is_adopted_or_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        let (sender, receiver) = UnixStream::pair()?;
+        let (mut kept, passed) = UnixStream::pair()?;
+        let frame = [&3_u32.to_le_bytes()[..], b"two"].concat();
+        crate::shm::send_fds(&sender, &frame, &[passed.as_raw_fd(), passed.as_raw_fd()])?;
+        drop(passed);
+        let mut channel = KernelChannel::from_stream(receiver);
+        assert_eq!(channel.recv_raw()?, b"two");
+        drop(channel);
+        // The other end is closed once nothing holds what was sent.
+        kept.set_read_timeout(Some(Duration::from_secs(5)))?;
+        assert_eq!(kept.read(&mut [0; 1])?, 0, "a descriptor was left open");
+        Ok(())
+    }
 
     #[test]
     fn a_receive_deadline_covers_the_whole_frame() -> Result<(), Box<dyn std::error::Error>> {

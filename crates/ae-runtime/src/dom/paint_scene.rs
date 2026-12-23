@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
+use ae_css::values::ValueContext;
 use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentKind, FragmentTree};
 use ae_paint::{DisplayListBuilder, HitTestScene};
@@ -138,6 +139,59 @@ pub fn hit_test_scene(
     configure_builder(&mut builder, document, cascade, &tree)?;
     let _items = builder.build();
     Ok(builder.hit_test_scene())
+}
+
+/// The content box of each fragment whose element `is_frame` names: the size of
+/// the viewport a nested browsing context is shown in.
+///
+/// Spec: WHATWG HTML §15.4.1.
+#[must_use]
+pub fn frame_content_sizes(
+    cascade: &StyleMap,
+    root: &Fragment,
+    viewport: (f64, f64),
+    is_frame: impl Fn(NodeSlot) -> bool,
+) -> Vec<(NodeSlot, f64, f64)> {
+    let mut sizes = Vec::new();
+    // Each fragment with the width percentage padding resolves against.
+    let mut stack = vec![(root, viewport.0)];
+    while let Some((fragment, basis)) = stack.pop() {
+        let style = fragment.node.and_then(|node| cascade.style(node));
+        let padding = |name: &str| match style.and_then(|style| style.get(name)) {
+            Some(PropertyValue::LengthPercentage(value)) => {
+                let mut ctx = ValueContext::with_viewport(viewport.0, viewport.1);
+                if let Some(style) = style {
+                    ctx.font_size = style.computed_font_size_px(ctx.root_font_size, viewport);
+                }
+                ctx.percentage_basis = Some(basis);
+                value.resolve(&ctx).unwrap_or(0.0).max(0.0)
+            }
+            _ => 0.0,
+        };
+        let width = (fragment.rect.width
+            - fragment.border.left
+            - fragment.border.right
+            - padding("padding-left")
+            - padding("padding-right"))
+        .max(0.0);
+        if let Some(slot) = fragment.node
+            && fragment.box_pseudo.is_none()
+            && !matches!(fragment.kind, FragmentKind::Text)
+            && is_frame(slot)
+        {
+            let height = (fragment.rect.height
+                - fragment.border.top
+                - fragment.border.bottom
+                - padding("padding-top")
+                - padding("padding-bottom"))
+            .max(0.0);
+            sizes.push((slot, width, height));
+        }
+        for child in fragment.children.iter().rev() {
+            stack.push((child, width));
+        }
+    }
+    sizes
 }
 
 /// The first `body` child of an HTML root element.

@@ -10,7 +10,7 @@ use ae_dom::{Document, DomError};
 use ae_layout::Fragment;
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
-use ae_style::PropertyValue;
+use ae_runtime::dom::paint_scene::frame_content_sizes;
 
 use crate::load::open_loader;
 use crate::load::page_loader::SubdocumentLoad;
@@ -346,43 +346,6 @@ pub(crate) fn insert_connected_frame_intrinsics(
         }
     }
 }
-fn collect_frame_viewports(
-    root: &Fragment,
-    styles: &StyleMap,
-    frames: &HashMap<NodeSlot, LoadedFrame>,
-    out: &mut Vec<(NodeSlot, f64, f64)>,
-) {
-    let mut stack = vec![root];
-    while let Some(fragment) = stack.pop() {
-        if let Some(slot) = fragment.node
-            && frames.contains_key(&slot)
-        {
-            let pad = |prop: &str| match styles.style(slot).and_then(|s| s.get(prop)) {
-                Some(PropertyValue::LengthPercentage(
-                    ae_css::values::LengthPercentage::Length(val, unit),
-                )) => unit.to_px_absolute(*val).unwrap_or(0.0).max(0.0),
-                _ => 0.0,
-            };
-            let w = (fragment.rect.width
-                - fragment.border.left
-                - fragment.border.right
-                - pad("padding-left")
-                - pad("padding-right"))
-            .max(0.0);
-            let h = (fragment.rect.height
-                - fragment.border.top
-                - fragment.border.bottom
-                - pad("padding-top")
-                - pad("padding-bottom"))
-            .max(0.0);
-            out.push((slot, w, h));
-        }
-        for child in fragment.children.iter().rev() {
-            stack.push(child);
-        }
-    }
-}
-
 pub(crate) fn rasterize_nested_frames(
     root: &Fragment,
     styles: &StyleMap,
@@ -393,8 +356,12 @@ pub(crate) fn rasterize_nested_frames(
     if frames.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut viewports = Vec::new();
-    collect_frame_viewports(root, styles, frames, &mut viewports);
+    let viewports = frame_content_sizes(
+        styles,
+        root,
+        (base.viewport_width, base.viewport_height),
+        |slot| frames.contains_key(&slot),
+    );
     let mut out = HashMap::new();
     for (slot, content_w, content_h) in viewports {
         if content_w < 1.0 || content_h < 1.0 {
@@ -407,6 +374,15 @@ pub(crate) fn rasterize_nested_frames(
         child_options.viewport_width = content_w;
         child_options.viewport_height = content_h;
         child_options.canvas_covers_viewport = true;
+        // A frame shows its viewport, scrolled; the canvas is never sized by
+        // the nested document's content.
+        child_options.scroll = Some(
+            frame
+                .document
+                .try_borrow()
+                .map_err(|_| RenderError::Html(DomError::InvalidState))?
+                .scroll_offset(),
+        );
         child_options.background = LinearColor::TRANSPARENT;
         child_options.document_dir.clone_from(&frame.document_dir);
         child_options.document_url.clone_from(&frame.document_url);

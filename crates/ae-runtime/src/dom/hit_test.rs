@@ -300,6 +300,22 @@ pub trait DocumentView {
         self.layout_with_cssom_classified(document, sheet_overrides, adopted_sheets)
     }
 
+    /// [`Self::layout_with_cssom`] for a nested document (`iframe`, `object`)
+    /// whose browsing context is `viewport` CSS pixels.
+    ///
+    /// Spec: CSS Values 4 §6.1.2 and Media Queries 4 §2 — viewport units and
+    /// media features of a nested document see its own viewport.
+    ///
+    /// # Errors
+    /// Returns the host's cascade or layout failure.
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError>;
+
     /// Build the active [`FontSet`] including `@font-face` rules for `document`.
     ///
     /// # Errors
@@ -710,6 +726,7 @@ fn styles_with_loader(
     suppress_visited: bool,
 ) -> Result<StyleMap, DomHostError> {
     styles_with_loader_classified(
+        (VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
         document,
         loader,
         color_profile_fetch,
@@ -721,6 +738,7 @@ fn styles_with_loader(
 }
 
 fn styles_with_loader_classified(
+    viewport: (f64, f64),
     document: &Document,
     loader: &mut dyn StylesheetLoader,
     color_profile_fetch: Option<ColorProfileFetch<'_>>,
@@ -733,7 +751,7 @@ fn styles_with_loader_classified(
     if let Some(fetch) = color_profile_fetch {
         collected.apply_color_profiles(fetch);
     }
-    let media = media_environment((VIEWPORT_WIDTH, VIEWPORT_HEIGHT));
+    let media = media_environment(viewport);
     let mut sheets = collected.sheets_matching(&media);
     if let Some(adopted) = adopted_sheets.get(&None) {
         sheets.extend(adopted.iter().cloned());
@@ -772,7 +790,7 @@ fn styles_with_loader_classified(
         let impact = classify_animation_layout_impact(&initial, &sheets, &shadow_sheets);
         return Ok((initial, impact));
     }
-    let Some(container_boxes) = measure_container_boxes(document, &initial) else {
+    let Some(container_boxes) = measure_container_boxes(viewport.0, document, &initial) else {
         let impact = classify_animation_layout_impact(&initial, &sheets, &shadow_sheets);
         return Ok((initial, impact));
     };
@@ -814,14 +832,13 @@ fn has_container_queries(
 }
 
 fn measure_container_boxes(
+    width: f64,
     document: &Document,
     styles: &StyleMap,
 ) -> Option<HashMap<NodeSlot, ae_style::ContainerBox>> {
     let fonts = Arc::new(FontSet::builtin().ok()?);
     let arena = LayoutArena::build(document, styles, fonts).ok()?;
-    let laid = arena
-        .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
-        .ok()?;
+    let laid = arena.layout(&ConstraintSpace::horizontal(width)).ok()?;
     if laid.query_containers.is_empty() {
         return Some(HashMap::new());
     }
@@ -847,6 +864,7 @@ fn resolve_container_slot(root: &ElementNode<'_>, path: &[usize]) -> Option<Node
 }
 
 fn layout_with_styles(
+    width: f64,
     styles: StyleMap,
     document: &Document,
     fonts: FontSet,
@@ -854,7 +872,7 @@ fn layout_with_styles(
     let arena = LayoutArena::build(document, &styles, Arc::new(fonts))
         .map_err(|error| DomHostError::Host(error.to_string()))?;
     let laid = arena
-        .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
+        .layout(&ConstraintSpace::horizontal(width))
         .map_err(|error| DomHostError::Host(error.to_string()))?;
     Ok((styles, laid.fragment_tree.root))
 }
@@ -990,7 +1008,7 @@ impl DocumentView for OfflineView {
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
         let styles = self.styles(document)?;
         let fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
-        layout_with_styles(styles, document, fonts)
+        layout_with_styles(VIEWPORT_WIDTH, styles, document, fonts)
     }
 
     fn layout_with_cssom(
@@ -1003,6 +1021,26 @@ impl DocumentView for OfflineView {
             .map(|(styles, fragment, _)| (styles, fragment))
     }
 
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
+        let (styles, _) = styles_with_loader_classified(
+            viewport,
+            document,
+            &mut NoLoader,
+            None,
+            sheet_overrides,
+            adopted_sheets,
+            false,
+        )?;
+        let fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
+        layout_with_styles(viewport.0, styles, document, fonts)
+    }
+
     fn layout_with_cssom_classified(
         &self,
         document: &Document,
@@ -1011,6 +1049,7 @@ impl DocumentView for OfflineView {
     ) -> Result<(StyleMap, Fragment, AnimationLayoutImpact), DomHostError> {
         let mut loader = NoLoader;
         let (styles, impact) = styles_with_loader_classified(
+            (VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
             document,
             &mut loader,
             None,
@@ -1019,7 +1058,7 @@ impl DocumentView for OfflineView {
             false,
         )?;
         let fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
-        let (styles, fragment) = layout_with_styles(styles, document, fonts)?;
+        let (styles, fragment) = layout_with_styles(VIEWPORT_WIDTH, styles, document, fonts)?;
         Ok((styles, fragment, impact))
     }
 }
@@ -1102,6 +1141,7 @@ impl DocumentView for FileDocumentView {
         let mut loader = self.loader.clone();
         let profile_loader = self.loader.clone();
         let (styles, impact) = styles_with_loader_classified(
+            (VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
             document,
             &mut loader,
             Some(&|href| profile_loader.read_bytes(href)),
@@ -1110,8 +1150,30 @@ impl DocumentView for FileDocumentView {
             false,
         )?;
         let fonts = self.font_set_with_cssom(document, sheet_overrides, adopted_sheets)?;
-        let (styles, fragment) = layout_with_styles(styles, document, fonts)?;
+        let (styles, fragment) = layout_with_styles(VIEWPORT_WIDTH, styles, document, fonts)?;
         Ok((styles, fragment, impact))
+    }
+
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
+        let mut loader = self.loader.clone();
+        let profile_loader = self.loader.clone();
+        let (styles, _) = styles_with_loader_classified(
+            viewport,
+            document,
+            &mut loader,
+            Some(&|href| profile_loader.read_bytes(href)),
+            sheet_overrides,
+            adopted_sheets,
+            false,
+        )?;
+        let fonts = self.font_set_with_cssom(document, sheet_overrides, adopted_sheets)?;
+        layout_with_styles(viewport.0, styles, document, fonts)
     }
 
     fn font_set_with_cssom(

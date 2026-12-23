@@ -135,3 +135,102 @@ fn element_from_point_sees_fixed_and_scrolled_boxes_where_they_paint()
     );
     Ok(())
 }
+
+/// Spec: WHATWG HTML §15.4.1 and CSSOM View §6. A frame's document is measured
+/// in the frame's own viewport, so it reports what the same content reports in
+/// a box of that size.
+#[test]
+fn nested_document_metrics_use_the_frame_viewport() -> Result<(), Box<dyn std::error::Error>> {
+    let content = format!(
+        "<div id=s style='height:50px;overflow:auto;font-size:16px'>{}</div>\
+         <div id=half style='width:50vw;height:50vh'></div>",
+        "word ".repeat(200)
+    );
+    let measure =
+        "[s.clientWidth, s.clientHeight, s.scrollHeight, (s.scrollTop = 1e9, s.scrollTop)]";
+    let primary = render_html(
+        &format!(
+            "<!doctype html><body style='margin:0'><div style='width:100px'>{content}</div>\
+             <script>console.log({measure}.join())</script>"
+        ),
+        &RenderOptions::new(400.0),
+    )?;
+    let framed = render_html(
+        &format!(
+            "<!doctype html><body style='margin:0'>\
+             <iframe id=f style='border:5px solid;padding:3px;width:100px;height:80px' \
+             srcdoc=\"<!doctype html><body style='margin:0'>{content}\"></iframe>\
+             <script>var d = f.contentDocument, s = d.getElementById('s'), \
+             h = d.getElementById('half');\
+             console.log({measure}.join());\
+             console.log(h.clientWidth + 'x' + h.clientHeight)</script>"
+        ),
+        &RenderOptions::new(400.0),
+    )?;
+    assert_eq!(primary.diagnostics.script_errors, 0);
+    assert_eq!(framed.diagnostics.script_errors, 0);
+    assert_eq!(
+        framed.console_messages.first(),
+        primary.console_messages.first()
+    );
+    assert!(
+        primary
+            .console_messages
+            .first()
+            .is_some_and(|line| line.contains("100,50,")),
+        "{:?}",
+        primary.console_messages
+    );
+    assert_eq!(
+        framed.console_messages.get(1).map(String::as_str),
+        Some("Log: 50x40")
+    );
+    Ok(())
+}
+
+fn count_green(png: &[u8]) -> Result<usize, Box<dyn std::error::Error>> {
+    let decoded = ae_codec::decode_png(png)?;
+    Ok(decoded
+        .rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&pixel| pixel == [0, 128, 0, 255])
+        .count())
+}
+
+/// Spec: CSS Overflow 3 §3 (the canvas is the viewport). A frame's picture is
+/// its viewport however tall the nested document is, even in a full-page
+/// capture of the containing page.
+#[test]
+fn a_huge_nested_document_paints_its_viewport_only() -> Result<(), Box<dyn std::error::Error>> {
+    let page = render_html(
+        "<!doctype html><body style='margin:0'>\
+         <iframe style='width:20px;height:20px;border:none' \
+         srcdoc=\"<!doctype html><style>html{height:10000000px;width:10000000px}</style>\
+         <body style='margin:0;background:green'></body>\"></iframe>",
+        &RenderOptions::new(30.0),
+    )?;
+    assert_eq!(count_green(&page.png)?, 400);
+    Ok(())
+}
+
+/// A frame is scrolled by its own offset, never by the containing page's.
+#[test]
+fn scrolling_the_page_does_not_scroll_its_frames() -> Result<(), Box<dyn std::error::Error>> {
+    let options = RenderOptions {
+        scroll: Some((0, 10)),
+        viewport_height: 30.0,
+        ..RenderOptions::new(30.0)
+    };
+    let page = render_html(
+        "<!doctype html><body style='margin:0'><div style='height:10px'></div>\
+         <iframe style='display:block;width:20px;height:20px;border:none' \
+         srcdoc=\"<!doctype html><body style='margin:0'>\
+         <div style='height:10px;background:green'></div>\"></iframe>\
+         <div style='height:100px'></div>",
+        &options,
+    )?;
+    assert_eq!(count_green(&page.png)?, 200);
+    Ok(())
+}

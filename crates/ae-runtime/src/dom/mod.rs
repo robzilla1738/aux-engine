@@ -186,6 +186,8 @@ pub(crate) struct SharedDocuments {
     paint_epoch: u64,
     cached_layout: Option<(LayoutCacheKey, Arc<StyledLayout>)>,
     cached_hit_scene: Option<HitScene>,
+    /// Layouts of nested documents, by document index.
+    nested_layouts: std::collections::HashMap<usize, (LayoutCacheKey, Arc<StyledLayout>)>,
     /// Classified layout/geometry impact of active `@keyframes` animations for
     /// `(delta_seq, style_epoch)`.
     layout_anim_impact: Option<(u64, u64, AnimationLayoutImpact)>,
@@ -359,6 +361,7 @@ impl SharedDocuments {
         if invalidates_layout {
             self.delta_seq = self.delta_seq.wrapping_add(1);
             self.cached_layout = None;
+            self.nested_layouts.clear();
             self.cached_styles = None;
             self.cached_cssom_styles = None;
         }
@@ -1355,6 +1358,15 @@ mod forms_tests {
         fn viewport(&self) -> (f64, f64) {
             (800.0, 600.0)
         }
+        fn layout_in_viewport(
+            &self,
+            document: &super::Document,
+            _viewport: (f64, f64),
+            _sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            _adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.layout(document)
+        }
         fn styles(
             &self,
             document: &super::Document,
@@ -1409,6 +1421,91 @@ mod forms_tests {
                 .map_err(|e| super::DomHostError::Host(e.to_string()))?;
             Ok((styles, laid.fragment_tree.root))
         }
+    }
+
+    /// The offline view, counting the layouts the bindings ask it for.
+    struct CountingFrameView {
+        layouts: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl super::DocumentView for CountingFrameView {
+        fn viewport(&self) -> (f64, f64) {
+            super::OfflineView.viewport()
+        }
+        fn styles(
+            &self,
+            document: &super::Document,
+        ) -> Result<ae_render_tree::StyleMap, super::DomHostError> {
+            super::OfflineView.styles(document)
+        }
+        fn layout(
+            &self,
+            document: &super::Document,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.layouts.set(self.layouts.get() + 1);
+            super::OfflineView.layout(document)
+        }
+        fn layout_in_viewport(
+            &self,
+            document: &super::Document,
+            viewport: (f64, f64),
+            sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.layouts.set(self.layouts.get() + 1);
+            super::OfflineView.layout_in_viewport(
+                document,
+                viewport,
+                sheet_overrides,
+                adopted_sheets,
+            )
+        }
+    }
+
+    /// Reading box metrics of a nested document lays it out once, and again
+    /// only after it or its frame changes.
+    #[test]
+    fn nested_document_metrics_reuse_the_layout_until_something_changes() -> TestResult {
+        let layouts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut window = crate::WindowProxy::new()?;
+        window.install_dom_with_view(std::rc::Rc::new(CountingFrameView {
+            layouts: std::rc::Rc::clone(&layouts),
+        }))?;
+        window.set_document_html("<!doctype html><body></body>")?;
+        let _ = check(
+            &mut window,
+            "var f = document.createElement('iframe');
+             f.setAttribute('style', 'border:0;width:100px;height:80px');
+             document.body.appendChild(f);
+             var d = f.contentDocument;
+             for (var i = 0; i < 20; i++) {
+                 var p = d.createElement('div');
+                 p.style.height = '10px';
+                 d.body.appendChild(p);
+             }
+             var boxes = d.querySelectorAll('div');
+             var read = function () {
+                 return Array.from(boxes, function (b) { return b.clientWidth; }).join();
+             };",
+        )?;
+        let mut after = |script: &str| -> Result<(String, usize), Box<dyn std::error::Error>> {
+            let before = layouts.get();
+            let value = check(&mut window, script)?;
+            Ok((value, layouts.get() - before))
+        };
+        // One layout of the page around the frame and one of its document.
+        assert_eq!(after("read()")?.1, 2);
+        assert_eq!(after("read()")?.1, 0);
+        assert_eq!(
+            after("boxes[0].style.width = '7px'; boxes[0].clientWidth")?,
+            ("7".to_owned(), 1)
+        );
+        // The nested body keeps its 8px margins inside the 60px frame.
+        assert_eq!(
+            after("f.style.width = '60px'; boxes[1].clientWidth")?,
+            ("44".to_owned(), 2)
+        );
+        Ok(())
     }
 
     #[test]
@@ -1468,6 +1565,15 @@ mod forms_tests {
     impl super::DocumentView for SharingView {
         fn viewport(&self) -> (f64, f64) {
             self.inner.viewport()
+        }
+        fn layout_in_viewport(
+            &self,
+            document: &super::Document,
+            _viewport: (f64, f64),
+            _sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            _adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.layout(document)
         }
         fn layout_styles_answer_cssom(&self) -> bool {
             true
@@ -1566,6 +1672,15 @@ mod forms_tests {
     impl super::DocumentView for CountingLiveClockView {
         fn viewport(&self) -> (f64, f64) {
             (800.0, 600.0)
+        }
+        fn layout_in_viewport(
+            &self,
+            document: &super::Document,
+            _viewport: (f64, f64),
+            _sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            _adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.layout(document)
         }
         fn samples_live_animation_clock(&self) -> bool {
             true

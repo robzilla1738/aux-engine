@@ -88,6 +88,25 @@ impl DocumentView for LiveView {
         self.layout_with_cssom(document, &HashMap::new(), &AdoptedSheetMap::new())
     }
 
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, ae_layout::Fragment), DomHostError> {
+        self.cache
+            .borrow_mut()
+            .layout_nested_document(
+                document,
+                &self.options,
+                viewport,
+                sheet_overrides,
+                adopted_sheets,
+            )
+            .map_err(host_error)
+    }
+
     fn layout_with_cssom(
         &self,
         document: &Document,

@@ -592,6 +592,9 @@ fn write_value(
     seen: &mut HashMap<NodeId, u32>,
     next: &mut u32,
 ) -> Result<(), CloneError> {
+    if ae_base::stack::exhausted() {
+        return Err(CloneError::DataClone);
+    }
     let node = graph.get(id).ok_or(CloneError::DataClone)?;
     if !is_object(node) {
         return write_primitive(out, node);
@@ -828,6 +831,10 @@ fn read_value(
     graph: &mut Graph,
     objects: &mut Vec<NodeId>,
 ) -> Result<NodeId, CloneError> {
+    // The bytes decide the nesting: stop before the stack does.
+    if ae_base::stack::exhausted() {
+        return Err(CloneError::Corrupt);
+    }
     let tag = cursor.byte()?;
     if tag == BACKREF {
         let index = usize::try_from(cursor.u32()?).map_err(|_| CloneError::Corrupt)?;
@@ -1034,6 +1041,19 @@ mod tests {
         ArrayEntry, CloneError, Graph, TypedArrayKind, UncloneableKind, ValueNode, deserialize,
         serialize, structured_clone,
     };
+
+    #[test]
+    fn nesting_deeper_than_the_stack_is_refused_not_overflowed() {
+        // Each level is one array holding the next.
+        let mut bytes = vec![super::VERSION];
+        for _ in 0..1_000_000 {
+            bytes.push(super::ARRAY);
+            bytes.extend_from_slice(&1_u32.to_le_bytes());
+            bytes.push(1);
+        }
+        bytes.push(super::NULL);
+        assert_eq!(deserialize(&bytes), Err(CloneError::Corrupt));
+    }
 
     fn bits(value: f64) -> u64 {
         value.to_bits()

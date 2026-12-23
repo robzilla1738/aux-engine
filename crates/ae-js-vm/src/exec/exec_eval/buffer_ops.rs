@@ -1404,13 +1404,7 @@ impl<'gc> Interp<'gc> {
                 bytes
             }
         };
-        let handle = self
-            .scope
-            .insert_external(
-                ExternalTypeTag::BACKING_STORE,
-                crate::buffer::DataBlock::owned(bytes),
-            )
-            .map_err(fail_gc)?;
+        let handle = self.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
         let proto = self.array_buffer_proto;
         let resizable = max.is_some();
         let max_n = max.unwrap_or(0) as f64;
@@ -3426,13 +3420,7 @@ impl<'gc> Interp<'gc> {
                 bytes
             }
         };
-        let handle = self
-            .scope
-            .insert_external(
-                ExternalTypeTag::BACKING_STORE,
-                crate::buffer::DataBlock::owned(bytes),
-            )
-            .map_err(fail_gc)?;
+        let handle = self.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
         let proto = self.shared_array_buffer_proto;
         let len_n = len as f64;
         let max_n = max.unwrap_or(len) as f64;
@@ -4068,11 +4056,24 @@ impl<'gc> Interp<'gc> {
             .external_mut::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
             .map_err(fail_gc)?
             .try_resize(new_len);
-        if ok {
-            Ok(())
-        } else {
-            Err(self.range_error("Array buffer allocation failed"))
+        if !ok {
+            return Err(self.range_error("Array buffer allocation failed"));
         }
+        self.scope
+            .update_external_bytes(handle, ExternalTypeTag::BACKING_STORE, new_len)
+            .map_err(fail_gc)
+    }
+
+    /// Moves a backing store out of the heap and charges its bytes to the
+    /// collector, so that dead buffers create the pressure that frees them.
+    pub(crate) fn insert_data_block(
+        &mut self,
+        block: crate::buffer::DataBlock,
+    ) -> Result<ExternalHandle, Fail<'gc>> {
+        let len = block.len();
+        self.scope
+            .insert_external_sized(ExternalTypeTag::BACKING_STORE, block, len)
+            .map_err(fail_gc)
     }
 
     fn element_offset(&mut self, offset: Val<'gc>) -> Result<u64, Fail<'gc>> {

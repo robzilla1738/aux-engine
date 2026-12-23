@@ -603,13 +603,7 @@ impl<'gc> Interp<'gc> {
         bytes: Vec<u8>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let len = bytes.len();
-        let handle = self
-            .scope
-            .insert_external(
-                ExternalTypeTag::BACKING_STORE,
-                crate::buffer::DataBlock::owned(bytes),
-            )
-            .map_err(fail_gc)?;
+        let handle = self.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
         let buffer_proto = self.array_buffer_proto;
         let buffer = match self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);

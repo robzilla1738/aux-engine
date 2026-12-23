@@ -1018,10 +1018,7 @@ fn new_data_block_buffer<'gc>(
     shared: bool,
 ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
     let len = block.len() as f64;
-    let handle = vm
-        .scope
-        .insert_external(ExternalTypeTag::BACKING_STORE, block)
-        .map_err(fail_gc)?;
+    let handle = vm.insert_data_block(block)?;
     let (kind, proto) = if shared {
         (KIND_SHARED_ARRAY_BUFFER, vm.shared_array_buffer_proto)
     } else {

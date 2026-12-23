@@ -2205,13 +2205,7 @@ pub(super) fn new_array_buffer<'gc>(
     bytes: Vec<u8>,
 ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
     let len = bytes.len() as f64;
-    let handle = vm
-        .scope
-        .insert_external(
-            ExternalTypeTag::BACKING_STORE,
-            crate::buffer::DataBlock::owned(bytes),
-        )
-        .map_err(fail_gc)?;
+    let handle = vm.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
     let proto = vm.array_buffer_proto;
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);

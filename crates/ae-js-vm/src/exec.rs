@@ -2157,10 +2157,12 @@ fn rehydrate_buffers(
                 "snapshot buffer is not an ArrayBuffer".to_owned(),
             ));
         }
+        let len = bytes.len();
         let handle = heap
-            .insert_external(
+            .insert_external_sized(
                 ExternalTypeTag::BACKING_STORE,
                 crate::buffer::DataBlock::owned(bytes),
+                len,
             )
             .map_err(host_gc)?;
         heap.write_cell(ptr, |cell: &mut JsCell| {

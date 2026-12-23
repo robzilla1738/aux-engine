@@ -192,21 +192,81 @@ impl PagedView {
         if self.layers.iter().all(|layer| layer.is_empty()) {
             return PagedScan::Direct(base);
         }
-        let mut merged = BTreeMap::new();
-        for layer in self.layers.iter().rev() {
-            for (k, v) in layer.iter() {
-                if key_in_range(k, range) {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-        }
         PagedScan::Merged {
             dir: self.dir.clone(),
             base,
             base_peek: None,
-            overlay: Box::new(merged.into_iter().peekable()),
+            overlay: LayerMerge {
+                layers: self.layers.clone(),
+                from: range.lower.clone(),
+                upper: range.upper.clone(),
+            },
             base_error: None,
         }
+    }
+
+    /// The greatest key inside `range` that holds a value.
+    ///
+    /// Cost is one descent per layer and one in the tree, plus one step per
+    /// deletion the overlay holds above the answer.
+    pub(crate) fn last(&self, range: &KeyRange) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvError> {
+        let mut upper = range.upper.clone();
+        loop {
+            let mut best = btree_file::last_key(&self.pager, &self.dir, self.root_page, &upper)?;
+            for layer in &self.layers {
+                let ceiling = (std::ops::Bound::Unbounded, std_bound(&upper));
+                if let Some((key, _)) = layer.range::<[u8], _>(ceiling).next_back()
+                    && best.as_ref().is_none_or(|found| found < key)
+                {
+                    best = Some(key.clone());
+                }
+            }
+            let Some(key) = best.filter(|key| above_lower(key, &range.lower)) else {
+                return Ok(None);
+            };
+            match self.get(&key)? {
+                Some(value) => return Ok(Some((key, value))),
+                None => upper = Bound::Excluded(key),
+            }
+        }
+    }
+}
+
+/// Ordered walk of the union of the overlay layers, newest entry winning.
+pub(crate) struct LayerMerge {
+    /// Newest first.
+    layers: Vec<Arc<OverlayMap>>,
+    from: Bound,
+    upper: Bound,
+}
+
+impl LayerMerge {
+    fn peek(&self) -> Option<(&[u8], &OverlayValue)> {
+        let mut best: Option<(&Vec<u8>, &OverlayValue)> = None;
+        for layer in &self.layers {
+            let floor = (std_bound(&self.from), std::ops::Bound::Unbounded);
+            if let Some((key, value)) = layer.range::<[u8], _>(floor).next()
+                && best.is_none_or(|(found, _)| key < found)
+            {
+                best = Some((key, value));
+            }
+        }
+        best.filter(|(key, _)| below_upper(key, &self.upper))
+            .map(|(key, value)| (key.as_slice(), value))
+    }
+
+    fn next(&mut self) -> Option<(Vec<u8>, OverlayValue)> {
+        let (key, value) = self.peek().map(|(k, v)| (k.to_vec(), v.clone()))?;
+        self.from = Bound::Excluded(key.clone());
+        Some((key, value))
+    }
+}
+
+fn std_bound(bound: &Bound) -> std::ops::Bound<&[u8]> {
+    match bound {
+        Bound::Unbounded => std::ops::Bound::Unbounded,
+        Bound::Included(key) => std::ops::Bound::Included(key.as_slice()),
+        Bound::Excluded(key) => std::ops::Bound::Excluded(key.as_slice()),
     }
 }
 
@@ -222,8 +282,7 @@ pub(crate) enum PagedScan {
         dir: PathBuf,
         base: PagedCursor,
         base_peek: Option<(Vec<u8>, Vec<u8>)>,
-        overlay:
-            Box<std::iter::Peekable<std::collections::btree_map::IntoIter<Vec<u8>, OverlayValue>>>,
+        overlay: LayerMerge,
         base_error: Option<KvError>,
     },
 }
@@ -255,49 +314,28 @@ impl Iterator for PagedScan {
                 if base_peek.is_none() {
                     *base_peek = base.next();
                 }
-                match (base_peek.as_ref(), overlay.peek()) {
+                let next_overlay = overlay.peek().map(|(key, _)| key.to_vec());
+                let order = match (base_peek.as_ref(), next_overlay.as_ref()) {
                     (None, None) => return None,
-                    (Some(_), None) => return base_peek.take(),
-                    (None, Some(_)) => {
-                        let (k, v) = overlay.next()?;
-                        if let OverlayValue::Put(val) = v {
-                            match val.materialize(dir) {
-                                Ok(bytes) => return Some((k, bytes)),
-                                Err(err) => {
-                                    *base_error = Some(err);
-                                    return None;
-                                }
-                            }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (Some((committed, _)), Some(pending)) => committed.cmp(pending),
+                };
+                if order == std::cmp::Ordering::Less {
+                    return base_peek.take();
+                }
+                if order == std::cmp::Ordering::Equal {
+                    let _ = base_peek.take();
+                }
+                let (key, value) = overlay.next()?;
+                if let OverlayValue::Put(value) = value {
+                    match value.materialize(dir) {
+                        Ok(bytes) => return Some((key, bytes)),
+                        Err(error) => {
+                            *base_error = Some(error);
+                            return None;
                         }
                     }
-                    (Some((bk, _)), Some((ok, _))) => match bk.cmp(ok) {
-                        std::cmp::Ordering::Less => return base_peek.take(),
-                        std::cmp::Ordering::Greater => {
-                            let (k, v) = overlay.next()?;
-                            if let OverlayValue::Put(val) = v {
-                                match val.materialize(dir) {
-                                    Ok(bytes) => return Some((k, bytes)),
-                                    Err(err) => {
-                                        *base_error = Some(err);
-                                        return None;
-                                    }
-                                }
-                            }
-                        }
-                        std::cmp::Ordering::Equal => {
-                            let _ = base_peek.take();
-                            let (k, v) = overlay.next()?;
-                            if let OverlayValue::Put(val) = v {
-                                match val.materialize(dir) {
-                                    Ok(bytes) => return Some((k, bytes)),
-                                    Err(err) => {
-                                        *base_error = Some(err);
-                                        return None;
-                                    }
-                                }
-                            }
-                        }
-                    },
                 }
             },
         }
@@ -881,26 +919,64 @@ impl DurableStore {
             let previous = std::mem::take(&mut self.head_overlay);
             self.frozen_overlays.push(previous);
         }
-        let head = Arc::make_mut(&mut self.head_overlay);
         for op in ops {
-            match op {
-                WalOp::Delete(key) => {
-                    self.overlay_bytes = self.overlay_bytes.saturating_add(key.len() + 16);
-                    head.insert(key, OverlayValue::Delete);
-                }
+            let (key, value) = match op {
+                WalOp::Delete(key) => (key, OverlayValue::Delete),
                 WalOp::PutInline(key, value) => {
-                    self.overlay_bytes = self
-                        .overlay_bytes
-                        .saturating_add(key.len() + value.len() + 16);
-                    head.insert(key, OverlayValue::Put(StoredValue::Inline(value)));
+                    (key, OverlayValue::Put(StoredValue::Inline(value)))
                 }
                 WalOp::PutBlob(key, blob_ref) => {
-                    self.overlay_bytes = self.overlay_bytes.saturating_add(key.len() + 36);
-                    head.insert(key, OverlayValue::Put(StoredValue::Blob(blob_ref)));
+                    (key, OverlayValue::Put(StoredValue::Blob(blob_ref)))
                 }
+            };
+            self.account_overlay_op(&key, &value);
+            self.overlay_bytes = self.overlay_bytes.saturating_add(match &value {
+                OverlayValue::Delete => key.len() + 16,
+                OverlayValue::Put(StoredValue::Inline(bytes)) => key.len() + bytes.len() + 16,
+                OverlayValue::Put(StoredValue::Blob(_)) => key.len() + 36,
+            });
+            Arc::make_mut(&mut self.head_overlay).insert(key, value);
+        }
+    }
+
+    /// Keeps the logical byte count current as one entry is replaced, so reading
+    /// it never walks the overlay. A failed lookup leaves the count marked
+    /// stale, and [`Self::bytes`] recomputes it.
+    fn account_overlay_op(&mut self, key: &[u8], value: &OverlayValue) {
+        let Ok(old) = self.current_value_len(key) else {
+            self.overlay_dirty_bytes_cache = true;
+            return;
+        };
+        let key_len = u64::try_from(key.len()).unwrap_or(u64::MAX);
+        if let Some(old_len) = old {
+            self.cached_logical_bytes = self
+                .cached_logical_bytes
+                .saturating_sub(key_len.saturating_add(old_len));
+        }
+        if let OverlayValue::Put(new) = value {
+            self.cached_logical_bytes = self
+                .cached_logical_bytes
+                .saturating_add(key_len.saturating_add(new.len_u64()));
+        }
+    }
+
+    fn current_value_len(&self, key: &[u8]) -> Result<Option<u64>, KvError> {
+        let captured = self
+            .pending_checkpoint
+            .iter()
+            .flat_map(|checkpoint| checkpoint.captured_layers.iter());
+        let newest_first = std::iter::once(&self.head_overlay)
+            .chain(self.frozen_overlays.iter().rev())
+            .chain(captured);
+        for layer in newest_first {
+            if let Some(entry) = layer.get(key) {
+                return Ok(match entry {
+                    OverlayValue::Delete => None,
+                    OverlayValue::Put(value) => Some(value.len_u64()),
+                });
             }
         }
-        self.overlay_dirty_bytes_cache = true;
+        btree_file::get_value_len(&self.pager, &self.dir, self.meta.root_page, key)
     }
 
     fn overlay_is_empty(&self) -> bool {
@@ -1011,8 +1087,6 @@ impl DurableStore {
             self.overlay_bytes = 0;
             self.overlay_dirty_bytes_cache = false;
             self.cached_logical_bytes = self.meta.logical_bytes;
-        } else {
-            self.overlay_dirty_bytes_cache = true;
         }
 
         if !self.replaying && state.staging_rev >= self.revision {
@@ -1307,18 +1381,20 @@ fn apply_delta(base: u64, delta: i64) -> Result<u64, KvError> {
     u64::try_from(wide).map_err(|_| KvError::LengthOverflow)
 }
 
-fn key_in_range(key: &[u8], range: &KeyRange) -> bool {
-    let lower_ok = match &range.lower {
+fn above_lower(key: &[u8], lower: &Bound) -> bool {
+    match lower {
         Bound::Unbounded => true,
         Bound::Included(lo) => key >= lo.as_slice(),
         Bound::Excluded(lo) => key > lo.as_slice(),
-    };
-    let upper_ok = match &range.upper {
+    }
+}
+
+fn below_upper(key: &[u8], upper: &Bound) -> bool {
+    match upper {
         Bound::Unbounded => true,
         Bound::Included(hi) => key <= hi.as_slice(),
         Bound::Excluded(hi) => key < hi.as_slice(),
-    };
-    lower_ok && upper_ok
+    }
 }
 
 fn sync_dir(dir: &Path) -> Result<(), KvError> {

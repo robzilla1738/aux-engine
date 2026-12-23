@@ -360,6 +360,26 @@ impl Snapshot {
         }
     }
 
+    /// The greatest key inside `range` with its value, found in one descent
+    /// rather than by scanning. The reverse counterpart of the first item of
+    /// [`Self::scan`].
+    ///
+    /// # Errors
+    /// Returns [`KvError::Corrupt`] or [`KvError::Io`] when a backing page or
+    /// blob cannot be read or fails checksum verification.
+    pub fn last(&self, range: &KeyRange) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvError> {
+        match &self.inner {
+            SnapshotInner::Memory { root, .. } => Ok(tree::last(root, &range.upper)
+                .filter(|(key, _)| match &range.lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(lower) => *key >= lower.as_slice(),
+                    Bound::Excluded(lower) => *key > lower.as_slice(),
+                })
+                .map(|(key, value)| (key.to_vec(), value.to_vec()))),
+            SnapshotInner::Paged(view) => view.last(range),
+        }
+    }
+
     /// Write overlay sharing this snapshot until the first edit.
     #[must_use]
     pub fn transaction(&self) -> Transaction {

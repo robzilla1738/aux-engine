@@ -148,6 +148,46 @@ pub(crate) fn get_value_len(
     }
 }
 
+/// The greatest key in the subtree at `page_id` that `upper` admits.
+pub(crate) fn last_key(
+    pager: &Pager,
+    dir: &Path,
+    page_id: u64,
+    upper: &Bound,
+) -> Result<Option<Vec<u8>>, KvError> {
+    if page_id == 0 {
+        return Ok(None);
+    }
+    let page = pager.read_page(page_id)?;
+    let magic = page.get(0..4).ok_or(KvError::Corrupt)?;
+    if magic == MAGIC_LEAF.as_slice() {
+        let end = match upper {
+            Bound::Unbounded => usize::from(read_u16(page.as_slice(), 6)?),
+            Bound::Included(key) => leaf_lower_index(&page, dir, &Bound::Excluded(key.clone()))?,
+            Bound::Excluded(key) => leaf_lower_index(&page, dir, &Bound::Included(key.clone()))?,
+        };
+        return match end.checked_sub(1) {
+            Some(index) => leaf_read_key_bytes(&page, dir, index).map(Some),
+            None => Ok(None),
+        };
+    }
+    if magic != MAGIC_BRANCH.as_slice() {
+        return Err(KvError::Corrupt);
+    }
+    let start = match upper {
+        Bound::Unbounded => usize::from(read_u16(page.as_slice(), 6)?),
+        Bound::Included(key) | Bound::Excluded(key) => branch_child_index(&page, dir, key)?,
+    };
+    // Usually the first child answers; the one before it does when every key
+    // here is at or past the bound.
+    for index in (0..=start).rev() {
+        if let Some(key) = last_key(pager, dir, branch_child(&page, index)?, upper)? {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
 /// Cursor streaming keys straight out of cached leaf pages.
 pub(crate) struct PagedCursor {
     pager: Arc<Pager>,

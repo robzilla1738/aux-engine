@@ -250,12 +250,22 @@ impl GateState {
 /// Everything the memory lab measured, for the document and the receipt.
 struct MemoryLabOutcome {
     aux_rows: Vec<MemoryRow>,
+    /// The negative control's run without the leak.
+    clean: Option<CleanRun>,
     chrome_rows: Option<Vec<MemoryRow>>,
     chrome_flags: Vec<String>,
     chrome_version: Option<String>,
     chrome_sha256: Option<String>,
-    verdict: MemoryGateVerdict,
+    /// The verdict over the rows, or why the browser did not complete the
+    /// workload.
+    verdict: Result<MemoryGateVerdict, String>,
     leaked: bool,
+}
+
+/// One Aux series and its verdict.
+struct CleanRun {
+    rows: Vec<MemoryRow>,
+    verdict: Result<MemoryGateVerdict, String>,
 }
 
 /// Everything the startup lab measured.
@@ -366,12 +376,7 @@ fn check_negative_controls(inputs: &LabInputs) -> Result<(), String> {
     let Some(memory) = &inputs.memory else {
         return Err("negative control needs the memory lab to run".to_owned());
     };
-    if !memory.verdict.red {
-        return Err(
-            "negative control failed: one leaked document per tab did not turn the memory gate red"
-                .to_owned(),
-        );
-    }
+    check_leak_control(memory)?;
     let Some(startup) = &inputs.startup else {
         return Err("negative control needs the startup lab to run".to_owned());
     };
@@ -394,6 +399,35 @@ fn check_negative_controls(inputs: &LabInputs) -> Result<(), String> {
             "negative control failed: delayed-page p50 {control_p50}ns grew less than \
              half the injected {injected_ns}ns over the warm p50 {warm_p50}ns"
         ));
+    }
+    Ok(())
+}
+
+/// The leak has to be what turns the memory gate red: a browser that is over
+/// budget without it, or that cannot complete the workload, proves nothing.
+fn check_leak_control(memory: &MemoryLabOutcome) -> Result<(), String> {
+    let Some(clean) = &memory.clean else {
+        return Err("negative control needs a run without the leak".to_owned());
+    };
+    for (run, verdict) in [("clean", &clean.verdict), ("leaked", &memory.verdict)] {
+        if let Err(failure) = verdict {
+            return Err(format!(
+                "negative control failed: the {run} run did not complete: {failure}"
+            ));
+        }
+    }
+    if clean.verdict.as_ref().is_ok_and(|verdict| verdict.red) {
+        return Err(
+            "negative control failed: the gate is already red without the leak, so the leak \
+             proves nothing"
+                .to_owned(),
+        );
+    }
+    if memory.verdict.as_ref().is_ok_and(|verdict| !verdict.red) {
+        return Err(
+            "negative control failed: one leaked document per tab did not turn the memory gate red"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -477,20 +511,29 @@ fn run_memory_lab(parsed: &LabArgs) -> Result<(Option<MemoryLabOutcome>, Option<
     let settle = SettleConfig::default();
     let leak = parsed.negative_control();
 
-    let mut aux_rows = Vec::with_capacity(MEMORY_TAB_COUNTS.len());
-    for tabs in MEMORY_TAB_COUNTS {
-        aux_rows.push(
-            measure_aux_tabs(&aux, &url, tabs, &settle, leak).map_err(|error| error.to_string())?,
-        );
-    }
+    let clean = leak.then(|| {
+        let (rows, failure) = measure_aux_series(&aux, &url, &settle, false);
+        CleanRun {
+            verdict: judge_series(&rows, failure, None),
+            rows,
+        }
+    });
+    // A browser that cannot complete the clean run is not run again.
+    let (aux_rows, failure) = match &clean {
+        Some(CleanRun {
+            verdict: Err(failure),
+            ..
+        }) => (Vec::new(), Some(failure.clone())),
+        _ => measure_aux_series(&aux, &url, &settle, leak),
+    };
 
-    let chrome_config = resolve_chrome_config(parsed);
     let mut chrome_rows = None;
     let mut chrome_flags = Vec::new();
     let mut chrome_version = None;
     let mut chrome_sha256 = None;
-    if let Some(config) = &chrome_config
+    if let Some(config) = &resolve_chrome_config(parsed)
         && !leak
+        && failure.is_none()
     {
         let mut rows = Vec::with_capacity(MEMORY_TAB_COUNTS.len());
         for tabs in MEMORY_TAB_COUNTS {
@@ -504,24 +547,49 @@ fn run_memory_lab(parsed: &LabArgs) -> Result<(Option<MemoryLabOutcome>, Option<
         chrome_version = probe_chrome_version(&config.chrome_bin);
         chrome_sha256 = sha256_file(&config.chrome_bin).ok();
     }
-    let verdict = evaluate_memory_gate(
-        &aux_rows,
-        chrome_rows.as_deref(),
-        AUX_PER_TAB_PSS_BUDGET_BYTES,
-    )
-    .map_err(|error| error.to_string())?;
     Ok((
         Some(MemoryLabOutcome {
+            verdict: judge_series(&aux_rows, failure, chrome_rows.as_deref()),
             aux_rows,
+            clean,
             chrome_rows,
             chrome_flags,
             chrome_version,
             chrome_sha256,
-            verdict,
             leaked: leak,
         }),
         None,
     ))
+}
+
+/// Measures Aux at every tab count, stopping at the first the browser does
+/// not complete and saying why.
+fn measure_aux_series(
+    aux: &AuxBrowserConfig,
+    url: &str,
+    settle: &SettleConfig,
+    leak: bool,
+) -> (Vec<MemoryRow>, Option<String>) {
+    let mut rows = Vec::with_capacity(MEMORY_TAB_COUNTS.len());
+    for tabs in MEMORY_TAB_COUNTS {
+        match measure_aux_tabs(aux, url, tabs, settle, leak) {
+            Ok(row) => rows.push(row),
+            Err(error) => return (rows, Some(format!("at {tabs} tabs: {error}"))),
+        }
+    }
+    (rows, None)
+}
+
+fn judge_series(
+    rows: &[MemoryRow],
+    failure: Option<String>,
+    chrome: Option<&[MemoryRow]>,
+) -> Result<MemoryGateVerdict, String> {
+    match failure {
+        Some(failure) => Err(failure),
+        None => evaluate_memory_gate(rows, chrome, AUX_PER_TAB_PSS_BUDGET_BYTES)
+            .map_err(|error| error.to_string()),
+    }
 }
 
 fn resolve_aux_config(parsed: &LabArgs) -> Result<AuxBrowserConfig, MemoryError> {
@@ -696,30 +764,46 @@ fn push_memory_gates(gates: &mut Vec<Gate>, inputs: &LabInputs) {
         }
         return;
     };
+    let verdict = match &memory.verdict {
+        Ok(verdict) => verdict,
+        Err(failure) => {
+            gates.push(Gate {
+                name: "memory_pss_per_tab_budget",
+                state: GateState::Fail(format!(
+                    "the browser did not complete the workload {failure}"
+                )),
+            });
+            gates.push(Gate {
+                name: "memory_pss_le_70pct_chrome",
+                state: GateState::Unmeasured("no complete Aux run to compare".to_owned()),
+            });
+            return;
+        }
+    };
     gates.push(Gate {
         name: "memory_pss_per_tab_budget",
-        state: if memory.verdict.within_budget {
+        state: if verdict.within_budget {
             GateState::Pass
         } else {
             GateState::Fail(format!(
                 "marginal {} bytes/tab exceeds the {AUX_PER_TAB_PSS_BUDGET_BYTES}-byte budget",
-                memory.verdict.aux_marginal_per_tab
+                verdict.aux_marginal_per_tab
             ))
         },
     });
-    let ratio_state = match (memory.verdict.within_ratio, is_virtualized(&inputs.host)) {
+    let ratio_state = match (verdict.within_ratio, is_virtualized(&inputs.host)) {
         (None, _) => GateState::Unmeasured(
             "needs the pinned Chrome (--chrome-bin, --chromedriver-bin) on this host".to_owned(),
         ),
         (Some(ok), true) => GateState::Smoke(format!(
             "virtualized host: raw aux={} chrome={:?} bytes/tab recorded, \
              within_ratio={ok}, no claim",
-            memory.verdict.aux_marginal_per_tab, memory.verdict.chrome_marginal_per_tab
+            verdict.aux_marginal_per_tab, verdict.chrome_marginal_per_tab
         )),
         (Some(true), false) => GateState::Pass,
         (Some(false), false) => GateState::Fail(format!(
             "aux marginal {} bytes/tab exceeds 70% of chrome marginal {:?}",
-            memory.verdict.aux_marginal_per_tab, memory.verdict.chrome_marginal_per_tab
+            verdict.aux_marginal_per_tab, verdict.chrome_marginal_per_tab
         )),
     };
     gates.push(Gate {
@@ -1055,20 +1139,44 @@ fn memory_lab_json(inputs: &LabInputs) -> JsonValue {
             "aux_rows".to_owned(),
             JsonValue::Array(memory.aux_rows.iter().map(memory_row_json).collect()),
         ),
-        (
-            "aux_marginal_per_tab_bytes".to_owned(),
-            number_u64(memory.verdict.aux_marginal_per_tab),
-        ),
-        (
-            "within_budget".to_owned(),
-            JsonValue::Bool(memory.verdict.within_budget),
-        ),
-        ("red".to_owned(), JsonValue::Bool(memory.verdict.red)),
     ]);
+    verdict_json(&mut object, "", &memory.verdict);
+    if let Some(clean) = &memory.clean {
+        object.insert(
+            "clean_rows".to_owned(),
+            JsonValue::Array(clean.rows.iter().map(memory_row_json).collect()),
+        );
+        verdict_json(&mut object, "clean_", &clean.verdict);
+    }
     if let Some(rows) = &memory.chrome_rows {
         chrome_json(&mut object, memory, rows, is_virtualized(&inputs.host));
     }
     JsonValue::Object(object)
+}
+
+/// Adds what one series came to, its keys starting with `prefix`.
+fn verdict_json(
+    object: &mut BTreeMap<String, JsonValue>,
+    prefix: &str,
+    verdict: &Result<MemoryGateVerdict, String>,
+) {
+    let fields = match verdict {
+        Ok(verdict) => vec![
+            (
+                "aux_marginal_per_tab_bytes",
+                number_u64(verdict.aux_marginal_per_tab),
+            ),
+            ("within_budget", JsonValue::Bool(verdict.within_budget)),
+            ("red", JsonValue::Bool(verdict.red)),
+        ],
+        Err(failure) => vec![
+            ("failure", JsonValue::String(failure.clone())),
+            ("red", JsonValue::Bool(true)),
+        ],
+    };
+    for (key, value) in fields {
+        object.insert(format!("{prefix}{key}"), value);
+    }
 }
 
 /// Adds the Chrome comparison to the memory lab's object.
@@ -1086,14 +1194,18 @@ fn chrome_json(
         "chrome_marginal_per_tab_bytes".to_owned(),
         memory
             .verdict
-            .chrome_marginal_per_tab
+            .as_ref()
+            .ok()
+            .and_then(|verdict| verdict.chrome_marginal_per_tab)
             .map_or(JsonValue::Null, number_u64),
     );
     object.insert(
         "within_ratio".to_owned(),
         memory
             .verdict
-            .within_ratio
+            .as_ref()
+            .ok()
+            .and_then(|verdict| verdict.within_ratio)
             .map_or(JsonValue::Null, JsonValue::Bool),
     );
     object.insert(
@@ -1365,17 +1477,20 @@ fn print_memory_summary(stdout: &mut impl std::io::Write, inputs: &LabInputs) {
             );
         }
     }
-    let _ = writeln!(
-        stdout,
-        "perf-lab: aux marginal {} MiB/tab (budget {} MiB/tab){}",
-        memory.verdict.aux_marginal_per_tab >> 20,
-        AUX_PER_TAB_PSS_BUDGET_BYTES >> 20,
-        if is_virtualized(&inputs.host) {
-            "; virtualized host: smoke only, no Chrome claim"
-        } else {
-            ""
-        }
-    );
+    let _ = match &memory.verdict {
+        Ok(verdict) => writeln!(
+            stdout,
+            "perf-lab: aux marginal {} MiB/tab (budget {} MiB/tab){}",
+            verdict.aux_marginal_per_tab >> 20,
+            AUX_PER_TAB_PSS_BUDGET_BYTES >> 20,
+            if is_virtualized(&inputs.host) {
+                "; virtualized host: smoke only, no Chrome claim"
+            } else {
+                ""
+            }
+        ),
+        Err(failure) => writeln!(stdout, "perf-lab: aux did not complete {failure}"),
+    };
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1478,25 +1593,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn report_and_receipt_name_the_memory_workarounds() -> Result<(), String> {
-        let mut measured = inputs(false, None);
-        assert_eq!(selection_label(&measured), None);
-        measured.memory = Some(MemoryLabOutcome {
+    fn verdict(red: bool) -> MemoryGateVerdict {
+        MemoryGateVerdict {
+            aux_marginal_per_tab: 1,
+            chrome_marginal_per_tab: None,
+            within_budget: !red,
+            within_ratio: None,
+            red,
+        }
+    }
+
+    fn memory_outcome(verdict: Result<MemoryGateVerdict, String>) -> MemoryLabOutcome {
+        MemoryLabOutcome {
             aux_rows: Vec::new(),
+            clean: None,
             chrome_rows: None,
             chrome_flags: Vec::new(),
             chrome_version: None,
             chrome_sha256: None,
-            verdict: MemoryGateVerdict {
-                aux_marginal_per_tab: 1,
-                chrome_marginal_per_tab: None,
-                within_budget: true,
-                within_ratio: None,
-                red: false,
-            },
+            verdict,
             leaked: false,
-        });
+        }
+    }
+
+    #[test]
+    fn the_leak_control_needs_the_leak_to_turn_the_gate_red() {
+        let run = |clean: Result<MemoryGateVerdict, String>, leaked| {
+            let mut outcome = memory_outcome(leaked);
+            outcome.clean = Some(CleanRun {
+                rows: Vec::new(),
+                verdict: clean,
+            });
+            check_leak_control(&outcome)
+        };
+        assert!(run(Ok(verdict(false)), Ok(verdict(true))).is_ok());
+        assert!(run(Ok(verdict(false)), Ok(verdict(false))).is_err());
+        // Over budget without the leak, or unable to finish: nothing shown.
+        assert!(run(Ok(verdict(true)), Ok(verdict(true))).is_err());
+        assert!(run(Err("at 10 tabs".to_owned()), Ok(verdict(true))).is_err());
+        assert!(run(Ok(verdict(false)), Err("at 10 tabs".to_owned())).is_err());
+        assert!(check_leak_control(&memory_outcome(Ok(verdict(true)))).is_err());
+    }
+
+    #[test]
+    fn report_and_receipt_name_the_memory_workarounds() -> Result<(), String> {
+        let mut measured = inputs(false, None);
+        assert_eq!(selection_label(&measured), None);
+        measured.memory = Some(memory_outcome(Ok(verdict(false))));
         let label = selection_label(&measured).ok_or("no receipt label")?;
         let report = to_json_string_pretty(&memory_lab_json(&measured));
         assert_eq!(LAB_TABS_PER_PARTITION, 12);
@@ -1505,6 +1648,34 @@ mod tests {
             assert!(report.contains(workaround), "{report}");
         }
         assert!(report.contains("\"tabs_per_partition\": 12"), "{report}");
+        Ok(())
+    }
+
+    /// A browser that dies under the workload is a failed gate in a written
+    /// report, never a run that leaves no report behind.
+    #[test]
+    fn a_browser_that_dies_in_the_memory_lab_fails_the_gate() -> Result<(), String> {
+        let args = [
+            "perf_lab",
+            "--out",
+            "o.json",
+            "--shell-bin",
+            "/bin/false",
+            "--renderer-bin",
+            "/bin/false",
+        ]
+        .map(str::to_owned);
+        let mut failed = inputs(false, None);
+        failed.memory = run_memory_lab(&parse_args(&args)?)?.0;
+        let gates = evaluate_gates(&failed);
+        let budget = gates
+            .iter()
+            .find(|gate| gate.name == "memory_pss_per_tab_budget")
+            .ok_or("no budget gate")?;
+        let GateState::Fail(detail) = &budget.state else {
+            return Err("the budget gate is not red".to_owned());
+        };
+        assert!(detail.contains("at 1 tabs"), "{detail}");
         Ok(())
     }
 

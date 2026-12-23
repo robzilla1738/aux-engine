@@ -104,6 +104,13 @@ names them in `selection.expression`. Both live in
 [the memory lab](../crates/ae-testing/src/memory.rs); remove each with its
 list entry once the limit is gone.
 
+## Memory verdict
+
+A browser that does not complete the workload fails the per-tab budget gate;
+the report keeps the rows it did complete and says where it stopped. The
+negative control runs the series without the leak first. It succeeds only if
+that run is inside the budget and the leaked run is over it.
+
 ## Noise-aware gating
 
 Throughput uses a median absolute deviation multiplier of 3.0 and a

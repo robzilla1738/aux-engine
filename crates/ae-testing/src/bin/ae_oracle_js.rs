@@ -23,6 +23,8 @@ const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn main() -> ExitCode {
+    // The same stack budget a page thread gets, so depth limits compare.
+    ae_base::stack::declare_main_thread();
     match run() {
         Ok(output) => {
             if writeln!(std::io::stdout().lock(), "{output}").is_err() {

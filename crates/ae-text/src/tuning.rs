@@ -470,15 +470,19 @@ impl Face {
                 .map(F48Dot16::to_f64)
                 .filter(|height| *height > 0.0)
                 .or_else(|| self.ink_height('H', variations)),
-            AdjustMetric::ChWidth => {
-                glyph('0').map(|id| f64::from(font.glyph_metrics().h_advance(id)))
-            }
-            AdjustMetric::IcWidth => {
-                glyph('\u{6C34}').map(|id| f64::from(font.glyph_metrics().h_advance(id)))
-            }
+            // CSS Values 4 §6.1.1: a face without the reference glyph measures
+            // `0` as half an em and the ideograph as one em.
+            AdjustMetric::ChWidth => Some(glyph('0').map_or(upem * 0.5, |id| {
+                f64::from(font.glyph_metrics().h_advance(id))
+            })),
+            AdjustMetric::IcWidth => Some(
+                glyph('\u{6C34}').map_or(upem, |id| f64::from(font.glyph_metrics().h_advance(id))),
+            ),
             AdjustMetric::IcHeight => {
                 if font.metrics().vhea_line.is_some() {
-                    glyph('\u{6C34}').map(|id| f64::from(font.glyph_metrics().v_advance(id)).abs())
+                    Some(glyph('\u{6C34}').map_or(upem, |id| {
+                        f64::from(font.glyph_metrics().v_advance(id)).abs()
+                    }))
                 } else {
                     // Without vertical metrics upright text advances one em
                     // (CSS Writing Modes 4 §5.1.1).

@@ -1988,10 +1988,12 @@ pub fn font_families(style: &ComputedStyle) -> Vec<String> {
 fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
     let mut families = Vec::new();
     let mut current = String::new();
+    // A quoted name is a family even when it is empty.
+    let mut quoted = false;
     for token in tokens {
         match token {
             ComponentValue::PreservedToken(Token::Comma) => {
-                push_family(&mut families, &mut current);
+                push_family(&mut families, &mut current, std::mem::take(&mut quoted));
             }
             ComponentValue::PreservedToken(Token::String(name))
                 if ae_text::GenericFamily::parse(name).is_some() =>
@@ -2001,6 +2003,7 @@ fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
                 current.push('"');
             }
             ComponentValue::PreservedToken(Token::Ident(ident) | Token::String(ident)) => {
+                quoted |= matches!(token, ComponentValue::PreservedToken(Token::String(_)));
                 if !current.is_empty() {
                     current.push(' ');
                 }
@@ -2009,13 +2012,13 @@ fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
             _ => {}
         }
     }
-    push_family(&mut families, &mut current);
+    push_family(&mut families, &mut current, quoted);
     families
 }
 
-fn push_family(families: &mut Vec<String>, current: &mut String) {
+fn push_family(families: &mut Vec<String>, current: &mut String, quoted: bool) {
     let name = current.trim().to_owned();
-    if !name.is_empty() {
+    if quoted || !name.is_empty() {
         families.push(name);
     }
     current.clear();

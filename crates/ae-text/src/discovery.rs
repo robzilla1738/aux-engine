@@ -62,7 +62,8 @@ impl SystemFont {
     fn load_from_blob(&self, blob: &Blob) -> Result<Face, TextError> {
         let mut fallback = None;
         for index in 0..64u32 {
-            let face = Face::from_blob_named(blob.clone(), index, Some(self.family.clone()));
+            let family = Some(self.family.clone()).filter(|name| !name.is_empty());
+            let face = Face::from_blob_named(blob.clone(), index, family);
             let Ok(face) = face else {
                 if index == 0 && fallback.is_none() {
                     continue;

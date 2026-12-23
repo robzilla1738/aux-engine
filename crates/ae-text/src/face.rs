@@ -530,8 +530,11 @@ impl GenericFamily {
                     || names.contains("rounded")
                     || names.contains("new york")
                     || names.contains("newyork");
+                // The engine's own sans face stands in for the platform UI
+                // face where the host supplies none.
                 !is_other_ui
                     && (names.starts_with('.')
+                        || names == "aux sans"
                         || names.contains("system")
                         || names.contains("sfpro")
                         || names.contains("sf pro"))
@@ -790,8 +793,9 @@ impl Face {
         let font = Font::new(blob, index).ok_or(TextError::InvalidFont)?;
         let attrs = font.default_attributes();
         let (ascent, descent, line_gap) = line_metrics(&font);
+        // An `@font-face` rule may name its family with the empty string
+        // (CSS Fonts 4 §4.2), so any given name replaces the font's own.
         let family = family_override
-            .filter(|name| !name.is_empty())
             .or_else(|| font_name(&font, NameId::TYPOGRAPHIC_FAMILY_NAME))
             .or_else(|| font_name(&font, NameId::FAMILY_NAME))
             .unwrap_or_default();
@@ -2381,12 +2385,22 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_authored_family_name_is_kept() -> Result<(), String> {
+        let unnamed = face("", 400, 100.0, false, ASCII_END)?;
+        assert_eq!(unnamed.family(), "");
+        Ok(())
+    }
+
+    #[test]
     fn faces_classify_their_family_on_parse() -> Result<(), String> {
         let serif = face("Aux Serif", 400, 100.0, false, ASCII_END)?;
         assert!(serif.generics().contains(&GenericFamily::Serif));
         assert!(!serif.generics().contains(&GenericFamily::Monospace));
         let mono = face("Aux Mono", 400, 100.0, false, ASCII_END)?;
         assert!(mono.generics().contains(&GenericFamily::Monospace));
+        assert!(!mono.generics().contains(&GenericFamily::SystemUi));
+        let sans = face("Aux Sans", 400, 100.0, false, ASCII_END)?;
+        assert!(sans.generics().contains(&GenericFamily::SystemUi));
         Ok(())
     }
 

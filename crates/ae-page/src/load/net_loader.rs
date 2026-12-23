@@ -611,10 +611,10 @@ pub enum NetworkError {
 
 impl NetworkError {
     /// Converts this network-layer error into a typed
-    /// [`ae_embed::navigation::NavigationFailure`] without string-sniffing.
+    /// [`ae_net::navigation::NavigationFailure`] without string-sniffing.
     #[must_use]
-    pub fn to_navigation_failure(&self) -> ae_embed::navigation::NavigationFailure {
-        use ae_embed::navigation::{
+    pub fn to_navigation_failure(&self) -> ae_net::navigation::NavigationFailure {
+        use ae_net::navigation::{
             ContentFailureKind, NavigationFailure, NetworkFailureKind, TimeoutStageKind,
         };
         match self {
@@ -1776,11 +1776,11 @@ pub fn fetch_document_with_profile(
 /// Fetches a document for top-level navigation using the default profile.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+/// Returns a typed [`ae_net::navigation::NavigationFailure`].
 pub fn fetch_document_navigation(
     url: &str,
     budget: Duration,
-) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+) -> Result<FetchedDocument, ae_net::navigation::NavigationFailure> {
     let profile = NetworkProfile::default_profile()
         .map_err(|err| with_url(err.to_navigation_failure(), url))?;
     fetch_document_navigation_with_profile(profile, url, budget)
@@ -1789,12 +1789,12 @@ pub fn fetch_document_navigation(
 /// Fetches a document for top-level navigation using `profile`.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+/// Returns a typed [`ae_net::navigation::NavigationFailure`].
 pub fn fetch_document_navigation_with_profile(
     profile: &NetworkProfile,
     url: &str,
     budget: Duration,
-) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+) -> Result<FetchedDocument, ae_net::navigation::NavigationFailure> {
     let parsed = parse_http_url(url).map_err(|err| with_url(err.to_navigation_failure(), url))?;
     let partition = partition_for(profile, &parsed)
         .map_err(|err| with_url(err.to_navigation_failure(), url))?;
@@ -1817,7 +1817,7 @@ pub fn fetch_document_navigation_with_profile(
             .and_then(MimeType::parse)
             .filter(is_html_document)
             .map(|_| decode_document(&response.body, content_type.as_deref().unwrap_or("")));
-        return Err(ae_embed::navigation::NavigationFailure::HttpErrorStatus {
+        return Err(ae_net::navigation::NavigationFailure::HttpErrorStatus {
             url: response.url,
             status: response.status,
             content_type,
@@ -1839,13 +1839,13 @@ pub fn fetch_document_navigation_with_profile(
 /// Fetches a form `POST` document using the default profile.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+/// Returns a typed [`ae_net::navigation::NavigationFailure`].
 pub fn fetch_document_post_navigation(
     url: &str,
     body: &[u8],
     content_type: &str,
     budget: Duration,
-) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+) -> Result<FetchedDocument, ae_net::navigation::NavigationFailure> {
     let profile = NetworkProfile::default_profile()
         .map_err(|err| with_url(err.to_navigation_failure(), url))?;
     fetch_document_post_navigation_with_profile(profile, url, body, content_type, budget)
@@ -1857,14 +1857,14 @@ pub fn fetch_document_post_navigation(
 /// `POST` requests are never retried implicitly on transport or timeout errors.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+/// Returns a typed [`ae_net::navigation::NavigationFailure`].
 pub fn fetch_document_post_navigation_with_profile(
     profile: &NetworkProfile,
     url: &str,
     body: &[u8],
     content_type: &str,
     budget: Duration,
-) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+) -> Result<FetchedDocument, ae_net::navigation::NavigationFailure> {
     use ae_net::headers::{HeaderName, HeaderValue};
     let parsed = parse_http_url(url).map_err(|err| with_url(err.to_navigation_failure(), url))?;
     let partition = partition_for(profile, &parsed)
@@ -1875,15 +1875,15 @@ pub fn fetch_document_post_navigation_with_profile(
     "POST".clone_into(&mut request.method);
     request.body = body.to_vec();
     let name = HeaderName::new("content-type").map_err(|error| {
-        ae_embed::navigation::NavigationFailure::Network {
-            kind: ae_embed::navigation::NetworkFailureKind::Protocol,
+        ae_net::navigation::NavigationFailure::Network {
+            kind: ae_net::navigation::NetworkFailureKind::Protocol,
             url: url.to_owned(),
             detail: error.to_string(),
         }
     })?;
     let value = HeaderValue::from_str_value(content_type).map_err(|error| {
-        ae_embed::navigation::NavigationFailure::Network {
-            kind: ae_embed::navigation::NetworkFailureKind::Protocol,
+        ae_net::navigation::NavigationFailure::Network {
+            kind: ae_net::navigation::NetworkFailureKind::Protocol,
             url: url.to_owned(),
             detail: error.to_string(),
         }
@@ -1903,7 +1903,7 @@ pub fn fetch_document_post_navigation_with_profile(
             .and_then(MimeType::parse)
             .filter(is_html_document)
             .map(|_| decode_document(&response.body, resp_ct.as_deref().unwrap_or("")));
-        return Err(ae_embed::navigation::NavigationFailure::HttpErrorStatus {
+        return Err(ae_net::navigation::NavigationFailure::HttpErrorStatus {
             url: response.url,
             status: response.status,
             content_type: resp_ct,
@@ -1923,15 +1923,15 @@ pub fn fetch_document_post_navigation_with_profile(
 }
 
 fn with_url(
-    mut failure: ae_embed::navigation::NavigationFailure,
+    mut failure: ae_net::navigation::NavigationFailure,
     fallback_url: &str,
-) -> ae_embed::navigation::NavigationFailure {
+) -> ae_net::navigation::NavigationFailure {
     match &mut failure {
-        ae_embed::navigation::NavigationFailure::Network { url, .. }
-        | ae_embed::navigation::NavigationFailure::Content { url, .. }
-        | ae_embed::navigation::NavigationFailure::PageScript { url, .. }
-        | ae_embed::navigation::NavigationFailure::Paint { url, .. }
-        | ae_embed::navigation::NavigationFailure::RendererLoss { url, .. }
+        ae_net::navigation::NavigationFailure::Network { url, .. }
+        | ae_net::navigation::NavigationFailure::Content { url, .. }
+        | ae_net::navigation::NavigationFailure::PageScript { url, .. }
+        | ae_net::navigation::NavigationFailure::Paint { url, .. }
+        | ae_net::navigation::NavigationFailure::RendererLoss { url, .. }
             if url.is_empty() =>
         {
             fallback_url.clone_into(url);

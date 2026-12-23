@@ -17,7 +17,7 @@ pub use ae_browser::contract as async_sdk;
 pub mod host;
 #[cfg(test)]
 mod json;
-pub mod navigation;
+pub use ae_net::navigation;
 pub mod sdk;
 mod storage_client;
 

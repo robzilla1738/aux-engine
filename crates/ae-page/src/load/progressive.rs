@@ -1,5 +1,5 @@
 //! Non-blocking progressive navigation and prioritized background subresource
-//! loading keyed by [`ae_embed::navigation::NavigationToken`].
+//! loading keyed by [`ae_net::navigation::NavigationToken`].
 //!
 //! Spec: WHATWG HTML §7.4.2 (navigating across documents), §13.2.5 (speculative
 //! resource prefetch), §4.12.1 (parser-blocking/deferred/module script loading),
@@ -33,10 +33,10 @@ use std::time::{Duration, Instant};
 use ae_base::NodeSlot;
 use ae_css::{ComponentValue, Stylesheet, Token};
 use ae_dom::Document;
-use ae_embed::navigation::{
+use ae_net::mime::MimeType;
+use ae_net::navigation::{
     NavigationFailure, NavigationMethod, NavigationStage, NavigationToken, redact_url_for_trace,
 };
-use ae_net::mime::MimeType;
 use ae_net::partition::NetworkPartitionKey;
 use ae_url::Url;
 

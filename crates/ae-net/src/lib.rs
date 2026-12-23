@@ -77,6 +77,7 @@ pub mod hpack_huffman;
 mod hpack_huffman_table;
 pub mod http1;
 pub mod mime;
+pub mod navigation;
 pub mod partition;
 pub mod proxy;
 pub mod qpack_dyn;

@@ -12,7 +12,7 @@ use ae_text::{
 
 fn corpora_font(rel: &str) -> Option<Vec<u8>> {
     let base = std::env::var_os("AUX_CORPORA_DIR").map_or_else(
-        || PathBuf::from("/Volumes/1TB/aux-engine/.corpora"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.corpora"),
         PathBuf::from,
     );
     std::fs::read(base.join("wpt").join(rel)).ok()

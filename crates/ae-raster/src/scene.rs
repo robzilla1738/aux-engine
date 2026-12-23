@@ -887,7 +887,18 @@ fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> 
                     "alpha mask layer ended before it began".into(),
                 ));
             }
-            _ => {}
+            // The guarded arms above matched the unbalanced ends.
+            DisplayCommand::EndClipLayer { .. }
+            | DisplayCommand::EndAlphaMask
+            | DisplayCommand::SolidRect { .. }
+            | DisplayCommand::StackedRect { .. }
+            | DisplayCommand::LinearGradientRect { .. }
+            | DisplayCommand::FillPath { .. }
+            | DisplayCommand::FillGradient { .. }
+            | DisplayCommand::BackdropFilter { .. }
+            | DisplayCommand::GlyphRun { .. }
+            | DisplayCommand::Image { .. }
+            | DisplayCommand::RepeatedImage { .. } => {}
         }
     }
     if stack.is_empty() {

@@ -1785,7 +1785,18 @@ impl HybridRasterizer {
                             .map_err(RasterError::Gpu)?;
                     }
                 }
-                _ => {
+                DisplayCommand::FillGradient { .. }
+                | DisplayCommand::BackdropFilter { .. }
+                | DisplayCommand::GlyphRun { .. }
+                | DisplayCommand::Image { .. }
+                | DisplayCommand::RepeatedImage { .. }
+                | DisplayCommand::BeginLayer
+                | DisplayCommand::EndLayer { .. }
+                | DisplayCommand::EndBlendLayer { .. }
+                | DisplayCommand::BeginClipLayer
+                | DisplayCommand::EndClipLayer { .. }
+                | DisplayCommand::BeginAlphaMask
+                | DisplayCommand::EndAlphaMask => {
                     return Err(RasterError::Unsupported(
                         "render-pass fast path handles SolidRect, LinearGradientRect, and FillPath; use rasterize_to_target for full display lists"
                             .into(),
@@ -3549,7 +3560,15 @@ fn compute_layer_bounds(
                     })?;
                 result[top.begin_idx] = top.drawn;
             }
-            other => {
+            other @ (DisplayCommand::SolidRect { .. }
+            | DisplayCommand::StackedRect { .. }
+            | DisplayCommand::LinearGradientRect { .. }
+            | DisplayCommand::FillPath { .. }
+            | DisplayCommand::FillGradient { .. }
+            | DisplayCommand::BackdropFilter { .. }
+            | DisplayCommand::GlyphRun { .. }
+            | DisplayCommand::Image { .. }
+            | DisplayCommand::RepeatedImage { .. }) => {
                 if let Some(top) = stack.last_mut() {
                     let (b, is_bf) = match other {
                         DisplayCommand::SolidRect { rect, color, clip }
@@ -3614,7 +3633,14 @@ fn compute_layer_bounds(
                             backdrop_bounds(*rect, filters, *clip, width, height).map(|(_, s)| s),
                             true,
                         ),
-                        _ => (None, false),
+                        // The outer arms matched the layer commands.
+                        DisplayCommand::BeginLayer
+                        | DisplayCommand::EndLayer { .. }
+                        | DisplayCommand::EndBlendLayer { .. }
+                        | DisplayCommand::BeginClipLayer
+                        | DisplayCommand::EndClipLayer { .. }
+                        | DisplayCommand::BeginAlphaMask
+                        | DisplayCommand::EndAlphaMask => (None, false),
                     };
                     union_opt(&mut top.drawn, b);
                     top.has_backdrop |= is_bf;

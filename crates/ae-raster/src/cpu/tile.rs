@@ -347,19 +347,27 @@ enum CompactBand<'a> {
 }
 
 fn has_cross_tile_effect(commands: &[DisplayCommand]) -> bool {
-    commands.iter().any(|cmd| {
-        matches!(
-            cmd,
-            DisplayCommand::BackdropFilter { .. }
-                | DisplayCommand::EndLayer {
-                    filter: LayerFilter::Blur { .. } | LayerFilter::DropShadow { .. },
-                    ..
-                }
-                | DisplayCommand::EndBlendLayer {
-                    filter: LayerFilter::Blur { .. } | LayerFilter::DropShadow { .. },
-                    ..
-                }
-        )
+    commands.iter().any(|cmd| match cmd {
+        DisplayCommand::BackdropFilter { .. } => true,
+        DisplayCommand::EndLayer { filter, .. } | DisplayCommand::EndBlendLayer { filter, .. } => {
+            matches!(
+                filter,
+                LayerFilter::Blur { .. } | LayerFilter::DropShadow { .. }
+            )
+        }
+        DisplayCommand::SolidRect { .. }
+        | DisplayCommand::StackedRect { .. }
+        | DisplayCommand::LinearGradientRect { .. }
+        | DisplayCommand::FillPath { .. }
+        | DisplayCommand::FillGradient { .. }
+        | DisplayCommand::GlyphRun { .. }
+        | DisplayCommand::Image { .. }
+        | DisplayCommand::RepeatedImage { .. }
+        | DisplayCommand::BeginLayer
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::EndClipLayer { .. }
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => false,
     })
 }
 

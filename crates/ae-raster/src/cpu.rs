@@ -321,6 +321,7 @@ fn quantize_pixels_rgba8(source: &[PremulLinearColor]) -> Vec<u8> {
 ///
 /// Split from [`CpuRasterizer::rasterize`] so the top-level loop stays a
 /// readable dispatch instead of one long function.
+#[allow(clippy::too_many_lines)]
 fn draw_command(
     framebuffer: &mut LayerSurface,
     width: u32,
@@ -411,32 +412,6 @@ fn draw_command(
         } => {
             rasterize_glyph_run(framebuffer, width, height, glyphs, *color, *clip, blender)?;
         }
-        DisplayCommand::Image { .. } | DisplayCommand::RepeatedImage { .. } => {
-            draw_image_command(framebuffer, width, height, command, blender)?;
-        }
-        DisplayCommand::BeginLayer
-        | DisplayCommand::EndLayer { .. }
-        | DisplayCommand::EndBlendLayer { .. }
-        | DisplayCommand::BeginClipLayer
-        | DisplayCommand::EndClipLayer { .. }
-        | DisplayCommand::BeginAlphaMask
-        | DisplayCommand::EndAlphaMask => {
-            return Err(RasterError::Validation(
-                "opacity and clip layers are applied around drawing commands".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn draw_image_command(
-    framebuffer: &mut LayerSurface,
-    width: u32,
-    height: u32,
-    command: &DisplayCommand,
-    blender: &mut SrgbBlender,
-) -> Result<(), RasterError> {
-    match command {
         DisplayCommand::Image {
             rect,
             image,
@@ -452,7 +427,7 @@ fn draw_image_command(
             *opacity,
             *clip,
             blender,
-        ),
+        )?,
         DisplayCommand::RepeatedImage {
             rect,
             tile,
@@ -469,9 +444,20 @@ fn draw_image_command(
             *opacity,
             *clip,
             blender,
-        ),
-        _ => Ok(()),
+        )?,
+        DisplayCommand::BeginLayer
+        | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::EndBlendLayer { .. }
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::EndClipLayer { .. }
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => {
+            return Err(RasterError::Validation(
+                "opacity and clip layers are applied around drawing commands".into(),
+            ));
+        }
     }
+    Ok(())
 }
 
 fn draw_linear_gradient_rect(

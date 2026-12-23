@@ -3875,7 +3875,15 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
                 DisplayCommand::EndAlphaMask => {
                     depth = depth.saturating_sub(1);
                 }
-                other => {
+                other @ (DisplayCommand::SolidRect { .. }
+                | DisplayCommand::StackedRect { .. }
+                | DisplayCommand::LinearGradientRect { .. }
+                | DisplayCommand::FillPath { .. }
+                | DisplayCommand::FillGradient { .. }
+                | DisplayCommand::BackdropFilter { .. }
+                | DisplayCommand::GlyphRun { .. }
+                | DisplayCommand::Image { .. }
+                | DisplayCommand::RepeatedImage { .. }) => {
                     if matches!(other, DisplayCommand::BackdropFilter { .. }) {
                         has_backdrop_filter = true;
                         backdrop_pad_px = backdrop_pad_px.max(command_blur_pad(other));
@@ -3933,7 +3941,19 @@ fn command_blur_pad(cmd: &DisplayCommand) -> u32 {
         DisplayCommand::EndLayer { filter, .. } | DisplayCommand::EndBlendLayer { filter, .. } => {
             filter_blur_pad(*filter)
         }
-        _ => 0,
+        DisplayCommand::SolidRect { .. }
+        | DisplayCommand::StackedRect { .. }
+        | DisplayCommand::LinearGradientRect { .. }
+        | DisplayCommand::FillPath { .. }
+        | DisplayCommand::FillGradient { .. }
+        | DisplayCommand::GlyphRun { .. }
+        | DisplayCommand::Image { .. }
+        | DisplayCommand::RepeatedImage { .. }
+        | DisplayCommand::BeginLayer
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::EndClipLayer { .. }
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => 0,
     }
 }
 
@@ -4008,6 +4028,9 @@ fn shift_rect_by(r: Rect, dx: f32, dy: f32) -> Rect {
     }
 }
 
+/// Moves one command by a device-pixel offset. The match names every command,
+/// so a new one cannot keep its document coordinates by omission.
+#[allow(clippy::too_many_lines)]
 fn translate_command(cmd: &DisplayCommand, dx: f32, dy: f32) -> DisplayCommand {
     if dx == 0.0 && dy == 0.0 {
         return cmd.clone();
@@ -4063,18 +4086,17 @@ fn translate_command(cmd: &DisplayCommand, dx: f32, dy: f32) -> DisplayCommand {
             space: *space,
             clip: shift_clip(*clip),
         },
-        _ => translate_layer_or_media_command(cmd, dx, dy, shift),
-    }
-}
-
-fn translate_layer_or_media_command(
-    cmd: &DisplayCommand,
-    dx: f32,
-    dy: f32,
-    shift: AffineTransform,
-) -> DisplayCommand {
-    let shift_clip = |clip: Option<Rect>| clip.map(|r| shift_rect_by(r, dx, dy));
-    match cmd {
+        DisplayCommand::StackedRect {
+            rect,
+            color,
+            clip,
+            layers,
+        } => DisplayCommand::StackedRect {
+            rect: shift_rect_by(*rect, dx, dy),
+            color: *color,
+            clip: shift_clip(*clip),
+            layers: *layers,
+        },
         DisplayCommand::BackdropFilter {
             rect,
             mask,
@@ -4135,7 +4157,12 @@ fn translate_layer_or_media_command(
             fill_rule: *fill_rule,
             clip: shift_clip(*clip),
         },
-        _ => cmd.clone(),
+        DisplayCommand::BeginLayer
+        | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::EndBlendLayer { .. }
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => cmd.clone(),
     }
 }
 
@@ -5459,6 +5486,64 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2 and §5.1. A line a child repeats over its
+    /// parent's keeps its place through a scroll and through a repaint of
+    /// something else, matching a fresh render pixel for pixel.
+    #[test]
+    fn repeated_underline_survives_scroll_and_repaint() -> Result<(), Box<dyn std::error::Error>> {
+        const WRAPPERS: [(&str, &str, &str); 2] = [
+            ("nested", "<u><u>", "</u></u>"),
+            (
+                "link",
+                "<a href=#><span style=\"text-decoration: underline\">",
+                "</span></a>",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (flow, block) in [
+            ("horizontal", "margin: 0 0 0 30px"),
+            (
+                "vertical",
+                "writing-mode: vertical-rl; height: 90px; margin: 0 0 0 30px",
+            ),
+        ] {
+            for line in ["solid", "double", "dotted", "dashed", "wavy"] {
+                for (wrapper, open, close) in WRAPPERS {
+                    let mut doc = Document::new()?;
+                    doc.set_document_html(&format!(
+                        "<!doctype html><style>a, u, span {{ text-decoration-style: {line} }}</style>\
+                         <body style=\"margin: 0; font: 20px/30px sans-serif\">\
+                         <div style=\"height: 60px\"></div>\
+                         <p style=\"{block}\">{open}MMMM MMMM{close}</p>\
+                         <div id=t style=\"height: 30px; width: 60px; margin-left: 40px; \
+                         background: red\"></div><div style=\"height: 1000px\">tail</div>"
+                    ))?;
+                    let mut opts = RenderOptions::new(300.0);
+                    opts.viewport_height = 120.0;
+                    opts.system_fonts = false;
+                    let mut renderer = ViewportRenderer::new();
+                    for (step, scroll) in [0, 0, 40, 55, 0].into_iter().enumerate() {
+                        opts.scroll = Some((0, scroll));
+                        doc.set_scroll_offset(0, scroll);
+                        if step == 1 {
+                            let other = doc.get_element_by_id("t")?.ok_or("missing #t")?;
+                            doc.set_attribute(other, "style", "background: blue")?;
+                        }
+                        let got = renderer.render_document_view(&doc, &opts)?;
+                        let want = render_live_document_view(&doc, &opts)?;
+                        if got.image != want.image {
+                            failures.push(format!(
+                                "{flow} {line} {wrapper}: step {step}, scroll {scroll}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
         Ok(())
     }
 

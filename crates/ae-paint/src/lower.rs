@@ -296,6 +296,50 @@ impl LowerCaches {
     }
 }
 
+/// Scales the filter lengths, which are in CSS pixels, to device pixels.
+fn scale_filter_lengths(commands: &mut [DisplayCommand], scale_f32: f32) {
+    for command in commands {
+        match command {
+            DisplayCommand::EndLayer { filter, .. }
+            | DisplayCommand::EndBlendLayer { filter, .. } => match filter {
+                LayerFilter::Blur { radius } => *radius *= scale_f32,
+                LayerFilter::DropShadow { dx, dy, blur, .. } => {
+                    *dx *= scale_f32;
+                    *dy *= scale_f32;
+                    *blur *= scale_f32;
+                }
+                _ => {}
+            },
+            DisplayCommand::BackdropFilter { filters, .. } => {
+                for filter in filters {
+                    match filter {
+                        LayerFilter::Blur { radius } => *radius *= scale_f32,
+                        LayerFilter::DropShadow { dx, dy, blur, .. } => {
+                            *dx *= scale_f32;
+                            *dy *= scale_f32;
+                            *blur *= scale_f32;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            DisplayCommand::SolidRect { .. }
+            | DisplayCommand::StackedRect { .. }
+            | DisplayCommand::LinearGradientRect { .. }
+            | DisplayCommand::FillPath { .. }
+            | DisplayCommand::FillGradient { .. }
+            | DisplayCommand::GlyphRun { .. }
+            | DisplayCommand::Image { .. }
+            | DisplayCommand::RepeatedImage { .. }
+            | DisplayCommand::BeginLayer
+            | DisplayCommand::BeginClipLayer
+            | DisplayCommand::EndClipLayer { .. }
+            | DisplayCommand::BeginAlphaMask
+            | DisplayCommand::EndAlphaMask => {}
+        }
+    }
+}
+
 fn lower_with(
     width: u32,
     height: u32,
@@ -365,34 +409,7 @@ fn lower_with(
     }
     close_scopes(&mut cursor, 0, scale_tx, trees, &mut commands)?;
     if has_scale {
-        for command in &mut commands {
-            match command {
-                DisplayCommand::EndLayer { filter, .. }
-                | DisplayCommand::EndBlendLayer { filter, .. } => match filter {
-                    LayerFilter::Blur { radius } => *radius *= scale_f32,
-                    LayerFilter::DropShadow { dx, dy, blur, .. } => {
-                        *dx *= scale_f32;
-                        *dy *= scale_f32;
-                        *blur *= scale_f32;
-                    }
-                    _ => {}
-                },
-                DisplayCommand::BackdropFilter { filters, .. } => {
-                    for filter in filters {
-                        match filter {
-                            LayerFilter::Blur { radius } => *radius *= scale_f32,
-                            LayerFilter::DropShadow { dx, dy, blur, .. } => {
-                                *dx *= scale_f32;
-                                *dy *= scale_f32;
-                                *blur *= scale_f32;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        scale_filter_lengths(&mut commands, scale_f32);
     }
     DisplayScene::new(scene_w, scene_h, background, commands)
         .map_err(|err| PaintError::Raster(err.to_string()))

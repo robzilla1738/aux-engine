@@ -886,43 +886,20 @@ impl PropertyValue {
     /// Serializes the value back to a canonical-ish CSS string (debugging/CSSOM glue).
     #[must_use]
     pub fn serialize(&self) -> String {
-        /// Shortest 0..1 alpha that round-trips through `to_u8_rgba`.
-        fn alpha_fraction(alpha: u8) -> String {
-            let text = format!("{:.6}", f64::from(alpha) / 255.0);
-            let trimmed = text.trim_end_matches('0').trim_end_matches('.');
-            if trimmed.is_empty() {
-                "0".to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        }
         match self {
             Self::Keyword(k) => k.clone(),
-            Self::Color(c) => {
-                let [red, green, blue, alpha] = c.to_u8_rgba();
-                if alpha == 255 {
-                    format!("rgb({red}, {green}, {blue})")
-                } else {
-                    // CSS Color 4 §4.1: the rgba() alpha is a 0..1 number, so
-                    // the serialization re-parses to the same color.
-                    let fraction = alpha_fraction(alpha);
-                    format!("rgba({red}, {green}, {blue}, {fraction})")
-                }
-            }
+            // Spec: CSS Color 4 §16.1.1 — a byte alpha uses the shortest
+            // two- or three-digit fraction that maps back to the same byte.
+            Self::Color(c) => ae_css::color::serialize_cssom_rgba(*c),
             Self::DynamicColor(color) => {
                 if matches!(color, ae_css::color::CssColor::CurrentColor) {
                     return "currentcolor".to_owned();
                 }
                 // Debugging serialization resolves against opaque black; layout
                 // and paint always see the Pass-4-resolved `Color` instead.
-                let resolved = color.resolve(Rgba::from_u8(0, 0, 0, 255), false);
-                let [red, green, blue, alpha] = resolved.to_u8_rgba();
-                if alpha == 255 {
-                    format!("rgb({red}, {green}, {blue})")
-                } else {
-                    let fraction = alpha_fraction(alpha);
-                    format!("rgba({red}, {green}, {blue}, {fraction})")
-                }
+                ae_css::color::serialize_cssom_rgba(
+                    color.resolve(Rgba::from_u8(0, 0, 0, 255), false),
+                )
             }
             Self::Number(n) => format!("{n}"),
             Self::Percentage(p) => format!("{p}%"),
@@ -2548,6 +2525,23 @@ fn single_keyword(values: &[ComponentValue]) -> Option<String> {
 mod tests {
     use super::*;
     use ae_css::parser::parse_component_values_str;
+
+    #[test]
+    fn byte_alpha_serializes_as_the_shortest_fraction_that_round_trips() {
+        // Spec: CSS Color 4 §16.1.1.
+        for (alpha, text) in [
+            (0, "rgba(1, 2, 3, 0)"),
+            (1, "rgba(1, 2, 3, 0.004)"),
+            (51, "rgba(1, 2, 3, 0.2)"),
+            (127, "rgba(1, 2, 3, 0.498)"),
+            (128, "rgba(1, 2, 3, 0.5)"),
+            (254, "rgba(1, 2, 3, 0.996)"),
+            (255, "rgb(1, 2, 3)"),
+        ] {
+            let color = PropertyValue::Color(Rgba::from_u8(1, 2, 3, alpha));
+            assert_eq!(color.serialize(), text);
+        }
+    }
 
     #[test]
     fn var_substitution_is_recursive_with_fallback() {

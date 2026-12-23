@@ -258,7 +258,7 @@ fn cross_site_navigation_keeps_brokered_fonts_byte_for_byte() -> TestResult {
         stretch: 100.0,
         italic: false,
     }]);
-    assert!(!bundle.is_empty());
+    assert_ne!(bundle.len(), 0, "the packed bundle must hold the face");
     let html = "<!doctype html><html><body style=\"margin:0;background:rgb(250,250,250)\">\
         <div style=\"font-family:Georgia;font-size:22px;color:rgb(10,10,10)\">iiii llll</div>\
         </body></html>";

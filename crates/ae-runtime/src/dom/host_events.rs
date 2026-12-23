@@ -426,10 +426,10 @@ impl RuntimeDomHost {
         x: f64,
         y: f64,
     ) -> Result<(), DomHostError> {
+        // Every live document scrolls — nested `iframe`/`object` documents
+        // included (CSSOM View §6.5); the paint epoch is shared, so one bump
+        // repaints whichever frame shows the scroller.
         let (index, slot) = unpack(element);
-        if index != 0 {
-            return Ok(());
-        }
         let doc = self.document_at(index)?;
         let mut borrowed = doc
             .try_borrow_mut()
@@ -492,11 +492,20 @@ impl RuntimeDomHost {
         element: u64,
     ) -> Result<ae_js_vm::LayoutBoxMetrics, DomHostError> {
         let (index, slot) = unpack(element);
-        if index != 0 {
-            return Ok(ae_js_vm::LayoutBoxMetrics::EMPTY);
-        }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         let viewport = self.view().viewport();
+        if index != 0 {
+            // A nested (`iframe`/`object`) document lays out fresh instead of
+            // through the primary document's layout cache, so its scrollers
+            // report real boxes and `scrollTop` works in every live document
+            // (CSSOM View §6.5).
+            return self.read_host_at(index, |document| {
+                let (styles, fragment, _impact) = self
+                    .view()
+                    .layout_with_cssom_classified(document, &overrides, &adopted)?;
+                hit_test::box_metrics_in(&styles, &fragment, viewport, document, slot)
+            });
+        }
         self.read_host_at(index, |document| {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
             hit_test::box_metrics_in(&cached.0, &cached.1, viewport, document, slot)

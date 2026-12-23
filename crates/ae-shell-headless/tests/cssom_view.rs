@@ -66,3 +66,46 @@ fn fieldset_uses_the_first_in_flow_legend_after_flattening()
     assert_eq!(pixel(10, 17), [0, 0, 0, 255]);
     Ok(())
 }
+
+#[test]
+fn scroll_top_inside_an_iframe_document_changes_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    // CSSOM View §6.5: element scroll offsets apply in every live document,
+    // not only the primary one. The iframe's scroller shows red at offset 0
+    // and green after `scrollTop = 20`.
+    let options = RenderOptions {
+        viewport_height: 30.0,
+        canvas_covers_viewport: true,
+        ..RenderOptions::new(30.0)
+    };
+    let html = "<!doctype html><body style='margin:0'>\
+        <iframe id='f' srcdoc=\"<!doctype html><body style='margin:0'>\
+        <div id='scroller' style='width:20px;height:20px;overflow:hidden'>\
+        <div style='width:20px;height:20px;background:red'></div>\
+        <div style='width:20px;height:20px;background:green'></div>\
+        </div>\" style='width:22px;height:22px;border:none'></iframe>\
+        <script>\
+        var s = f.contentWindow.document.getElementById('scroller');\
+        s.scrollTop = 20;\
+        if (s.scrollTop !== 20) throw 1;\
+        </script>";
+    let page = render_html(html, &options)?;
+    assert_eq!(page.diagnostics.script_errors, 0);
+    let rgba = ae_codec::decode_png(&page.png)?;
+    let green = rgba
+        .rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&p| p == [0, 128, 0, 255])
+        .count();
+    let red = rgba
+        .rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&p| p == [255, 0, 0, 255])
+        .count();
+    assert_eq!(red, 0, "the scrolled-away red row must leave the viewport");
+    assert_eq!(green, 400, "the green row must scroll into view");
+    Ok(())
+}

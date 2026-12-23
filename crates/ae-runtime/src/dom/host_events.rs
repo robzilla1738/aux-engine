@@ -418,6 +418,36 @@ impl RuntimeDomHost {
             hit_test::offsets_in(&cached.0, &cached.1, doc, slot)
         })
     }
+    /// The main document's viewport scroll offset.
+    pub(super) fn dh_window_scroll_offset(&mut self) -> Result<Option<(f64, f64)>, DomHostError> {
+        self.read_host_at(0, |document| {
+            let (x, y) = document.scroll_offset();
+            Ok(Some((f64::from(x), f64::from(y))))
+        })
+    }
+
+    /// Scrolls the main document's viewport, so that paint follows the page's
+    /// own scrolling and the page reads what a user scrolled.
+    pub(super) fn dh_set_window_scroll_offset(
+        &mut self,
+        x: f64,
+        y: f64,
+    ) -> Result<bool, DomHostError> {
+        let document = self.document_at(0)?;
+        let mut borrowed = document
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        #[allow(clippy::cast_possible_truncation)]
+        let next = (x.round() as i32, y.round() as i32);
+        let moved = borrowed.scroll_offset() != next;
+        borrowed.set_scroll_offset(next.0, next.1);
+        drop(borrowed);
+        if moved && let Ok(mut shared) = self.shared.try_borrow_mut() {
+            shared.bump_paint_epoch();
+        }
+        Ok(true)
+    }
+
     /// Records a CSSOM View §7 element scroll offset `(scrollLeft, scrollTop)`
     /// on the backing document so paint shifts the scroll container's contents.
     pub(super) fn dh_set_element_scroll_offset(

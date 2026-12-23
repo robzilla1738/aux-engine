@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use ae_browser::contract::{
     AgentAction, AsyncViewDelegate, AsyncWebView, CrashInfo, DataKinds, HostSurface, LoadEvent,
-    NavigationDecision, NavigationId, NavigationRequest, PartitionSpec, ScriptWorld, Timestamp,
+    NavigationDecision, NavigationId, NavigationRequest, PartitionSpec, PointerPhase, ScriptWorld,
+    Timestamp, ViewInput,
 };
 use support::{Fixture, Response, Server, TestResult, evaluate, headless, navigate, pixel, within};
 
@@ -600,6 +601,53 @@ fn another_origin_gives_a_page_only_what_it_offers() -> TestResult {
         evaluate(&view, "globalThis.SEEN")?,
         // JSON a page may not read looks to it like any other opaque response.
         "refused,cors:2,cors:2,opaque:,opaque: true opaque/0/false/0/"
+    );
+    Ok(())
+}
+
+#[test]
+fn what_a_person_scrolls_is_what_the_page_reads_and_the_other_way() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/page" => Response::html(
+            "<!doctype html><title>scroll</title><body style=margin:0>\
+             <div style='height:300px;background:rgb(255,0,0)'></div>\
+             <div style='height:3000px;background:rgb(0,0,255)'></div>\
+             <script>globalThis.SEEN = [];\
+             addEventListener('scroll', () => SEEN.push(scrollY));\
+             addEventListener('wheel', e => { if (globalThis.HOLD) e.preventDefault(); },\
+               { passive: false });</script>",
+        ),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, sink) = fixture.view()?;
+    navigate(&view, &server.url("/page"))?;
+    let wheel = |dy: f32| -> TestResult {
+        let input = ViewInput::Pointer {
+            phase: PointerPhase::Wheel,
+            x: 10.0,
+            y: 10.0,
+            dx: 0.0,
+            dy,
+            button: 0,
+            clicks: 0,
+            modifiers: 0,
+        };
+        view.send_input(input).wait()?;
+        Ok(())
+    };
+    wheel(400.0)?;
+    assert_eq!(evaluate(&view, "scrollY + ' ' + SEEN.join()")?, "400 400");
+    assert_eq!(pixel(&sink.last()?, 100, 10)?, [0, 0, 255], "painted there");
+    evaluate(&view, "globalThis.HOLD = true")?;
+    wheel(100.0)?;
+    assert_eq!(evaluate(&view, "String(scrollY)")?, "400", "cancelled");
+    evaluate(&view, "scrollTo(0, 0)")?;
+    assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+    assert_eq!(
+        pixel(&sink.last()?, 100, 10)?,
+        [255, 0, 0],
+        "script scrolls"
     );
     Ok(())
 }

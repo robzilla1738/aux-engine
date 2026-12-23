@@ -2522,6 +2522,25 @@ pub trait DomHost {
         })
     }
 
+    /// The viewport's scroll offset on the backing document, which paint and
+    /// user scrolling use; `None` when the host keeps none and the realm's own
+    /// record stands.
+    ///
+    /// # Errors
+    /// Returns a host error when the document cannot be read.
+    fn window_scroll_offset(&mut self) -> Result<Option<(f64, f64)>, DomHostError> {
+        Ok(None)
+    }
+
+    /// Scrolls the viewport of the backing document (CSSOM View §4.4). Returns
+    /// whether the host keeps the offset.
+    ///
+    /// # Errors
+    /// Returns a host error when the document cannot be mutated.
+    fn set_window_scroll_offset(&mut self, _x: f64, _y: f64) -> Result<bool, DomHostError> {
+        Ok(false)
+    }
+
     /// Records a CSSOM View §7 element scroll offset `(scrollLeft, scrollTop)`
     /// on the backing document so paint shifts the scroll container's contents.
     ///

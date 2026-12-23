@@ -2344,6 +2344,12 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<ae_js_vm::LayoutBoxMetrics, DomHostError> {
         self.dh_layout_box_metrics(element)
     }
+    fn window_scroll_offset(&mut self) -> Result<Option<(f64, f64)>, DomHostError> {
+        self.dh_window_scroll_offset()
+    }
+    fn set_window_scroll_offset(&mut self, x: f64, y: f64) -> Result<bool, DomHostError> {
+        self.dh_set_window_scroll_offset(x, y)
+    }
     fn set_element_scroll_offset(
         &mut self,
         element: u64,

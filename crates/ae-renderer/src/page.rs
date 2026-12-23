@@ -610,13 +610,24 @@ impl Page {
     /// # Errors
     /// Returns [`PageError`] when the document cannot be mutated or painted.
     pub(crate) fn scroll(&mut self, x: i32, y: i32) -> Result<Image, PageError> {
-        let embed = &mut self.embed;
-        embed
+        let mut moved = false;
+        self.embed
             .with_document_mut(|document| {
+                let before = document.scroll_offset();
                 document.set_scroll_offset(x, y);
+                moved = document.scroll_offset() != before;
                 Ok(())
             })
             .map_err(|err| PageError::new(err.to_string()))?;
+        // Spec: CSSOM View §13.2 (scroll steps): a scrolled viewport tells the
+        // document, and through it the window.
+        if moved
+            && let Err(err) = self
+                .embed
+                .eval_js("document.dispatchEvent(new Event('scroll',{bubbles:true}))")
+        {
+            self.script_errors.push(err.to_string());
+        }
         self.render()
     }
 
@@ -875,7 +886,11 @@ impl Page {
                 }
             }
             PointerKind::Move => "f('pointermove');f('mousemove');".to_owned(),
-            PointerKind::Wheel => "f('wheel');".to_owned(),
+            // Spec: UI Events §5.6; a page may cancel the scroll.
+            PointerKind::Wheel => format!(
+                "ok=e.dispatchEvent(new WheelEvent('wheel',{{clientX:{x},clientY:{y},\
+                 deltaX:{dx},deltaY:{dy},bubbles:true,cancelable:true}}));"
+            ),
         };
         let ((cx, cy), _client) = self.content_point(x, y);
         let script = format!(
@@ -900,7 +915,7 @@ impl Page {
         // `value` starts with 2 when focus moved, which is a visible state
         // change even when no node or attribute changed.
         let mut changed = mutations.saturating_add(u32::from(focus_moved));
-        if pointer == PointerKind::Wheel && (dx != 0.0 || dy != 0.0) {
+        if pointer == PointerKind::Wheel && allowed && (dx != 0.0 || dy != 0.0) {
             changed = changed.saturating_add(self.scroll_by(dx, dy)?);
         }
         let mut hover_changed = false;

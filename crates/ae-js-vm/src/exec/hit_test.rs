@@ -288,8 +288,9 @@ impl<'gc> Interp<'gc> {
         let cur_y = self.to_number(cur_y)?;
         let next_y = (cur_y + rect.y).max(0.0);
         if next_y.is_finite() {
-            let cache = self.dom_cache_value()?;
-            self.set_str(cache, "\0winScrollY", Val::number(next_y), true)?;
+            let cur_x = self.window_scroll_get(true)?;
+            let cur_x = self.to_number(cur_x)?;
+            self.store_window_scroll(cur_x, next_y)?;
         }
         Ok(Val::undef())
     }
@@ -349,6 +350,11 @@ impl<'gc> Interp<'gc> {
     }
 
     fn window_scroll_get(&mut self, horizontal: bool) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_host.is_some()
+            && let Some((x, y)) = self.dom_host_call_raw(|host| host.window_scroll_offset())?
+        {
+            return Ok(Val::number(if horizontal { x } else { y }));
+        }
         let cache = self.dom_cache_value()?;
         let key = if horizontal {
             "\0winScrollX"
@@ -405,12 +411,22 @@ impl<'gc> Interp<'gc> {
         } else if !self.is_undefined(first) && !self.is_null(first) {
             return Err(self.type_error("Invalid scroll options"));
         }
-        next_x = next_x.max(0.0);
-        next_y = next_y.max(0.0);
-        let cache = self.dom_cache_value()?;
-        self.set_str(cache, "\0winScrollX", Val::number(next_x), true)?;
-        self.set_str(cache, "\0winScrollY", Val::number(next_y), true)?;
+        self.store_window_scroll(next_x.max(0.0), next_y.max(0.0))?;
         Ok(Val::undef())
+    }
+
+    /// Keeps the viewport's offset where paint reads it, or in the realm when
+    /// no host paints.
+    fn store_window_scroll(&mut self, x: f64, y: f64) -> Result<(), Fail<'gc>> {
+        if self.dom_host.is_some()
+            && self.dom_host_call(|host| host.set_window_scroll_offset(x, y))?
+        {
+            return Ok(());
+        }
+        let cache = self.dom_cache_value()?;
+        self.set_str(cache, "\0winScrollX", Val::number(x), true)?;
+        self.set_str(cache, "\0winScrollY", Val::number(y), true)?;
+        Ok(())
     }
 
     /// `Element.getBoundingClientRect()`, CSSOM View §6.

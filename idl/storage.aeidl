@@ -18,6 +18,8 @@ interface Storage @id(4) @version(1) {
     const MAX_SCAN_BATCH = 256;
     /// Maximum UTF-8 bytes in an error detail message.
     const MAX_ERROR_BYTES = 1024;
+    /// Maximum bytes of an encoded IndexedDB batch carried by one message.
+    const MAX_IDB_CHUNK_BYTES = 524288;
 
     /// Non-zero storage request identifier.
     id StorageReqId @nonzero;
@@ -198,6 +200,24 @@ interface Storage @id(4) @version(1) {
             /// Additional credit bytes or entries.
             amount: u64,
         }
+        /// Carries one chunk of an encoded batch of IndexedDB commands. The
+        /// batch runs when its last chunk arrives and is answered with the
+        /// events then waiting for the page.
+        Idb = 10 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Page number chosen by the kernel side of the channel.
+            page: u64,
+            /// Encoded commands.
+            chunk: bytes[MAX_IDB_CHUNK_BYTES],
+            /// `true` on the final chunk.
+            last: bool,
+        }
+        /// Asks for the next chunk of an IndexedDB reply.
+        IdbMore = 11 {
+            /// Request id.
+            req_id: StorageReqId,
+        }
     }
 
     /// Responses and streamed events from the storage process.
@@ -255,6 +275,15 @@ interface Storage @id(4) @version(1) {
             code: StorageErrorCode,
             /// Redaction-safe error detail.
             detail: string[MAX_ERROR_BYTES],
+        }
+        /// Carries one chunk of an encoded batch of IndexedDB events.
+        IdbEvents = 7 {
+            /// Request id.
+            req_id: StorageReqId,
+            /// Encoded events.
+            chunk: bytes[MAX_IDB_CHUNK_BYTES],
+            /// `true` on the final chunk.
+            last: bool,
         }
     }
 }

@@ -12,8 +12,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::error::StorageError;
-
 /// Index of one value in a [`Graph`].
 pub type NodeId = u32;
 
@@ -569,13 +567,6 @@ pub fn deserialize(bytes: &[u8]) -> Result<(Graph, NodeId), CloneError> {
         return Err(CloneError::Corrupt);
     }
     Ok((graph, root))
-}
-
-pub(crate) fn storage_clone_error(error: CloneError) -> StorageError {
-    match error {
-        CloneError::Corrupt => StorageError::Corrupt,
-        CloneError::DataClone => StorageError::DataClone,
-    }
 }
 
 struct Cursor<'a> {

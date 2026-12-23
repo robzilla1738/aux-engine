@@ -266,9 +266,7 @@ mod tests {
         let tx = {
             let partition = manager.partition_mut(origin)?;
             let mut tx = partition.begin(TxMode::ReadWrite);
-            tx.create_database("db")?;
-            tx.create_store("db", "rows", &[])?;
-            tx.put_record("db", "rows", key, &vec![7; size], &[])?;
+            tx.put_raw(key, &vec![7; size])?;
             tx
         };
         manager.commit(origin, tx)
@@ -297,7 +295,7 @@ mod tests {
         let tx = {
             let partition = manager.partition_mut("https://a.test")?;
             let mut tx = partition.begin(TxMode::ReadWrite);
-            tx.put_record("db", "rows", b"big", &vec![9; 6_800], &[])?;
+            tx.put_raw(b"big", &vec![9; 6_800])?;
             tx
         };
         let freed = manager.estimate("https://b.test")?.usage;
@@ -313,7 +311,7 @@ mod tests {
         let tx = {
             let partition = manager.partition_mut("https://a.test")?;
             let mut tx = partition.begin(TxMode::ReadWrite);
-            tx.put_record("db", "rows", b"huge", &vec![1; 20_000], &[])?;
+            tx.put_raw(b"huge", &vec![1; 20_000])?;
             tx
         };
         assert!(matches!(
@@ -358,14 +356,14 @@ mod tests {
         let stale = {
             let partition = manager.partition_mut("https://a.test")?;
             let mut tx = partition.begin(TxMode::ReadWrite);
-            tx.put_record("db", "rows", b"big", &vec![1; 6_900], &[])?;
+            tx.put_raw(b"big", &vec![1; 6_900])?;
             tx
         };
         // Another writer lands on the same origin, making `stale` conflict.
         let newer = {
             let partition = manager.partition_mut("https://a.test")?;
             let mut tx = partition.begin(TxMode::ReadWrite);
-            tx.put_record("db", "rows", b"other", &[7; 100], &[])?;
+            tx.put_raw(b"other", &[7; 100])?;
             tx
         };
         manager.commit("https://a.test", newer)?;

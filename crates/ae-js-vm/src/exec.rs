@@ -722,7 +722,10 @@ impl Realm {
     ///
     /// # Errors
     /// Returns [`VmError::Host`] when platform object installation fails.
-    pub fn install_web_storage(&mut self, host: Box<dyn WebStorageHost>) -> Result<(), VmError> {
+    pub fn install_web_storage(
+        &mut self,
+        mut host: Box<dyn WebStorageHost>,
+    ) -> Result<(), VmError> {
         let already_installed = self
             .heap
             .mutate(|scope| {
@@ -741,6 +744,9 @@ impl Realm {
             self.heap
                 .register_named_root(native::WEB_STORAGE_SESSION_ROOT, &installed.session)
                 .map_err(host_gc)?;
+        }
+        if let Some(databases) = host.indexed_db() {
+            self.idb.install_host(databases);
         }
         self.web_storage_host = Some(host);
         Ok(())
@@ -2831,6 +2837,8 @@ pub(crate) struct Interp<'gc> {
     pub(crate) performance: perf_api::PerformanceClock,
     pub(crate) canvas2d: std::collections::BTreeMap<u64, canvas2d::Canvas2dState>,
     pub(crate) idb: indexeddb::IdbState,
+    /// Listener exceptions seen in this epoch.
+    pub(crate) listener_errors: u64,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
     pub(crate) fetch_host: Option<Box<dyn FetchHost>>,
     pub(crate) pending_fetches: fetch_api::PendingFetches,

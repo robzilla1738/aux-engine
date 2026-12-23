@@ -1,0 +1,226 @@
+//! Carries `IndexedDB` batches to the storage process off the page's thread, so
+//! a commit that waits for the disk never holds a frame.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ae_kernel::storage_proc::{StorageProcessClient, StorageScopeHeader};
+use ae_storage::idb::{Command, ErrorKind, Event};
+use ae_storage::{StorageBucketKey, idb_wire};
+
+/// How often a page with nothing outstanding asks for other pages' effects.
+const POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+struct Job {
+    key: StorageBucketKey,
+    page: u64,
+    commands: Vec<Command>,
+}
+
+struct Reply {
+    page: u64,
+    events: Vec<Event>,
+    /// Answered a batch of commands rather than a poll.
+    batch: bool,
+}
+
+/// What one page is owed.
+#[derive(Debug, Default)]
+struct Page {
+    events: Vec<Event>,
+    batches: usize,
+    polling: bool,
+    polled: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct Worker {
+    jobs: Sender<Job>,
+    replies: Receiver<Reply>,
+    thread: JoinHandle<()>,
+}
+
+/// The I/O thread of one storage process, started on first use.
+#[derive(Debug, Default)]
+pub(crate) struct DatabaseThread {
+    worker: Option<Worker>,
+    pages: BTreeMap<u64, Page>,
+}
+
+impl DatabaseThread {
+    fn worker(&mut self, client: &Arc<Mutex<StorageProcessClient>>) -> Option<&Worker> {
+        if self.worker.is_none() {
+            let (jobs, incoming) = mpsc::channel::<Job>();
+            let (outgoing, replies) = mpsc::channel::<Reply>();
+            let client = Arc::clone(client);
+            let thread = std::thread::Builder::new()
+                .name("ae-idb-io".to_owned())
+                .spawn(move || serve(&client, &incoming, &outgoing))
+                .ok()?;
+            self.worker = Some(Worker {
+                jobs,
+                replies,
+                thread,
+            });
+        }
+        self.worker.as_ref()
+    }
+
+    /// Queues a batch; an empty one is a poll. A batch that cannot be queued
+    /// is reported as failed, never dropped.
+    pub(crate) fn send(
+        &mut self,
+        client: &Arc<Mutex<StorageProcessClient>>,
+        key: &StorageBucketKey,
+        page: u64,
+        commands: Vec<Command>,
+    ) {
+        let batch = !commands.is_empty();
+        let job = Job {
+            key: key.clone(),
+            page,
+            commands,
+        };
+        let sent = self.worker(client).map(|worker| worker.jobs.send(job));
+        let state = self.pages.entry(page).or_default();
+        match sent {
+            Some(Ok(())) if batch => state.batches += 1,
+            Some(Ok(())) => {
+                state.polling = true;
+                state.polled = Some(Instant::now());
+            }
+            Some(Err(mpsc::SendError(job))) => state.events.extend(failures(&job.commands)),
+            None => {}
+        }
+    }
+
+    fn accept(&mut self, reply: Reply) {
+        let state = self.pages.entry(reply.page).or_default();
+        if reply.batch {
+            state.batches = state.batches.saturating_sub(1);
+        } else {
+            state.polling = false;
+        }
+        state.events.extend(reply.events);
+    }
+
+    pub(crate) fn receive(
+        &mut self,
+        client: &Arc<Mutex<StorageProcessClient>>,
+        key: &StorageBucketKey,
+        page: u64,
+        wait: Duration,
+    ) -> Vec<Event> {
+        while let Some(reply) = self.worker.as_ref().and_then(|w| w.replies.try_recv().ok()) {
+            self.accept(reply);
+        }
+        let deadline = Instant::now() + wait;
+        while self
+            .pages
+            .get(&page)
+            .is_some_and(|state| state.events.is_empty() && state.batches > 0)
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(Ok(reply)) = self
+                .worker
+                .as_ref()
+                .filter(|_| !left.is_zero())
+                .map(|w| w.replies.recv_timeout(left))
+            else {
+                break;
+            };
+            self.accept(reply);
+        }
+        let state = self.pages.entry(page).or_default();
+        let events = std::mem::take(&mut state.events);
+        let quiet = state.batches == 0 && !state.polling;
+        let due = state
+            .polled
+            .is_none_or(|last| last.elapsed() >= POLL_INTERVAL);
+        if events.is_empty() && quiet && due {
+            self.send(client, key, page, Vec::new());
+        }
+        events
+    }
+
+    pub(crate) fn awaiting(&self, page: u64) -> bool {
+        self.pages
+            .get(&page)
+            .is_some_and(|state| state.batches > 0 || !state.events.is_empty())
+    }
+}
+
+impl Drop for DatabaseThread {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            drop(worker.jobs);
+            // What is queued is written before the storage process goes away.
+            let _ = worker.thread.join();
+        }
+    }
+}
+
+fn serve(client: &Mutex<StorageProcessClient>, jobs: &Receiver<Job>, replies: &Sender<Reply>) {
+    for job in jobs {
+        let events = exchange(client, &job).unwrap_or_else(|| failures(&job.commands));
+        let reply = Reply {
+            page: job.page,
+            events,
+            batch: !job.commands.is_empty(),
+        };
+        // The receiver goes away first when the partition is dropped; queued
+        // writes are still carried out.
+        let _ = replies.send(reply);
+    }
+}
+
+fn exchange(client: &Mutex<StorageProcessClient>, job: &Job) -> Option<Vec<Event>> {
+    let scope = StorageScopeHeader::from_parts(
+        job.key.partition.raw(),
+        &job.key.top_level_site,
+        &job.key.origin,
+        &job.key.bucket,
+    )
+    .ok()?;
+    let commands = idb_wire::encode_commands(&job.commands);
+    let events = client
+        .lock()
+        .ok()?
+        .idb_exchange(&scope, job.page, &commands)
+        .ok()?;
+    idb_wire::decode_events(&events).ok()
+}
+
+/// What the page hears when the outcome of a batch is unknown: every request
+/// and transaction in it failed. Nothing is reported as stored.
+fn failures(commands: &[Command]) -> Vec<Event> {
+    let error = ErrorKind::Unknown;
+    let mut events = Vec::new();
+    for command in commands {
+        let event = match command {
+            Command::Open { request, .. }
+            | Command::DeleteDatabase { request, .. }
+            | Command::ListDatabases { request } => Event::Failed {
+                request: *request,
+                error,
+            },
+            Command::Begin { txn, .. } | Command::Request { txn, .. } | Command::Commit { txn } => {
+                Event::Aborted {
+                    txn: *txn,
+                    error: Some(error),
+                }
+            }
+            Command::VersionChangeHandled { .. }
+            | Command::Close { .. }
+            | Command::Abort { .. }
+            | Command::Disconnect => continue,
+        };
+        if !events.contains(&event) {
+            events.push(event);
+        }
+    }
+    events
+}

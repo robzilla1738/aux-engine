@@ -37,12 +37,9 @@ mod cache;
 mod clone;
 mod codec;
 mod error;
-mod idb;
-mod idb_bulk;
-mod idb_cursor;
 mod idb_key;
 mod idb_range;
-mod idb_tx;
+mod idb_server;
 mod opfs;
 mod service;
 mod web_storage;
@@ -53,15 +50,12 @@ pub use clone::{
     serialize, structured_clone,
 };
 pub use error::StorageError;
-pub use idb::{IndexOptions, IndexSpec, IndexedRecord, StoreOptions};
-pub use idb_bulk::{BulkProgress, BulkRecord, IdbBulkWriter};
-pub use idb_cursor::{CursorDirection, IndexCursor, IndexEntry, RecordEntry, StoreCursor};
 pub use idb_key::{
     IdbKey, IdbKeyPath, MAX_KEY_DEPTH, MAX_KEY_GENERATOR_VALUE, convert_value_to_key,
     convert_value_to_multi_entry_keys,
 };
 pub use idb_range::IdbKeyRange;
-pub use idb_tx::{DetachedIdbTx, IdbDurability, IdbMode, IdbTransaction};
+pub use idb_server::{IdbServer, proto as idb, wire as idb_wire};
 pub use opfs::{OpfsEntry, OpfsStat, SyncHandle};
 pub use quota::{StorageEstimate, StorageManager};
 pub use service::{DEFAULT_BUCKET_NAME, DEFAULT_STORAGE_QUOTA, StorageBucketKey, StorageService};
@@ -82,7 +76,6 @@ pub struct Partition {
     id: StoragePartitionId,
     quota: u64,
     store: Store,
-    connections: BTreeMap<String, u32>,
 }
 
 /// Immutable view of one committed partition revision.
@@ -112,7 +105,6 @@ impl Partition {
             id,
             quota,
             store: Store::new(),
-            connections: BTreeMap::new(),
         }
     }
 
@@ -158,12 +150,7 @@ impl Partition {
                 quota,
             });
         }
-        Ok(Self {
-            id,
-            quota,
-            store,
-            connections: BTreeMap::new(),
-        })
+        Ok(Self { id, quota, store })
     }
 
     /// Read-only view of the committed revision.
@@ -209,71 +196,6 @@ impl Partition {
         self.store = Store::new();
         removed
     }
-
-    /// Registers an open `IndexedDB` connection to `database`.
-    ///
-    /// An open connection blocks a versionchange transaction or a delete
-    /// request until [`Self::close_connection`] drops the last reference.
-    /// Spec: W3C `IndexedDB` 3.0 §3.2.4 (versionchange transaction steps and
-    /// the `blocked` event).
-    ///
-    /// # Errors
-    /// Returns [`StorageError::UnknownDatabase`] when `database` is absent or
-    /// [`StorageError::TooLarge`] when the connection count overflows.
-    pub fn open_connection(&mut self, database: &str) -> Result<(), StorageError> {
-        let exists = {
-            let probe = self.begin(TxMode::ReadOnly);
-            probe.database_version(database)?.is_some()
-        };
-        if !exists {
-            return Err(StorageError::UnknownDatabase);
-        }
-        let count = self.connections.get(database).copied().unwrap_or(0);
-        let next = count.checked_add(1).ok_or(StorageError::TooLarge)?;
-        self.connections.insert(database.to_owned(), next);
-        Ok(())
-    }
-
-    /// Drops one open connection to `database`.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::NotFound`] when no connection is open.
-    pub fn close_connection(&mut self, database: &str) -> Result<(), StorageError> {
-        let Some(count) = self.connections.get(database).copied() else {
-            return Err(StorageError::NotFound);
-        };
-        if count <= 1 {
-            self.connections.remove(database);
-            return Ok(());
-        }
-        self.connections.insert(database.to_owned(), count - 1);
-        Ok(())
-    }
-
-    /// Number of open connections registered for `database`.
-    #[must_use]
-    pub fn connection_count(&self, database: &str) -> u32 {
-        self.connections.get(database).copied().unwrap_or(0)
-    }
-
-    /// Deletes `database` when no connection is open.
-    ///
-    /// Spec: W3C `IndexedDB` 3.0 §3.2.4 (`deleteDatabase` request waits while
-    /// connections remain open). This synchronous API reports the blocked
-    /// state instead of waiting.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::UpgradeBlocked`] when connections are open,
-    /// [`StorageError::UnknownDatabase`], or commit errors.
-    pub fn delete_database(&mut self, database: &str) -> Result<u64, StorageError> {
-        let open = self.connection_count(database);
-        if open > 0 {
-            return Err(StorageError::UpgradeBlocked { open });
-        }
-        let mut tx = self.begin(TxMode::ReadWrite);
-        tx.delete_database(database)?;
-        self.commit(tx)
-    }
 }
 
 impl StorageSnapshot {
@@ -281,6 +203,11 @@ impl StorageSnapshot {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.inner.bytes()
+    }
+
+    /// The key-value snapshot underneath.
+    pub(crate) fn into_kv(self) -> Snapshot {
+        self.inner
     }
 
     pub(crate) fn read(&self) -> &Snapshot {
@@ -406,6 +333,25 @@ impl DurablePartition {
             .map_err(StorageError::from)
     }
 
+    /// [`Self::commit`] that reaches the disk before returning when `strict`.
+    ///
+    /// # Errors
+    /// Same as [`Self::commit`].
+    pub fn commit_with_durability(
+        &mut self,
+        transaction: StorageTx,
+        strict: bool,
+    ) -> Result<u64, StorageError> {
+        let durability = if strict {
+            ae_storage_kv::Durability::Strict
+        } else {
+            ae_storage_kv::Durability::Relaxed
+        };
+        self.store
+            .commit_with_durability(transaction.inner, durability)
+            .map_err(StorageError::from)
+    }
+
     /// Flushes any pending relaxed-durability writes to disk.
     ///
     /// # Errors
@@ -440,6 +386,35 @@ impl DurablePartition {
 }
 
 impl StorageTx {
+    /// Applies a batch of puts (`Some`) and deletes (`None`) as one step, so
+    /// the overlay is copied once however many there are.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::ReadOnly`] or [`StorageError::QuotaExceeded`];
+    /// the overlay is then unchanged.
+    pub(crate) fn apply(
+        &mut self,
+        writes: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Result<(), StorageError> {
+        self.mutate(|tx| {
+            for (key, value) in writes {
+                match value {
+                    Some(value) => tx.insert(&key, &value)?,
+                    None => {
+                        tx.remove(&key)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Writes one raw entry, for tests of the partition itself.
+    #[cfg(test)]
+    pub(crate) fn put_raw(&mut self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.apply([(key.to_vec(), Some(value.to_vec()))].into())
+    }
+
     /// Encoded bytes, including uncommitted writes.
     #[must_use]
     pub fn used(&self) -> u64 {
@@ -528,9 +503,7 @@ mod durable_partition_tests {
         let dir = TempDir::new();
         let durable = DurablePartition::create(&dir.0, StoragePartitionId::new(7), 8_192)?;
         let mut tx = durable.begin(TxMode::ReadWrite);
-        tx.create_database("books")?;
-        tx.create_store("books", "shelf", &[])?;
-        tx.put_record("books", "shelf", b"a", b"first", &[])?;
+        tx.put_raw(b"a", b"first")?;
         drop(tx);
         drop(durable);
 
@@ -542,13 +515,11 @@ mod durable_partition_tests {
         let kept = dir.0.join("kept");
         let mut durable = DurablePartition::create(&kept, StoragePartitionId::new(7), 8_192)?;
         let mut tx = durable.begin(TxMode::ReadWrite);
-        tx.create_database("books")?;
-        tx.create_store("books", "shelf", &[])?;
-        tx.put_record("books", "shelf", b"a", b"first", &[])?;
+        tx.put_raw(b"a", b"first")?;
         durable.commit(tx)?;
         let mut tx = durable.begin(TxMode::ReadWrite);
-        tx.put_record("books", "shelf", b"a", b"second", &[])?;
-        tx.put_record("books", "shelf", b"b", b"", &[])?;
+        tx.put_raw(b"a", b"second")?;
+        tx.put_raw(b"b", b"")?;
         let revision = durable.commit(tx)?;
         durable.sync()?;
         drop(durable);
@@ -557,11 +528,8 @@ mod durable_partition_tests {
         assert_eq!(opened.revision(), revision);
         assert_eq!(opened.quota(), 8_192);
         let ro = opened.begin(TxMode::ReadOnly);
-        assert_eq!(
-            ro.get_record("books", "shelf", b"a")?,
-            Some(b"second".to_vec())
-        );
-        assert_eq!(ro.get_record("books", "shelf", b"b")?, Some(Vec::new()));
+        assert_eq!(ro.read().get(b"a"), Some(b"second".to_vec()));
+        assert_eq!(ro.read().get(b"b"), Some(Vec::new()));
         Ok(())
     }
 }

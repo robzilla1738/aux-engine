@@ -13,20 +13,22 @@ use super::{
     N_IDB_DB_TRANSACTION, N_IDB_DB_VERSION, N_IDB_FACTORY_CMP, N_IDB_FACTORY_CTOR,
     N_IDB_FACTORY_DATABASES, N_IDB_FACTORY_DELETE_DB, N_IDB_FACTORY_OPEN, N_IDB_INDEX_COUNT,
     N_IDB_INDEX_CTOR, N_IDB_INDEX_GET, N_IDB_INDEX_GET_ALL, N_IDB_INDEX_GET_ALL_KEYS,
-    N_IDB_INDEX_GET_KEY, N_IDB_INDEX_KEY_PATH, N_IDB_INDEX_MULTI_ENTRY, N_IDB_INDEX_NAME,
-    N_IDB_INDEX_OBJECT_STORE, N_IDB_INDEX_OPEN_CURSOR, N_IDB_INDEX_OPEN_KEY_CURSOR,
-    N_IDB_INDEX_UNIQUE, N_IDB_OPEN_REQ_CTOR, N_IDB_OPEN_REQ_ONBLOCKED_GET,
-    N_IDB_OPEN_REQ_ONBLOCKED_SET, N_IDB_OPEN_REQ_ONUPGRADE_GET, N_IDB_OPEN_REQ_ONUPGRADE_SET,
-    N_IDB_PUMP, N_IDB_RANGE_BOUND, N_IDB_RANGE_CTOR, N_IDB_RANGE_INCLUDES, N_IDB_RANGE_LOWER,
-    N_IDB_RANGE_LOWER_BOUND, N_IDB_RANGE_LOWER_OPEN, N_IDB_RANGE_ONLY, N_IDB_RANGE_UPPER,
-    N_IDB_RANGE_UPPER_BOUND, N_IDB_RANGE_UPPER_OPEN, N_IDB_REQ_CTOR, N_IDB_REQ_ERROR,
-    N_IDB_REQ_ONERROR_GET, N_IDB_REQ_ONERROR_SET, N_IDB_REQ_ONSUCCESS_GET, N_IDB_REQ_ONSUCCESS_SET,
-    N_IDB_REQ_READY_STATE, N_IDB_REQ_RESULT, N_IDB_REQ_SOURCE, N_IDB_REQ_TX, N_IDB_STORE_ADD,
-    N_IDB_STORE_AUTO_INC, N_IDB_STORE_CLEAR, N_IDB_STORE_COUNT, N_IDB_STORE_CREATE_INDEX,
-    N_IDB_STORE_CTOR, N_IDB_STORE_DELETE, N_IDB_STORE_DELETE_INDEX, N_IDB_STORE_GET,
-    N_IDB_STORE_GET_ALL, N_IDB_STORE_GET_ALL_KEYS, N_IDB_STORE_GET_KEY, N_IDB_STORE_INDEX,
-    N_IDB_STORE_INDEX_NAMES, N_IDB_STORE_KEY_PATH, N_IDB_STORE_NAME, N_IDB_STORE_OPEN_CURSOR,
-    N_IDB_STORE_OPEN_KEY_CURSOR, N_IDB_STORE_PUT, N_IDB_STORE_TX, N_IDB_TX_ABORT, N_IDB_TX_COMMIT,
+    N_IDB_INDEX_GET_ALL_RECORDS, N_IDB_INDEX_GET_KEY, N_IDB_INDEX_KEY_PATH,
+    N_IDB_INDEX_MULTI_ENTRY, N_IDB_INDEX_NAME, N_IDB_INDEX_OBJECT_STORE, N_IDB_INDEX_OPEN_CURSOR,
+    N_IDB_INDEX_OPEN_KEY_CURSOR, N_IDB_INDEX_SET_NAME, N_IDB_INDEX_UNIQUE, N_IDB_OPEN_REQ_CTOR,
+    N_IDB_OPEN_REQ_ONBLOCKED_GET, N_IDB_OPEN_REQ_ONBLOCKED_SET, N_IDB_OPEN_REQ_ONUPGRADE_GET,
+    N_IDB_OPEN_REQ_ONUPGRADE_SET, N_IDB_PUMP, N_IDB_RANGE_BOUND, N_IDB_RANGE_CTOR,
+    N_IDB_RANGE_INCLUDES, N_IDB_RANGE_LOWER, N_IDB_RANGE_LOWER_BOUND, N_IDB_RANGE_LOWER_OPEN,
+    N_IDB_RANGE_ONLY, N_IDB_RANGE_UPPER, N_IDB_RANGE_UPPER_BOUND, N_IDB_RANGE_UPPER_OPEN,
+    N_IDB_RECORD_CTOR, N_IDB_RECORD_KEY, N_IDB_RECORD_PRIMARY_KEY, N_IDB_RECORD_VALUE,
+    N_IDB_REQ_CTOR, N_IDB_REQ_ERROR, N_IDB_REQ_ONERROR_GET, N_IDB_REQ_ONERROR_SET,
+    N_IDB_REQ_ONSUCCESS_GET, N_IDB_REQ_ONSUCCESS_SET, N_IDB_REQ_READY_STATE, N_IDB_REQ_RESULT,
+    N_IDB_REQ_SOURCE, N_IDB_REQ_TX, N_IDB_STORE_ADD, N_IDB_STORE_AUTO_INC, N_IDB_STORE_CLEAR,
+    N_IDB_STORE_COUNT, N_IDB_STORE_CREATE_INDEX, N_IDB_STORE_CTOR, N_IDB_STORE_DELETE,
+    N_IDB_STORE_DELETE_INDEX, N_IDB_STORE_GET, N_IDB_STORE_GET_ALL, N_IDB_STORE_GET_ALL_KEYS,
+    N_IDB_STORE_GET_ALL_RECORDS, N_IDB_STORE_GET_KEY, N_IDB_STORE_INDEX, N_IDB_STORE_INDEX_NAMES,
+    N_IDB_STORE_KEY_PATH, N_IDB_STORE_NAME, N_IDB_STORE_OPEN_CURSOR, N_IDB_STORE_OPEN_KEY_CURSOR,
+    N_IDB_STORE_PUT, N_IDB_STORE_SET_NAME, N_IDB_STORE_TX, N_IDB_TX_ABORT, N_IDB_TX_COMMIT,
     N_IDB_TX_CTOR, N_IDB_TX_DB, N_IDB_TX_DURABILITY, N_IDB_TX_ERROR, N_IDB_TX_MODE,
     N_IDB_TX_OBJECT_STORE, N_IDB_TX_ONABORT_GET, N_IDB_TX_ONABORT_SET, N_IDB_TX_ONCOMPLETE_GET,
     N_IDB_TX_ONCOMPLETE_SET, N_IDB_TX_ONERROR_GET, N_IDB_TX_ONERROR_SET, N_IDB_TX_STORE_NAMES,
@@ -51,6 +53,7 @@ pub(super) const KEY_INDEX_PROTO: &str = "idb.index.proto";
 pub(super) const KEY_CURSOR_PROTO: &str = "idb.cursor.proto";
 pub(super) const KEY_CURSOR_VALUE_PROTO: &str = "idb.cursorValue.proto";
 pub(super) const KEY_PUMP_FN: &str = "idb.pump.fn";
+pub(super) const KEY_RECORD_PROTO: &str = "idb.record.proto";
 
 fn make_proto<'gc>(
     scope: &mut GcScope<'gc>,
@@ -421,7 +424,6 @@ pub(crate) fn install<'gc>(
     // 7. IDBObjectStore
     let store_proto = make_proto(scope, object_proto, string_proto, "IDBObjectStore")?;
     for (name, id) in [
-        ("name", N_IDB_STORE_NAME),
         ("keyPath", N_IDB_STORE_KEY_PATH),
         ("indexNames", N_IDB_STORE_INDEX_NAMES),
         ("transaction", N_IDB_STORE_TX),
@@ -429,6 +431,14 @@ pub(crate) fn install<'gc>(
     ] {
         def_dom_attribute(scope, store_proto, name, id, function_proto)?;
     }
+    add_handler_attr(
+        scope,
+        store_proto,
+        "name",
+        N_IDB_STORE_NAME,
+        N_IDB_STORE_SET_NAME,
+        function_proto,
+    )?;
     for (name, len, id) in [
         ("put", 1, N_IDB_STORE_PUT),
         ("add", 1, N_IDB_STORE_ADD),
@@ -436,6 +446,7 @@ pub(crate) fn install<'gc>(
         ("getKey", 1, N_IDB_STORE_GET_KEY),
         ("getAll", 0, N_IDB_STORE_GET_ALL),
         ("getAllKeys", 0, N_IDB_STORE_GET_ALL_KEYS),
+        ("getAllRecords", 0, N_IDB_STORE_GET_ALL_RECORDS),
         ("delete", 1, N_IDB_STORE_DELETE),
         ("clear", 0, N_IDB_STORE_CLEAR),
         ("count", 0, N_IDB_STORE_COUNT),
@@ -464,7 +475,6 @@ pub(crate) fn install<'gc>(
     // 8. IDBIndex
     let index_proto = make_proto(scope, object_proto, string_proto, "IDBIndex")?;
     for (name, id) in [
-        ("name", N_IDB_INDEX_NAME),
         ("objectStore", N_IDB_INDEX_OBJECT_STORE),
         ("keyPath", N_IDB_INDEX_KEY_PATH),
         ("multiEntry", N_IDB_INDEX_MULTI_ENTRY),
@@ -472,11 +482,20 @@ pub(crate) fn install<'gc>(
     ] {
         def_dom_attribute(scope, index_proto, name, id, function_proto)?;
     }
+    add_handler_attr(
+        scope,
+        index_proto,
+        "name",
+        N_IDB_INDEX_NAME,
+        N_IDB_INDEX_SET_NAME,
+        function_proto,
+    )?;
     for (name, len, id) in [
         ("get", 1, N_IDB_INDEX_GET),
         ("getKey", 1, N_IDB_INDEX_GET_KEY),
         ("getAll", 0, N_IDB_INDEX_GET_ALL),
         ("getAllKeys", 0, N_IDB_INDEX_GET_ALL_KEYS),
+        ("getAllRecords", 0, N_IDB_INDEX_GET_ALL_RECORDS),
         ("count", 0, N_IDB_INDEX_COUNT),
         ("openCursor", 0, N_IDB_INDEX_OPEN_CURSOR),
         ("openKeyCursor", 0, N_IDB_INDEX_OPEN_KEY_CURSOR),
@@ -549,6 +568,29 @@ pub(crate) fn install<'gc>(
         0,
         cursor_val_proto,
         Some(cursor_ctor),
+        function_proto,
+        false,
+    )?;
+
+    // 10. IDBRecord, one row of `getAllRecords`.
+    let record_proto = make_proto(scope, object_proto, string_proto, "IDBRecord")?;
+    for (name, id) in [
+        ("key", N_IDB_RECORD_KEY),
+        ("primaryKey", N_IDB_RECORD_PRIMARY_KEY),
+        ("value", N_IDB_RECORD_VALUE),
+    ] {
+        def_dom_attribute(scope, record_proto, name, id, function_proto)?;
+    }
+    install_iface(
+        scope,
+        global,
+        cache,
+        "IDBRecord",
+        KEY_RECORD_PROTO,
+        N_IDB_RECORD_CTOR,
+        0,
+        record_proto,
+        None,
         function_proto,
         false,
     )?;

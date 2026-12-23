@@ -100,7 +100,7 @@ fn mutate(
     model: &mut Model,
     tx: &mut ae_storage_kv::Transaction,
 ) -> Result<(), KvError> {
-    for _ in 0..rng.next(80) + 1 {
+    for _ in 0..=rng.next(80) {
         let key = key(rng);
         if rng.next(3) == 0 {
             model.remove(&key);
@@ -112,7 +112,8 @@ fn mutate(
             } else {
                 rng.next(120)
             };
-            let value = vec![u8::try_from(rng.next(256)).unwrap_or(0); len as usize];
+            let len = usize::try_from(len).unwrap_or(0);
+            let value = vec![u8::try_from(rng.next(256)).unwrap_or(0); len];
             tx.insert(&key, &value)?;
             model.insert(key, value);
         }

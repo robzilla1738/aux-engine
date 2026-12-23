@@ -118,7 +118,7 @@ fuzz_target!(|data: &[u8]| {
         let mut_op = cur.byte();
         let mut_arg = cur.byte();
         credit_balance = credit_balance.saturating_add(u64::from(mut_arg));
-        let msg = match usize::from(cur.byte()) % 9 {
+        let msg = match usize::from(cur.byte()) % 11 {
             0 => storage::ClientToStorage::OpenBucket {
                 req_id: match ae_ipc_schema::generated::storage::StorageReqId::new(cur.u64().max(1))
                 {
@@ -272,13 +272,30 @@ fuzz_target!(|data: &[u8]| {
                     None => return,
                 },
             },
-            _ => storage::ClientToStorage::Credit {
+            8 => storage::ClientToStorage::Credit {
                 req_id: match ae_ipc_schema::generated::storage::StorageReqId::new(cur.u64().max(1))
                 {
                     Some(v) => v,
                     None => return,
                 },
                 amount: cur.u64(),
+            },
+            9 => storage::ClientToStorage::Idb {
+                req_id: match ae_ipc_schema::generated::storage::StorageReqId::new(cur.u64().max(1))
+                {
+                    Some(v) => v,
+                    None => return,
+                },
+                page: cur.u64(),
+                chunk: cur.bytes(524288),
+                last: (cur.byte() & 1) != 0,
+            },
+            _ => storage::ClientToStorage::IdbMore {
+                req_id: match ae_ipc_schema::generated::storage::StorageReqId::new(cur.u64().max(1))
+                {
+                    Some(v) => v,
+                    None => return,
+                },
             },
         };
         if let Ok(mut enc) = storage::encode_client_to_storage(msg) {
@@ -302,7 +319,7 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        let msg = match usize::from(cur.byte()) % 6 {
+        let msg = match usize::from(cur.byte()) % 7 {
             0 => storage::StorageToClient::BucketOpened {
                 req_id: match ae_ipc_schema::generated::storage::StorageReqId::new(cur.u64().max(1))
                 {
@@ -378,7 +395,7 @@ fuzz_target!(|data: &[u8]| {
                     persisted: (cur.byte() & 1) != 0,
                 },
             },
-            _ => storage::StorageToClient::Failed {
+            5 => storage::StorageToClient::Failed {
                 req_id: match ae_ipc_schema::generated::storage::StorageReqId::new(cur.u64().max(1))
                 {
                     Some(v) => v,
@@ -393,6 +410,15 @@ fuzz_target!(|data: &[u8]| {
                     _ => ae_ipc_schema::generated::storage::StorageErrorCode::InvalidArgument,
                 },
                 detail: cur.string(1024),
+            },
+            _ => storage::StorageToClient::IdbEvents {
+                req_id: match ae_ipc_schema::generated::storage::StorageReqId::new(cur.u64().max(1))
+                {
+                    Some(v) => v,
+                    None => return,
+                },
+                chunk: cur.bytes(524288),
+                last: (cur.byte() & 1) != 0,
             },
         };
         if let Ok(mut enc) = storage::encode_storage_to_client(msg) {

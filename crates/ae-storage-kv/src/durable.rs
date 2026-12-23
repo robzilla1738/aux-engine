@@ -209,7 +209,7 @@ impl PagedView {
     ///
     /// Cost is one descent per layer and one in the tree, plus one step per
     /// deletion the overlay holds above the answer.
-    pub(crate) fn last(&self, range: &KeyRange) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvError> {
+    pub(crate) fn last(&self, range: &KeyRange) -> Result<Option<crate::Entry>, KvError> {
         let mut upper = range.upper.clone();
         loop {
             let mut best = btree_file::last_key(&self.pager, &self.dir, self.root_page, &upper)?;

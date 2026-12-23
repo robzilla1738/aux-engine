@@ -1353,6 +1353,10 @@ impl RuntimeStorageHost {
 }
 
 impl WebStorageHost for RuntimeStorageHost {
+    fn indexed_db(&mut self) -> Option<Box<dyn ae_js_vm::IdbHost>> {
+        self.context.indexed_db()
+    }
+
     fn open(&mut self, area: WebStorageType) -> Result<(), WebStorageHostError> {
         self.object(area).map(|_| ())
     }

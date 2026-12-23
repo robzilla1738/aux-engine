@@ -1,0 +1,814 @@
+//! The `IndexedDB` server through its only entry point, `StorageService::idb`:
+//! keys and indexes, scheduling, upgrades, rollback, cursors, and durability.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ae_base::{SiteKey, StoragePartitionId};
+use ae_storage::idb::{
+    Command, Direction, Durability, ErrorKind, Event, Mode, Name, Op, Output, Record, Seek, Source,
+    Want,
+};
+use ae_storage::{
+    ArrayEntry, Graph, IdbKey, IdbKeyPath, IdbKeyRange, MAX_KEY_GENERATOR_VALUE, StorageBucketKey,
+    StorageError, StorageService, ValueNode, deserialize, serialize,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const QUOTA: u64 = 256 * 1024 * 1024;
+
+fn name(text: &str) -> Name {
+    text.encode_utf16().collect()
+}
+
+fn bucket(origin: &str) -> Result<StorageBucketKey, StorageError> {
+    let site = SiteKey::new("https", "idb.example").map_err(|_| StorageError::InvalidName)?;
+    StorageBucketKey::default_bucket(StoragePartitionId::new(1), &site, origin)
+}
+
+fn number(value: f64) -> Result<Vec<u8>, StorageError> {
+    IdbKey::number(value)?.encode()
+}
+
+fn text(value: &str) -> Result<Vec<u8>, StorageError> {
+    IdbKey::text(value).encode()
+}
+
+/// A field of a structured-clone object.
+enum Js<'a> {
+    Num(f64),
+    Str(&'a str),
+    Strs(&'a [&'a str]),
+}
+
+fn encoded(graph: &Graph, root: ae_storage::NodeId) -> TestResult<Vec<u8>> {
+    Ok(serialize(graph, root).map_err(|error| format!("{error:?}"))?)
+}
+
+fn object(fields: &[(&str, Js<'_>)]) -> TestResult<Vec<u8>> {
+    let mut graph = Graph::new();
+    let mut props = Vec::new();
+    for (key, value) in fields {
+        let node = match value {
+            Js::Num(n) => graph.push(ValueNode::Number(n.to_bits())),
+            Js::Str(s) => graph.push(ValueNode::String((*s).to_owned())),
+            Js::Strs(items) => {
+                let ids = items
+                    .iter()
+                    .map(|s| ArrayEntry::Value(graph.push(ValueNode::String((*s).to_owned()))))
+                    .collect();
+                graph.push(ValueNode::Array(ids))
+            }
+        };
+        props.push(((*key).to_owned(), node));
+    }
+    let root = graph.push(ValueNode::Object(props));
+    encoded(&graph, root)
+}
+
+fn string(value: String) -> TestResult<Vec<u8>> {
+    let mut graph = Graph::new();
+    let root = graph.push(ValueNode::String(value));
+    encoded(&graph, root)
+}
+
+static CLIENTS: AtomicU64 = AtomicU64::new(1);
+
+/// One page talking to a service.
+struct Page {
+    key: StorageBucketKey,
+    client: u64,
+    next: u64,
+    events: Vec<Event>,
+}
+
+impl Page {
+    fn new(origin: &str) -> TestResult<Self> {
+        Ok(Self {
+            key: bucket(origin)?,
+            client: CLIENTS.fetch_add(1, Ordering::Relaxed),
+            next: 1,
+            events: Vec::new(),
+        })
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    fn send(&mut self, service: &mut StorageService, commands: Vec<Command>) {
+        self.events
+            .extend(service.idb(&self.key, self.client, commands));
+    }
+
+    fn take(&mut self, service: &mut StorageService) -> Vec<Event> {
+        self.send(service, Vec::new());
+        std::mem::take(&mut self.events)
+    }
+
+    /// Opens `db`, running `schema` in the upgrade if one is needed.
+    fn open(
+        &mut self,
+        service: &mut StorageService,
+        db: &str,
+        version: u64,
+        schema: Vec<Op>,
+    ) -> TestResult<u64> {
+        let (request, connection, upgrade) = (self.id(), self.id(), self.id());
+        self.send(
+            service,
+            vec![Command::Open {
+                request,
+                connection,
+                upgrade,
+                name: name(db),
+                version: Some(version),
+            }],
+        );
+        let events = self.take(service);
+        if matches!(events.first(), Some(Event::Opened { .. })) {
+            return Ok(connection);
+        }
+        if !matches!(events.first(), Some(Event::UpgradeNeeded { .. })) {
+            return Err(format!("open: {events:?}").into());
+        }
+        let mut commands: Vec<Command> = schema
+            .into_iter()
+            .map(|op| Command::Request {
+                txn: upgrade,
+                request: 0,
+                op,
+            })
+            .collect();
+        commands.push(Command::Commit { txn: upgrade });
+        self.send(service, commands);
+        let events = self.take(service);
+        match events.as_slice() {
+            [Event::Committed { .. }, Event::Opened { .. }] => Ok(connection),
+            other => Err(format!("upgrade: {other:?}").into()),
+        }
+    }
+
+    fn begin(
+        &mut self,
+        service: &mut StorageService,
+        connection: u64,
+        stores: &[&str],
+        mode: Mode,
+    ) -> u64 {
+        let txn = self.id();
+        self.send(
+            service,
+            vec![Command::Begin {
+                txn,
+                connection,
+                scope: stores.iter().map(|store| name(store)).collect(),
+                mode,
+                durability: Durability::Default,
+            }],
+        );
+        txn
+    }
+
+    fn request(&mut self, service: &mut StorageService, txn: u64, op: Op) -> u64 {
+        let request = self.id();
+        self.send(service, vec![Command::Request { txn, request, op }]);
+        request
+    }
+
+    /// Sends one request and returns its result.
+    fn run(
+        &mut self,
+        service: &mut StorageService,
+        txn: u64,
+        op: Op,
+    ) -> TestResult<Result<Output, ErrorKind>> {
+        let wanted = self.request(service, txn, op);
+        let at = self
+            .events
+            .iter()
+            .position(|event| matches!(event, Event::Done { request, .. } if *request == wanted))
+            .ok_or("request was not answered")?;
+        match self.events.remove(at) {
+            Event::Done { result, .. } => Ok(result),
+            other => Err(format!("{other:?}").into()),
+        }
+    }
+
+    fn commit(&mut self, service: &mut StorageService, txn: u64) -> TestResult {
+        self.send(service, vec![Command::Commit { txn }]);
+        let events = self.take(service);
+        if events.contains(&Event::Committed { txn }) {
+            return Ok(());
+        }
+        Err(format!("commit: {events:?}").into())
+    }
+}
+
+fn store(store: &str, path: Option<&str>, auto_increment: bool) -> TestResult<Op> {
+    Ok(Op::CreateStore {
+        name: name(store),
+        key_path: path.map(IdbKeyPath::parse_single).transpose()?,
+        auto_increment,
+    })
+}
+
+fn index(store: &str, index: &str, path: &str, unique: bool, multi: bool) -> TestResult<Op> {
+    Ok(Op::CreateIndex {
+        store: name(store),
+        name: name(index),
+        key_path: IdbKeyPath::parse_single(path)?,
+        unique,
+        multi_entry: multi,
+    })
+}
+
+fn put(store: &str, value: Vec<u8>, key: Option<Vec<u8>>, overwrite: bool) -> Op {
+    Op::Put {
+        store: name(store),
+        value,
+        key,
+        overwrite,
+    }
+}
+
+fn source(store: &str, index: Option<&str>) -> Source {
+    Source {
+        store: name(store),
+        index: index.map(name),
+    }
+}
+
+fn count(store: &str) -> Op {
+    Op::Count {
+        source: source(store, None),
+        range: IdbKeyRange::all(),
+    }
+}
+
+fn get(store: &str, key: Vec<u8>) -> Op {
+    Op::Get {
+        source: source(store, None),
+        range: IdbKeyRange::only(key),
+        keys_only: false,
+    }
+}
+
+#[test]
+fn keys_indexes_generator_and_rollback() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(
+        &mut service,
+        "app",
+        1,
+        vec![
+            store("items", Some("meta.id"), true)?,
+            index("items", "tags", "tags", false, true)?,
+        ],
+    )?;
+    let tx = page.begin(&mut service, db, &["items"], Mode::ReadWrite);
+
+    // The generator writes 1 into `meta.id`; multiEntry drops duplicates.
+    let first = object(&[("tags", Js::Strs(&["beta", "alpha", "alpha"]))])?;
+    let key = page.run(&mut service, tx, put("items", first, None, true))?;
+    assert_eq!(key, Ok(Output::Key(number(1.0)?)));
+    let stored = page.run(&mut service, tx, get("items", number(1.0)?))?;
+    let Ok(Output::Value(bytes)) = stored else {
+        return Err("no record".into());
+    };
+    let (graph, root) = deserialize(&bytes).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(
+        IdbKeyPath::parse_single("meta.id")?.evaluate(&graph, root)?,
+        Some(IdbKey::number(1.0)?)
+    );
+    let alpha = Op::GetAll {
+        source: source("items", Some("tags")),
+        range: IdbKeyRange::only(text("alpha")?),
+        limit: None,
+        direction: Direction::Next,
+        want: Want::Keys,
+    };
+    assert_eq!(
+        page.run(&mut service, tx, alpha)?,
+        Ok(Output::Keys(vec![number(1.0)?]))
+    );
+    let empty = object(&[])?;
+    for want in [2.0, 3.0] {
+        assert_eq!(
+            page.run(&mut service, tx, put("items", empty.clone(), None, true))?,
+            Ok(Output::Key(number(want)?))
+        );
+    }
+    page.commit(&mut service, tx)?;
+
+    // An aborted transaction gives the generator back.
+    let tx = page.begin(&mut service, db, &["items"], Mode::ReadWrite);
+    let _ = page.run(&mut service, tx, put("items", empty.clone(), None, true))?;
+    page.send(&mut service, vec![Command::Abort { txn: tx }]);
+    assert_eq!(
+        page.take(&mut service),
+        vec![Event::Aborted {
+            txn: tx,
+            error: None
+        }]
+    );
+    let tx = page.begin(&mut service, db, &["items"], Mode::ReadWrite);
+    for (want, overwrite) in [(4.0, true), (5.0, false)] {
+        assert_eq!(
+            page.run(
+                &mut service,
+                tx,
+                put("items", empty.clone(), None, overwrite)
+            )?,
+            Ok(Output::Key(number(want)?))
+        );
+    }
+    // Clearing keeps the generator.
+    let clear = Op::Clear {
+        store: name("items"),
+    };
+    assert_eq!(page.run(&mut service, tx, clear)?, Ok(Output::Nothing));
+    assert_eq!(
+        page.run(&mut service, tx, put("items", empty, None, true))?,
+        Ok(Output::Key(number(6.0)?))
+    );
+    assert_eq!(
+        page.run(&mut service, tx, count("items"))?,
+        Ok(Output::Count(1))
+    );
+    page.commit(&mut service, tx)
+}
+
+#[test]
+fn constraints_fail_the_request_and_write_nothing() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(
+        &mut service,
+        "app",
+        1,
+        vec![
+            store("users", None, false)?,
+            index("users", "mail", "email", true, false)?,
+        ],
+    )?;
+    let tx = page.begin(&mut service, db, &["users"], Mode::ReadWrite);
+    let ann = object(&[("email", Js::Str("a@x")), ("n", Js::Num(1.0))])?;
+    let add = put("users", ann.clone(), Some(number(1.0)?), false);
+    assert!(page.run(&mut service, tx, add)?.is_ok());
+    for (key, overwrite) in [(1.0, false), (2.0, true)] {
+        let again = put("users", ann.clone(), Some(number(key)?), overwrite);
+        assert_eq!(
+            page.run(&mut service, tx, again)?,
+            Err(ErrorKind::Constraint)
+        );
+    }
+    // Replacing a record with itself is not a collision.
+    let replace = put("users", ann, Some(number(1.0)?), true);
+    assert!(page.run(&mut service, tx, replace)?.is_ok());
+    assert_eq!(
+        page.run(&mut service, tx, count("users"))?,
+        Ok(Output::Count(1))
+    );
+    page.commit(&mut service, tx)?;
+
+    // A unique index over duplicate values aborts the upgrade that asks for it.
+    let tx = page.begin(&mut service, db, &["users"], Mode::ReadWrite);
+    let same_n = object(&[("email", Js::Str("b@x")), ("n", Js::Num(1.0))])?;
+    let second = put("users", same_n, Some(number(2.0)?), true);
+    assert!(page.run(&mut service, tx, second)?.is_ok());
+    page.commit(&mut service, tx)?;
+    page.send(&mut service, vec![Command::Close { connection: db }]);
+    let (request, connection, upgrade) = (page.id(), page.id(), page.id());
+    page.send(
+        &mut service,
+        vec![Command::Open {
+            request,
+            connection,
+            upgrade,
+            name: name("app"),
+            version: Some(2),
+        }],
+    );
+    let _ = page.take(&mut service);
+    page.send(
+        &mut service,
+        vec![Command::Request {
+            txn: upgrade,
+            request: 0,
+            op: index("users", "by_n", "n", true, false)?,
+        }],
+    );
+    assert_eq!(
+        page.take(&mut service),
+        vec![
+            Event::Aborted {
+                txn: upgrade,
+                error: Some(ErrorKind::Constraint)
+            },
+            Event::Failed {
+                request,
+                error: ErrorKind::Abort
+            },
+        ]
+    );
+    // Still at version 1, with the records.
+    let db = page.open(&mut service, "app", 1, Vec::new())?;
+    let tx = page.begin(&mut service, db, &["users"], Mode::ReadOnly);
+    assert_eq!(
+        page.run(&mut service, tx, count("users"))?,
+        Ok(Output::Count(2))
+    );
+    page.commit(&mut service, tx)
+}
+
+#[test]
+fn generator_stops_at_two_to_the_fifty_third() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(&mut service, "app", 1, vec![store("s", None, true)?])?;
+    let tx = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let max = IdbKey::from_generator(MAX_KEY_GENERATOR_VALUE)?.encode()?;
+    let explicit = put("s", object(&[])?, Some(max), true);
+    assert!(page.run(&mut service, tx, explicit)?.is_ok());
+    assert_eq!(
+        page.run(&mut service, tx, put("s", object(&[])?, None, true))?,
+        Err(ErrorKind::Constraint)
+    );
+    page.commit(&mut service, tx)
+}
+
+#[test]
+fn overlapping_writers_run_one_after_another() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut a = Page::new("https://idb.example")?;
+    let mut b = Page::new("https://idb.example")?;
+    let db_a = a.open(
+        &mut service,
+        "app",
+        1,
+        vec![store("s", None, false)?, store("other", None, false)?],
+    )?;
+    let db_b = b.open(&mut service, "app", 1, Vec::new())?;
+
+    let first = a.begin(&mut service, db_a, &["s"], Mode::ReadWrite);
+    let second = b.begin(&mut service, db_b, &["s"], Mode::ReadWrite);
+    let reader = b.begin(&mut service, db_b, &["s"], Mode::ReadOnly);
+    let apart = b.begin(&mut service, db_b, &["other"], Mode::ReadWrite);
+    let value = object(&[])?;
+    let write = b.request(
+        &mut service,
+        second,
+        put("s", value.clone(), Some(number(2.0)?), true),
+    );
+    let read = b.request(&mut service, reader, count("s"));
+    let held = put("s", value, Some(number(1.0)?), true);
+    assert!(a.run(&mut service, first, held)?.is_ok());
+    // Nothing of b's overlapping transactions has run; the disjoint one does.
+    assert_eq!(b.take(&mut service), Vec::new());
+    assert_eq!(
+        b.run(&mut service, apart, count("other"))?,
+        Ok(Output::Count(0))
+    );
+
+    a.commit(&mut service, first)?;
+    assert_eq!(
+        b.take(&mut service),
+        vec![Event::Done {
+            txn: second,
+            request: write,
+            result: Ok(Output::Key(number(2.0)?))
+        }]
+    );
+    b.send(&mut service, vec![Command::Commit { txn: second }]);
+    assert_eq!(
+        b.take(&mut service),
+        vec![
+            Event::Committed { txn: second },
+            Event::Done {
+                txn: reader,
+                request: read,
+                result: Ok(Output::Count(2))
+            },
+        ]
+    );
+    b.commit(&mut service, reader)
+}
+
+#[test]
+fn version_change_blocks_until_other_connections_close() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut a = Page::new("https://idb.example")?;
+    let mut b = Page::new("https://idb.example")?;
+    let old = a.open(&mut service, "app", 1, vec![store("s", None, false)?])?;
+    let (request, connection, upgrade) = (b.id(), b.id(), b.id());
+    b.send(
+        &mut service,
+        vec![Command::Open {
+            request,
+            connection,
+            upgrade,
+            name: name("app"),
+            version: Some(2),
+        }],
+    );
+    assert_eq!(b.take(&mut service), Vec::new());
+    assert_eq!(
+        a.take(&mut service),
+        vec![Event::VersionChange {
+            connection: old,
+            old_version: 1,
+            new_version: Some(2)
+        }]
+    );
+    // Blocked only once a has handled the event and stayed open.
+    a.send(
+        &mut service,
+        vec![Command::VersionChangeHandled { connection: old }],
+    );
+    assert_eq!(
+        b.take(&mut service),
+        vec![Event::Blocked {
+            request,
+            old_version: 1,
+            new_version: Some(2)
+        }]
+    );
+    a.send(&mut service, vec![Command::Close { connection: old }]);
+    let events = b.take(&mut service);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::UpgradeNeeded { old_version: 1, .. }]
+        ),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_vanished_page_releases_its_transactions_and_connections() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut a = Page::new("https://idb.example")?;
+    let mut b = Page::new("https://idb.example")?;
+    let db_a = a.open(&mut service, "app", 1, vec![store("s", None, false)?])?;
+    let db_b = b.open(&mut service, "app", 1, Vec::new())?;
+    let held = a.begin(&mut service, db_a, &["s"], Mode::ReadWrite);
+    let write = put("s", object(&[])?, Some(number(1.0)?), true);
+    assert!(a.run(&mut service, held, write)?.is_ok());
+    let next = b.begin(&mut service, db_b, &["s"], Mode::ReadWrite);
+    let request = b.request(&mut service, next, count("s"));
+    a.send(&mut service, vec![Command::Disconnect]);
+    assert_eq!(
+        b.take(&mut service),
+        vec![Event::Done {
+            txn: next,
+            request,
+            result: Ok(Output::Count(0))
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn another_origin_sees_nothing_and_cannot_use_a_handle() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut a = Page::new("https://idb.example")?;
+    let db = a.open(&mut service, "app", 1, vec![store("s", None, false)?])?;
+    let tx = a.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let write = put("s", object(&[])?, Some(number(1.0)?), true);
+    assert!(a.run(&mut service, tx, write)?.is_ok());
+
+    let mut other = Page::new("https://other.example")?;
+    other.client = a.client;
+    other.next = 100;
+    other.send(&mut service, vec![Command::Commit { txn: tx }]);
+    assert_eq!(
+        other.take(&mut service),
+        vec![Event::Aborted {
+            txn: tx,
+            error: Some(ErrorKind::Unknown)
+        }]
+    );
+    other.send(&mut service, vec![Command::ListDatabases { request: 7 }]);
+    assert_eq!(
+        other.take(&mut service),
+        vec![Event::Databases {
+            request: 7,
+            databases: Vec::new()
+        }]
+    );
+    a.commit(&mut service, tx)
+}
+
+fn walk(
+    page: &mut Page,
+    service: &mut StorageService,
+    tx: u64,
+    index: Option<&str>,
+    direction: Direction,
+) -> TestResult<Vec<(IdbKey, IdbKey)>> {
+    let mut seek = Seek {
+        count: 1,
+        ..Seek::default()
+    };
+    let mut visited = Vec::new();
+    loop {
+        let step = Op::Iterate {
+            source: source("s", index),
+            range: IdbKeyRange::all(),
+            direction,
+            seek: seek.clone(),
+            values: false,
+        };
+        let Ok(Output::Cursor(found)) = page.run(service, tx, step)? else {
+            return Err("not a cursor result".into());
+        };
+        let Some(Record {
+            key, primary_key, ..
+        }) = found
+        else {
+            return Ok(visited);
+        };
+        visited.push((IdbKey::decode(&key)?, IdbKey::decode(&primary_key)?));
+        seek.after = Some((key, primary_key));
+    }
+}
+
+#[test]
+fn cursors_walk_every_direction_and_see_their_own_writes() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(
+        &mut service,
+        "app",
+        1,
+        vec![
+            store("s", None, false)?,
+            index("s", "i", "g", false, false)?,
+        ],
+    )?;
+    let tx = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    for (key, group) in [(1.0, "b"), (2.0, "a"), (3.0, "b")] {
+        let value = object(&[("g", Js::Str(group))])?;
+        let write = put("s", value, Some(number(key)?), true);
+        assert!(page.run(&mut service, tx, write)?.is_ok());
+    }
+    page.commit(&mut service, tx)?;
+
+    let tx = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let value = object(&[("g", Js::Str("a"))])?;
+    let write = put("s", value, Some(number(4.0)?), true);
+    assert!(page.run(&mut service, tx, write)?.is_ok());
+    let delete = Op::Delete {
+        store: name("s"),
+        range: IdbKeyRange::only(number(3.0)?),
+    };
+    assert_eq!(page.run(&mut service, tx, delete)?, Ok(Output::Nothing));
+    let pair = |group: &str, key: f64| -> TestResult<(IdbKey, IdbKey)> {
+        Ok((IdbKey::text(group), IdbKey::number(key)?))
+    };
+    let by_key = |keys: &[f64]| -> TestResult<Vec<(IdbKey, IdbKey)>> {
+        keys.iter()
+            .map(|k| Ok((IdbKey::number(*k)?, IdbKey::number(*k)?)))
+            .collect()
+    };
+    let cases = [
+        (None, Direction::Next, by_key(&[1.0, 2.0, 4.0])?),
+        (None, Direction::Prev, by_key(&[4.0, 2.0, 1.0])?),
+        (
+            Some("i"),
+            Direction::Next,
+            vec![pair("a", 2.0)?, pair("a", 4.0)?, pair("b", 1.0)?],
+        ),
+        (
+            Some("i"),
+            Direction::Prev,
+            vec![pair("b", 1.0)?, pair("a", 4.0)?, pair("a", 2.0)?],
+        ),
+        (
+            Some("i"),
+            Direction::NextUnique,
+            vec![pair("a", 2.0)?, pair("b", 1.0)?],
+        ),
+        (
+            Some("i"),
+            Direction::PrevUnique,
+            vec![pair("b", 1.0)?, pair("a", 2.0)?],
+        ),
+    ];
+    for (index, direction, want) in cases {
+        assert_eq!(
+            walk(&mut page, &mut service, tx, index, direction)?,
+            want,
+            "{index:?} {direction:?}"
+        );
+    }
+    page.commit(&mut service, tx)
+}
+
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!(
+            "ae-idb-server-{}-{}",
+            std::process::id(),
+            CLIENTS.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn committed_data_survives_reopening_and_uncommitted_data_does_not() -> TestResult {
+    let dir = Dir::new();
+    let blob: Vec<u8> = (0..=250_u8).cycle().take(16_384).collect();
+    let value = string("x".repeat(20_000))?;
+    {
+        let mut service = StorageService::open(&dir.0, QUOTA)?;
+        let mut page = Page::new("https://idb.example")?;
+        let db = page.open(&mut service, "media", 3, vec![store("blobs", None, false)?])?;
+        let (tx, request) = (page.id(), page.id());
+        let key = IdbKey::binary(blob.clone()).encode()?;
+        page.send(
+            &mut service,
+            vec![
+                Command::Begin {
+                    txn: tx,
+                    connection: db,
+                    scope: vec![name("blobs")],
+                    mode: Mode::ReadWrite,
+                    durability: Durability::Strict,
+                },
+                Command::Request {
+                    txn: tx,
+                    request,
+                    op: put("blobs", value.clone(), Some(key), true),
+                },
+            ],
+        );
+        page.commit(&mut service, tx)?;
+        let tx = page.begin(&mut service, db, &["blobs"], Mode::ReadWrite);
+        let lost = put("blobs", value.clone(), Some(number(9.0)?), true);
+        assert!(page.run(&mut service, tx, lost)?.is_ok());
+        // Dropped without commit.
+    }
+    let mut service = StorageService::open(&dir.0, QUOTA)?;
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(&mut service, "media", 3, Vec::new())?;
+    let tx = page.begin(&mut service, db, &["blobs"], Mode::ReadOnly);
+    assert_eq!(
+        page.run(&mut service, tx, count("blobs"))?,
+        Ok(Output::Count(1))
+    );
+    let key = IdbKey::binary(blob).encode()?;
+    assert_eq!(
+        page.run(&mut service, tx, get("blobs", key))?,
+        Ok(Output::Value(value))
+    );
+    page.commit(&mut service, tx)
+}
+
+#[test]
+fn a_transaction_over_quota_aborts_and_keeps_nothing() -> TestResult {
+    let mut service = StorageService::in_memory(64 * 1024);
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(&mut service, "app", 1, vec![store("s", None, false)?])?;
+    let tx = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let value = string("y".repeat(10_000))?;
+    for key in 0..20 {
+        let request = page.id();
+        page.send(
+            &mut service,
+            vec![Command::Request {
+                txn: tx,
+                request,
+                op: put("s", value.clone(), Some(number(f64::from(key))?), true),
+            }],
+        );
+    }
+    page.send(&mut service, vec![Command::Commit { txn: tx }]);
+    let events = page.take(&mut service);
+    assert!(
+        events.contains(&Event::Aborted {
+            txn: tx,
+            error: Some(ErrorKind::QuotaExceeded)
+        }),
+        "{events:?}"
+    );
+    assert!(!events.contains(&Event::Committed { txn: tx }));
+    let tx = page.begin(&mut service, db, &["s"], Mode::ReadOnly);
+    assert_eq!(
+        page.run(&mut service, tx, count("s"))?,
+        Ok(Output::Count(0))
+    );
+    page.commit(&mut service, tx)
+}

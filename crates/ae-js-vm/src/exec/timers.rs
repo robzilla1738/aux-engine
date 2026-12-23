@@ -221,6 +221,16 @@ impl<'gc> Interp<'gc> {
         self.enqueue_task_record(callback, extra, 0, 0, 0)
     }
 
+    /// [`Self::queue_event_loop_task`] that becomes due `delay_ms` from now,
+    /// so that other tasks and rendering run first.
+    pub(crate) fn queue_event_loop_task_after(
+        &mut self,
+        callback: Val<'gc>,
+        delay_ms: i64,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.enqueue_task_record(callback, &[], delay_ms, 0, 0)
+    }
+
     fn enqueue_task_record(
         &mut self,
         callback: Val<'gc>,
@@ -647,6 +657,7 @@ impl<'gc> Interp<'gc> {
     /// while the queue is still young. Both are therefore published as native
     /// roots for the whole pump and re-read through the pin after every call.
     pub(crate) fn timer_pump(&mut self, now_ms: i64) -> Result<TimerOutcome, Fail<'gc>> {
+        self.idb_poll()?;
         self.with_native_roots(|vm| {
             let registry = vm.timer_registry()?;
             let registry = vm.root_native(registry);

@@ -752,7 +752,7 @@ impl<'gc> Interp<'gc> {
         while let Some(job) = self.microtasks.pop_front() {
             self.run_microtask(job)?;
         }
-        Ok(())
+        self.idb_checkpoint()
     }
 
     fn run_microtask(&mut self, job: Microtask<'gc>) -> Result<(), Fail<'gc>> {

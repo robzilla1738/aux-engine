@@ -10,7 +10,6 @@ use std::cmp::Ordering;
 
 use ae_storage_kv::{Bound, KeyRange};
 
-use crate::codec;
 use crate::error::StorageError;
 use crate::idb_key::IdbKey;
 
@@ -176,46 +175,14 @@ impl IdbKeyRange {
         above && below
     }
 
-    /// Translates this range into a tightened B+ tree [`KeyRange`] under `prefix`.
-    ///
-    /// When `suffix_follows_key` is `true` (secondary index entries carry a
-    /// trailing primary-key part after the index key), closed upper bounds and
-    /// open lower bounds advance via `prefix_successor` so all duplicate index
-    /// entries are included or skipped cleanly.
-    pub(crate) fn to_kv_range(&self, prefix: &[u8], suffix_follows_key: bool) -> KeyRange {
-        let lower = match &self.inner.lower {
-            Bound::Unbounded => Bound::Included(prefix.to_vec()),
-            Bound::Included(k) => Bound::Included(encoded_with_prefix(prefix, k)),
-            Bound::Excluded(k) => {
-                let full = encoded_with_prefix(prefix, k);
-                if suffix_follows_key {
-                    codec::prefix_successor(&full).map_or(Bound::Excluded(full), Bound::Included)
-                } else {
-                    Bound::Excluded(full)
-                }
-            }
-        };
-        let upper = match &self.inner.upper {
-            Bound::Unbounded => codec::prefix_range(prefix).upper,
-            Bound::Included(k) => {
-                let full = encoded_with_prefix(prefix, k);
-                if suffix_follows_key {
-                    codec::prefix_successor(&full).map_or(Bound::Unbounded, Bound::Excluded)
-                } else {
-                    Bound::Included(full)
-                }
-            }
-            Bound::Excluded(k) => Bound::Excluded(encoded_with_prefix(prefix, k)),
-        };
-        KeyRange { lower, upper }
+    /// The one key this range admits, when it admits exactly one.
+    #[must_use]
+    pub fn single(&self) -> Option<&[u8]> {
+        match (&self.inner.lower, &self.inner.upper) {
+            (Bound::Included(low), Bound::Included(high)) if low == high => Some(low),
+            _ => None,
+        }
     }
-}
-
-fn encoded_with_prefix(prefix: &[u8], key: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(prefix.len() + key.len() + 2);
-    out.extend_from_slice(prefix);
-    codec::push_part(&mut out, key);
-    out
 }
 
 fn edge(key: Vec<u8>, open: bool) -> Bound {

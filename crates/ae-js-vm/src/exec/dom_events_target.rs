@@ -321,6 +321,7 @@ impl<'gc> Interp<'gc> {
         }
         let cell = self.dom_event_target_cell(this)?;
         let key = self.dom_event_target_registry_key(cell)?;
+        self.idb_retain_target(this, cell, &key)?;
         self.dom_dispatch_path(event, &[key])
     }
 

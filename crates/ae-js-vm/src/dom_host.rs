@@ -98,6 +98,11 @@ pub trait WebStorageHost {
     fn remove(&mut self, area: WebStorageType, key: &[u16]) -> Result<(), WebStorageHostError>;
     /// Clears the area.
     fn clear(&mut self, area: WebStorageType) -> Result<(), WebStorageHostError>;
+    /// The `IndexedDB` host of the same document, bound to the same storage
+    /// key; `None` where the document may not use storage.
+    fn indexed_db(&mut self) -> Option<Box<dyn crate::IdbHost>> {
+        None
+    }
 }
 
 /// Failure reported by the embedder's DOM implementation.

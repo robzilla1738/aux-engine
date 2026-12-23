@@ -54,6 +54,9 @@ pub const MAX_SCAN_BATCH: usize = 256;
 /// Maximum UTF-8 bytes in an error detail message.
 pub const MAX_ERROR_BYTES: usize = 1024;
 
+/// Maximum bytes of an encoded IndexedDB batch carried by one message.
+pub const MAX_IDB_CHUNK_BYTES: usize = 524_288;
+
 /// Non-zero storage request identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StorageReqId(u64);
@@ -575,6 +578,24 @@ pub enum ClientToStorage {
         /// Additional credit bytes or entries.
         amount: u64,
     },
+    /// Carries one chunk of an encoded batch of IndexedDB commands. The
+    /// batch runs when its last chunk arrives and is answered with the
+    /// events then waiting for the page.
+    Idb {
+        /// Request id.
+        req_id: StorageReqId,
+        /// Page number chosen by the kernel side of the channel.
+        page: u64,
+        /// Encoded commands.
+        chunk: Vec<u8>,
+        /// `true` on the final chunk.
+        last: bool,
+    },
+    /// Asks for the next chunk of an IndexedDB reply.
+    IdbMore {
+        /// Request id.
+        req_id: StorageReqId,
+    },
 }
 
 /// Endpoint receiver trait for [`ClientToStorage`] messages.
@@ -641,6 +662,16 @@ pub trait ClientToStorageHandler {
     fn on_persist(&mut self, req_id: StorageReqId) -> Result<(), Self::Error>;
     /// Handles [`ClientToStorage::Credit`].
     fn on_credit(&mut self, req_id: StorageReqId, amount: u64) -> Result<(), Self::Error>;
+    /// Handles [`ClientToStorage::Idb`].
+    fn on_idb(
+        &mut self,
+        req_id: StorageReqId,
+        page: u64,
+        chunk: Vec<u8>,
+        last: bool,
+    ) -> Result<(), Self::Error>;
+    /// Handles [`ClientToStorage::IdbMore`].
+    fn on_idb_more(&mut self, req_id: StorageReqId) -> Result<(), Self::Error>;
 }
 
 /// Encodes a [`ClientToStorage`] message into caller-provided buffers.
@@ -760,6 +791,22 @@ pub fn encode_client_to_storage_into(
             req_id.encode(&mut w);
             w.write_u64(amount);
         }
+        ClientToStorage::Idb {
+            req_id,
+            page,
+            chunk,
+            last,
+        } => {
+            w.write_header(INTERFACE_ID, INTERFACE_VERSION, 10);
+            req_id.encode(&mut w);
+            w.write_u64(page);
+            w.write_bytes(&chunk, MAX_IDB_CHUNK_BYTES)?;
+            w.write_bool(last);
+        }
+        ClientToStorage::IdbMore { req_id } => {
+            w.write_header(INTERFACE_ID, INTERFACE_VERSION, 11);
+            req_id.encode(&mut w);
+        }
     }
     Ok(())
 }
@@ -843,6 +890,15 @@ pub fn decode_client_to_storage(
             req_id: StorageReqId::decode(&mut r)?,
             amount: r.read_u64()?,
         },
+        10 => ClientToStorage::Idb {
+            req_id: StorageReqId::decode(&mut r)?,
+            page: r.read_u64()?,
+            chunk: r.read_bytes(MAX_IDB_CHUNK_BYTES)?.to_vec(),
+            last: r.read_bool()?,
+        },
+        11 => ClientToStorage::IdbMore {
+            req_id: StorageReqId::decode(&mut r)?,
+        },
         other => return Err(WireError::UnknownTag(other)),
     };
     r.finish()?;
@@ -902,6 +958,13 @@ pub fn dispatch_client_to_storage<H: ClientToStorageHandler>(
         ClientToStorage::GetQuota { req_id } => receiver.on_get_quota(req_id),
         ClientToStorage::Persist { req_id } => receiver.on_persist(req_id),
         ClientToStorage::Credit { req_id, amount } => receiver.on_credit(req_id, amount),
+        ClientToStorage::Idb {
+            req_id,
+            page,
+            chunk,
+            last,
+        } => receiver.on_idb(req_id, page, chunk, last),
+        ClientToStorage::IdbMore { req_id } => receiver.on_idb_more(req_id),
     }
 }
 
@@ -1009,6 +1072,19 @@ pub fn trace_client_to_storage(bytes: &[u8], handles: &[RawHandle]) -> Result<St
             req_id.trace(),
             format!("{}", amount)
         ),
+        ClientToStorage::Idb {
+            req_id,
+            page,
+            chunk,
+            last,
+        } => format!(
+            "Idb {{ req_id={}, page={}, chunk={}, last={} }}",
+            req_id.trace(),
+            format!("{}", page),
+            trace_bytes(chunk),
+            format!("{}", last)
+        ),
+        ClientToStorage::IdbMore { req_id } => format!("IdbMore {{ req_id={} }}", req_id.trace()),
     };
     Ok(format!("Storage.v1 ClientToStorage::{body}"))
 }
@@ -1070,6 +1146,15 @@ pub enum StorageToClient {
         /// Redaction-safe error detail.
         detail: String,
     },
+    /// Carries one chunk of an encoded batch of IndexedDB events.
+    IdbEvents {
+        /// Request id.
+        req_id: StorageReqId,
+        /// Encoded events.
+        chunk: Vec<u8>,
+        /// `true` on the final chunk.
+        last: bool,
+    },
 }
 
 /// Endpoint receiver trait for [`StorageToClient`] messages.
@@ -1109,6 +1194,13 @@ pub trait StorageToClientHandler {
         req_id: StorageReqId,
         code: StorageErrorCode,
         detail: String,
+    ) -> Result<(), Self::Error>;
+    /// Handles [`StorageToClient::IdbEvents`].
+    fn on_idb_events(
+        &mut self,
+        req_id: StorageReqId,
+        chunk: Vec<u8>,
+        last: bool,
     ) -> Result<(), Self::Error>;
 }
 
@@ -1186,6 +1278,16 @@ pub fn encode_storage_to_client_into(
             code.encode(&mut w)?;
             w.write_str(&detail, MAX_ERROR_BYTES)?;
         }
+        StorageToClient::IdbEvents {
+            req_id,
+            chunk,
+            last,
+        } => {
+            w.write_header(INTERFACE_ID, INTERFACE_VERSION, 7);
+            req_id.encode(&mut w);
+            w.write_bytes(&chunk, MAX_IDB_CHUNK_BYTES)?;
+            w.write_bool(last);
+        }
     }
     Ok(())
 }
@@ -1247,6 +1349,11 @@ pub fn decode_storage_to_client(
             code: StorageErrorCode::decode(&mut r)?,
             detail: r.read_str(MAX_ERROR_BYTES)?.to_owned(),
         },
+        7 => StorageToClient::IdbEvents {
+            req_id: StorageReqId::decode(&mut r)?,
+            chunk: r.read_bytes(MAX_IDB_CHUNK_BYTES)?.to_vec(),
+            last: r.read_bool()?,
+        },
         other => return Err(WireError::UnknownTag(other)),
     };
     r.finish()?;
@@ -1285,6 +1392,11 @@ pub fn dispatch_storage_to_client<H: StorageToClientHandler>(
             code,
             detail,
         } => receiver.on_failed(req_id, code, detail),
+        StorageToClient::IdbEvents {
+            req_id,
+            chunk,
+            last,
+        } => receiver.on_idb_events(req_id, chunk, last),
     }
 }
 
@@ -1355,6 +1467,16 @@ pub fn trace_storage_to_client(bytes: &[u8], handles: &[RawHandle]) -> Result<St
             req_id.trace(),
             code.trace(),
             trace_str(detail)
+        ),
+        StorageToClient::IdbEvents {
+            req_id,
+            chunk,
+            last,
+        } => format!(
+            "IdbEvents {{ req_id={}, chunk={}, last={} }}",
+            req_id.trace(),
+            trace_bytes(chunk),
+            format!("{}", last)
         ),
     };
     Ok(format!("Storage.v1 StorageToClient::{body}"))
@@ -1431,6 +1553,15 @@ mod generated_tests {
             ClientToStorage::Credit {
                 req_id: StorageReqId::new(1).ok_or(WireError::InvalidDomainValue)?,
                 amount: 4,
+            },
+            ClientToStorage::Idb {
+                req_id: StorageReqId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                page: 4,
+                chunk: vec![1_u8, 2_u8],
+                last: true,
+            },
+            ClientToStorage::IdbMore {
+                req_id: StorageReqId::new(1).ok_or(WireError::InvalidDomainValue)?,
             },
         ])
     }
@@ -1553,6 +1684,11 @@ mod generated_tests {
                 req_id: StorageReqId::new(1).ok_or(WireError::InvalidDomainValue)?,
                 code: StorageErrorCode::NotFound,
                 detail: "sample".to_owned(),
+            },
+            StorageToClient::IdbEvents {
+                req_id: StorageReqId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                chunk: vec![1_u8, 2_u8],
+                last: true,
             },
         ])
     }

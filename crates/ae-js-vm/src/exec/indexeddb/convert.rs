@@ -13,11 +13,10 @@ use ae_storage::{
     ValueNode,
 };
 
-use super::IdbDomError;
 use crate::bigint::BigInt;
 use crate::buffer::{
-    EL_BIGINT64, EL_BIGUINT64, EL_FLOAT32, EL_FLOAT64, EL_INT8, EL_INT16, EL_INT32, EL_UINT8,
-    EL_UINT8_CLAMPED, EL_UINT16, EL_UINT32, element_size, is_auto_length,
+    DataBlock, EL_BIGINT64, EL_BIGUINT64, EL_FLOAT32, EL_FLOAT64, EL_INT8, EL_INT16, EL_INT32,
+    EL_UINT8, EL_UINT8_CLAMPED, EL_UINT16, EL_UINT32, element_size, is_auto_length,
 };
 use crate::cell::{
     JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ARRAY_BUFFER, KIND_BIGINT, KIND_BOOL, KIND_DATA_VIEW,
@@ -29,17 +28,34 @@ use crate::exec::{Fail, Interp, PKey, Val};
 
 pub(super) const BRAND_KEY_RANGE: &str = "\0idb.brand.range";
 
-pub(super) fn idb_fail<'gc>(vm: &mut Interp<'gc>, err: IdbDomError, msg: &str) -> Fail<'gc> {
-    if err == IdbDomError::Type {
-        vm.type_error(msg)
-    } else {
-        vm.dom_exception(err.name(), msg)
-    }
+/// Throws the `DataError` every unusable key and range reports.
+pub(super) fn data_error<'gc>(vm: &mut Interp<'gc>, message: &str) -> Fail<'gc> {
+    vm.dom_exception("DataError", message)
 }
 
-pub(super) fn storage_fail<'gc>(vm: &mut Interp<'gc>, err: &ae_storage::StorageError) -> Fail<'gc> {
-    let mapped = IdbDomError::from_storage(err);
-    idb_fail(vm, mapped, &err.to_string())
+/// Encodes a key in the order-preserving form the server compares.
+pub(super) fn encode_key<'gc>(vm: &mut Interp<'gc>, key: &IdbKey) -> Result<Vec<u8>, Fail<'gc>> {
+    key.encode()
+        .map_err(|_| data_error(vm, "value is not a valid key"))
+}
+
+/// The encoded form of a script value used as a key.
+pub(super) fn js_to_encoded_key<'gc>(
+    vm: &mut Interp<'gc>,
+    val: Val<'gc>,
+) -> Result<Vec<u8>, Fail<'gc>> {
+    let key = js_to_idb_key(vm, val)?;
+    encode_key(vm, &key)
+}
+
+/// The script value of an encoded key from the server.
+pub(super) fn encoded_key_to_js<'gc>(
+    vm: &mut Interp<'gc>,
+    bytes: &[u8],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let key = IdbKey::decode(bytes)
+        .map_err(|_| vm.dom_exception("UnknownError", "corrupt stored key"))?;
+    idb_key_to_js(vm, &key)
 }
 
 /// Converts a JS value to a validated W3C `IndexedDB` 3.0 [`IdbKey`].
@@ -60,10 +76,10 @@ fn js_to_idb_key_inner<'gc>(
         return Err(vm.dom_exception("DataError", "key exceeds maximum nesting depth"));
     }
     if let Some(num) = vm.as_number(val) {
-        return IdbKey::number(num).map_err(|e| storage_fail(vm, &e));
+        return IdbKey::number(num).map_err(|_| data_error(vm, "NaN is not a valid key"));
     }
-    if let Some(text) = vm.primitive_string(val)? {
-        return Ok(IdbKey::text(&text));
+    if let Some(units) = vm.primitive_string_units(val)? {
+        return Ok(IdbKey::String(units));
     }
     let Some(cell) = val.cell else {
         return Err(vm.dom_exception("DataError", "value is not a valid IndexedDB key"));
@@ -71,7 +87,7 @@ fn js_to_idb_key_inner<'gc>(
     match vm.kind(cell)? {
         KIND_DATE => {
             let ms = vm.scope.get(cell).map_err(fail_gc)?.number();
-            IdbKey::date(ms).map_err(|e| storage_fail(vm, &e))
+            IdbKey::date(ms).map_err(|_| data_error(vm, "an invalid Date is not a valid key"))
         }
         KIND_ARRAY_BUFFER => {
             let bytes = read_array_buffer_bytes(vm, cell)?;
@@ -111,7 +127,7 @@ fn js_to_idb_key_inner<'gc>(
                 }
             }
             seen.remove(&raw);
-            IdbKey::array(items).map_err(|e| storage_fail(vm, &e))
+            IdbKey::array(items).map_err(|_| data_error(vm, "array key is nested too deeply"))
         }
         _ => Err(vm.dom_exception("DataError", "value is not a valid IndexedDB key")),
     }
@@ -135,10 +151,7 @@ pub(super) fn idb_key_to_js<'gc>(
             })?;
             Ok(Val::from_cell(cell))
         }
-        IdbKey::String(units) => {
-            let text = String::from_utf16_lossy(units);
-            vm.new_string(&text)
-        }
+        IdbKey::String(units) => vm.new_string_units(units),
         IdbKey::Binary(bytes) => {
             let buf = vm.alloc_buffer(
                 u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -223,8 +236,7 @@ pub(super) fn js_to_key_range<'gc>(
     if let Some(range) = extract_key_range(vm, val)? {
         return Ok(range);
     }
-    let key = js_to_idb_key(vm, val)?;
-    IdbKeyRange::only_key(&key).map_err(|e| storage_fail(vm, &e))
+    js_to_encoded_key(vm, val).map(IdbKeyRange::only)
 }
 
 /// Extracts an [`IdbKeyRange`] if `val` is a branded `IDBKeyRange` instance.
@@ -251,27 +263,20 @@ pub(super) fn extract_key_range<'gc>(
     let lower = if vm.is_undefined(lower_val) {
         None
     } else {
-        Some(
-            js_to_idb_key(vm, lower_val)?
-                .encode()
-                .map_err(|e| storage_fail(vm, &e))?,
-        )
+        Some(js_to_encoded_key(vm, lower_val)?)
     };
     let upper = if vm.is_undefined(upper_val) {
         None
     } else {
-        Some(
-            js_to_idb_key(vm, upper_val)?
-                .encode()
-                .map_err(|e| storage_fail(vm, &e))?,
-        )
+        Some(js_to_encoded_key(vm, upper_val)?)
     };
     Ok(match (lower, upper) {
         (None, None) => Some(IdbKeyRange::all()),
         (Some(l), None) => Some(IdbKeyRange::lower_bound(l, lower_open)),
         (None, Some(u)) => Some(IdbKeyRange::upper_bound(u, upper_open)),
         (Some(l), Some(u)) => Some(
-            IdbKeyRange::bound(l, u, lower_open, upper_open).map_err(|e| storage_fail(vm, &e))?,
+            IdbKeyRange::bound(l, u, lower_open, upper_open)
+                .map_err(|_| data_error(vm, "the lower bound is above the upper bound"))?,
         ),
     })
 }
@@ -807,12 +812,12 @@ fn read_array_buffer_bytes<'gc>(
     }
     let store = vm
         .scope
-        .external::<Vec<u8>>(
+        .external::<DataBlock>(
             ExternalHandle::from_raw(handle),
             ExternalTypeTag::BACKING_STORE,
         )
         .map_err(fail_gc)?;
-    Ok(store.clone())
+    Ok(store.with_bytes(<[u8]>::to_vec))
 }
 
 fn read_view_bytes<'gc>(vm: &mut Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<Vec<u8>, Fail<'gc>> {

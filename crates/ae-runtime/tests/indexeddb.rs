@@ -1,14 +1,43 @@
 //! End-to-end W3C `IndexedDB` 3.0 JavaScript runtime tests over `WindowProxy`.
 
-use ae_runtime::WindowProxy;
+use ae_base::StoragePartitionId;
+use ae_runtime::{WEB_STORAGE_BOTTLE_QUOTA, WebStorageRuntime, WindowProxy};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-fn idb_page() -> TestResult<WindowProxy> {
+const URL: &str = "https://idb.example/app.html";
+
+fn storage() -> WebStorageRuntime {
+    WebStorageRuntime::in_memory(
+        StoragePartitionId::new(1),
+        256 * 1024 * 1024,
+        WEB_STORAGE_BOTTLE_QUOTA,
+    )
+}
+
+/// A document of [`URL`] with storage installed as an embedder installs it.
+fn page_of(storage: &WebStorageRuntime) -> TestResult<WindowProxy> {
     let mut window = WindowProxy::new()?;
     window.install_dom()?;
-    window.set_url_base("https://idb.example/app.html")?;
+    window.set_url_base(URL)?;
+    let context = storage.create_top_level_context(URL)?;
+    window.install_web_storage(&context)?;
     Ok(window)
+}
+
+fn idb_page() -> TestResult<WindowProxy> {
+    page_of(&storage())
+}
+
+/// Runs the page's tasks until none is left.
+fn settle(page: &mut WindowProxy) -> TestResult {
+    for _ in 0..100_000 {
+        let Some(due) = page.next_timer_deadline()? else {
+            return Ok(());
+        };
+        page.run_due_timers(due)?;
+    }
+    Err("the page never became idle".into())
 }
 
 #[test]
@@ -117,7 +146,7 @@ fn indexed_db_full_lifecycle_indexes_cursors_and_rollback() -> TestResult {
         };
         "#,
     )?;
-    let _ = page.run_due_timers(0)?;
+    settle(&mut page)?;
     let out = page.eval("log.join(';')")?.value;
     assert_eq!(
         out,

@@ -8,15 +8,10 @@ use ae_storage_kv::{Bound, KeyRange, Scan};
 
 use crate::error::StorageError;
 
-pub(crate) const TAG_DATABASE: u8 = 1;
-pub(crate) const TAG_STORE: u8 = 2;
-pub(crate) const TAG_RECORD: u8 = 3;
-pub(crate) const TAG_INDEX: u8 = 4;
 pub(crate) const TAG_OPFS: u8 = 5;
 pub(crate) const TAG_CACHE: u8 = 6;
 pub(crate) const TAG_WEB_STORAGE: u8 = 7;
 pub(crate) const TAG_WEB_STORAGE_META: u8 = 8;
-pub(crate) const TAG_KEY_GEN: u8 = 9;
 
 pub(crate) fn key_with(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();

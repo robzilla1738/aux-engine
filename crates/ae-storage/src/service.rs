@@ -17,6 +17,8 @@ use ae_storage_kv::{DurableOptions, DurableStore, KeyRange};
 
 use crate::crypto::{DigestAlgorithm, digest_bytes};
 use crate::error::StorageError;
+use crate::idb_server::IdbServer;
+use crate::idb_server::proto as idb;
 use crate::quota::StorageEstimate;
 use crate::{DurablePartition, Partition, StorageSnapshot, StorageTx, TxMode};
 
@@ -100,6 +102,16 @@ impl StorageBucketKey {
     }
 }
 
+/// `IndexedDB` keeps its records in a store of their own beside the bucket's,
+/// so the smaller Web Storage allowance does not apply to them. The control
+/// character keeps the name apart from any bucket a page can create.
+fn idb_bucket(key: &StorageBucketKey) -> StorageBucketKey {
+    StorageBucketKey {
+        bucket: format!("{}\u{1}idb", key.bucket),
+        ..key.clone()
+    }
+}
+
 #[derive(Debug)]
 enum BucketStore {
     Memory(Partition),
@@ -135,10 +147,10 @@ impl BucketStore {
         }
     }
 
-    fn commit(&mut self, tx: StorageTx) -> Result<u64, StorageError> {
+    fn commit(&mut self, tx: StorageTx, strict: bool) -> Result<u64, StorageError> {
         match self {
             Self::Memory(p) => p.commit(tx),
-            Self::Durable(p) => p.commit(tx),
+            Self::Durable(p) => p.commit_with_durability(tx, strict),
         }
     }
 
@@ -181,6 +193,7 @@ pub struct StorageService {
     profile_dir: Option<PathBuf>,
     registry: Option<DurableStore>,
     buckets: BTreeMap<StorageBucketKey, BucketEntry>,
+    idb: IdbServer,
 }
 
 impl StorageService {
@@ -193,6 +206,7 @@ impl StorageService {
             profile_dir: None,
             registry: None,
             buckets: BTreeMap::new(),
+            idb: IdbServer::default(),
         }
     }
 
@@ -216,6 +230,7 @@ impl StorageService {
             profile_dir: Some(profile_dir.to_path_buf()),
             registry: Some(registry),
             buckets: BTreeMap::new(),
+            idb: IdbServer::default(),
         };
         service.load_registry()?;
         Ok(service)
@@ -378,6 +393,15 @@ impl StorageService {
     /// Returns [`StorageError::UnknownOrigin`], [`StorageError::Conflict`],
     /// [`StorageError::QuotaExceeded`], or persistence errors.
     pub fn commit(&mut self, key: &StorageBucketKey, tx: StorageTx) -> Result<u64, StorageError> {
+        self.commit_with_durability(key, tx, false)
+    }
+
+    fn commit_with_durability(
+        &mut self,
+        key: &StorageBucketKey,
+        tx: StorageTx,
+        strict: bool,
+    ) -> Result<u64, StorageError> {
         let clock = self.next_clock();
         let Some(target) = self.buckets.get(key) else {
             return Err(StorageError::UnknownOrigin);
@@ -438,12 +462,81 @@ impl StorageService {
             .get_mut(key)
             .ok_or(StorageError::UnknownOrigin)?;
         let store = entry.store.as_mut().ok_or(StorageError::Corrupt)?;
-        let rev = store.commit(tx)?;
+        let rev = store.commit(tx, strict)?;
         entry.meta.last_used = clock;
         entry.meta.cached_usage = store.used();
         let meta_snapshot = entry.meta.clone();
         self.save_bucket_meta(key, &meta_snapshot)?;
+        if strict && let Some(registry) = self.registry.as_mut() {
+            registry.sync()?;
+        }
         Ok(rev)
+    }
+
+    /// Runs `IndexedDB` commands from one page against the databases of `key`
+    /// and returns the events waiting for that page. The caller fixes `key`;
+    /// nothing in a command can name another.
+    pub fn idb(
+        &mut self,
+        key: &StorageBucketKey,
+        client: u64,
+        commands: Vec<idb::Command>,
+    ) -> Vec<idb::Event> {
+        self.idb_submit(key, client, commands);
+        self.idb.take(client)
+    }
+
+    /// [`Self::idb`] leaving the events queued for a later call.
+    pub fn idb_submit(&mut self, key: &StorageBucketKey, client: u64, commands: Vec<idb::Command>) {
+        let mut server = std::mem::take(&mut self.idb);
+        server.submit(self, key, client, commands);
+        self.idb = server;
+    }
+
+    /// Committed `IndexedDB` data of `key`; empty if nothing was ever written.
+    pub(crate) fn idb_snapshot(
+        &mut self,
+        key: &StorageBucketKey,
+    ) -> Result<ae_storage_kv::Snapshot, StorageError> {
+        Ok(match self.try_snapshot(&idb_bucket(key))? {
+            Some(snapshot) => snapshot.into_kv(),
+            None => ae_storage_kv::Store::new().snapshot(),
+        })
+    }
+
+    /// Writes one `IndexedDB` transaction's changes in a single commit.
+    pub(crate) fn idb_commit(
+        &mut self,
+        key: &StorageBucketKey,
+        writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        strict: bool,
+    ) -> Result<(), StorageError> {
+        let bucket = idb_bucket(key);
+        let mut tx = self.begin(&bucket, TxMode::ReadWrite, self.total_quota)?;
+        tx.apply(writes)?;
+        self.commit_with_durability(&bucket, tx, strict)?;
+        self.protect_databases(key)
+    }
+
+    /// A persisted bucket's databases are persisted with it.
+    fn protect_databases(&mut self, key: &StorageBucketKey) -> Result<(), StorageError> {
+        if !self
+            .buckets
+            .get(key)
+            .is_some_and(|entry| entry.meta.persisted)
+        {
+            return Ok(());
+        }
+        let databases = idb_bucket(key);
+        let Some(entry) = self.buckets.get_mut(&databases) else {
+            return Ok(());
+        };
+        if entry.meta.persisted {
+            return Ok(());
+        }
+        entry.meta.persisted = true;
+        let meta = entry.meta.clone();
+        self.save_bucket_meta(&databases, &meta)
     }
 
     /// Returns usage and shared quota for `key` (`navigator.storage.estimate()`).
@@ -452,10 +545,14 @@ impl StorageService {
     /// Returns [`StorageError::UnknownOrigin`] when `key` has not been created.
     pub fn estimate(&self, key: &StorageBucketKey) -> Result<StorageEstimate, StorageError> {
         let entry = self.buckets.get(key).ok_or(StorageError::UnknownOrigin)?;
-        let usage = entry
-            .store
-            .as_ref()
-            .map_or(entry.meta.cached_usage, BucketStore::used);
+        let used = |entry: &BucketEntry| {
+            entry
+                .store
+                .as_ref()
+                .map_or(entry.meta.cached_usage, BucketStore::used)
+        };
+        let databases = self.buckets.get(&idb_bucket(key)).map_or(0, used);
+        let usage = used(entry).saturating_add(databases);
         Ok(StorageEstimate {
             usage,
             quota: self.total_quota,
@@ -474,6 +571,7 @@ impl StorageService {
         entry.meta.persisted = true;
         let meta_snapshot = entry.meta.clone();
         self.save_bucket_meta(key, &meta_snapshot)?;
+        self.protect_databases(key)?;
         Ok(true)
     }
 
@@ -512,6 +610,10 @@ impl StorageService {
         entry.meta.cached_usage = 0;
         let meta_snapshot = entry.meta.clone();
         self.save_bucket_meta(key, &meta_snapshot)?;
+        let databases = idb_bucket(key);
+        if self.buckets.contains_key(&databases) {
+            return Ok(removed.saturating_add(self.clear_bucket(&databases)?));
+        }
         Ok(removed)
     }
 

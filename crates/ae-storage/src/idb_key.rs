@@ -364,6 +364,31 @@ impl IdbKeyPath {
     /// # Errors
     /// Returns [`StorageError::DataClone`] if the path is invalid for injection or
     /// traverses a non-object value.
+    /// Whether [`Self::inject`] can write a key into `root`: every value on the
+    /// way is an object, or is absent and will be created.
+    ///
+    /// Spec: W3C `IndexedDB` 3.0 §7.2, "check that a key could be injected".
+    #[must_use]
+    pub fn can_inject(&self, graph: &Graph, root: NodeId) -> bool {
+        let Self::Single(segments) = self else {
+            return false;
+        };
+        let Some((_, parents)) = segments.split_last() else {
+            return false;
+        };
+        let mut cursor = root;
+        for segment in parents {
+            let Some(ValueNode::Object(props)) = graph.get(cursor) else {
+                return false;
+            };
+            match props.iter().find(|(name, _)| name == segment) {
+                Some((_, child)) => cursor = *child,
+                None => return true,
+            }
+        }
+        matches!(graph.get(cursor), Some(ValueNode::Object(_)))
+    }
+
     pub fn inject(
         &self,
         graph: &mut Graph,
@@ -764,6 +789,14 @@ fn decode_from(bytes: &[u8], depth: usize) -> Result<(IdbKey, &[u8]), StorageErr
     }
 }
 
+/// Splits `bytes` after the one encoded key it starts with.
+pub(crate) fn split_encoded(bytes: &[u8]) -> Result<(&[u8], &[u8]), StorageError> {
+    let (_, rest) = decode_from(bytes, 0)?;
+    bytes
+        .split_at_checked(bytes.len() - rest.len())
+        .ok_or(StorageError::Corrupt)
+}
+
 fn parse_segments(path: &str) -> Result<Vec<String>, StorageError> {
     if path.is_empty() {
         return Ok(Vec::new());
@@ -783,8 +816,11 @@ fn is_valid_ident(seg: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    let start_ok = first.is_ascii_alphabetic() || first == '_' || first == '$';
-    start_ok && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    // ECMAScript `IdentifierName`, with the Unicode letter and digit classes
+    // standing for `ID_Start` and `ID_Continue`.
+    let start_ok = first.is_alphabetic() || first == '_' || first == '$';
+    start_ok
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '\u{200c}' | '\u{200d}'))
 }
 
 fn encode_segments(out: &mut Vec<u8>, segs: &[String]) -> Result<(), StorageError> {

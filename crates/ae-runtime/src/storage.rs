@@ -11,9 +11,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_dom::{EventInit, StorageEvent as DomStorageEvent, StorageEventInit};
+use ae_js_vm::IdbHost;
+use ae_storage::idb;
 use ae_storage::{
     DEFAULT_BUCKET_NAME, Partition, StorageBucketKey, StorageError, StorageService, TxMode,
     WebStorageArea, WebStorageItem, WebStorageSet,
@@ -236,6 +240,24 @@ pub trait LocalStorageBackend {
     fn process_info(&self) -> Option<(u32, u64)> {
         None
     }
+
+    /// Sends `IndexedDB` commands from page `client` for the databases of
+    /// `key`, without waiting for them to be carried out.
+    fn idb_send(&mut self, key: &StorageBucketKey, client: u64, commands: Vec<idb::Command>);
+
+    /// The events waiting for page `client`, waiting up to `wait` for the reply
+    /// to commands already sent when there are none.
+    fn idb_receive(
+        &mut self,
+        key: &StorageBucketKey,
+        client: u64,
+        wait: Duration,
+    ) -> Vec<idb::Event>;
+
+    /// Whether commands from `client` still await their reply.
+    fn idb_awaiting(&self, _client: u64) -> bool {
+        false
+    }
 }
 
 impl LocalStorageBackend for StorageService {
@@ -249,6 +271,19 @@ impl LocalStorageBackend for StorageService {
 
     fn sync_all(&mut self) -> Result<(), StorageError> {
         Self::sync_all(self)
+    }
+
+    fn idb_send(&mut self, key: &StorageBucketKey, client: u64, commands: Vec<idb::Command>) {
+        self.idb_submit(key, client, commands);
+    }
+
+    fn idb_receive(
+        &mut self,
+        key: &StorageBucketKey,
+        client: u64,
+        _wait: Duration,
+    ) -> Vec<idb::Event> {
+        self.idb(key, client, Vec::new())
     }
 
     fn estimate(&mut self, key: &StorageBucketKey) -> Result<StorageEstimate, StorageError> {
@@ -1374,6 +1409,72 @@ fn require_enabled_tuple_context(
     context.top_level_site.as_ref().ok_or_else(|| {
         WebStorageError::Security("Access is denied for this document's opaque site".to_owned())
     })
+}
+
+/// Page numbers, unique across the runtimes that may share a storage process.
+static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
+
+impl StorageContext {
+    /// The `IndexedDB` host of this context's document. The storage key is
+    /// fixed here, from the context the embedder created; nothing the page
+    /// sends can change it. `None` where the document may not use storage.
+    #[must_use]
+    pub fn indexed_db(&self) -> Option<Box<dyn IdbHost>> {
+        let state = self.runtime.state.try_borrow().ok()?;
+        let context = state.contexts.get(&self.id)?;
+        let key = local_bucket_key(state.partition_id, context, state.storage_enabled).ok()?;
+        Some(Box::new(DatabaseHost {
+            runtime: self.runtime.clone(),
+            key,
+            page: NEXT_PAGE.fetch_add(1, Ordering::Relaxed),
+        }))
+    }
+}
+
+/// One document's channel to the database server of its storage key.
+struct DatabaseHost {
+    runtime: WebStorageRuntime,
+    key: StorageBucketKey,
+    page: u64,
+}
+
+impl IdbHost for DatabaseHost {
+    fn storage_key(&self) -> String {
+        format!(
+            "{}\0{}\0{}\0{}",
+            self.key.partition.raw(),
+            self.key.top_level_site,
+            self.key.origin,
+            self.key.bucket
+        )
+    }
+
+    fn send(&mut self, commands: Vec<idb::Command>) {
+        if let Ok(mut state) = self.runtime.state.try_borrow_mut() {
+            state.local_backend.idb_send(&self.key, self.page, commands);
+        }
+    }
+
+    fn receive(&mut self, wait: Duration) -> Vec<idb::Event> {
+        match self.runtime.state.try_borrow_mut() {
+            Ok(mut state) => state.local_backend.idb_receive(&self.key, self.page, wait),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn awaiting_reply(&self) -> bool {
+        self.runtime
+            .state
+            .try_borrow()
+            .is_ok_and(|state| state.local_backend.idb_awaiting(self.page))
+    }
+}
+
+impl Drop for DatabaseHost {
+    /// The document is gone: its transactions abort and connections close.
+    fn drop(&mut self) {
+        self.send(vec![idb::Command::Disconnect]);
+    }
 }
 
 fn local_bucket_key(

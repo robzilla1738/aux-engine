@@ -26,6 +26,9 @@ mod wal;
 pub use durable::{Durability, DurableOptions, DurableStore, SharedDurableStore, StoreStats};
 pub use tree::{Bound, KeyRange};
 
+/// One stored key with its value.
+pub type Entry = (Vec<u8>, Vec<u8>);
+
 /// One mutation captured in a [`Transaction`] write set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteOp {
@@ -367,7 +370,7 @@ impl Snapshot {
     /// # Errors
     /// Returns [`KvError::Corrupt`] or [`KvError::Io`] when a backing page or
     /// blob cannot be read or fails checksum verification.
-    pub fn last(&self, range: &KeyRange) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvError> {
+    pub fn last(&self, range: &KeyRange) -> Result<Option<Entry>, KvError> {
         match &self.inner {
             SnapshotInner::Memory { root, .. } => Ok(tree::last(root, &range.upper)
                 .filter(|(key, _)| match &range.lower {

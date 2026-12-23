@@ -13,6 +13,7 @@
 //!
 //! Absent: a headed OS window (see `ae-shell` and `HostSurface`).
 
+mod database_thread;
 pub mod host;
 #[cfg(test)]
 mod json;

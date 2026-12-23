@@ -107,6 +107,7 @@ fn decoration(
         thickness,
         offset,
         face: None,
+        underline_right: false,
     })
 }
 
@@ -437,7 +438,7 @@ fn vertical_runs_carry_their_lines_down_the_column() -> TestResult {
             line(TextDecorationLine::Overline)?,
         ],
     )?;
-    upright.orientation = LineOrientation::ColumnUnderLeft;
+    upright.orientation = LineOrientation::Column;
     let column = upright.bounds;
     let em = upright.face.size_px;
     let scene = lower_with(&display_list(upright)?, &mut Provider::new())?;
@@ -452,10 +453,28 @@ fn vertical_runs_carry_their_lines_down_the_column() -> TestResult {
     Ok(())
 }
 
-/// Spec: CSS Writing Modes 4 §4.1 and §6. `sideways-lr` turns its text so that
-/// the under side is on the right.
+/// Spec: CSS Writing Modes 4 §4.1 and CSS Text Decoration 4 §2.7. `sideways-lr`
+/// turns its text so that the under side is on the right. In vertical
+/// typographic mode `text-underline-position: right` puts it there too, and it
+/// changes nothing for turned text.
 #[test]
-fn sideways_lr_runs_put_the_underline_on_the_right() -> TestResult {
+fn vertical_underlines_go_right_for_sideways_lr_and_on_request() -> TestResult {
+    for (orientation, asks_right, on_right) in [
+        (LineOrientation::SidewaysUnderRight, false, true),
+        (LineOrientation::Column, true, true),
+        (LineOrientation::Column, false, false),
+        (LineOrientation::SidewaysUnderLeft, true, false),
+    ] {
+        check_column_sides(orientation, asks_right, on_right)?;
+    }
+    Ok(())
+}
+
+fn check_column_sides(
+    orientation: LineOrientation,
+    asks_right: bool,
+    on_right: bool,
+) -> TestResult {
     let line = |kind| {
         decoration(
             kind,
@@ -463,6 +482,10 @@ fn sideways_lr_runs_put_the_underline_on_the_right() -> TestResult {
             DecorationMetric::Px(2.0),
             DecorationMetric::Auto,
         )
+        .map(|line| TextDecoration {
+            underline_right: asks_right,
+            ..line
+        })
     };
     let mut turned = run(
         vec![glyph(3, 0.0, BASELINE)],
@@ -471,17 +494,22 @@ fn sideways_lr_runs_put_the_underline_on_the_right() -> TestResult {
             line(TextDecorationLine::Overline)?,
         ],
     )?;
-    turned.orientation = LineOrientation::ColumnUnderRight;
+    turned.orientation = orientation;
     let column = turned.bounds;
     let em = turned.face.size_px;
     let scene = lower_with(&display_list(turned)?, &mut Provider::new())?;
     let rect = |x0, x1| Rect::new(x0, column.y0, x1, column.y1).map_err(|e| e.to_string());
+    let left = rect(column.x0 - 2.0, column.x0)?;
+    let right = rect(column.x0 + em, column.x0 + em + 2.0)?;
+    let underline_then_overline = if on_right {
+        [right, left]
+    } else {
+        [left, right]
+    };
     assert_eq!(
         solid_rects(&scene)?,
-        [
-            rect(column.x0 + em, column.x0 + em + 2.0)?,
-            rect(column.x0 - 2.0, column.x0)?,
-        ]
+        underline_then_overline,
+        "{orientation:?}, asking right: {asks_right}"
     );
     Ok(())
 }

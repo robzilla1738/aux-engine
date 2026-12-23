@@ -235,27 +235,26 @@ impl Resolver<'_, '_> {
             )));
         }
         // Spec: CSS Writing Modes 4 §4.1: in a vertical line the under side of
-        // upright text is its left and the over side its right; `sideways-lr`
-        // turns the text the other way, so they trade places.
+        // text is its left and the over side its right; `sideways-lr` turns the
+        // text the other way, so they trade places. So does
+        // `text-underline-position: right` in vertical typographic mode (CSS
+        // Text Decoration 4 §2.7).
         let gap = match decoration.offset {
             DecorationMetric::Px(value) => value,
             DecorationMetric::Auto => 0.0,
         };
-        let position = match (self.run.orientation, decoration.line) {
-            (LineOrientation::Horizontal, _) => LinePosition::At(offset),
-            (LineOrientation::ColumnUnderLeft, TextDecorationLine::Underline) => {
-                LinePosition::Before(gap)
-            }
-            (LineOrientation::ColumnUnderRight, TextDecorationLine::Underline) => {
-                LinePosition::At(em + gap)
-            }
-            (LineOrientation::ColumnUnderLeft, TextDecorationLine::Overline) => {
-                LinePosition::At(em)
-            }
-            (LineOrientation::ColumnUnderRight, TextDecorationLine::Overline) => {
-                LinePosition::Before(0.0)
-            }
-            (_, TextDecorationLine::LineThrough) => LinePosition::At((em - thickness) * 0.5),
+        let under_right = match self.run.orientation {
+            LineOrientation::Horizontal | LineOrientation::SidewaysUnderLeft => false,
+            LineOrientation::SidewaysUnderRight => true,
+            LineOrientation::Column => decoration.underline_right,
+        };
+        let position = match decoration.line {
+            _ if self.run.orientation == LineOrientation::Horizontal => LinePosition::At(offset),
+            TextDecorationLine::Underline if under_right => LinePosition::At(em + gap),
+            TextDecorationLine::Underline => LinePosition::Before(gap),
+            TextDecorationLine::Overline if under_right => LinePosition::Before(0.0),
+            TextDecorationLine::Overline => LinePosition::At(em),
+            TextDecorationLine::LineThrough => LinePosition::At((em - thickness) * 0.5),
         };
         Ok(LineStroke {
             position,

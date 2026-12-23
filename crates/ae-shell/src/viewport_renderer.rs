@@ -5017,6 +5017,12 @@ fn decorate_text(
                 // A stale node has no ancestors to decorate it.
                 |node| document.flat_tree_parent(node, &slots).ok().flatten(),
                 |node| cascade.style(node).cloned(),
+                |node| {
+                    ["lang", "xml:lang"].into_iter().find_map(|name| {
+                        let value = document.attribute(node, name).ok().flatten()?;
+                        Some(value.to_string())
+                    })
+                },
             );
         }
         for child in fragment.children.iter().rev() {

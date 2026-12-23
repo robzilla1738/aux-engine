@@ -1246,7 +1246,16 @@ fn decorate(fragment: &Fragment, element: Option<NodeSlot>, slot: NodeSlot, ctx:
         // A stale node has no ancestors to decorate it.
         |node| document.flat_tree_parent(node, ctx.slots).ok().flatten(),
         |node| cascade.style(node).cloned(),
+        |node| declared_language(document, node),
     );
+}
+
+/// The language `node` declares itself (WHATWG HTML §3.2.6.1).
+fn declared_language(document: &Document, node: NodeSlot) -> Option<String> {
+    ["lang", "xml:lang"].into_iter().find_map(|name| {
+        let value = document.attribute(node, name).ok().flatten()?;
+        Some(value.to_string())
+    })
 }
 
 /// Keys every fragment in pre-order using an explicit stack so deeply nested

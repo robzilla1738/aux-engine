@@ -1390,6 +1390,7 @@ impl Recorder<'_> {
             self.selection.contains(&slot),
             inline_box_painted,
             text::Ancestry {
+                underline_right: self.decorators.underline_right(slot),
                 lines: above.as_ref(),
                 line_baseline: self.current_line.map(|(_, baseline)| baseline),
             },

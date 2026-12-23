@@ -202,21 +202,29 @@ pub struct TextDecoration {
     /// The decorating box's face, whose metrics `auto` values use, when it is
     /// an ancestor of the run. `None` is the run's own face.
     pub face: Option<Arc<FontFaceId>>,
+    /// The box asks for `text-underline-position: right`, which in vertical
+    /// typographic mode puts its underline on the right and its overline on the
+    /// left.
+    pub underline_right: bool,
 }
 
 /// Which way a run's decoration lines lie.
 ///
-/// Spec: CSS Writing Modes 4 §4.1 and §6.
+/// Spec: CSS Writing Modes 4 §4.1 and §6; CSS Text Decoration 4 §2.7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LineOrientation {
     /// Across the page, under the text's baseline.
     #[default]
     Horizontal,
-    /// Down the column, with the under side on the left.
-    ColumnUnderLeft,
-    /// Down the column, with the under side on the right, as `sideways-lr`
-    /// turns its text.
-    ColumnUnderRight,
+    /// Down a column set in vertical typographic mode. The under side is on the
+    /// left unless the decorating box asks for the right.
+    Column,
+    /// Down a column of text turned clockwise, under side on the left, as
+    /// `sideways-rl` and `text-orientation: sideways` set it.
+    SidewaysUnderLeft,
+    /// Down a column of text turned counterclockwise, under side on the right,
+    /// as `sideways-lr` sets it.
+    SidewaysUnderRight,
 }
 
 /// The lines a run's ancestors draw across it.
@@ -464,7 +472,7 @@ pub(super) fn emit_text(
     let own = if boxless {
         Ok(Vec::new())
     } else {
-        self::decorations(style, fill_color, face.size_px)
+        self::decorations(style, fill_color, face.size_px, ancestry.underline_right)
     };
     let decorations = own.unwrap_or_else(|Unresolved| {
         diagnostics.unresolved_decorations += 1;
@@ -520,22 +528,53 @@ pub(super) fn emit_text(
 
 /// The orientation of the lines of text set in `style`'s writing mode.
 fn line_orientation(style: &ComputedStyle) -> LineOrientation {
+    let is = |property, value: &str| {
+        matches!(
+            style.get(property),
+            Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case(value)
+        )
+    };
     match style.get("writing-mode") {
         Some(PropertyValue::Keyword(keyword)) if !keyword.eq_ignore_ascii_case("horizontal-tb") => {
             if keyword.eq_ignore_ascii_case("sideways-lr") {
-                LineOrientation::ColumnUnderRight
+                LineOrientation::SidewaysUnderRight
+            } else if keyword.eq_ignore_ascii_case("sideways-rl")
+                || is("text-orientation", "sideways")
+            {
+                LineOrientation::SidewaysUnderLeft
             } else {
-                LineOrientation::ColumnUnderLeft
+                LineOrientation::Column
             }
         }
         _ => LineOrientation::Horizontal,
     }
 }
 
+/// The side `text-underline-position` puts a vertical underline on: the one it
+/// names, else the one the language calls for.
+///
+/// Spec: CSS Text Decoration 4 §2.7.
+fn underline_right(style: &ComputedStyle, right_by_language: bool) -> bool {
+    let names = |side: &str| match style.get("text-underline-position") {
+        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case(side),
+        Some(PropertyValue::Tokens(tokens)) => tokens.iter().any(|token| {
+            matches!(
+                token,
+                ComponentValue::PreservedToken(Token::Ident(ident))
+                    if ident.eq_ignore_ascii_case(side)
+            )
+        }),
+        _ => false,
+    };
+    names("right") || (right_by_language && !names("left"))
+}
+
 /// What lies above a text run: the lines of its decorating boxes and the
 /// baseline of its line box.
 #[derive(Clone, Copy)]
 pub(super) struct Ancestry<'a> {
+    /// The run's language puts an `auto` vertical underline on the right.
+    pub(super) underline_right: bool,
     pub(super) lines: Option<&'a Arc<[TextDecoration]>>,
     pub(super) line_baseline: Option<f32>,
 }
@@ -601,7 +640,8 @@ fn box_lines(
     let style = &decorating.style;
     let face = face_id(&decorating.metrics)?;
     let color = text_fill_color(style, text_color(style)?)?;
-    let mut lines = decorations(style, color, face_id(style)?.size_px)?;
+    let size = face_id(style)?.size_px;
+    let mut lines = decorations(style, color, size, decorating.underline_right)?;
     if !lines.is_empty() {
         let face = shared.face(face);
         for line in &mut lines {
@@ -654,6 +694,7 @@ impl SharedLines {
                 .hash(&mut hasher);
             }
             line.face.as_ref().map(Arc::as_ptr).hash(&mut hasher);
+            line.underline_right.hash(&mut hasher);
         }
         let known = self.lists.entry(hasher.finish()).or_default();
         if let Some(list) = known.iter().find(|list| list[..] == lines[..]) {
@@ -1096,6 +1137,7 @@ fn decorations(
     style: &ComputedStyle,
     text_color: LinearColor,
     size_px: f32,
+    right_by_language: bool,
 ) -> Result<Vec<TextDecoration>, Unresolved> {
     let lines = decoration_lines(style)?;
     if lines.is_empty() {
@@ -1128,6 +1170,7 @@ fn decorations(
                 }
             },
             face: None,
+            underline_right: underline_right(style, right_by_language),
         })
         .collect())
 }
@@ -1660,6 +1703,7 @@ mod tests {
             thickness: DecorationMetric::Px(px),
             offset: DecorationMetric::Auto,
             face: None,
+            underline_right: false,
         };
         let mut shared = SharedLines::default();
         let first = shared.list(vec![line(1.0); 3]);
@@ -1699,6 +1743,7 @@ mod tests {
                 },
                 |node| (node.raw_index() == 1).then(|| NodeSlot::new(0, 0)),
                 |node| (node.raw_index() == 0).then(|| Arc::clone(&outer)),
+                |_| None,
             );
         }
         let mut builder = DisplayListBuilder::new(&tree, &map);

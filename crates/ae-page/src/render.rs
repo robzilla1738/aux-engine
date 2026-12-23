@@ -1994,6 +1994,36 @@ mod tests {
         Ok(())
     }
 
+    /// Spec: CSS Text Decoration 4 §2.7 and Appendix B: vertical Japanese is
+    /// underlined on the right unless the page says otherwise, and turned text
+    /// has one under side whatever it says.
+    #[test]
+    fn a_vertical_underline_takes_its_side_from_the_language_and_the_property() -> TestResult {
+        let page = |lang: &str, rules: &str| {
+            decorated_page(
+                &format!("div {{ writing-mode: vertical-rl; height: 80px }} {rules}"),
+                &format!("<div lang=\"{lang}\"><u>MMMM</u></div>"),
+            )
+        };
+        let right = page("en", "u { text-underline-position: right }")?;
+        let left = page("en", "")?;
+        assert!(!right.same_pixels(&left));
+        assert!(page("ja-JP", "")?.same_pixels(&right));
+        assert!(page("zh", "")?.same_pixels(&left));
+        assert!(page("ja", "u { text-underline-position: left }")?.same_pixels(&left));
+        for turned in [
+            "div { writing-mode: sideways-rl }",
+            "div { writing-mode: sideways-lr }",
+            "div { text-orientation: sideways }",
+        ] {
+            assert!(
+                page("ja", turned)?.same_pixels(&page("en", turned)?),
+                "{turned}"
+            );
+        }
+        Ok(())
+    }
+
     /// Spec: CSS Values 4 §6: a zero length needs no unit.
     #[test]
     fn a_unitless_zero_underline_offset_keeps_the_underline() -> TestResult {

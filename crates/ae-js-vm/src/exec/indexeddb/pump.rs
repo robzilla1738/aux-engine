@@ -70,6 +70,11 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         self.idb.flush();
+        // A zero-delay task queued from inside delivery would run again at
+        // once, and rendering would never get a turn.
+        if self.idb.delivering {
+            return Ok(());
+        }
         self.idb_schedule(0)
     }
 
@@ -86,20 +91,31 @@ impl<'gc> Interp<'gc> {
     }
 }
 
-/// The delivery task: hands out events until the slice is used, waiting within
-/// it for replies that are on their way.
+/// The delivery task.
 pub(super) fn run<'gc>(vm: &mut Interp<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     vm.idb.pump_scheduled = false;
+    vm.idb.delivering = true;
+    let delivered = deliver_slice(vm);
+    vm.idb.delivering = false;
+    delivered?;
+    if !vm.idb.inbox.is_empty() || vm.idb.awaiting_reply() {
+        vm.idb_schedule(1)?;
+    }
+    Ok(Val::undef())
+}
+
+/// Hands out events until the slice is used, waiting within it for replies
+/// that are on their way.
+fn deliver_slice<'gc>(vm: &mut Interp<'gc>) -> Result<(), Fail<'gc>> {
     vm.idb_checkpoint()?;
     vm.idb.receive(Duration::ZERO);
     let started = Instant::now();
-    loop {
+    while started.elapsed() < SLICE {
         if vm.idb.inbox.is_empty() {
-            let left = SLICE.saturating_sub(started.elapsed());
-            if left.is_zero() || !vm.idb.awaiting_reply() {
+            if !vm.idb.awaiting_reply() {
                 break;
             }
-            vm.idb.receive(left);
+            vm.idb.receive(SLICE.saturating_sub(started.elapsed()));
         }
         let Some(next) = vm.idb.inbox.pop_front() else {
             break;
@@ -114,14 +130,8 @@ pub(super) fn run<'gc>(vm: &mut Interp<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         }
         vm.idb.flush();
         vm.idb.receive(Duration::ZERO);
-        if started.elapsed() >= SLICE {
-            break;
-        }
     }
-    if !vm.idb.inbox.is_empty() || vm.idb.awaiting_reply() {
-        vm.idb_schedule(1)?;
-    }
-    Ok(Val::undef())
+    Ok(())
 }
 
 fn exception<'gc>(vm: &mut Interp<'gc>, name: &str, message: &str) -> Result<Val<'gc>, Fail<'gc>> {

@@ -355,6 +355,8 @@ pub(crate) struct IdbState {
     /// Transactions created by the running task, still active.
     fresh: Vec<u64>,
     pump_scheduled: bool,
+    /// The delivery task is running; it schedules its own continuation.
+    delivering: bool,
 }
 
 impl std::fmt::Debug for IdbState {

@@ -10,7 +10,7 @@
     "target/release/ae-renderer",
     "--negative-control"
   ],
-  "binarySha256": "4337e61be9604f928ffee7fd53e63aba6bf4c10b49bcdb065f7edb1f2568d921",
+  "binarySha256": "fc10cdfeaeb2f974f1fe78af60f296daed738c4e0f20426fe816a156b66a0827",
   "buildProfile": "release",
   "corpus": {
     "digest": null,
@@ -21,11 +21,11 @@
   "counts": {
     "crash": 0,
     "error": 0,
-    "executed": 4,
-    "fail": 1,
+    "executed": 6,
+    "fail": 2,
     "manual": 0,
-    "pass": 3,
-    "skip": 2,
+    "pass": 4,
+    "skip": 0,
     "timeout": 0,
     "total": 7,
     "unrun": 1
@@ -37,12 +37,12 @@
     "seed": null
   },
   "dirty": false,
-  "endedAt": "2026-12-23T00:47:08Z",
-  "engineSha": "31735ff19344f3a5c89d12f8a32beac3a0405b9d",
+  "endedAt": "2026-12-23T04:40:57Z",
+  "engineSha": "71a2630e27bcdad080eb60685509535c30d8dfc7",
   "estimate": null,
   "gate": "perf-lab/memory-negative-control",
   "host": {
-    "cpu": "AMD EPYC 9255 24-Core Processor",
+    "cpu": "AMD EPYC 9355P 32-Core Processor",
     "governor": null,
     "gpu": null,
     "kernel": "7.0.0-44-generic",
@@ -53,21 +53,21 @@
   "processModel": "multi-process",
   "rawSamples": {
     "path": "perf-lab-negative-control.json",
-    "sha256": "3af7448816c7204c2de0faf67d4daab19534b46d87c527811cc1e5614e3843a8"
+    "sha256": "9ac966ed7d757213e1f745c9119ddb9fba8dc14ca1ab692d168fdd732eaffeca"
   },
   "reference": null,
-  "runId": "2026-12-23T00:39:37Z-31735ff1",
+  "runId": "2026-12-23T04:36:10Z-71a2630e",
   "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
   "rustflags": null,
   "schema": "aux-engine/receipt/2",
   "selection": {
-    "expression": null,
+    "expression": "memory lab workarounds: tabs are spread 12 to a storage partition: one renderer holds at most 16 live views; page content is built by script after load: large document markup cannot be loaded",
     "inventoryCount": 7,
     "kind": "full"
   },
-  "startedAt": "2026-12-23T00:39:37Z",
+  "startedAt": "2026-12-23T04:36:10Z",
   "timeoutMs": null,
   "tolerance": null,
-  "toolSha": "31735ff19344f3a5c89d12f8a32beac3a0405b9d",
-  "treeHash": "954ae1929be1e4b63a73716f30344b95a4912c19"
+  "toolSha": "71a2630e27bcdad080eb60685509535c30d8dfc7",
+  "treeHash": "5839190649083684be1f110d9d9e74aebe6806c5"
 }

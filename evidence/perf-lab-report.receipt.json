@@ -7,14 +7,9 @@
     "--shell-bin",
     "target/release/ae-shell",
     "--renderer-bin",
-    "target/release/ae-renderer",
-    "--chrome-bin",
-    "/home/user/aux-engine/.corpora/oracles/chrome-for-testing/160.0.8195.7/chrome-linux64/chrome",
-    "--chromedriver-bin",
-    "/home/user/aux-engine/.corpora/oracles/chromedriver/160.0.8195.7/chromedriver-linux64/chromedriver",
-    "--chrome-headless"
+    "target/release/ae-renderer"
   ],
-  "binarySha256": "4337e61be9604f928ffee7fd53e63aba6bf4c10b49bcdb065f7edb1f2568d921",
+  "binarySha256": "fc10cdfeaeb2f974f1fe78af60f296daed738c4e0f20426fe816a156b66a0827",
   "buildProfile": "release",
   "corpus": {
     "digest": null,
@@ -25,14 +20,14 @@
   "counts": {
     "crash": 0,
     "error": 0,
-    "executed": 4,
-    "fail": 0,
+    "executed": 6,
+    "fail": 2,
     "manual": 0,
     "pass": 4,
-    "skip": 3,
+    "skip": 0,
     "timeout": 0,
     "total": 7,
-    "unrun": 0
+    "unrun": 1
   },
   "design": {
     "launches": 1,
@@ -41,12 +36,12 @@
     "seed": null
   },
   "dirty": false,
-  "endedAt": "2026-12-23T00:39:36Z",
-  "engineSha": "31735ff19344f3a5c89d12f8a32beac3a0405b9d",
+  "endedAt": "2026-12-23T04:36:10Z",
+  "engineSha": "71a2630e27bcdad080eb60685509535c30d8dfc7",
   "estimate": null,
   "gate": "perf-lab/local",
   "host": {
-    "cpu": "AMD EPYC 9255 24-Core Processor",
+    "cpu": "AMD EPYC 9355P 32-Core Processor",
     "governor": null,
     "gpu": null,
     "kernel": "7.0.0-44-generic",
@@ -57,29 +52,21 @@
   "processModel": "multi-process",
   "rawSamples": {
     "path": "perf-lab-report.json",
-    "sha256": "a536cb6efd6076c954b4290fe41f3578881cb113384b32dc588b83645c3f0851"
+    "sha256": "e891d8cbcd8876ba3a87119eb6c1d9152f4992aad8f28cc069a2d815c00e26ab"
   },
-  "reference": {
-    "flags": [
-      "--disable-field-trial-config",
-      "--headless=new"
-    ],
-    "name": "chrome-for-testing",
-    "sha256": "f82fb1cf40f3c5d88fc086df427da7fb8f897510f4fbdefb8386866e21a223f1",
-    "version": "Google Chrome for Testing 160.0.8195.7"
-  },
-  "runId": "2026-12-23T00:33:56Z-31735ff1",
+  "reference": null,
+  "runId": "2026-12-23T04:31:28Z-71a2630e",
   "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
   "rustflags": null,
   "schema": "aux-engine/receipt/2",
   "selection": {
-    "expression": null,
+    "expression": "memory lab workarounds: tabs are spread 12 to a storage partition: one renderer holds at most 16 live views; page content is built by script after load: large document markup cannot be loaded",
     "inventoryCount": 7,
     "kind": "full"
   },
-  "startedAt": "2026-12-23T00:33:56Z",
+  "startedAt": "2026-12-23T04:31:28Z",
   "timeoutMs": null,
   "tolerance": null,
-  "toolSha": "31735ff19344f3a5c89d12f8a32beac3a0405b9d",
-  "treeHash": "954ae1929be1e4b63a73716f30344b95a4912c19"
+  "toolSha": "71a2630e27bcdad080eb60685509535c30d8dfc7",
+  "treeHash": "5839190649083684be1f110d9d9e74aebe6806c5"
 }

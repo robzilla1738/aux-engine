@@ -552,21 +552,22 @@ struct Earlier<'a> {
 impl Earlier<'_> {
     /// Spec: Filter Effects 1 §9.3 — a missing `in`, or one naming no earlier
     /// result, is the previous primitive's output, or `SourceGraphic` for the
-    /// first primitive. `None` for the inputs this engine does not provide.
-    fn input(&self, node: &SvgNode<'_>, name: &str) -> Option<SvgFilterInput> {
+    /// first primitive. `BackgroundImage`, `BackgroundAlpha`, `FillPaint`, and
+    /// `StrokePaint` have no source here or in other browsers and read the
+    /// same way.
+    fn input(&self, node: &SvgNode<'_>, name: &str) -> SvgFilterInput {
         let previous = match self.count.checked_sub(1) {
             Some(index) => SvgFilterInput::Primitive(index),
             None => SvgFilterInput::SourceGraphic,
         };
-        Some(match node.attribute(name).map_or("", str::trim) {
+        match node.attribute(name).map_or("", str::trim) {
             "SourceGraphic" => SvgFilterInput::SourceGraphic,
             "SourceAlpha" => SvgFilterInput::SourceAlpha,
-            "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint" => return None,
             result => self
                 .names
                 .get(result)
                 .map_or(previous, |index| SvgFilterInput::Primitive(*index)),
-        })
+        }
     }
 }
 
@@ -733,8 +734,8 @@ fn parse_node(
     Some(SvgFilterPrimitive {
         kind,
         subregion,
-        input: earlier.input(node, "in")?,
-        input2: earlier.input(node, "in2")?,
+        input: earlier.input(node, "in"),
+        input2: earlier.input(node, "in2"),
     })
 }
 
@@ -779,7 +780,7 @@ fn parse_primitive(
                 .iter()
                 .filter(|child| child.name == "feMergeNode")
                 .map(|child| earlier.input(child, "in"))
-                .collect::<Option<_>>()?,
+                .collect(),
         }),
         "feComposite" => Some(parse_composite(node)),
         "feColorMatrix" => parse_color_matrix(node),

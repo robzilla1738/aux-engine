@@ -162,16 +162,16 @@ fn gradients_and_filters_resolve_in_their_own_shadow_tree() -> TestResult {
 
 #[test]
 fn unsupported_effects_are_counted_only_for_referenced_resources() -> TestResult {
-    // A `FillPaint` input cannot be evaluated: the referencing rect stays
-    // visible without its filter and is counted once. Lighting without a light
+    // A colour matrix of the wrong size cannot be evaluated: the referencing
+    // rect stays visible without its filter and is counted once. Lighting without a light
     // source outputs nothing, which is not a refusal. The radial gradient and
     // the unused filter are fully supported.
     let page = render_html(
         r#"<!doctype html><style>body{margin:0}svg{display:block}</style>
     <svg width="30" height="10">
       <defs>
-        <filter id="unused"><feGaussianBlur in="FillPaint"/></filter>
-        <filter id="bad"><feFlood/><feOffset in="FillPaint"/></filter>
+        <filter id="unused"><feColorMatrix values="1 0"/></filter>
+        <filter id="bad"><feFlood/><feColorMatrix values="1 0 0"/></filter>
         <filter id="dark"><feFlood/><feDiffuseLighting/></filter>
         <radialGradient id="radial"><stop stop-color="red"/></radialGradient>
       </defs>

@@ -6,7 +6,7 @@
 //! the result is emitted as one image display item, so filtered content works
 //! in every tiled CPU raster path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ae_css::Rgba;
@@ -741,38 +741,79 @@ fn tile(ctx: &EvalCtx, input: &Buffer) -> Buffer {
     out
 }
 
-/// Spec: Filter Effects 1 §9.16 — erode/dilate on premultiplied values.
+/// Spec: Filter Effects 1 §9.16 — erode/dilate on premultiplied values. The
+/// box structuring element separates into one horizontal and one vertical
+/// sliding min/max pass, so the cost is independent of the radius and a huge
+/// radius produces its exact result (the extreme over the clamped window).
 fn morphology(ctx: &EvalCtx, input: &Buffer, dilate: bool, rx: f64, ry: f64) -> Buffer {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (rx, ry) = (rx.max(0.0).round() as usize, ry.max(0.0).round() as usize);
+    let (rx, ry) = (
+        rx.max(0.0).round().min(1e9) as usize,
+        ry.max(0.0).round().min(1e9) as usize,
+    );
     if rx == 0 && ry == 0 {
         return input.clone();
     }
-    let pre: Vec<[f32; 4]> = input.px.iter().map(|p| premultiply(*p)).collect();
-    let mut out = ctx.blank();
-    for y in 0..ctx.height {
-        for x in 0..ctx.width {
-            let mut extreme = if dilate { [0.0_f32; 4] } else { [1.0_f32; 4] };
-            let y0 = y.saturating_sub(ry);
-            let y1 = (y + ry).min(ctx.height - 1);
-            let x0 = x.saturating_sub(rx);
-            let x1 = (x + rx).min(ctx.width - 1);
-            for sy in y0..=y1 {
-                for sx in x0..=x1 {
-                    let p = pre[sy * ctx.width + sx];
-                    for c in 0..4 {
-                        extreme[c] = if dilate {
-                            extreme[c].max(p[c])
-                        } else {
-                            extreme[c].min(p[c])
-                        };
-                    }
-                }
-            }
-            out.px[y * ctx.width + x] = unpremultiply(extreme);
+    let mut pre: Vec<[f32; 4]> = input.px.iter().map(|p| premultiply(*p)).collect();
+    if rx > 0 {
+        let mut line = vec![[0.0_f32; 4]; ctx.width];
+        for y in 0..ctx.height {
+            let row = &mut pre[y * ctx.width..(y + 1) * ctx.width];
+            sliding_extreme(row, &mut line, rx, dilate);
+            row.copy_from_slice(&line[..row.len()]);
         }
     }
-    out
+    if ry > 0 && ctx.height > 0 {
+        let mut column = vec![[0.0_f32; 4]; ctx.height];
+        let mut out_column = vec![[0.0_f32; 4]; ctx.height];
+        for x in 0..ctx.width {
+            for y in 0..ctx.height {
+                column[y] = pre[y * ctx.width + x];
+            }
+            sliding_extreme(&column, &mut out_column, ry, dilate);
+            for y in 0..ctx.height {
+                pre[y * ctx.width + x] = out_column[y];
+            }
+        }
+    }
+    Buffer {
+        px: pre.into_iter().map(unpremultiply).collect(),
+        tile_rect: None,
+    }
+}
+
+/// Writes into `out[i]` the per-channel extreme of `src[i-radius ..= i+radius]`
+/// (clamped to the line), using a monotonic wedge so each element enters and
+/// leaves once.
+fn sliding_extreme(src: &[[f32; 4]], out: &mut [[f32; 4]], radius: usize, maximum: bool) {
+    let mut wedge: VecDeque<usize> = VecDeque::new();
+    for channel in 0..4 {
+        wedge.clear();
+        let mut next = 0;
+        for (index, slot) in out.iter_mut().enumerate().take(src.len()) {
+            let end = index.saturating_add(radius).min(src.len() - 1);
+            while next <= end {
+                let value = src[next][channel];
+                while wedge.back().is_some_and(|&back| {
+                    if maximum {
+                        src[back][channel] <= value
+                    } else {
+                        src[back][channel] >= value
+                    }
+                }) {
+                    wedge.pop_back();
+                }
+                wedge.push_back(next);
+                next += 1;
+            }
+            while wedge.front().is_some_and(|front| front + radius < index) {
+                wedge.pop_front();
+            }
+            if let Some(&front) = wedge.front() {
+                slot[channel] = src[front][channel];
+            }
+        }
+    }
 }
 
 enum LightModel {
@@ -1186,4 +1227,86 @@ fn turbulence(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(width: usize, height: usize) -> (EvalCtx, Buffer) {
+        let ctx = EvalCtx {
+            width,
+            height,
+            origin: [0.0, 0.0],
+            linear: false,
+        };
+        let mut state = 7_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            f32::from(u8::try_from((state >> 16) & 0xff).unwrap_or(0)) / 255.0
+        };
+        let px = (0..width * height)
+            .map(|_| [next(), next(), next(), next()])
+            .collect();
+        (
+            ctx,
+            Buffer {
+                px,
+                tile_rect: None,
+            },
+        )
+    }
+
+    /// The box extreme read pixel by pixel from the definition.
+    fn window_extreme(ctx: &EvalCtx, input: &Buffer, dilate: bool, r: [usize; 2]) -> Buffer {
+        let mut out = ctx.blank();
+        for y in 0..ctx.height {
+            for x in 0..ctx.width {
+                let mut extreme = premultiply(input.px[y * ctx.width + x]);
+                for sy in y.saturating_sub(r[1])..=(y + r[1]).min(ctx.height - 1) {
+                    for sx in x.saturating_sub(r[0])..=(x + r[0]).min(ctx.width - 1) {
+                        let px = premultiply(input.px[sy * ctx.width + sx]);
+                        for (slot, value) in extreme.iter_mut().zip(px) {
+                            *slot = if dilate {
+                                slot.max(value)
+                            } else {
+                                slot.min(value)
+                            };
+                        }
+                    }
+                }
+                out.px[y * ctx.width + x] = unpremultiply(extreme);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn morphology_matches_the_window_extreme_for_every_radius() {
+        let (ctx, input) = noise(23, 17);
+        for dilate in [false, true] {
+            for (rx, ry) in [(1, 0), (0, 2), (3, 2), (11, 16), (40, 5)] {
+                #[allow(clippy::cast_precision_loss)]
+                let actual = morphology(&ctx, &input, dilate, rx as f64, ry as f64);
+                assert_eq!(
+                    actual.px,
+                    window_extreme(&ctx, &input, dilate, [rx, ry]).px,
+                    "dilate {dilate} radius {rx},{ry}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_radius_past_the_image_takes_the_extreme_of_the_whole_image() {
+        let (ctx, input) = noise(780, 580);
+        let mut largest = [0.0_f32; 4];
+        for px in &input.px {
+            for (slot, value) in largest.iter_mut().zip(premultiply(*px)) {
+                *slot = slot.max(value);
+            }
+        }
+        let dilated = morphology(&ctx, &input, true, 100_000.0, 1e300);
+        assert_eq!(dilated.px, vec![unpremultiply(largest); input.px.len()]);
+    }
 }

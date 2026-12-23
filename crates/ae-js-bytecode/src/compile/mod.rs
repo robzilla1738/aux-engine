@@ -20,6 +20,7 @@ use ae_js_syntax::{
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
 mod classes;
 mod expressions;
@@ -166,9 +167,7 @@ fn compile_script_parts(
         // forward within a scope, so seed the scope in reverse order. Names
         // never repeat within a single class scope, so the intra-scope
         // reversal is unobservable.
-        compiler
-            .private_scopes
-            .push(private_names.iter().rev().cloned().collect());
+        compiler.push_private_scope(private_names.iter().rev().cloned().collect());
     }
     compiler.push_func(FuncMeta {
         name: None,
@@ -330,6 +329,11 @@ struct Compiler {
     /// element compiles to (ECMA-262 §15.7.1 — private names are lexically
     /// scoped to the class body).
     private_scopes: Vec<Vec<(String, String)>>,
+    /// The flattened chain [`push_func`](Compiler::push_func) captures,
+    /// outermost first — rebuilt only when `private_scopes` changes (class
+    /// body entry and exit), and shared by every function defined under the
+    /// same chain so capture is O(1) per function, not O(chain).
+    private_chain: Arc<Vec<(String, String)>>,
     /// Block-lexical binding names of every block scope enclosing the
     /// compile point, innermost last — reset at function boundaries. An
     /// annex-B block function whose name collides with any of these would
@@ -381,14 +385,10 @@ struct UsingEntry {
 impl Compiler {
     fn push_func(&mut self, meta: FuncMeta) -> usize {
         // The private scope chain visible at the definition point is exactly
-        // what direct eval inside the function inherits — capture it
-        // flattened, outermost first, before the body pushes nested scopes.
-        let private_names: Vec<(String, String)> = self
-            .private_scopes
-            .iter()
-            .flatten()
-            .map(|(n, k)| (n.clone(), k.clone()))
-            .collect();
+        // what direct eval inside the function inherits — capture the shared
+        // flattened chain, outermost first, maintained by
+        // `push_private_scope` / `pop_private_scope`.
+        let private_names = Arc::clone(&self.private_chain);
         self.functions.push(ByteFunc {
             name: meta.name,
             length: meta.length,
@@ -541,6 +541,29 @@ impl Compiler {
         let name = self.name_id(name)?;
         self.emit(Op::SetName { name, src });
         Ok(())
+    }
+
+    /// Enters a class body's private-name scope and rebuilds the shared
+    /// flattened chain once, so the per-function capture stays O(1).
+    fn push_private_scope(&mut self, scope: Vec<(String, String)>) {
+        self.private_scopes.push(scope);
+        self.rebuild_private_chain();
+    }
+
+    /// Leaves the innermost class body's private-name scope.
+    fn pop_private_scope(&mut self) {
+        self.private_scopes.pop();
+        self.rebuild_private_chain();
+    }
+
+    fn rebuild_private_chain(&mut self) {
+        self.private_chain = Arc::new(
+            self.private_scopes
+                .iter()
+                .flatten()
+                .map(|(n, k)| (n.clone(), k.clone()))
+                .collect(),
+        );
     }
 
     fn resolve_private(&self, name: &str) -> Option<String> {

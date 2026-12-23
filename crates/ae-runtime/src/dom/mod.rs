@@ -349,6 +349,13 @@ impl SharedDocuments {
         }
     }
 
+    /// Advances the paint-only mutation revision for changes (element scroll
+    /// offsets, `<canvas>` draws) that require repaint without invalidating
+    /// cached DOM layout or style maps.
+    pub(crate) fn bump_paint_epoch(&mut self) {
+        self.paint_epoch = self.paint_epoch.wrapping_add(1);
+    }
+
     /// Drains any deltas queued directly on the primary [`Document`] into [`Self::pending_deltas`].
     pub(crate) fn sync_deltas(&mut self) {
         let Some(doc_ref) = self.documents.first() else {

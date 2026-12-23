@@ -35,10 +35,13 @@ import wpt_inventory  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FEED_SCHEMA = "aux-engine/conformance/interop-baseline-feed/1"
 DEFAULT_CHROME_REPORT = Path("evidence/conformance/chrome/run1.wptreport.json.gz")
-DEFAULT_AUX_REPORT = Path("evidence/conformance/aux/wpt-full-suite.json")
+DEFAULT_AUX_RECEIPT_GLOB = "evidence/conformance/wpt-full-suite-*.receipt.json"
+RECEIPT_V2_SCHEMA = "aux-engine/receipt/2"
 REQUIRED_CORPORA = ("wpt", "web-features", "interop")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 ANCHOR_RE = re.compile(r"^&([A-Za-z0-9_-]+)\s+(.*)$")
+# Manifest-typed result IDs such as "testharness:/dom/nodes/x.html".
+TYPE_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_-]*:(?=/)")
 
 
 class FeedError(Exception):
@@ -548,15 +551,26 @@ def load_report_outcomes(path: Path, known_sources: set[str]) -> dict[str, Any]:
         for row in doc["run"]["results"]:
             if not isinstance(row, dict):
                 raise FeedError(f"{path}: invalid row in run.results")
-            raw_id = row.get("id") or row.get("source") or row.get("test")
-            if raw_id is None:
+            raw_source = row.get("source")
+            raw_id = row.get("id") or row.get("test")
+            if raw_id is None and raw_source is None:
                 raise FeedError(f"{path}: run.results row missing 'id'/'source'/'test'")
-            key = str(raw_id)
-            source = canonical_wpt_source(key, known_sources)
+            # The variant key is the run item ID (one row per rendered variant,
+            # e.g. `testharness:/a/b.any.html` and `.any.worker.html`); the
+            # grouping key is the manifest source path the run itself recorded.
+            key = TYPE_PREFIX_RE.sub("", str(raw_id if raw_id is not None else raw_source)).lstrip("/")
+            source = str(raw_source) if raw_source is not None else canonical_wpt_source(key, known_sources)
             passed = str(row.get("status", "")).lower() == "pass"
             by_source.setdefault(source, {})[key] = passed
     else:
         raise FeedError(f"{path}: unsupported report format (expected wptreport or wpt-full-suite/1)")
+
+    if known_sources and by_source and not (known_sources & by_source.keys()):
+        raise FeedError(
+            f"{path}: no result row matches any mapped WPT source path; "
+            "the report's URL-key scheme does not line up with the WPT corpus, "
+            "and scoring it would misreport missing data as 0"
+        )
 
     return {
         "path": str(path),
@@ -628,6 +642,44 @@ def _resolve_receipt_path(repo_root: Path, explicit: Path | None, default_rel: P
     return candidate if candidate.is_file() else None
 
 
+def deref_receipt_v2(path: Path) -> Path:
+    """Resolve an `aux-engine/receipt/2` receipt to its raw-samples report.
+
+    A non-receipt report is returned unchanged. A receipt whose raw samples
+    are missing or do not match the recorded SHA-256 is an error: missing or
+    unreadable data must never be scored as 0.
+    """
+    doc = _load_json(path)
+    if not isinstance(doc, dict) or doc.get("schema") != RECEIPT_V2_SCHEMA:
+        return path
+    raw = doc.get("rawSamples")
+    if not isinstance(raw, dict) or not raw.get("path"):
+        raise FeedError(f"{path}: receipt has no rawSamples.path to load run results from")
+    samples = (path.parent / str(raw["path"])).resolve()
+    if not samples.is_file():
+        raise FeedError(f"{path}: rawSamples file does not exist: {samples}")
+    expected = str(raw.get("sha256") or "")
+    if expected:
+        actual = _sha256_file(samples)
+        if actual != expected:
+            raise FeedError(
+                f"{path}: rawSamples sha256 mismatch for {samples}: receipt says {expected}, file is {actual}"
+            )
+    return samples
+
+
+def _resolve_aux_report(repo_root: Path, explicit: Path | None) -> Path | None:
+    """Resolve the Aux full-suite report: explicit path, else the newest TRUTH-05 receipt."""
+    if explicit is not None:
+        if not explicit.is_file():
+            raise FeedError(f"receipt file does not exist: {explicit}")
+        return deref_receipt_v2(explicit)
+    receipts = sorted(repo_root.glob(DEFAULT_AUX_RECEIPT_GLOB))
+    if not receipts:
+        return None
+    return deref_receipt_v2(receipts[-1])
+
+
 def _receipt_meta(repo_root: Path, report: dict[str, Any] | None) -> dict[str, Any] | None:
     if report is None:
         return None
@@ -665,11 +717,11 @@ def build_feed(
 
     known_sources = {src for paths in feature_to_tests.values() for src in paths}
     resolved_chrome = _resolve_receipt_path(repo_root, chrome_path, DEFAULT_CHROME_REPORT)
-    resolved_aux = _resolve_receipt_path(repo_root, aux_path, DEFAULT_AUX_REPORT)
+    resolved_aux = _resolve_aux_report(repo_root, aux_path)
     if require_chrome and resolved_chrome is None:
         raise FeedError(f"missing required Chrome WPT receipt ({DEFAULT_CHROME_REPORT})")
     if require_aux and resolved_aux is None:
-        raise FeedError(f"missing required Aux WPT receipt ({DEFAULT_AUX_REPORT})")
+        raise FeedError(f"missing required Aux WPT receipt ({DEFAULT_AUX_RECEIPT_GLOB})")
 
     chrome_report = load_report_outcomes(resolved_chrome, known_sources) if resolved_chrome else None
     aux_report = load_report_outcomes(resolved_aux, known_sources) if resolved_aux else None

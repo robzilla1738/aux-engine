@@ -7,6 +7,8 @@ import types;
 interface LegacyV5 @id(13) @version(5) @legacy_header {
     const MAX_STRING_BYTES = 4096;
     const MAX_HTML_BYTES = 262144;
+    const MAX_HTML_SHM_BYTES = 33554432;
+    const MAX_FONT_SHM_BYTES = 67108864;
     const MAX_EXPR_BYTES = 65536;
     const MAX_FOCUS_STOPS = 512;
     const MAX_A11Y_NODES = 1024;
@@ -377,6 +379,20 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
             nav: NavId,
             request: u64,
             op: LegacyDomOp,
+        }
+        AttachFonts = 24 {
+            bytes: u32,
+        }
+        LoadDocumentShm = 25 {
+            view: ViewId,
+            nav: NavId,
+            task: TaskId,
+            request: u64,
+            url: string[MAX_STRING_BYTES],
+            html_bytes: u32,
+            scroll_x: i32,
+            scroll_y: i32,
+            first_frame: u64,
         }
     }
 

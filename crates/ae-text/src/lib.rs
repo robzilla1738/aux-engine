@@ -26,9 +26,10 @@ mod woff2;
 pub use bidi::{BaseDirection, BidiParams, UnicodeBidi, resolved_levels};
 pub use builtin::builtin_mono_font;
 pub use discovery::{
-    SystemFont, candidate_order, char_needs_cjk_fallback, discover_system_fonts,
-    load_cjk_fallback_faces, load_matching_face, load_standard_system_faces, needs_cjk_fallback,
-    normalize_fonts,
+    FONT_BUNDLE_MAGIC, FONT_BUNDLE_VERSION, MAX_FONT_BUNDLE_BYTES, SystemFont, candidate_order,
+    char_needs_cjk_fallback, discover_system_fonts, load_cjk_fallback_faces, load_matching_face,
+    load_standard_system_faces, needs_cjk_fallback, normalize_fonts, pack_font_bundle,
+    unpack_font_bundle,
 };
 pub use error::TextError;
 pub use face::{

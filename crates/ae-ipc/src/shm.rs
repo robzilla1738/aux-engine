@@ -144,6 +144,8 @@ const F_SEAL_SEAL: c_int = 0x0001;
 const F_SEAL_SHRINK: c_int = 0x0002;
 #[cfg(target_os = "linux")]
 const F_SEAL_GROW: c_int = 0x0004;
+#[cfg(target_os = "linux")]
+const F_SEAL_WRITE: c_int = 0x0008;
 const PROT_READ: c_int = 0x01;
 const PROT_WRITE: c_int = 0x02;
 const MAP_SHARED: c_int = 0x0001;
@@ -391,14 +393,52 @@ fn random_shm_name() -> Result<CString, IpcError> {
 }
 
 #[cfg(target_os = "linux")]
-fn seal_memfd(fd: c_int) -> Result<(), IpcError> {
+fn seal_memfd(fd: c_int, readonly: bool) -> Result<(), IpcError> {
+    let seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL | if readonly { F_SEAL_WRITE } else { 0 };
     // SAFETY: `fd` is a live descriptor created with `MFD_ALLOW_SEALING`;
     // `F_ADD_SEALS` accepts one `c_int` seal bitmask.
-    let rc = unsafe { fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) };
+    let rc = unsafe { fcntl(fd, F_ADD_SEALS, seals) };
     if rc < 0 {
         return Err(IpcError::from(io::Error::last_os_error()));
     }
     Ok(())
+}
+
+fn create_shm_fd() -> Result<(c_int, CString), IpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        let name = CString::new("ae-ring")
+            .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
+        // SAFETY: `name` is a valid NUL-terminated label and the flags are
+        // standard Linux `memfd_create` constants.
+        let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+        if fd < 0 {
+            return Err(IpcError::from(io::Error::last_os_error()));
+        }
+        Ok((fd, name))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let name = random_shm_name()?;
+        // SAFETY: `name` is a valid NUL-terminated POSIX shm name within
+        // `PSHMNAMLEN`; `shm_open` is variadic so the mode is promoted to
+        // `c_int` (`0o600`, owner-only). Unlink immediately on success so
+        // the object can only be shared via descriptor passing; close `fd`
+        // if unlinking fails.
+        let fd = unsafe {
+            let fd = shm_open(name.as_ptr(), O_RDWR | O_CREAT | O_EXCL, 0o600_i32);
+            if fd >= 0 && shm_unlink(name.as_ptr()) < 0 {
+                let err = io::Error::last_os_error();
+                let _ = close(fd);
+                return Err(IpcError::from(err));
+            }
+            fd
+        };
+        if fd < 0 {
+            return Err(IpcError::from(io::Error::last_os_error()));
+        }
+        Ok((fd, name))
+    }
 }
 
 impl Ring {
@@ -414,40 +454,7 @@ impl Ring {
         let len = HEADER_BYTES
             .checked_add(slot_bytes)
             .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
-        #[cfg(target_os = "linux")]
-        let (fd, name) = {
-            let name = CString::new("ae-ring")
-                .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
-            // SAFETY: `name` is a valid NUL-terminated label and the flags are
-            // standard Linux `memfd_create` constants.
-            let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
-            if fd < 0 {
-                return Err(IpcError::from(io::Error::last_os_error()));
-            }
-            (fd, name)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let (fd, name) = {
-            let name = random_shm_name()?;
-            // SAFETY: `name` is a valid NUL-terminated POSIX shm name within
-            // `PSHMNAMLEN`; `shm_open` is variadic so the mode is promoted to
-            // `c_int` (`0o600`, owner-only). Unlink immediately on success so
-            // the object can only be shared via descriptor passing; close `fd`
-            // if unlinking fails.
-            let fd = unsafe {
-                let fd = shm_open(name.as_ptr(), O_RDWR | O_CREAT | O_EXCL, 0o600_i32);
-                if fd >= 0 && shm_unlink(name.as_ptr()) < 0 {
-                    let err = io::Error::last_os_error();
-                    let _ = close(fd);
-                    return Err(IpcError::from(err));
-                }
-                fd
-            };
-            if fd < 0 {
-                return Err(IpcError::from(io::Error::last_os_error()));
-            }
-            (fd, name)
-        };
+        let (fd, name) = create_shm_fd()?;
         let mut ring = Self {
             base: ptr::null_mut(),
             len,
@@ -457,7 +464,39 @@ impl Ring {
         };
         ring.map(slot_bytes)?;
         #[cfg(target_os = "linux")]
-        seal_memfd(ring.fd)?;
+        seal_memfd(ring.fd, false)?;
+        Ok(ring)
+    }
+
+    /// Creates a ring populated with `bytes`, sealed against writes on Linux
+    /// (`F_SEAL_WRITE`), and mapped read-only in this process.
+    ///
+    /// Pass [`Self::raw_fd`] over `SCM_RIGHTS` and adopt it with
+    /// [`Self::from_fd_readonly`] so untrusted children never hold a writable
+    /// mapping (e.g. brokered host fonts or oversized HTML documents).
+    ///
+    /// # Errors
+    /// Returns [`IpcError::Io`] when creation, sealing, or mapping fails.
+    pub fn create_readonly(_name_seed: &str, bytes: &[u8]) -> Result<Self, IpcError> {
+        let len = HEADER_BYTES
+            .checked_add(bytes.len())
+            .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
+        let (fd, name) = create_shm_fd()?;
+        let mut ring = Self {
+            base: ptr::null_mut(),
+            len,
+            fd,
+            name,
+            writable: true,
+        };
+        ring.map(bytes.len())?;
+        ring.slot_mut()?.copy_from_slice(bytes);
+        // Tear down the writable mapping before applying `F_SEAL_WRITE` on Linux.
+        ring.release(false);
+        ring.writable = false;
+        #[cfg(target_os = "linux")]
+        seal_memfd(ring.fd, true)?;
+        ring.map(bytes.len())?;
         Ok(ring)
     }
 
@@ -473,6 +512,22 @@ impl Ring {
     /// # Errors
     /// Returns [`IpcError::Io`] when the mapping fails.
     pub fn from_fd(fd: std::os::fd::OwnedFd, slot_bytes: usize) -> Result<Self, IpcError> {
+        Self::from_fd_mode(fd, slot_bytes, true)
+    }
+
+    /// Adopts an inherited descriptor as a read-only (`PROT_READ`) ring.
+    ///
+    /// # Errors
+    /// Returns [`IpcError::Io`] when the mapping fails.
+    pub fn from_fd_readonly(fd: std::os::fd::OwnedFd, slot_bytes: usize) -> Result<Self, IpcError> {
+        Self::from_fd_mode(fd, slot_bytes, false)
+    }
+
+    fn from_fd_mode(
+        fd: std::os::fd::OwnedFd,
+        slot_bytes: usize,
+        writable: bool,
+    ) -> Result<Self, IpcError> {
         use std::os::fd::IntoRawFd;
         let len = HEADER_BYTES
             .checked_add(slot_bytes)
@@ -484,10 +539,14 @@ impl Ring {
             fd: raw,
             name: CString::new(format!("/inherited-{raw}"))
                 .unwrap_or_else(|_| CString::new("/inherited").unwrap_or_default()),
-            writable: true,
+            writable,
         };
         // The kernel already sized the object.
-        let prot = PROT_READ | PROT_WRITE;
+        let prot = if writable {
+            PROT_READ | PROT_WRITE
+        } else {
+            PROT_READ
+        };
         // SAFETY: `raw` is a live descriptor owned by `ring` now, `len` is the
         // agreed mapping length and the result is checked against `MAP_FAILED`.
         let base = unsafe { mmap(ptr::null_mut(), len, prot, MAP_SHARED, raw, 0) };
@@ -777,21 +836,27 @@ impl Ring {
         });
         Ok(copied)
     }
+    fn release(&mut self, close_fd: bool) {
+        // SAFETY: `base` (when non-null) came from `mmap` with exactly `len`
+        // bytes, and `fd` (when non-negative and `close_fd` is set) is the
+        // live ring descriptor owned by this `Ring`. Each is reset after
+        // release so it is freed at most once.
+        unsafe {
+            if !self.base.is_null() {
+                munmap(self.base.cast::<c_void>(), self.len);
+                self.base = ptr::null_mut();
+            }
+            if close_fd && self.fd >= 0 {
+                close(self.fd);
+                self.fd = -1;
+            }
+        }
+    }
 }
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        // SAFETY: `base` (when non-null) came from `mmap` with exactly `len`
-        // bytes, and `fd` (when non-negative) is the live ring descriptor owned
-        // by this `Ring`. Each is released at most once.
-        unsafe {
-            if !self.base.is_null() {
-                munmap(self.base.cast::<c_void>(), self.len);
-            }
-            if self.fd >= 0 {
-                close(self.fd);
-            }
-        }
+        self.release(true);
     }
 }
 
@@ -877,6 +942,27 @@ mod tests {
         peer.check_magic()?;
         assert_eq!(peer.read_header()?.width, 0);
         let _ = second;
+        Ok(())
+    }
+
+    #[test]
+    fn readonly_ring_shares_bytes_and_rejects_slot_mut() -> Result<(), Box<dyn std::error::Error>> {
+        let payload = b"AEFB-readonly-test";
+        let mut ring = Ring::create_readonly("ae-ro", payload)?;
+        assert!(ring.slot_mut().is_err());
+        assert_eq!(&ring.slot()[..payload.len()], payload);
+        let (mut sender, mut receiver) = crate::channel_pair()?;
+        let len = u32::try_from(payload.len())?;
+        sender.send_with_fd(
+            &ae_ipc_schema::KernelToRenderer::AttachFonts { bytes: len },
+            ring.raw_fd(),
+        )?;
+        let _ = receiver.recv()?;
+        let owned = receiver.take_fd().ok_or("missing received fd")?;
+        let mut peer = Ring::from_fd_readonly(owned, payload.len())?;
+        peer.check_magic()?;
+        assert!(peer.slot_mut().is_err());
+        assert_eq!(&peer.slot()[..payload.len()], payload);
         Ok(())
     }
 

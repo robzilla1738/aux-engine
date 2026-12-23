@@ -6,6 +6,7 @@
 
 pub mod atom;
 pub mod fast_hash;
+pub mod host_timing;
 pub mod id;
 pub mod phase_trace;
 pub mod slot;

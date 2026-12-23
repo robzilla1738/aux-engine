@@ -24,6 +24,7 @@ pub(crate) const FRAME_INTRINSIC_HEIGHT: u32 = 150;
 
 #[derive(Clone)]
 pub(crate) struct LoadedFrame {
+    source_key: String,
     document_dir: Option<PathBuf>,
     document_url: Option<String>,
     document: ae_runtime::dom::DocumentRef,
@@ -157,6 +158,7 @@ pub(crate) fn sync_nested_frames(
         view.frames.borrow_mut().insert(
             slot,
             LoadedFrame {
+                source_key: source,
                 document_dir: sub.document_dir,
                 document_url: sub.document_url,
                 document: child_doc,
@@ -168,6 +170,159 @@ pub(crate) fn sync_nested_frames(
         }
     }
     Ok(newly_loaded)
+}
+
+/// Synchronizes connected inline (`srcdoc`, `about:blank`, `data:text/html`) and
+/// confined `file:` frames for a live document without opening network connections.
+///
+/// Intended for [`crate::render::LiveRenderCache`] callers (including the
+/// sandboxed child renderer) so `<iframe>` contents stay live across renders.
+pub(crate) fn sync_live_frames(
+    document: &Document,
+    base: &RenderOptions,
+    frames: &mut HashMap<NodeSlot, LoadedFrame>,
+) -> Result<(), RenderError> {
+    sync_live_frames_at(document, base, frames, 0)
+}
+
+fn sync_live_frames_at(
+    document: &Document,
+    base: &RenderOptions,
+    frames: &mut HashMap<NodeSlot, LoadedFrame>,
+    depth: usize,
+) -> Result<(), RenderError> {
+    if depth >= MAX_FRAME_DEPTH {
+        frames.clear();
+        return Ok(());
+    }
+    let mut candidates = Vec::new();
+    document
+        .visit_shadow_including_elements(|slot, _| {
+            if document.element_namespace_uri(slot)? != Some("http://www.w3.org/1999/xhtml") {
+                return Ok(());
+            }
+            if let Some((source, inline)) = nested_frame_candidate(document, slot)? {
+                candidates.push((slot, source, inline));
+            }
+            Ok(())
+        })
+        .map_err(RenderError::Html)?;
+    let mut keep = std::collections::HashSet::with_capacity(candidates.len());
+    for (slot, source, inline_html) in candidates {
+        keep.insert(slot);
+        if frames
+            .get(&slot)
+            .is_some_and(|existing| existing.source_key == source)
+        {
+            continue;
+        }
+        let sub = if let Some(html) = inline_html {
+            Some(SubdocumentLoad {
+                html,
+                document_dir: base.document_dir.clone(),
+                document_url: None,
+            })
+        } else if let Some(html) = decode_data_html(&source) {
+            Some(SubdocumentLoad {
+                html,
+                document_dir: None,
+                document_url: None,
+            })
+        } else {
+            let mut local_opts = base.clone();
+            local_opts.document_url = None;
+            open_loader(&local_opts)?
+                .as_page_ref()
+                .and_then(|loader| loader.read_subdocument(&source))
+        };
+        let Some(sub) = sub else {
+            frames.remove(&slot);
+            continue;
+        };
+        let mut child_base = base.clone();
+        child_base.document_dir.clone_from(&sub.document_dir);
+        child_base.document_url = None;
+        let child_view = Rc::new(PageView::new(child_base.clone(), open_loader(&child_base)?));
+        let (mut child_loop, _) =
+            prepare_document_loop(&sub.html, &child_base, &child_view, depth + 1)?;
+        let Some(child_doc) = child_loop.window().document_ref() else {
+            frames.remove(&slot);
+            continue;
+        };
+        let mut nested_frames = child_view.frames.borrow().clone();
+        if let Ok(borrowed) = child_doc.try_borrow() {
+            sync_live_frames_at(&borrowed, &child_base, &mut nested_frames, depth + 1)?;
+        }
+        frames.insert(
+            slot,
+            LoadedFrame {
+                source_key: source,
+                document_dir: sub.document_dir,
+                document_url: None,
+                document: child_doc,
+                nested_frames,
+            },
+        );
+    }
+    frames.retain(|slot, _| keep.contains(slot));
+    Ok(())
+}
+
+fn decode_data_html(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(',')?;
+    if !meta.to_ascii_lowercase().starts_with("text/html") {
+        return None;
+    }
+    if meta.to_ascii_lowercase().contains(";base64") {
+        let mut out = Vec::with_capacity(body.len() / 4 * 3);
+        let mut acc = 0_u32;
+        let mut bits = 0_u32;
+        for byte in body.bytes() {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' | b'\n' | b'\r' | b' ' => continue,
+                _ => return None,
+            };
+            acc = (acc << 6) | u32::from(value);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+            }
+        }
+        String::from_utf8(out).ok()
+    } else {
+        let mut out = Vec::with_capacity(body.len());
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).ok()
+    }
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Short name of a nested frame for reports; an inline document has no URL.
@@ -233,6 +388,7 @@ pub(crate) fn rasterize_nested_frames(
     styles: &StyleMap,
     base: &RenderOptions,
     frames: &HashMap<NodeSlot, LoadedFrame>,
+    brokered_fonts: Option<&Arc<ae_text::FontSet>>,
 ) -> Result<HashMap<NodeSlot, Arc<ae_raster::scene::Image>>, RenderError> {
     if frames.is_empty() {
         return Ok(HashMap::new());
@@ -259,7 +415,10 @@ pub(crate) fn rasterize_nested_frames(
             .document
             .try_borrow()
             .map_err(|_| RenderError::Html(DomError::InvalidState))?;
-        let mut child_caches = PageRenderCaches::default();
+        let mut child_caches = PageRenderCaches {
+            brokered_fonts: brokered_fonts.cloned(),
+            ..PageRenderCaches::default()
+        };
         let (image, _, _, _) = rasterize_document_image(
             &child_doc,
             &child_options,

@@ -37,7 +37,20 @@ fn run() -> Result<(), String> {
     let root = workspace_root()?;
 
     match command {
-        "verify" => run_verify(&root),
+        "verify" => {
+            let mut keep_going = false;
+            for arg in args.iter().skip(1) {
+                match arg.as_str() {
+                    "--keep-going" => keep_going = true,
+                    other => {
+                        return Err(format!(
+                            "unknown verify option '{other}' (expected '--keep-going')"
+                        ));
+                    }
+                }
+            }
+            run_verify(&root, keep_going)
+        }
         "ledger" => run_ledger(&root),
         "perf" => run_perf(&root),
         other => Err(format!(
@@ -215,7 +228,7 @@ const VERIFY_STEP_IDS: &[&str] = &[
 ];
 
 #[allow(clippy::too_many_lines)]
-fn run_verify(root: &Path) -> Result<(), String> {
+fn run_verify(root: &Path, keep_going: bool) -> Result<(), String> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let target = target_dir(root);
     let corpora = corpora_dir();
@@ -223,10 +236,10 @@ fn run_verify(root: &Path) -> Result<(), String> {
     let gate = format!("ci/{platform}");
     let git = probe_git_meta(root)?;
     let mut records: Vec<StepRecord> = Vec::with_capacity(VERIFY_STEP_IDS.len());
-    let mut failure: Option<String> = None;
+    let mut failures: Vec<String> = Vec::new();
 
     for &step_id in VERIFY_STEP_IDS {
-        if failure.is_some() {
+        if !failures.is_empty() && !keep_going {
             records.push(StepRecord {
                 id: step_id,
                 status: StepStatus::Unrun,
@@ -256,7 +269,7 @@ fn run_verify(root: &Path) -> Result<(), String> {
                     status: StepStatus::Fail,
                     detail: err.clone(),
                 });
-                failure = Some(format!("{step_id}: {err}"));
+                failures.push(format!("{step_id}: {err}"));
             }
         }
     }
@@ -264,8 +277,15 @@ fn run_verify(root: &Path) -> Result<(), String> {
     let report_path = emit_verify_report_and_receipt(root, &platform, &gate, &git, &records)?;
     println!("Verify report: {}", report_path.display());
 
-    if let Some(err) = failure {
-        return Err(err);
+    match failures.len() {
+        0 => {}
+        1 => return Err(failures.remove(0)),
+        count => {
+            return Err(format!(
+                "{count} verification steps failed:\n  {}",
+                failures.join("\n  ")
+            ));
+        }
     }
     println!("All Aux Engine verification gates passed.");
     Ok(())
@@ -986,7 +1006,13 @@ fn run_fuzz_compile_check(root: &Path, cargo: &str) -> Result<(), String> {
     run_step(
         root,
         cargo,
-        &["check", "--manifest-path", "fuzz/Cargo.toml", "--bins"],
+        &[
+            "check",
+            "--locked",
+            "--manifest-path",
+            "fuzz/Cargo.toml",
+            "--bins",
+        ],
     )
 }
 

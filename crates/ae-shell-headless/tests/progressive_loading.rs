@@ -56,6 +56,7 @@ impl ScriptedServer {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let resp_fn = Arc::clone(&responder);
                         thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));

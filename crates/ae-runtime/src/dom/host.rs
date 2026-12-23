@@ -427,6 +427,12 @@ impl RuntimeDomHost {
         ))
     }
 
+    /// Active CSSOM rule overrides and `adoptedStyleSheets` for the primary document.
+    #[must_use]
+    pub fn cssom_state(&self) -> (std::collections::HashMap<NodeSlot, String>, AdoptedSheetMap) {
+        primary_cssom_state(Some(&self.shared))
+    }
+
     /// Replaces the [`DocumentView`] backing CSSOM, layout, and media-query
     /// queries across every clone of this host, invalidating cached style and
     /// layout snapshots (CSSOM View §4 & §5).

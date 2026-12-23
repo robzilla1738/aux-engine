@@ -69,7 +69,13 @@ struct ResolvingFunctions<'gc> {
     reject: Val<'gc>,
 }
 
-const CONT_MAGIC: f64 = 2.0;
+// 3.0: try records carry the argument-stack and mark depths of their `Try`.
+const CONT_MAGIC: f64 = 3.0;
+
+/// One try record as a continuation serializes it: `start_pc`, `catch_pc`,
+/// `finally_pc`, `end_pc`, then the frame-relative environment length,
+/// argument-stack length and mark length, and the phase tag.
+type SavedTryRec = (u32, u32, u32, u32, usize, usize, usize, u32);
 const CONT_STRICT: u32 = 1;
 const CONT_DERIVED: u32 = 2;
 const CONT_CONSTRUCTING: u32 = 4;
@@ -2603,7 +2609,7 @@ impl<'gc> Interp<'gc> {
             .iter()
             .map(|mark| mark.saturating_sub(arg_base))
             .collect();
-        let tries: Vec<(u32, u32, u32, u32, usize, u32)> = frame
+        let tries: Vec<SavedTryRec> = frame
             .tries
             .iter()
             .map(|rec| {
@@ -2613,6 +2619,8 @@ impl<'gc> Interp<'gc> {
                     rec.finally_pc,
                     rec.end_pc,
                     rec.env_len.saturating_sub(env_base),
+                    rec.arg_len.saturating_sub(arg_base),
+                    rec.mark_len.saturating_sub(mark_base),
                     match rec.phase {
                         Phase::Trying => 0,
                         Phase::InCatch => 1,
@@ -2675,12 +2683,16 @@ impl<'gc> Interp<'gc> {
                     cont_put(&mut cell, token, &mut index, cont_num(mark));
                 }
                 cont_put(&mut cell, token, &mut index, cont_num(tries.len()));
-                for (start_pc, catch_pc, finally_pc, end_pc, env_len, phase) in tries {
+                for (start_pc, catch_pc, finally_pc, end_pc, env_len, arg_len, mark_len, phase) in
+                    tries
+                {
                     cont_put(&mut cell, token, &mut index, cont_u32(start_pc));
                     cont_put(&mut cell, token, &mut index, cont_u32(catch_pc));
                     cont_put(&mut cell, token, &mut index, cont_u32(finally_pc));
                     cont_put(&mut cell, token, &mut index, cont_u32(end_pc));
                     cont_put(&mut cell, token, &mut index, cont_num(env_len));
+                    cont_put(&mut cell, token, &mut index, cont_num(arg_len));
+                    cont_put(&mut cell, token, &mut index, cont_num(mark_len));
                     cont_put(&mut cell, token, &mut index, cont_u32(phase));
                 }
                 cont_put(&mut cell, token, &mut index, cont_u32(pending_tag));
@@ -2940,13 +2952,17 @@ impl<'gc> Interp<'gc> {
             let finally_pc = self.continuation_u32(take(values, &mut index)?)?;
             let end_pc = self.continuation_u32(take(values, &mut index)?)?;
             let env_len = self.continuation_usize(take(values, &mut index)?)?;
+            let arg_len = self.continuation_usize(take(values, &mut index)?)?;
+            let mark_len = self.continuation_usize(take(values, &mut index)?)?;
             let phase = match self.continuation_u32(take(values, &mut index)?)? {
                 0 => Phase::Trying,
                 1 => Phase::InCatch,
                 2 => Phase::InFinally,
                 _ => return Err(host("bad async continuation try phase")),
             };
-            tries.push((start_pc, catch_pc, finally_pc, end_pc, env_len, phase));
+            tries.push((
+                start_pc, catch_pc, finally_pc, end_pc, env_len, arg_len, mark_len, phase,
+            ));
         }
         let pending_tag = self.continuation_u32(take(values, &mut index)?)?;
         let pending_a = take(values, &mut index)?;
@@ -3020,13 +3036,26 @@ impl<'gc> Interp<'gc> {
             tries: tries
                 .into_iter()
                 .map(
-                    |(start_pc, catch_pc, finally_pc, end_pc, env_len, phase)| TryRec {
+                    |(
                         start_pc,
                         catch_pc,
                         finally_pc,
                         end_pc,
-                        env_len: env_len.saturating_add(env_base),
+                        env_len,
+                        arg_len,
+                        mark_len,
                         phase,
+                    )| {
+                        TryRec {
+                            start_pc,
+                            catch_pc,
+                            finally_pc,
+                            end_pc,
+                            env_len: env_len.saturating_add(env_base),
+                            arg_len: arg_len.saturating_add(arg_base),
+                            mark_len: mark_len.saturating_add(mark_base),
+                            phase,
+                        }
                     },
                 )
                 .collect(),

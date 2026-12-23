@@ -2554,6 +2554,20 @@ pub trait DomHost {
         })
     }
 
+    /// Records a CSSOM View §7 element scroll offset `(scrollLeft, scrollTop)`
+    /// on the backing document so paint shifts the scroll container's contents.
+    ///
+    /// # Errors
+    /// Returns a host error when the document cannot be mutated.
+    fn set_element_scroll_offset(
+        &mut self,
+        _element: u64,
+        _x: f64,
+        _y: f64,
+    ) -> Result<(), DomHostError> {
+        Ok(())
+    }
+
     /// Computes the intermediate containing-block overflow clip rectangle between `target` and `root`
     /// (`None` for the implicit viewport root), returning `Ok(None)` when `target` is not a
     /// containing-block descendant of `root` (Intersection Observer §3.2.2).

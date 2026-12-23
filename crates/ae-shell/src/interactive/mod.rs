@@ -950,6 +950,18 @@ impl InteractiveBrowser {
         let spare_assign_us = elapsed_us(spare_started);
         let mut trace = open_kernel_trace();
 
+        if system_fonts {
+            static HOST_FONT_BUNDLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+            let bundle = HOST_FONT_BUNDLE.get_or_init(|| {
+                ae_text::discover_system_fonts()
+                    .map(|fonts| ae_text::pack_font_bundle(&fonts))
+                    .unwrap_or_default()
+            });
+            if !bundle.is_empty() {
+                kernel.attach_font_bundle(kernel.root_process()?, bundle)?;
+            }
+        }
+
         // Isolated load first: the child parses, scripts, styles, lays out and
         // paints, and its first frame is what the window shows.
         let root_frame = kernel.root_frame();

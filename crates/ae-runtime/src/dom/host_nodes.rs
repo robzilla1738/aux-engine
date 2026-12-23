@@ -2393,6 +2393,14 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<ae_js_vm::LayoutBoxMetrics, DomHostError> {
         self.dh_layout_box_metrics(element)
     }
+    fn set_element_scroll_offset(
+        &mut self,
+        element: u64,
+        x: f64,
+        y: f64,
+    ) -> Result<(), DomHostError> {
+        self.dh_set_element_scroll_offset(element, x, y)
+    }
     fn intersection_clip_rect(
         &mut self,
         root: Option<u64>,

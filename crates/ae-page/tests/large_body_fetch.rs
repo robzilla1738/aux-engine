@@ -19,8 +19,9 @@ use ae_page::load::net_loader::{NetworkProfile, fetch_document_with_profile};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Serves one HTTP/1.1 response of `body_len` HTML bytes on a loopback port.
-fn serve_once(body_len: usize) -> Result<(u16, thread::JoinHandle<()>), Box<dyn std::error::Error>>
-{
+fn serve_once(
+    body_len: usize,
+) -> Result<(u16, thread::JoinHandle<()>), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let handle = thread::spawn(move || {
@@ -32,10 +33,9 @@ fn serve_once(body_len: usize) -> Result<(u16, thread::JoinHandle<()>), Box<dyn 
         loop {
             let mut line = String::new();
             match reader.read_line(&mut line) {
-                Ok(0) => return,
+                Ok(0) | Err(_) => return,
                 Ok(_) if line == "\r\n" => break,
                 Ok(_) => {}
-                Err(_) => return,
             }
         }
         let mut body = Vec::with_capacity(body_len);

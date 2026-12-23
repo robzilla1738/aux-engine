@@ -168,6 +168,42 @@ impl Wire {
         write_frame_to(&mut self.stream, payload)
     }
 
+    fn send_long(&mut self, payload: &[u8], limit: usize) -> Result<(), IpcError> {
+        let too_large = || IpcError::Wire(WireError::FrameTooLarge);
+        if payload.len() > limit {
+            return Err(too_large());
+        }
+        let total = u32::try_from(payload.len()).map_err(|_| too_large())?;
+        let (head, rest) = payload.split_at(payload.len().min(MAX_MESSAGE_BYTES - 4));
+        let mut first = Vec::with_capacity(4 + head.len());
+        first.extend_from_slice(&total.to_le_bytes());
+        first.extend_from_slice(head);
+        self.write_frame(&first)?;
+        for chunk in rest.chunks(MAX_MESSAGE_BYTES) {
+            self.write_frame(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn recv_long(&mut self, limit: usize, deadline: Option<Duration>) -> Result<Vec<u8>, IpcError> {
+        let bad = || IpcError::Wire(WireError::FrameTooLarge);
+        let first = self.read_frame(deadline)?;
+        let (total, head) = first.split_first_chunk::<4>().ok_or_else(bad)?;
+        let total = usize::try_from(u32::from_le_bytes(*total)).map_err(|_| bad())?;
+        if total > limit || head.len() > total {
+            return Err(bad());
+        }
+        let mut payload = head.to_vec();
+        while payload.len() < total {
+            let chunk = self.read_frame(deadline)?;
+            if chunk.is_empty() || chunk.len() > total - payload.len() {
+                return Err(bad());
+            }
+            payload.extend_from_slice(&chunk);
+        }
+        Ok(payload)
+    }
+
     /// Length of the next frame once its 4-byte header is complete.
     fn pending_length(&self) -> Result<Option<usize>, IpcError> {
         let available = self.buffered.len().saturating_sub(self.consumed);
@@ -313,6 +349,30 @@ pub fn channel_pair() -> Result<(KernelChannel, RendererChannel), IpcError> {
 }
 
 impl KernelChannel {
+    /// Sends one message of up to `limit` bytes in as many frames as it takes.
+    /// The first frame starts with the total length, as four little-endian bytes.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on socket write failure or a message past `limit`.
+    pub fn send_long(&mut self, payload: &[u8], limit: usize) -> Result<(), IpcError> {
+        self.wire.send_long(payload, limit)
+    }
+
+    /// Receives one message sent with `send_long`. The buffer grows as the
+    /// frames arrive, so a length that is only announced costs nothing.
+    /// `deadline` bounds the wait for each frame; `None` blocks.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on EOF, an expired deadline, a message past `limit`,
+    /// or frames that do not add up to the announced length.
+    pub fn recv_long(
+        &mut self,
+        limit: usize,
+        deadline: Option<Duration>,
+    ) -> Result<Vec<u8>, IpcError> {
+        self.wire.recv_long(limit, deadline)
+    }
+
     /// Wraps an already-connected Unix stream as the kernel side.
     #[must_use]
     pub fn from_stream(stream: UnixStream) -> Self {
@@ -469,6 +529,30 @@ pub fn open_bulk_command(fd: OwnedFd, bytes: u32) -> Result<KernelToRenderer, Ip
 }
 
 impl RendererChannel {
+    /// Sends one message of up to `limit` bytes in as many frames as it takes.
+    /// The first frame starts with the total length, as four little-endian bytes.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on socket write failure or a message past `limit`.
+    pub fn send_long(&mut self, payload: &[u8], limit: usize) -> Result<(), IpcError> {
+        self.wire.send_long(payload, limit)
+    }
+
+    /// Receives one message sent with `send_long`. The buffer grows as the
+    /// frames arrive, so a length that is only announced costs nothing.
+    /// `deadline` bounds the wait for each frame; `None` blocks.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on EOF, an expired deadline, a message past `limit`,
+    /// or frames that do not add up to the announced length.
+    pub fn recv_long(
+        &mut self,
+        limit: usize,
+        deadline: Option<Duration>,
+    ) -> Result<Vec<u8>, IpcError> {
+        self.wire.recv_long(limit, deadline)
+    }
+
     /// Adopts the inherited IPC socket descriptor specified by [`INHERITED_IPC_ENV`].
     ///
     /// # Errors
@@ -614,6 +698,27 @@ mod tests {
         assert_eq!(renderer.recv()?, KernelToRenderer::Ping { nonce: 7 });
         let received = renderer.take_fd().ok_or("missing SCM_RIGHTS descriptor")?;
         assert!(received.as_raw_fd() >= 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_message_arrives_whole_and_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut sender, mut peer) = channel_pair()?;
+        let payload: Vec<u8> = (0..3 * MAX_MESSAGE_BYTES + 5)
+            .map(|index| u8::try_from(index % 251).unwrap_or_default())
+            .collect();
+        let sent = payload.clone();
+        let writer = std::thread::spawn(move || -> Result<(), IpcError> {
+            sender.send_long(&sent, sent.len())?;
+            sender.send_long(b"short", 5)?;
+            assert!(sender.send_long(b"refused", 6).is_err());
+            sender.send_long(&sent, sent.len())
+        });
+        assert_eq!(peer.recv_long(payload.len(), None)?, payload);
+        assert_eq!(peer.recv_long(5, None)?, b"short");
+        assert!(peer.recv_long(payload.len() - 1, None).is_err());
+        drop(peer);
+        let _ = writer.join().map_err(|_| "writer panicked")?;
         Ok(())
     }
 

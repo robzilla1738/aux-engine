@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ae_ipc_schema::generated::storage::{
-    ClientToStorage, Durability, MAX_SCAN_BATCH, MAX_WRITE_OPS, StorageErrorCode, StorageReqId,
-    StorageToClient, StoreKind, TxId, WriteOp,
+    ClientToStorage, Durability, MAX_INLINE_VALUE_BYTES, MAX_SCAN_BATCH, MAX_WRITE_OPS,
+    StorageErrorCode, StorageReqId, StorageToClient, StoreKind, TxId, WriteOp,
 };
 use ae_kernel::storage_proc::{
     StorageProcessClient, StorageScopeHeader, decode_utf16_le, encode_utf16_le,
@@ -333,8 +333,16 @@ impl LocalStorageBackend for RemoteLocalStorage {
         area: &WebStorageArea,
         entry_key: &[u16],
         value: &[u16],
-        _bottle_quota: u64,
+        bottle_quota: u64,
     ) -> Result<(Option<Vec<u16>>, WebStorageSet), StorageError> {
+        // A value longer than the storage process accepts is over quota.
+        let encoded = encode_utf16_le(value);
+        if encoded.len() > MAX_INLINE_VALUE_BYTES {
+            return Err(StorageError::QuotaExceeded {
+                used: 0,
+                quota: bottle_quota,
+            });
+        }
         let old_value = self.get(key, area, entry_key)?;
         if old_value.as_deref() == Some(value) {
             return Ok((old_value, WebStorageSet::Unchanged));
@@ -348,7 +356,7 @@ impl LocalStorageBackend for RemoteLocalStorage {
                 kind: StoreKind::LocalStorage,
                 store,
                 key: encode_utf16_le(entry_key),
-                value: encode_utf16_le(value),
+                value: encoded,
                 blob_pipe: None,
                 durability: Durability::Relaxed,
             },

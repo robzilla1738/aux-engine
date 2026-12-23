@@ -40,6 +40,10 @@ pub struct SvgContent {
     pub unsupported: usize,
 }
 
+/// The natural pixel size of the image an `href` names, when it is loaded. The
+/// flag asks for the arrangement the file stores, without its orientation.
+pub type ImageSize<'a> = &'a dyn Fn(&str, bool) -> Option<(u32, u32)>;
+
 type Scope = Option<NodeSlot>;
 type Ids<'a> = HashMap<(Scope, &'a str), NodeSlot>;
 
@@ -56,6 +60,7 @@ pub fn layout_viewports(
     styles: &StyleMap,
     tree: &FragmentTree,
     fonts: &ae_text::FontSet,
+    image_size: ImageSize<'_>,
 ) -> Result<SvgContent, LayoutTreeError> {
     let mut ids = Ids::new();
     let mut roots = HashMap::new();
@@ -94,6 +99,7 @@ pub fn layout_viewports(
                 y: 0.0,
                 ..fragment.rect
             },
+            image_size,
         };
         let fills = viewport.draw(root, &mut stats, &mut budget)?;
         content.fills.insert(root, fills);
@@ -137,6 +143,7 @@ struct Viewport<'a> {
     ids: &'a Ids<'a>,
     root: Vec<(&'a str, &'a str)>,
     bounds: PhysicalRect,
+    image_size: ImageSize<'a>,
 }
 
 enum TransformCheck {

@@ -995,6 +995,44 @@ fn parse_opacity(raw: &str) -> Option<f64> {
     value.is_finite().then_some(value.clamp(0.0, 1.0))
 }
 
+/// The graph that turns rendered mask content into coverage: its alpha becomes
+/// the luminance of the content over black, over `region`.
+///
+/// Spec: CSS Masking 1 §7.1 — luminance times alpha, in sRGB.
+pub(crate) fn luminance_mask_graph(region: [f64; 4]) -> SvgFilterGraph {
+    let primitive = |kind, input| SvgFilterPrimitive {
+        kind,
+        subregion: None,
+        input,
+        input2: SvgFilterInput::SourceGraphic,
+    };
+    let mut matrix = [0.0; 20];
+    for channel in 0..3 {
+        matrix[channel * 5 + 4] = 1.0;
+    }
+    matrix[15..18].copy_from_slice(&[0.2126, 0.7152, 0.0722]);
+    SvgFilterGraph {
+        region,
+        primitives: vec![
+            primitive(
+                SvgFilterKind::Flood { color: Rgba::BLACK },
+                SvgFilterInput::SourceGraphic,
+            ),
+            primitive(
+                SvgFilterKind::Merge {
+                    inputs: vec![SvgFilterInput::Primitive(0), SvgFilterInput::SourceGraphic],
+                },
+                SvgFilterInput::SourceGraphic,
+            ),
+            primitive(
+                SvgFilterKind::ColorMatrix { matrix },
+                SvgFilterInput::Primitive(1),
+            ),
+        ],
+        linear_rgb: false,
+    }
+}
+
 /// Builds the graph one CSS filter function stands for, applied to content
 /// painting inside `source` (`[x, y, width, height]` in device space).
 ///

@@ -26,8 +26,14 @@ use super::{
     svg_viewport_affine,
 };
 use crate::svg::{SvgDraw, SvgNode, SvgPaint, SvgPreserveAspectRatio, ViewBox, ViewportTransform};
-use crate::svg_filter::{SvgFilterGraph, filter_function_graph, parse_filter_graph};
+use crate::svg_filter::{
+    SvgFilterGraph, filter_function_graph, luminance_mask_graph, parse_filter_graph,
+};
 use crate::{ConstraintSpace, PhysicalRect, SvgSizing};
+
+/// The attribute a caller adds to an `<image>` with the referenced image's
+/// `width height`; markup attribute names cannot hold a space.
+pub const SVG_NATURAL_SIZE: &str = "natural size";
 
 /// Elements one document may instantiate through `use`, markers, masks, and
 /// clip paths. Directly authored elements are not charged.
@@ -1084,6 +1090,7 @@ fn svg_image_draw(node: &SvgNode<'_>, site: &Site) -> Option<SvgImageDraw> {
         .attribute("preserveAspectRatio")
         .and_then(SvgPreserveAspectRatio::parse)
         .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
+    let (width, height) = used_image_size(node, width, height);
     Some(SvgImageDraw {
         href: href.to_owned(),
         x: attr_len(node, "x", viewport.0).unwrap_or(0.0),
@@ -1099,6 +1106,30 @@ fn svg_image_draw(node: &SvgNode<'_>, site: &Site) -> Option<SvgImageDraw> {
         },
         stored_arrangement: site.state.stored_arrangement,
     })
+}
+
+/// `auto` sizes from the referenced image's natural size and ratio.
+///
+/// Spec: SVG 2 §12.3 and CSS Images 3 §4.2.
+fn used_image_size(
+    node: &SvgNode<'_>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    let natural = node.attribute(SVG_NATURAL_SIZE).and_then(|raw| {
+        let (width, height) = raw.split_once(' ')?;
+        let (width, height) = (width.parse::<f64>().ok()?, height.parse::<f64>().ok()?);
+        (width > 0.0 && height > 0.0).then_some((width, height))
+    });
+    let Some((natural_width, natural_height)) = natural else {
+        return (width, height);
+    };
+    match (width, height) {
+        (Some(width), None) => (Some(width), Some(width * natural_height / natural_width)),
+        (None, Some(height)) => (Some(height * natural_width / natural_height), Some(height)),
+        (None, None) => (Some(natural_width), Some(natural_height)),
+        both => both,
+    }
 }
 
 /// Spec: SVG 2 §5.8.2–5.8.5. `requiredExtensions` and `requiredFeatures`
@@ -1698,7 +1729,7 @@ fn resolve_svg_mask<'a>(
     ctx.open_masks.set(ctx.open_masks.get() - 1);
     ctx.open.borrow_mut().pop();
     let alpha = svg_prop(mask, "mask-type").is_some_and(|v| v.trim().eq_ignore_ascii_case("alpha"));
-    if ctx.unsupported.get() > refused || !alpha && !convert_to_luminance(&mut shapes) {
+    if ctx.unsupported.get() > refused {
         // A mask missing part of its content would show or hide the wrong area.
         ctx.unsupported.set(refused);
         return None;
@@ -1733,11 +1764,21 @@ fn resolve_svg_mask<'a>(
     if shapes.is_empty() || !(width > 0.0 && height > 0.0) {
         return Some(Arc::default());
     }
-    let clip = solid_mask_shape(
-        rect_to_svg_ops(x, y, width, height, 0.0, 0.0),
-        SvgFillRule::NonZero,
-        region_tx,
-    );
+    let region_ops = rect_to_svg_ops(x, y, width, height, 0.0, 0.0);
+    if !alpha {
+        if paints_only(&shapes) {
+            convert_to_luminance(&mut shapes);
+        } else {
+            // Pixels are converted after they are drawn.
+            let (rx, ry, rw, rh) = ops_transformed_bounds(&region_ops, region_tx)?;
+            shapes = vec![SvgDraw::Group(Box::new(SvgGroupDraw {
+                draws: shapes,
+                filter: vec![luminance_mask_graph([rx, ry, rw, rh])],
+                masks: Vec::new(),
+            }))];
+        }
+    }
+    let clip = solid_mask_shape(region_ops, SvgFillRule::NonZero, region_tx);
     if region_tx[1] == 0.0
         && region_tx[2] == 0.0
         && let Ok(Some([bx, by, bw, bh])) = bounds(&shapes, Extent::Paint, IDENTITY)
@@ -1757,17 +1798,25 @@ fn resolve_svg_mask<'a>(
     }))]))
 }
 
-/// Rewrites mask content so its alpha is luminance times alpha. Returns
-/// `false` for pixels the walk cannot convert.
-fn convert_to_luminance(draws: &mut [SvgDraw]) -> bool {
-    draws.iter_mut().all(|draw| match draw {
-        SvgDraw::Path(path) => {
-            convert_mask_draw_to_luminance_alpha(path);
-            true
-        }
-        SvgDraw::Group(group) => group.filter.is_empty() && convert_to_luminance(&mut group.draws),
+/// Whether every draw is a shape or an unfiltered group, so that rewriting the
+/// paint gives each pixel its luminance.
+fn paints_only(draws: &[SvgDraw]) -> bool {
+    draws.iter().all(|draw| match draw {
+        SvgDraw::Path(_) => true,
+        SvgDraw::Group(group) => group.filter.is_empty() && paints_only(&group.draws),
         SvgDraw::Text(_) | SvgDraw::Image(_) => false,
     })
+}
+
+/// Rewrites mask content so its alpha is luminance times alpha.
+fn convert_to_luminance(draws: &mut [SvgDraw]) {
+    for draw in draws {
+        match draw {
+            SvgDraw::Path(path) => convert_mask_draw_to_luminance_alpha(path),
+            SvgDraw::Group(group) => convert_to_luminance(&mut group.draws),
+            SvgDraw::Text(_) | SvgDraw::Image(_) => {}
+        }
+    }
 }
 
 fn rgba_to_luminance_alpha(rgba: Rgba) -> Rgba {

@@ -21,6 +21,7 @@ mod transform;
 mod walk;
 
 pub use transform::{SVG_CSS_PREFIX, SVG_TRANSFORM_PROPERTIES};
+pub use walk::SVG_NATURAL_SIZE;
 pub use walk::{SvgDrawStats, collect_svg_node_draws, collect_svg_node_draws_with_stats};
 
 const KAPPA: f64 = 0.552_284_749_830_793_6;

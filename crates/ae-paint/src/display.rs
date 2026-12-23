@@ -189,6 +189,23 @@ pub struct ImagePaintStore {
 }
 
 impl ImagePaintStore {
+    /// The pixels an SVG `<image href>` shows; `stored` asks for the
+    /// arrangement the file stores (CSS Images 3 §5.3).
+    #[must_use]
+    pub fn svg_image(
+        &self,
+        href: &str,
+        stored: bool,
+    ) -> Option<&std::sync::Arc<ae_raster::scene::Image>> {
+        let key = self
+            .resolve_url
+            .as_ref()
+            .and_then(|resolve| resolve(href))
+            .unwrap_or_else(|| href.to_owned());
+        let unrotated = stored.then(|| self.stored.get(&key)).flatten();
+        unrotated.or_else(|| self.by_url.get(&key))
+    }
+
     /// The pixels an element styled by `style` shows for `key`.
     #[must_use]
     pub fn pixels(

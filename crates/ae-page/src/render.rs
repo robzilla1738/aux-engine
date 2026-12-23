@@ -949,6 +949,10 @@ pub fn prepare_live_document_scene(
         &cascade.styles,
         &laid.fragment_tree,
         &fonts,
+        &|href, stored| {
+            let image = image_store.paint.svg_image(href, stored)?;
+            Some((image.width, image.height))
+        },
     ) {
         Ok(svg) => svg,
         Err(LayoutTreeError::Unsupported { .. }) => ae_runtime::dom::svg::SvgContent::default(),

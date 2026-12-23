@@ -711,3 +711,30 @@ fn text_is_transformed_clipped_masked_and_filtered_by_its_glyphs() -> TestResult
     );
     Ok(())
 }
+
+#[test]
+fn luminance_masks_weigh_images_and_auto_image_sizes_reach_filters() -> TestResult {
+    let image = render(&format!(
+        r#"<svg width="40" height="20">
+        <filter id="swap" color-interpolation-filters="sRGB"><feColorMatrix
+          values="0 0 1 0 0  0 1 0 0 0  1 0 0 0 0  0 0 0 1 0"/></filter>
+        <mask id="m"><image width="10" height="10" href="{RED_PIXEL}"/>
+          <rect x="5" width="5" height="10" fill="white"/></mask>
+        <rect width="10" height="10" fill="green" mask="url(#m)"/>
+        <g filter="url(#swap)"><image x="20" href="{RED_PIXEL}"/></g>
+        <g filter="url(#swap)"><image x="30" width="8" href="{RED_PIXEL}"/></g>
+        </svg>
+        <img style="display:block" src="data:image/svg+xml,%3Csvg
+          xmlns='http://www.w3.org/2000/svg' width='20' height='10'%3E%3Cfilter id='f'
+          %3E%3CfeOffset dx='1'/%3E%3C/filter%3E%3Cimage filter='url(%23f)'
+          width='10' href='{RED_PIXEL}'/%3E%3C/svg%3E">"#
+    ))?;
+    // Red has a luminance of 0.2126; white of 1.
+    sample(&image, 2, 5, [201, 228, 201])?;
+    sample(&image, 7, 5, [0, 128, 0])?;
+    sample(&image, 20, 0, [0, 0, 255])?;
+    sample(&image, 22, 2, [255, 255, 255])?;
+    sample(&image, 37, 7, [0, 0, 255])?;
+    sample(&image, 39, 9, [255, 255, 255])?;
+    sample(&image, 5, 25, [255, 0, 0])
+}

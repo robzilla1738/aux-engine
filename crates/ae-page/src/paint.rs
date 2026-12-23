@@ -254,6 +254,10 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         &cascade.styles,
         &laid.fragment_tree,
         &fonts,
+        &|href, stored| {
+            let image = image_store.paint.svg_image(href, stored)?;
+            Some((image.width, image.height))
+        },
     ) {
         Ok(svg) => svg,
         Err(ae_runtime::dom::layout_tree::LayoutTreeError::Unsupported { .. }) => {

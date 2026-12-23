@@ -341,17 +341,9 @@ pub(in crate::builder) fn emit_svg(
     let start = items.len();
     let mut overflows = false;
     let lookup = |draw: &ae_layout::SvgImageDraw| {
-        let store = images?;
-        let key = store
-            .resolve_url
-            .as_ref()
-            .and_then(|resolve| resolve(&draw.href))
-            .unwrap_or_else(|| draw.href.clone());
-        let stored = draw
-            .stored_arrangement
-            .then(|| store.stored.get(&key))
-            .flatten();
-        stored.or_else(|| store.by_url.get(&key)).cloned()
+        images?
+            .svg_image(&draw.href, draw.stored_arrangement)
+            .cloned()
     };
     let mut kinds = Vec::new();
     for draw in draws {

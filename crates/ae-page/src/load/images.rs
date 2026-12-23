@@ -408,6 +408,7 @@ fn decode_svg_asset(
         fragment,
         target_size,
         &mut budget.draws,
+        &nested_image_size,
     )?;
     let (full_w, full_h) = render.full_size;
     let mut nested: HashMap<String, Arc<ae_raster::scene::Image>> = HashMap::new();
@@ -415,28 +416,10 @@ fn decode_svg_asset(
     if depth < 3 {
         let references = image_references(&render.draws);
         for &(href, _) in &references {
-            if !href
-                .get(..5)
-                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-                || nested.contains_key(href)
-            {
+            if nested.contains_key(href) {
                 continue;
             }
-            let (data_bytes, data_fragment) = match href.split_once('#') {
-                Some((head, frag)) => (
-                    ae_runtime::dom::replaced::parse_data_url_bytes(head)
-                        .ok()
-                        .map(|(_, bytes)| bytes),
-                    Some(frag),
-                ),
-                None => (
-                    ae_runtime::dom::replaced::parse_data_url_bytes(href)
-                        .ok()
-                        .map(|(_, bytes)| bytes),
-                    None,
-                ),
-            };
-            let Some(data_bytes) = data_bytes else {
+            let Some((data_bytes, data_fragment)) = data_resource(href) else {
                 continue;
             };
             let decoded = if let Ok(image) = ae_codec::decode_image(&data_bytes) {
@@ -481,6 +464,31 @@ fn decode_svg_asset(
         natural_size,
         image: Arc::new(image),
     })
+}
+
+/// The bytes and fragment of a `data:` URL.
+fn data_resource(href: &str) -> Option<(Vec<u8>, Option<&str>)> {
+    if !href
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        return None;
+    }
+    let (url, fragment) = match href.split_once('#') {
+        Some((url, fragment)) => (url, Some(fragment)),
+        None => (href, None),
+    };
+    let (_, bytes) = ae_runtime::dom::replaced::parse_data_url_bytes(url).ok()?;
+    Some((bytes, fragment))
+}
+
+/// The natural size of an image nested in an SVG image, for its `auto` sizes.
+fn nested_image_size(href: &str) -> Option<(u32, u32)> {
+    let (bytes, fragment) = data_resource(href)?;
+    match ae_codec::decode_image(&bytes) {
+        Ok(image) => Some((image.width(), image.height())),
+        Err(_) => svg_natural_intrinsic_px_for_fragment(&bytes, fragment),
+    }
 }
 
 /// Copies the `[x, y, width, height]` region out of `image`.

@@ -12,7 +12,7 @@ use ae_dom::DomError;
 use ae_layout::{
     ConstraintSpace, SvgDraw, SvgDrawStats, SvgSizing, ViewBox, collect_svg_node_draws_with_stats,
 };
-use ae_layout::{SVG_CSS_PREFIX, SVG_TRANSFORM_PROPERTIES};
+use ae_layout::{SVG_CSS_PREFIX, SVG_NATURAL_SIZE, SVG_TRANSFORM_PROPERTIES};
 use ae_style::computed::PropertyValue;
 use ae_style::properties::validate_declaration_value;
 use ae_style::{Element as StyleElement, ElementState, MatchingContext, matches_complex};
@@ -27,6 +27,10 @@ const MAX_SVG_DEPTH: usize = 256;
 const MAX_SVG_NODES: usize = 65_536;
 /// Bytes of text, and text nodes, one viewport outlines.
 const MAX_OUTLINED_TEXT: usize = 1 << 20;
+fn natural_size((width, height): (u32, u32)) -> (String, String) {
+    (SVG_NATURAL_SIZE.to_owned(), format!("{width} {height}"))
+}
+
 /// Copied elements to collect in one pass.
 const BATCH_NODES: usize = 4096;
 const MAX_RASTER_EDGE: u32 = 2048;
@@ -339,7 +343,8 @@ pub fn svg_intrinsic_size(bytes: &[u8]) -> Option<SvgIntrinsicSize> {
 /// Spec: SVG 2 §8.6, §8.12 and CSS Images 3 §4.3.1.
 #[must_use]
 pub fn rasterizable_svg_draws(bytes: &[u8]) -> Option<(u32, u32, Vec<SvgDraw>)> {
-    let render = rasterizable_svg_image(bytes, None, None, &mut SvgDrawStats::default())?;
+    let render =
+        rasterizable_svg_image(bytes, None, None, &mut SvgDrawStats::default(), &|_| None)?;
     Some((render.width, render.height, render.draws))
 }
 
@@ -373,6 +378,7 @@ pub fn rasterizable_svg_image(
     fragment: Option<&str>,
     target: Option<(u32, u32)>,
     stats: &mut SvgDrawStats,
+    image_size: &dyn Fn(&str) -> Option<(u32, u32)>,
 ) -> Option<SvgImageRender> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
@@ -394,6 +400,14 @@ pub fn rasterizable_svg_image(
     let stylesheets = collect_xml_stylesheets(&doc, root_id);
     let mut arena = SvgArena::new();
     let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena, 0)?;
+    for node in arena.nodes.iter_mut().filter(|node| node.name == "image") {
+        let size = node
+            .attrs
+            .iter()
+            .find(|(name, _)| name == "href" || name == "xlink:href")
+            .and_then(|(_, href)| image_size(href.trim()));
+        node.attrs.extend(size.map(natural_size));
+    }
     let parsed_fragment = fragment.and_then(parse_svg_fragment);
     if let Some(SvgFragmentView {
         view_box,
@@ -470,8 +484,13 @@ pub fn svg_intrinsic_size_for_fragment(
                     aspect_ratio: None,
                 });
             }
-            let render =
-                rasterizable_svg_image(bytes, fragment, None, &mut SvgDrawStats::default())?;
+            let render = rasterizable_svg_image(
+                bytes,
+                fragment,
+                None,
+                &mut SvgDrawStats::default(),
+                &|_| None,
+            )?;
             Some(SvgIntrinsicSize {
                 width: Some(f64::from(render.width)),
                 height: Some(f64::from(render.height)),
@@ -490,8 +509,13 @@ pub fn svg_intrinsic_size_for_fragment(
             })
         }
         Some(SvgFragment::ViewId(_)) => {
-            let render =
-                rasterizable_svg_image(bytes, fragment, None, &mut SvgDrawStats::default())?;
+            let render = rasterizable_svg_image(
+                bytes,
+                fragment,
+                None,
+                &mut SvgDrawStats::default(),
+                &|_| None,
+            )?;
             Some(SvgIntrinsicSize {
                 aspect_ratio: (render.height > 0)
                     .then(|| f64::from(render.width) / f64::from(render.height))
@@ -1435,8 +1459,26 @@ impl Viewport<'_> {
             .collect()
     }
 
+    /// The loaded size of the image an `<image>` names, which `auto` sizes
+    /// take (SVG 2 §12.3).
+    fn natural_size_attribute(&self, node: NodeSlot) -> Result<Option<(String, String)>, DomError> {
+        if self.document.element_local_name(node)? != "image" {
+            return Ok(None);
+        }
+        let stored = self.styles.style(node).is_some_and(|style| {
+            style
+                .get("image-orientation")
+                .is_some_and(|value| value.serialize() == "none")
+        });
+        Ok(self
+            .use_href_attr(node)?
+            .and_then(|href| (self.image_size)(href.trim(), stored))
+            .map(natural_size))
+    }
+
     pub(super) fn svg_node_attrs(&self, node: NodeSlot) -> Result<Vec<(String, String)>, DomError> {
         let mut attrs = self.css_transform_attributes(node);
+        attrs.extend(self.natural_size_attribute(node)?);
         let filter = self.used_filter(node)?;
         attrs.push((
             "filter".to_owned(),

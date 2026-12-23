@@ -738,6 +738,7 @@ pub fn text_char_positions(
             width: 300.0,
             height: 150.0,
         },
+        image_size: &|_, _| None,
     };
     if viewport.hidden(root) {
         return Ok(Vec::new());

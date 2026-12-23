@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use ae_ipc::shm::{Lent, Ring};
 use ae_ipc_schema::{
     ErrorCode, KernelToRenderer, MAX_BULK_BYTES, RendererToKernel, TaskId, ViewId,
     decode_renderer_message,
@@ -55,14 +56,16 @@ struct Unanswered {
     /// Cancelled or given up on: a streamed answer is drained, not kept.
     unwanted: bool,
     shared_bytes: usize,
+    /// The memory lent for it, released with this entry.
+    memory: Vec<Lent>,
 }
 
 /// Bulk traffic state of one renderer.
 #[derive(Debug)]
 pub(crate) struct BulkLedger {
     unanswered: HashMap<u64, Unanswered>,
-    /// Shared bytes held by commands whose view closed before the answer.
-    abandoned: HashMap<u64, usize>,
+    /// Commands holding shared memory whose view closed before the answer.
+    abandoned: HashMap<u64, Unanswered>,
     shared_bytes: usize,
     newest_request: u64,
     stream: Option<OpenStream>,
@@ -96,19 +99,25 @@ impl BulkLedger {
     }
 
     /// Records a command that was sent, with the shared memory it occupies.
-    pub(crate) fn sent(&mut self, msg: &KernelToRenderer, shared_bytes: usize) {
+    /// The memory stays charged and is released when the command is answered;
+    /// that of a command nothing answers is left to the renderer.
+    pub(crate) fn sent(&mut self, msg: &KernelToRenderer, memory: Option<(Ring, usize)>) {
         let Some((request, view)) = msg.request_route() else {
             return;
         };
         self.newest_request = self.newest_request.max(request);
-        self.shared_bytes = self.shared_bytes.saturating_add(shared_bytes);
-        let entry = Unanswered {
+        let entry = self.unanswered.entry(request).or_insert(Unanswered {
             view,
             task: msg.task(),
             unwanted: false,
-            shared_bytes,
-        };
-        self.unanswered.insert(request, entry);
+            shared_bytes: 0,
+            memory: Vec::new(),
+        });
+        if let Some((ring, shared_bytes)) = memory {
+            self.shared_bytes = self.shared_bytes.saturating_add(shared_bytes);
+            entry.shared_bytes = entry.shared_bytes.saturating_add(shared_bytes);
+            entry.memory.push(ring.lend());
+        }
     }
 
     /// Stops keeping what is streamed back for `task`.
@@ -166,22 +175,24 @@ impl BulkLedger {
 
     /// Stops waiting for the answers of a closed view.
     pub(crate) fn forget_view(&mut self, view: ViewId) {
-        let abandoned = &mut self.abandoned;
-        let stream = &mut self.stream;
-        self.unanswered.retain(|request, entry| {
-            if entry.view != view {
-                return true;
-            }
-            if let Some(open) = stream.as_mut()
-                && open.request == *request
+        let closed: Vec<u64> = self
+            .unanswered
+            .iter()
+            .filter(|(_, entry)| entry.view == view)
+            .map(|(request, _)| *request)
+            .collect();
+        for request in closed {
+            if let Some(open) = self.stream.as_mut()
+                && open.request == request
             {
                 open.bytes = None;
             }
-            if entry.shared_bytes > 0 {
-                abandoned.insert(*request, entry.shared_bytes);
+            if let Some(entry) = self.unanswered.remove(&request)
+                && entry.shared_bytes > 0
+            {
+                self.abandoned.insert(request, entry);
             }
-            false
-        });
+        }
     }
 
     /// Takes one message of `wire_bytes` off the wire, returning it once it is
@@ -285,10 +296,11 @@ impl BulkLedger {
     }
 
     fn settle(&mut self, request: u64) {
-        let released = match self.unanswered.remove(&request) {
-            Some(entry) => entry.shared_bytes,
-            None => self.abandoned.remove(&request).unwrap_or(0),
-        };
+        let entry = self
+            .unanswered
+            .remove(&request)
+            .or_else(|| self.abandoned.remove(&request));
+        let released = entry.map_or(0, |entry| entry.shared_bytes);
         self.shared_bytes = self.shared_bytes.saturating_sub(released);
     }
 }
@@ -349,6 +361,11 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// An object charged as `bytes`, whatever its real size.
+    fn lent(bytes: usize) -> Result<Option<(Ring, usize)>, ae_ipc::IpcError> {
+        Ok(Some((Ring::create_readonly("bulk-test", &[0])?, bytes)))
+    }
+
     fn eval(request: u64, view: u64) -> Result<KernelToRenderer, KernelError> {
         Ok(KernelToRenderer::Eval {
             view: ViewId::new(view).ok_or(KernelError::MissingView)?,
@@ -390,7 +407,7 @@ mod tests {
     #[test]
     fn a_streamed_answer_is_whole_and_settles_its_request() -> TestResult {
         let mut ledger = BulkLedger::default();
-        ledger.sent(&eval(7, 1)?, 1000);
+        ledger.sent(&eval(7, 1)?, lent(1000)?);
         let message = answer(7, "z".repeat(1 << 20))?;
         let payload = encode_renderer_message(&message)?;
         assert_eq!(stream(&mut ledger, 7, &payload)?, Some(message));
@@ -417,8 +434,8 @@ mod tests {
         ];
         for messages in broken {
             let mut ledger = BulkLedger::default();
-            ledger.sent(&eval(6, 1)?, 0);
-            ledger.sent(&eval(7, 1)?, 0);
+            ledger.sent(&eval(6, 1)?, None);
+            ledger.sent(&eval(7, 1)?, None);
             let refused = messages
                 .iter()
                 .any(|message| ledger.receive(message.clone(), 0).is_err());
@@ -430,8 +447,8 @@ mod tests {
     #[test]
     fn a_stream_cannot_smuggle_the_answer_to_another_request() -> TestResult {
         let mut ledger = BulkLedger::default();
-        ledger.sent(&eval(6, 1)?, 0);
-        ledger.sent(&eval(7, 1)?, 0);
+        ledger.sent(&eval(6, 1)?, None);
+        ledger.sent(&eval(7, 1)?, None);
         let payload = encode_renderer_message(&answer(6, "x".repeat(200_000))?)?;
         assert!(stream(&mut ledger, 7, &payload).is_err());
         Ok(())
@@ -440,8 +457,8 @@ mod tests {
     #[test]
     fn an_answer_for_a_closed_view_is_drained_without_being_kept() -> TestResult {
         let mut ledger = BulkLedger::default();
-        ledger.sent(&eval(7, 1)?, 500);
-        ledger.sent(&eval(8, 2)?, 0);
+        ledger.sent(&eval(7, 1)?, lent(500)?);
+        ledger.sent(&eval(8, 2)?, None);
         let payload = encode_renderer_message(&answer(7, "x".repeat(200_000))?)?;
         let bytes = u32::try_from(payload.len())?;
         ledger.receive(RendererToKernel::BulkBegin { request: 7, bytes }, 0)?;
@@ -469,8 +486,8 @@ mod tests {
     fn unanswered_command_bytes_are_bounded_per_renderer() -> TestResult {
         let mut ledger = BulkLedger::default();
         ledger.admit(MAX_BULK_BYTES)?;
-        ledger.sent(&eval(1, 1)?, MAX_BULK_BYTES);
-        ledger.sent(&eval(2, 1)?, MAX_BULK_BYTES);
+        ledger.sent(&eval(1, 1)?, lent(MAX_BULK_BYTES)?);
+        ledger.sent(&eval(2, 1)?, lent(MAX_BULK_BYTES)?);
         assert!(matches!(ledger.admit(1), Err(KernelError::QueueFull)));
         ledger.forget_view(ViewId::new(1).ok_or("view")?);
         assert!(ledger.admit(1).is_err(), "closing a view frees nothing yet");

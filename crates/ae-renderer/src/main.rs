@@ -889,6 +889,9 @@ impl State {
                 };
                 let slot = DocumentSlot::map(fd, url_bytes, html_bytes)?;
                 let (url, html) = slot.texts()?;
+                // The kernel takes the memory back once it is answered, and the
+                // URL is still needed after that.
+                let url = url.to_owned();
                 self.dispatch_load_document(
                     channel,
                     wire,
@@ -897,7 +900,7 @@ impl State {
                     nav,
                     task,
                     request,
-                    url,
+                    &url,
                     html,
                     (scroll_x, scroll_y),
                     first_frame,

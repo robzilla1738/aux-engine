@@ -249,3 +249,47 @@ fn a_renderer_that_breaks_the_stream_rules_is_terminated() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_a_renderer_was_lent_is_released_when_it_answers() -> TestResult {
+    let (mut handle, mut renderer) = scripted(RendererEndpoint::SocketWorker(None))?;
+    let html = "h".repeat(4 << 20);
+    let task = TaskId::new(8).ok_or("task")?;
+    handle.send(&KernelToRenderer::Eval {
+        view: view(1)?,
+        nav: NavId::new(1),
+        task: TaskId::new(7).ok_or("task")?,
+        request: 7,
+        expr: html.clone(),
+    })?;
+    let sender = thread::spawn(move || -> Result<Vec<std::fs::File>, ae_ipc::IpcError> {
+        let mut kept = Vec::new();
+        for _ in 0..2 {
+            let (_, fd) = renderer.recv_raw_with_fd()?;
+            kept.extend(fd.map(std::fs::File::from));
+        }
+        for request in [7, 8] {
+            renderer.send(&RendererToKernel::Error {
+                code: ae_ipc_schema::ErrorCode::UnknownView,
+                request,
+                detail: String::new(),
+            })?;
+        }
+        Ok(kept)
+    });
+    let (nav, one) = (NavId::new(1), view(1)?);
+    handle.send_load_document(one, nav, task, 8, "about:blank", &html, 0, 0, 1)?;
+    let kept = sender.join().map_err(|_| "renderer")??;
+    assert_eq!(kept.len(), 2);
+    for object in &kept {
+        assert!(object.metadata()?.len() > 0, "released before the answer");
+    }
+    for _ in 0..2 {
+        assert!(handle.take_within(Duration::from_secs(5))?.is_some());
+    }
+    for object in &kept {
+        assert_eq!(object.metadata()?.len(), 0, "still held by the renderer");
+    }
+    Ok(())
+}

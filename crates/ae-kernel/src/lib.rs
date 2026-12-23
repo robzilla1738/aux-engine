@@ -449,13 +449,13 @@ impl RendererHandle {
         let payload = ae_ipc_schema::encode_kernel_message(msg).map_err(IpcError::from)?;
         if payload.len() <= ae_ipc_schema::MAX_HTML_BYTES {
             self.channel.send_raw(&payload)?;
-            self.bulk.sent(msg, 0);
+            self.bulk.sent(msg, None);
             return Ok(());
         }
         self.bulk.admit(payload.len())?;
         let (announcement, ring) = ae_ipc::seal_bulk_command(&payload)?;
         self.channel.send_with_fd(&announcement, ring.raw_fd())?;
-        self.bulk.sent(msg, payload.len());
+        self.bulk.sent(msg, Some((ring, payload.len())));
         Ok(())
     }
 
@@ -589,7 +589,7 @@ impl RendererHandle {
             ae_ipc::shm::Ring::create_readonly_from("ae-html", &[url.as_bytes(), html.as_bytes()])
                 .map_err(|_| KernelError::Inbound("HTML SHM create failed"))?;
         self.channel.send_raw_with_fd(&payload, ring.raw_fd())?;
-        self.bulk.sent(&message, shared_bytes);
+        self.bulk.sent(&message, Some((ring, shared_bytes)));
         Ok(())
     }
 

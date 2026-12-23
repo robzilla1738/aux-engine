@@ -1,7 +1,8 @@
 //! Shared-memory frame rings (Tier 1).
 //!
 //! On Linux, rings use anonymous `memfd_create` descriptors sealed with
-//! `F_SEAL_SHRINK`, `F_SEAL_GROW`, and `F_SEAL_SEAL`. On macOS and other Unix
+//! `F_SEAL_GROW` and `F_SEAL_SEAL`, plus `F_SEAL_SHRINK` when this process goes
+//! on reading them and `F_SEAL_WRITE` when it only sends them. On macOS and other Unix
 //! targets, rings use mode-`0o600` POSIX shared memory with a 128-bit random
 //! name that is unlinked immediately upon creation; pending Mach memory entries
 //! in HOST-10b, descriptors are passed exclusively over `SCM_RIGHTS`.
@@ -78,6 +79,20 @@ pub struct Ring {
     fd: c_int,
     name: CString,
     writable: bool,
+}
+
+/// An object a peer was given to read. Dropping this releases its pages,
+/// whatever descriptors or mappings the peer still holds. Linux only: macOS
+/// cannot resize a shared-memory object, so there the pages last as long as
+/// the peer keeps them.
+#[derive(Debug)]
+pub struct Lent(Ring);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        // Refused on macOS; see the type.
+        let _ = set_size(self.0.fd, 0);
+    }
 }
 
 // SAFETY: `Ring` owns its mapping and descriptor; the mapping stays valid until
@@ -392,6 +407,16 @@ fn random_shm_name() -> Result<CString, IpcError> {
     CString::new(out).map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))
 }
 
+/// Sizes the object behind `fd`.
+fn set_size(fd: c_int, len: usize) -> Result<(), IpcError> {
+    // SAFETY: the caller holds `fd` open for the duration of the call.
+    let rc = unsafe { ftruncate(fd, i64::try_from(len).unwrap_or(i64::MAX)) };
+    if rc < 0 {
+        return Err(IpcError::from(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 /// Applies the read-only seals once no writable mapping is left.
 ///
 /// A thread that forks while the object is being filled gives the child a copy
@@ -416,7 +441,13 @@ fn seal_readonly_memfd(fd: c_int) -> Result<(), IpcError> {
 
 #[cfg(target_os = "linux")]
 fn seal_memfd(fd: c_int, readonly: bool) -> Result<(), IpcError> {
-    let seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL | if readonly { F_SEAL_WRITE } else { 0 };
+    // An object that is only sent can be shrunk later, to release it.
+    let held = if readonly {
+        F_SEAL_WRITE
+    } else {
+        F_SEAL_SHRINK
+    };
+    let seals = F_SEAL_GROW | F_SEAL_SEAL | held;
     // SAFETY: `fd` is a live descriptor created with `MFD_ALLOW_SEALING`;
     // `F_ADD_SEALS` accepts one `c_int` seal bitmask.
     let rc = unsafe { fcntl(fd, F_ADD_SEALS, seals) };
@@ -540,6 +571,14 @@ impl Ring {
         Ok(ring)
     }
 
+    /// Unmaps an object this process only sends, keeping the means to release
+    /// its pages.
+    #[must_use]
+    pub fn lend(mut self) -> Lent {
+        self.release(false);
+        Lent(self)
+    }
+
     /// Writable slot capacity in bytes, excluding the header.
     #[must_use]
     pub fn slot_bytes(&self) -> usize {
@@ -600,11 +639,7 @@ impl Ring {
 
     fn map(&mut self, slot_bytes: usize) -> Result<(), IpcError> {
         if self.writable {
-            // SAFETY: `self.fd` is a live shm descriptor created by `create`.
-            let rc = unsafe { ftruncate(self.fd, i64::try_from(self.len).unwrap_or(i64::MAX)) };
-            if rc < 0 {
-                return Err(IpcError::from(io::Error::last_os_error()));
-            }
+            set_size(self.fd, self.len)?;
         }
         let prot = if self.writable {
             PROT_READ | PROT_WRITE

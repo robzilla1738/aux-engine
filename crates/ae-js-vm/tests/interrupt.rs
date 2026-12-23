@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use ae_js_vm::{Realm, VmError};
 
-#[test]
-fn while_true_stops_within_100ms_on_interrupt_request() -> Result<(), VmError> {
+/// One measured interruption of `while (true) {}`.
+fn interrupt_round() -> Result<Duration, VmError> {
     let mut realm = Realm::new()?;
     let flag = realm.interrupt_handle();
     let (sent_tx, sent_rx) = std::sync::mpsc::channel();
@@ -22,19 +22,31 @@ fn while_true_stops_within_100ms_on_interrupt_request() -> Result<(), VmError> {
         .recv()
         .map_err(|err| VmError::Host(err.to_string()))?;
     let _ = watchdog.join();
-    let latency = finished_at.saturating_duration_since(signaled_at);
     let Err(err) = outcome else {
         return Err(VmError::Host(
             "while (true) {} must stop on interrupt".to_owned(),
         ));
     };
-    assert!(
-        err.to_string().contains("script interrupted"),
-        "unexpected error: {err}"
-    );
+    if !err.to_string().contains("script interrupted") {
+        return Err(VmError::Host(format!("unexpected error: {err}")));
+    }
+    Ok(finished_at.saturating_duration_since(signaled_at))
+}
+
+#[test]
+fn while_true_stops_within_100ms_on_interrupt_request() -> Result<(), VmError> {
+    // The latency is judged only in a round the host did not disturb at
+    // thread grain (own-CPU steal, migration, scheduler run delay): a
+    // virtualized host can take tens of milliseconds from the busy loop,
+    // which is host time, not interrupt latency. The 100 ms limit itself
+    // is unchanged.
+    let (latency, verdict) =
+        ae_base::host_timing::valid_timing_round(20, Duration::from_millis(5), interrupt_round)
+            .map_err(|unfit| VmError::Host(unfit.to_string()))?;
+    let latency = latency?;
     assert!(
         latency < Duration::from_millis(100),
-        "interrupt latency {latency:?} exceeded 100 ms"
+        "interrupt latency {latency:?} exceeded 100 ms in a clean round ({verdict})"
     );
     Ok(())
 }

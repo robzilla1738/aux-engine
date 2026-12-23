@@ -4,7 +4,9 @@
 //! rest are operands. [`Program::to_bytes`] / [`Program::from_bytes`] round-trip a
 //! whole compiled script, including the constant pool and nested functions.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use ae_js_syntax::SourceText;
 
@@ -64,8 +66,11 @@ pub struct ByteFunc {
     /// definition point, outermost first: (textual name, compiled key)
     /// pairs. Direct eval inside the function inherits it so `eval` source
     /// can reference the same private elements (ECMA-262 §19.2.1.1 —
-    /// the eval's private environment is the caller's).
-    pub private_names: Vec<(String, String)>,
+    /// the eval's private environment is the caller's). Shared: every
+    /// function defined under the same class body chain holds the same
+    /// allocation, so a class with N private fields costs O(N) once, not
+    /// O(N) per field initializer.
+    pub private_names: Arc<Vec<(String, String)>>,
     /// Sloppy simple-parameter positional names for the mapped arguments
     /// object: empty when the arguments object is unmapped, with an empty
     /// string at positions shadowed by a later duplicate (ECMA-262
@@ -938,7 +943,7 @@ impl Program {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"AEJSBC02");
+        out.extend_from_slice(b"AEJSBC03");
         write_u32(&mut out, self.main);
         write_u32(&mut out, u32_len(self.constants.len()));
         for constant in &self.constants {
@@ -964,8 +969,31 @@ impl Program {
                 }
             }
         }
-        write_u32(&mut out, u32_len(self.functions.len()));
+        // Private-name chains are deduplicated by allocation: functions
+        // defined under one class body share one chain, and the image keeps
+        // that sharing so a class with N private fields serializes its chain
+        // once instead of once per field initializer.
+        let mut chain_ids: HashMap<*const Vec<(String, String)>, u32> = HashMap::new();
+        let mut chains: Vec<&Arc<Vec<(String, String)>>> = Vec::new();
+        let mut func_chains = Vec::with_capacity(self.functions.len());
         for func in &self.functions {
+            let key = Arc::as_ptr(&func.private_names);
+            let id = *chain_ids.entry(key).or_insert_with(|| {
+                chains.push(&func.private_names);
+                u32_len(chains.len() - 1)
+            });
+            func_chains.push(id);
+        }
+        write_u32(&mut out, u32_len(chains.len()));
+        for chain in &chains {
+            write_u32(&mut out, u32_len(chain.len()));
+            for (textual, compiled) in chain.iter() {
+                write_str(&mut out, textual);
+                write_str(&mut out, compiled);
+            }
+        }
+        write_u32(&mut out, u32_len(self.functions.len()));
+        for (func, chain_id) in self.functions.iter().zip(func_chains) {
             write_opt_str(&mut out, func.name.as_deref());
             write_opt_str(&mut out, func.source.as_deref().map(String::as_str));
             write_u32(&mut out, func.length);
@@ -981,11 +1009,7 @@ impl Program {
             out.push(u8::from(func.no_arguments));
             out.push(u8::from(func.new_target));
             out.push(u8::from(func.non_simple_params));
-            write_u32(&mut out, u32_len(func.private_names.len()));
-            for (textual, compiled) in &func.private_names {
-                write_str(&mut out, textual);
-                write_str(&mut out, compiled);
-            }
+            write_u32(&mut out, chain_id);
             write_u32(&mut out, u32_len(func.mapped_params.len()));
             for name in &func.mapped_params {
                 write_str(&mut out, name);
@@ -1010,9 +1034,12 @@ impl Program {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
         // `AEJSBC01` predates per-function source text; its images decode with
         // no `[[SourceText]]` at all, which is exactly how they behaved.
-        let with_source = match bytes.get(..8) {
-            Some(b"AEJSBC02") => true,
-            Some(b"AEJSBC01") => false,
+        // `AEJSBC03` adds the deduplicated private-name chain table; older
+        // images carry the chain inline in every function.
+        let (with_source, with_chain_table) = match bytes.get(..8) {
+            Some(b"AEJSBC03") => (true, true),
+            Some(b"AEJSBC02") => (true, false),
+            Some(b"AEJSBC01") => (false, false),
             _ => {
                 return Err(DecodeError {
                     message: "bad bytecode magic".to_owned(),
@@ -1049,6 +1076,20 @@ impl Program {
                 }
             }
         }
+        let mut chain_table: Vec<Arc<Vec<(String, String)>>> = Vec::new();
+        if with_chain_table {
+            let chain_count = read_u32(bytes, &mut i)?;
+            for _ in 0..chain_count {
+                let len = read_u32(bytes, &mut i)?;
+                let mut chain = Vec::new();
+                for _ in 0..len {
+                    let textual = read_str(bytes, &mut i)?;
+                    let compiled = read_str(bytes, &mut i)?;
+                    chain.push((textual, compiled));
+                }
+                chain_table.push(Arc::new(chain));
+            }
+        }
         let func_len = read_u32(bytes, &mut i)?;
         let mut functions = Vec::new();
         for _ in 0..func_len {
@@ -1071,13 +1112,25 @@ impl Program {
             let no_arguments = read_u8(bytes, &mut i)? == 1;
             let new_target = read_u8(bytes, &mut i)? == 1;
             let non_simple_params = read_u8(bytes, &mut i)? == 1;
-            let private_len = read_u32(bytes, &mut i)?;
-            let mut private_names = Vec::new();
-            for _ in 0..private_len {
-                let textual = read_str(bytes, &mut i)?;
-                let compiled = read_str(bytes, &mut i)?;
-                private_names.push((textual, compiled));
-            }
+            let private_names = if with_chain_table {
+                let id = read_u32(bytes, &mut i)?;
+                Arc::clone(
+                    chain_table
+                        .get(usize::try_from(id).unwrap_or(usize::MAX))
+                        .ok_or_else(|| DecodeError {
+                            message: "bad private chain index".to_owned(),
+                        })?,
+                )
+            } else {
+                let private_len = read_u32(bytes, &mut i)?;
+                let mut private_names = Vec::new();
+                for _ in 0..private_len {
+                    let textual = read_str(bytes, &mut i)?;
+                    let compiled = read_str(bytes, &mut i)?;
+                    private_names.push((textual, compiled));
+                }
+                Arc::new(private_names)
+            };
             let mapped_len = read_u32(bytes, &mut i)?;
             let mut mapped_params = Vec::new();
             for _ in 0..mapped_len {

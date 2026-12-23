@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use ae_base::NodeSlot;
@@ -270,10 +270,16 @@ impl Page {
                 .as_deref()
                 .and_then(|dir| read_relative(dir, src))
         };
-        on_interrupt_handle(embed.interrupt_handle());
+        let interrupt = embed.interrupt_handle();
+        on_interrupt_handle(Arc::clone(&interrupt));
         let report = embed
             .run_document_scripts(&mut resolve_external)
             .map_err(|err| PageError::new(err.to_string()))?;
+        // The flag stays up until the caller settles the task. Nobody will see
+        // this document, so Stop must not wait for its layout and paint.
+        if interrupt.load(Ordering::Acquire) {
+            return Err(PageError::new("load cancelled"));
+        }
         let mutated = embed.dom_mutation_epoch() != before_epoch;
 
         let mut page = Self {

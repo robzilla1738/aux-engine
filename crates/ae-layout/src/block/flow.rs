@@ -48,6 +48,7 @@ use crate::used::Inherited;
 use crate::used::Position;
 use crate::used::Role;
 use crate::used::UsedStyle;
+use crate::used::WhiteSpace;
 use crate::used::anonymous_style;
 use crate::used::anonymous_table_style;
 use crate::used::establishes_bfc;
@@ -536,6 +537,7 @@ pub(super) fn layout_grouped(
                             basis: env.metrics.solved.content,
                             ancestors: &[],
                             effect_groups: &[],
+                            wraps: soft_wraps(element, &ctx.inherited)?,
                         },
                     )?;
                 }
@@ -742,6 +744,21 @@ pub(super) struct InlineEmit<'a> {
     pub(super) ancestors: &'a [RelEdge],
     /// Grouping inline ancestors already entered, outer to inner.
     pub(super) effect_groups: &'a [NodeSlot],
+    /// Whether the containing element's `white-space` allows a break between
+    /// its atomic inline children.
+    pub(super) wraps: bool,
+}
+
+/// Whether `element`'s `white-space` allows soft wraps (CSS Text 3 §5.1).
+pub(super) fn soft_wraps(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+) -> Result<bool, LayoutError> {
+    let used = resolve(element.style, inherited)?;
+    Ok(!matches!(
+        used.white_space,
+        WhiteSpace::Nowrap | WhiteSpace::Pre
+    ))
 }
 
 /// Whether this inline's opacity or filter must group a descendant float.
@@ -858,6 +875,7 @@ pub(super) fn push_inline<'a>(
                 element,
                 inherited: *inherited,
                 path: path.to_vec(),
+                wraps: emit.wraps,
             },
         );
         item.edges.extend_from_slice(emit.ancestors);
@@ -922,6 +940,7 @@ pub(super) fn push_inline<'a>(
                         basis: emit.basis,
                         ancestors: &edges,
                         effect_groups: &nested_groups,
+                        wraps: !matches!(used.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre),
                     },
                 )?;
             }
@@ -1020,6 +1039,7 @@ pub(crate) fn collect_inline_items<'a>(
         basis,
         ancestors: &[],
         effect_groups: &[],
+        wraps: soft_wraps(element, inherited)?,
     };
     push_inline(element, origin, inherited, items, &[], &emit)
 }
@@ -1263,6 +1283,7 @@ fn push_mixed_inline<'a>(
         basis: flow.env.metrics.solved.content,
         ancestors: &[],
         effect_groups: &groups,
+        wraps: soft_wraps(flow.element, &flow.env.ctx.inherited)?,
     };
     let track_relative = node_used.position == Position::Relative;
     let mut rel_bounds: Option<PhysicalRect> = None;

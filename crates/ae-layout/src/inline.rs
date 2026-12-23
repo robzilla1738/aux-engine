@@ -142,6 +142,8 @@ pub(crate) enum InlineBody<'a> {
         inherited: Inherited,
         /// Element path of this atomic inline box inside its enclosing flow.
         path: Vec<usize>,
+        /// Whether a line may break before this box.
+        wraps: bool,
     },
     /// A ruby container: its bases sit on the line and its annotations
     /// are stacked above them.
@@ -376,6 +378,8 @@ struct Run {
     static_mark: Option<Vec<usize>>,
     /// UAX #9 level for a non-text unit (atomic box or marker).
     level: u8,
+    /// Whether a line may break before this atomic box.
+    wraps: bool,
 }
 
 impl Run {
@@ -396,6 +400,7 @@ impl Run {
             tail: 0.0,
             edges: Vec::new(),
             effect_groups: Vec::new(),
+            wraps: true,
             box_ascent: 0.0,
             box_descent: 0.0,
             align: VerticalAlign::Baseline,
@@ -843,6 +848,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 element,
                 inherited,
                 path,
+                wraps,
             } => {
                 let atomic = layout_atomic(element, *inherited, path, ctx)?;
                 let mut run = Run::new(false, false, Some(index));
@@ -854,6 +860,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 run.level = atomic.level;
                 run.font_size = atomic.font_size;
                 run.atomic = Some(atomic);
+                run.wraps = *wraps;
                 runs.push(run);
                 collapse_state.note_content();
                 prev_char = None;
@@ -2002,7 +2009,9 @@ fn absorb_atomic(
     strut: &Strut,
     line: &mut LineInk,
 ) -> Option<f64> {
-    if line.progressed && ink + atomic.margin_width > available + EPS {
+    // Spec: CSS Text 3 §5.1 — `nowrap` and `pre` allow no break around an
+    // atomic inline either.
+    if run.wraps && line.progressed && ink + atomic.margin_width > available + EPS {
         return None;
     }
     if run.align.detached() {

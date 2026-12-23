@@ -461,11 +461,17 @@ fn run_specgen_check(root: &Path, target: &Path, corpora: &str) -> Result<(), St
     run_step(root, &bin_str, &["--emit", &out_arg])?;
     run_step(root, &bin_str, &["--check", &out_arg])?;
     // DOM-01: the committed WebIDL bindings must match what the pinned webref
-    // snapshot generates, so stale generated output fails CI wherever the
-    // webref corpus is provisioned (corpus-pins.toml `corpus.webref`).
+    // snapshot generates, so stale generated output fails CI. Without the
+    // snapshot (corpus-pins.toml `corpus.webref`) that check cannot run, which
+    // is a failure, never a pass.
     let webref_idl = Path::new(corpora).join("webref/ed/idl");
     if !webref_idl.is_dir() {
-        return Ok(());
+        return Err(format!(
+            "missing pinned webref corpus at {}, so the generated bindings were not checked; run \
+             `node tools/ci/provision-corpora.ts --workspace-tests --corpora-root {corpora} \
+             --out target/workspace-pins.json`",
+            webref_idl.display()
+        ));
     }
     let webref_arg = webref_idl.display().to_string();
     let bindings_arg = root
@@ -1264,6 +1270,27 @@ fn run_step(root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn specgen_check_fails_without_the_webref_corpus() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("xtask-specgen-{}", std::process::id()));
+        let debug = root.join("target/debug");
+        std::fs::create_dir_all(&debug).map_err(|err| err.to_string())?;
+        // Stands in for an `ae-specgen` whose emit and check succeed.
+        let stub = debug.join("ae-specgen");
+        let _ = std::fs::remove_file(&stub);
+        std::os::unix::fs::symlink("/usr/bin/true", &stub).map_err(|err| err.to_string())?;
+        let corpora = root.join("corpora").display().to_string();
+        let outcome = super::run_specgen_check(&root, &root.join("target"), &corpora);
+        let _ = std::fs::remove_dir_all(&root);
+        match outcome {
+            Err(detail) if detail.contains("webref") => Ok(()),
+            other => Err(format!(
+                "a missing corpus must fail the step, got {other:?}"
+            )),
+        }
+    }
+
     use super::{
         verify_html5lib_report, verify_oracle_report, verify_parse_audit_report,
         verify_test262_report, verify_wast_report, verify_wpt_dom_report,

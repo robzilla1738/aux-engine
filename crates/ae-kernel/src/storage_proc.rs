@@ -626,14 +626,14 @@ impl StorageServer {
                 req_id,
                 page,
                 batch,
-            } => self.on_idb(req_id, key, page, &batch),
+            } => self.on_idb(req_id, &key, page, &batch),
         }
     }
 
     fn on_idb(
         &mut self,
         req_id: StorageReqId,
-        key: StorageBucketKey,
+        key: &StorageBucketKey,
         page: u64,
         batch: &[u8],
     ) -> StorageToClient {
@@ -647,7 +647,7 @@ impl StorageServer {
         };
         let slot = (key.clone(), page);
         let mut events = self.unsent.remove(&slot).unwrap_or_default();
-        events.extend(self.service.idb(&key, page, commands));
+        events.extend(self.service.idb(key, page, commands));
         let (bytes, taken) = idb_wire::encode_events_within(&mut events, MAX_IDB_BATCH_BYTES);
         let rest = events.split_off(taken);
         let more = !rest.is_empty();

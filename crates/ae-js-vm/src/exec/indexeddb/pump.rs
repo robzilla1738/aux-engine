@@ -211,15 +211,12 @@ fn finish_abort<'gc>(vm: &mut Interp<'gc>, txn: u64) -> Result<(), Fail<'gc>> {
     let Some((key, database)) = transaction_path(vm, txn) else {
         return Ok(());
     };
-    loop {
-        let Some(id) = vm
-            .idb
-            .transactions
-            .get_mut(&txn)
-            .and_then(|found| found.requests.pop_front())
-        else {
-            break;
-        };
+    while let Some(id) = vm
+        .idb
+        .transactions
+        .get_mut(&txn)
+        .and_then(|found| found.requests.pop_front())
+    {
         let Some(request) = vm.idb.requests.remove(&id) else {
             continue;
         };

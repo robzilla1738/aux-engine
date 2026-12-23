@@ -40,11 +40,8 @@ fn settle(page: &mut WindowProxy) -> TestResult {
     Err("the page never became idle".into())
 }
 
-#[test]
-fn indexed_db_full_lifecycle_indexes_cursors_and_rollback() -> TestResult {
-    let mut page = idb_page()?;
-    page.eval(
-        r#"
+/// Opens, upgrades, reads through indexes and cursors, rolls back, and deletes.
+const LIFECYCLE: &str = r#"
         var log = [];
         var cmpOk = (
             indexedDB.cmp(1, new Date(0)) === -1 &&
@@ -144,8 +141,12 @@ fn indexed_db_full_lifecycle_indexes_cursors_and_rollback() -> TestResult {
                 bad.abort();
             };
         };
-        "#,
-    )?;
+        "#;
+
+#[test]
+fn indexed_db_full_lifecycle_indexes_cursors_and_rollback() -> TestResult {
+    let mut page = idb_page()?;
+    page.eval(LIFECYCLE)?;
     settle(&mut page)?;
     let out = page.eval("log.join(';')")?.value;
     assert_eq!(

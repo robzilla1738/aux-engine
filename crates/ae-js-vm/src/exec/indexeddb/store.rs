@@ -112,10 +112,7 @@ fn deleted<'gc>(vm: &mut Interp<'gc>) -> Fail<'gc> {
 }
 
 /// The store, and index, a handle names, unless either has been deleted.
-pub(super) fn existing<'a>(
-    state: &'a IdbState,
-    handle: Handle,
-) -> Option<(&'a Store, Option<&'a Index>)> {
+pub(super) fn existing(state: &IdbState, handle: Handle) -> Option<(&Store, Option<&Index>)> {
     let store = state
         .connections
         .get(&handle.connection)?
@@ -663,7 +660,7 @@ fn schema_command(vm: &mut Interp<'_>, txn: u64, op: Op) {
     );
 }
 
-fn store_of<'a>(state: &'a mut IdbState, handle: Handle) -> Option<&'a mut Store> {
+fn store_of(state: &mut IdbState, handle: Handle) -> Option<&mut Store> {
     state
         .connections
         .get_mut(&handle.connection)?

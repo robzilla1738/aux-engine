@@ -584,7 +584,7 @@
       "status": "active",
       "owner": "perf-lane",
       "branch": "lane/memory",
-      "base_commit": "0604cb7eb",
+      "base_commit": "4c8e891cd",
       "receipt": null,
       "blocker": "gate open: Chrome visual-distance check and the owner's storage and licence decision (O6)",
       "old_nodes": [
@@ -660,9 +660,9 @@
       "status": "active",
       "owner": "perf-lane",
       "branch": "lane/memory",
-      "base_commit": "0604cb7eb",
+      "base_commit": "4c8e891cd",
       "receipt": null,
-      "blocker": "gate open: leaking one document per tab does not turn the gate red yet; memory per tab is over budget",
+      "blocker": "gate open: the leak control turns red with 128 KiB pages but not with 32 KiB ones; memory per tab is over budget (346 MiB in the renderer for 4 MiB of text, virtualized)",
       "old_nodes": [
         "N16",
         "N18",
@@ -736,7 +736,7 @@
       "status": "active",
       "owner": "perf-lane",
       "branch": "lane/memory",
-      "base_commit": "0604cb7eb",
+      "base_commit": "4c8e891cd",
       "receipt": "independently verified at e3e996b59: injected slowness in the browser, a child or leftover processes fails the gate; warm p50 42 ms passes and cold p50 303 ms fails on a quiet virtualized host; nine mutations caught; cargo xtask verify at 1ae14d274 macos-arm64 21/21 and linux-x86_64 21/21 (virtualized)",
       "blocker": "scope open: the first frame is measured headless, not presented to a surface; the gate and its controls are independently verified",
       "old_nodes": [

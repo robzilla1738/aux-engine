@@ -28,9 +28,9 @@ This section is written by hand in the template. It lists what landed in `main` 
 
 - **Sandboxed renderer** (`3988bfd07`, R03): fonts reach the renderer through the browser process, HTML travels in shared memory, and CSSOM, element scrolling and frames work in live documents.
 - **JavaScript engine**: heap cells are reached only through accessors (`3cd02338c`, JS-12a). Tier 2 keeps the registers that a function still needs after a compiled region ends (`y = x++` could leave `y` undefined), deeply nested source takes about a fifth of the stack, and hundreds of nested blocks no longer take seconds to compile (`a1d4717e1`).
-- **WebAssembly** (`8fccccaab`, JS-02): JavaScript and Wasm share one backing store, with host calls, tags, exceptions and streaming. `/wasm/jsapi` passes 924 of the 1,247 subtests that Chrome passes.
-- **Garbage collection**: dead `ArrayBuffer` stores are freed while a script runs and count toward the heap budget (`38f9ba8b6`).{{GC_LINE}}
-- **Window**: one tiled rasterizer with exact coverage draws the window (`145c82c9f`), and Stop drops a page before layout and paint (`74379055e`).{{MEMORY_LINE}}
+- **WebAssembly** (`8fccccaab`, JS-02): JavaScript and Wasm share one backing store, with host calls, tags, exceptions and streaming. `/wasm/jsapi` passes 924 of the 1247 subtests that Chrome passes.
+- **Garbage collection**: dead `ArrayBuffer` stores are freed while a script runs and count toward the heap budget (`38f9ba8b6`). Collections that run beside a script move young cells only and rewrite the roots on its stack; old-space compaction waits until no script runs (`569ed504f`, JS-05).
+- **Window**: one tiled rasterizer with exact coverage draws the window (`145c82c9f`), and Stop drops a page before layout and paint (`74379055e`). A repaint covers every changed row; before, updates with many separate changed bands left the lower ones stale (`2e13dd033`). Glyphs and shaping results are stored packed, which takes a page with 4 MiB of text from 1715 to 346 MiB in the renderer (`699f3cc61`).
 - **Performance lab** (`0604cb7eb`): the memory lab opens real tabs whose content is laid out and painted, startup counts every launch from process start, and recorded pages replay over one shared, throttled link.
 - **Verification**: `cargo xtask verify` passes on macOS arm64 and Linux x86-64 again. Timing tests judge many samples and leave out only time that the host took away, and the fetch tests check what the server sees.
 
@@ -38,7 +38,7 @@ Earlier the same day, pull requests [#1](https://github.com/robzilla1738/aux-eng
 
 ### Measured by the new lab
 
-On a virtualized Linux host, so not a claim against the targets: warm start to the first headless frame takes 42 ms (p50) and cold start 303 ms, against a 150 ms target. A tab with 4 MiB of laid-out text is over the 60 MiB budget.{{LAB_LINE}}
+On a virtualized Linux host, so not a claim against the targets: warm start to the first headless frame takes 42 ms (p50) and cold start 303 ms, against a 150 ms target. A tab with 4 MiB of laid-out text is over the 60 MiB budget. The leak control turns the gate red with 128 KiB pages, not yet with 32 KiB ones, and the committed lab evidence predates the memory work above.
 
 ### Known gaps
 

@@ -10,7 +10,7 @@ Detailed historical narratives remain in [MOONSHOT-05-STATUS.md](MOONSHOT-05-STA
 
 ## Scoreboard
 
-Generated from **184** evidence receipts. Gate states: **0 pass**, **65 fail**, **2 unrun**, **31 stale**, **8 inconclusive**, **18 unmeasured**. Receipt-backed regressions: **0**. Ranked failures: **2225**. Parse errors: **0**.
+Generated from **186** evidence receipts. Gate states: **0 pass**, **67 fail**, **2 unrun**, **32 stale**, **7 inconclusive**, **18 unmeasured**. Receipt-backed regressions: **0**. Ranked failures: **2225**. Parse errors: **0**.
 
 Verdicts are computed from receipts, never copied from runner labels. Pass requires aux-engine/receipt/2, a clean SHA matching the tip or an ancestor with unchanged gate inputs, selection.kind=full, skip=unrun=manual=0, and reconciled sums/diagnostics. Legacy, unstamped, or outdated passing receipts are marked stale; unrun, inconclusive, fail, and unmeasured remain separate states.
 
@@ -56,19 +56,36 @@ The machine-readable dashboard JSON records `engineTipSha`, each gate's `tipMatc
 
 ## Changes since these receipts
 
-This section is written by hand in the template. It lists what landed in `main` on December 22, 2026 (UTC), after the receipts above were recorded. None of the receipts has been re-run on these changes, so none of the numbers above should be read as measuring them.
+This section is written by hand in the template. It lists what landed in `main` on December 22 and 23, 2026, after most of the receipts above were recorded. Apart from the perf-lab and page-archive evidence, no receipt has been re-run on these changes, so the numbers above should not be read as measuring them.
 
-- **Page loading** ([#1](https://github.com/robzilla1738/aux-engine/pull/1), `1dc3587d`): style and layout results are reused between passes, imported modules are fetched a level at a time, and a load that ran out of script time says so in its report.
-- **Script speed** ([#2](https://github.com/robzilla1738/aux-engine/pull/2), `69d468fe`): minor garbage collections visit only the old objects that writes have recorded instead of scanning the whole old space, and property access does less work.
-- **Stack limits** ([#3](https://github.com/robzilla1738/aux-engine/pull/3), `3bd5f0a4`): runaway script recursion throws a catchable `RangeError` instead of ending the process.
+### Landed
 
-The first two were timed only on local pages made by [`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py). Those timings show the direction of the change on generated pages. They are not live-site results, and the live-page, replay and 100-site gates above still stand as recorded.
+- **Sandboxed renderer** (`3988bfd07`, R03): fonts reach the renderer through the browser process, HTML travels in shared memory, and CSSOM, element scrolling and frames work in live documents.
+- **JavaScript engine**: heap cells are reached only through accessors (`3cd02338c`, JS-12a). Tier 2 keeps the registers that a function still needs after a compiled region ends (`y = x++` could leave `y` undefined), deeply nested source takes about a fifth of the stack, and hundreds of nested blocks no longer take seconds to compile (`a1d4717e1`).
+- **WebAssembly** (`8fccccaab`, JS-02): JavaScript and Wasm share one backing store, with host calls, tags, exceptions and streaming. `/wasm/jsapi` passes 924 of the 1247 subtests that Chrome passes.
+- **Garbage collection**: dead `ArrayBuffer` stores are freed while a script runs and count toward the heap budget (`38f9ba8b6`). Collections that run beside a script move young cells only and rewrite the roots on its stack; old-space compaction waits until no script runs (`569ed504f`, JS-05).
+- **Window**: one tiled rasterizer with exact coverage draws the window (`145c82c9f`), and Stop drops a page before layout and paint (`74379055e`). A repaint covers every changed row; before, updates with many separate changed bands left the lower ones stale (`2e13dd033`). Glyphs and shaping results are stored packed, which takes a page with 4 MiB of text from 1715 to 346 MiB in the renderer (`699f3cc61`).
+- **Performance lab** (`0604cb7eb`): the memory lab opens real tabs whose content is laid out and painted, startup counts every launch from process start, and recorded pages replay over one shared, throttled link.
+- **Verification**: `cargo xtask verify` passes on macOS arm64 and Linux x86-64 again. Timing tests judge many samples and leave out only time that the host took away, and the fetch tests check what the server sees.
 
-Still open after these changes:
+Earlier the same day, pull requests [#1](https://github.com/robzilla1738/aux-engine/pull/1) (page loading), [#2](https://github.com/robzilla1738/aux-engine/pull/2) (script speed) and [#3](https://github.com/robzilla1738/aux-engine/pull/3) (stack limits) landed. They were timed only on local pages made by [`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py).
 
-- Extremely deep markup can exhaust the native stack and end the process. HTML and CSS parsing, SVG, XSLT, layout and paint recurse without the stack check that script execution now has. The same is true of very deep module graphs.
+### Measured by the new lab
+
+On a virtualized Linux host, so not a claim against the targets: warm start to the first headless frame takes 42 ms (p50) and cold start 303 ms, against a 150 ms target. A tab with 4 MiB of laid-out text is over the 60 MiB budget. The leak control turns the gate red with 128 KiB pages, not yet with 32 KiB ones, and the committed lab evidence predates the memory work above.
+
+### Known gaps
+
+- In the headed and headless shells, images, fonts and backgrounds from the network do not reach the sandboxed page on its first load unless they are cached.
+- Documents, scripts and responses over about 256 KiB can time out while loading.
+- A script task that runs longer than its budget is stopped.
+- IndexedDB is not available to pages, and pages have no workers.
+- Tier 2 and Tier 3 can return a wrong value for `x && true` and `x || false`.
+- Live pages do not meet the 2 ms limit on major garbage-collection steps (JS-05 is reopened).
+- Extremely deep markup can exhaust the native stack and end the process. HTML and CSS parsing, SVG, XSLT, layout and paint recurse without the stack check that script execution has.
 - Recursion that keeps a lot of data per level can use 1.5 to 3 GB before it reaches the limit.
-- In the local page timings, drawing and PNG encoding now take the largest share of a full-page render.
+
+Fixes for most of these exist on branches that have not landed. [Unlanded work](roadmap/README.md#unlanded-work-december-23-2026) lists them with what is still missing.
 
 ## Checkout and verification
 
@@ -540,7 +557,9 @@ Subset receipts measure specific directories and never replace the whole-corpus 
 
 | Gate | Status | Result | Receipt | Receipt engine SHA |
 | --- | --- | --- | --- | --- |
-| Deterministic local perf lab (startup, frames, memory, workload) | `inconclusive` | 2/6 perf gates pass, 4 unmeasured/inconclusive | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
+| perf-lab/archive-replay | `stale` | 5/5 passed | [evidence/perf/archive-replay-check.receipt.json](../evidence/perf/archive-replay-check.receipt.json) | `71a2630e27bcdad080eb60685509535c30d8dfc7` |
+| perf-lab/local | `fail` | 4/7 passed, 2 failed, 1 unrun | [evidence/perf-lab-report.receipt.json](../evidence/perf-lab-report.receipt.json) | `71a2630e27bcdad080eb60685509535c30d8dfc7` |
+| perf-lab/memory-negative-control | `fail` | 4/7 passed, 2 failed, 1 unrun | [evidence/perf-lab-negative-control.receipt.json](../evidence/perf-lab-negative-control.receipt.json) | `71a2630e27bcdad080eb60685509535c30d8dfc7` |
 | Preview perf & RSS (perf-rss-wave8-2026-12-15) | `stale` | 3 targets; serve 450/450, nav 50/50, 0 crashes | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
 
 ## Benchmarks and page load
@@ -578,16 +597,12 @@ Subset receipts measure specific directories and never replace the whole-corpus 
 | Wikipedia article (Web_browser): Aux cold wall (3-run median) | 5,190 ms | lower-is-better | [evidence/moonshot05/receipts/perf-live-pages.json](../evidence/moonshot05/receipts/perf-live-pages.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | Wikipedia article (Web_browser): Chrome LCP (3-run median) | 468 ms | lower-is-better | [evidence/moonshot05/receipts/perf-live-pages.json](../evidence/moonshot05/receipts/perf-live-pages.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | Wikipedia article (Web_browser): Chrome load wall (3-run median) | 559 ms | lower-is-better | [evidence/moonshot05/receipts/perf-live-pages.json](../evidence/moonshot05/receipts/perf-live-pages.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
-| Cold start budget | 150 ms | informational | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Cold start to first paint | 11.887 ms | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Cold start total time | 14.741 ms | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
 | live-example-com: Aux warm median load | 315 ms | lower-is-better | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
 | live-example-com: Chrome warm median load | 791 ms | lower-is-better | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
 | live-withaux-com: Aux warm median load | 3,775 ms | lower-is-better | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
 | live-withaux-com: Chrome warm median load | 1,390 ms | lower-is-better | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
 | local-article: Aux warm median load | 180 ms | lower-is-better | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
 | local-article: Chrome warm median load | 686 ms | lower-is-better | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
-| Pre-warmed spare renderer assignment | 19.5 us | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
 | Replay 300 pages: AUX first-paint median | 32.172 ms | lower-is-better | [evidence/moonshot05/receipts/perf-replay-300.json](../evidence/moonshot05/receipts/perf-replay-300.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | Replay 300 pages: AUX first-paint p95 | 42.046 ms | lower-is-better | [evidence/moonshot05/receipts/perf-replay-300.json](../evidence/moonshot05/receipts/perf-replay-300.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | Replay 300 pages: AUX LCP median | 32.172 ms | lower-is-better | [evidence/moonshot05/receipts/perf-replay-300.json](../evidence/moonshot05/receipts/perf-replay-300.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
@@ -665,18 +680,6 @@ Subset receipts measure specific directories and never replace the whole-corpus 
 | local-article: Chrome process-tree RSS | 700.8 MB | lower-is-better | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
 | 500-op stress crashes | 0 crashes | lower-is-better | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
 | 500-op stress serve throughput | 7,143 ops/s | higher-is-better | [evidence/compat-lab/perf-rss-wave8-2026-12-15.json](../evidence/compat-lab/perf-rss-wave8-2026-12-15.json) | `b4944573eb5edf862f742507198c861806cae5ba` |
-| CPU ms/s with 1 active / 199 occluded tabs | 64.75 ms/s | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| CPU ms/s with 1 active / 9 occluded tabs | 17.25 ms/s | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| CPU ms/s with 2 active / 48 occluded tabs | 42 ms/s | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Dropped frames at 120 Hz | 0 frames | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Dropped frames at 240 Hz | 0 frames | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Dropped frames at 60 Hz | 0 frames | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Rendered DOM memory at 10 tabs | 2,390 bytes/tab | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Rendered DOM memory at 200 tabs | 2,426 bytes/tab | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Rendered DOM memory at 50 tabs | 2,410 bytes/tab | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Local workload total throughput | 24205.38 ops/s | higher-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Local workload total p50 | 190.11 ms | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
-| Local workload total p99 | 256.36 ms | lower-is-better | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) | not stamped |
 | Regex after: backref_anchored_match | 0.634 ms/iter | lower-is-better | [evidence/moonshot05/receipts/perf-regex-microbench.json](../evidence/moonshot05/receipts/perf-regex-microbench.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | Regex after: nested_quantifier_no_match | 0.02 ms/iter | lower-is-better | [evidence/moonshot05/receipts/perf-regex-microbench.json](../evidence/moonshot05/receipts/perf-regex-microbench.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
 | Regex after: property_class_anchored | 7.787 ms/iter | lower-is-better | [evidence/moonshot05/receipts/perf-regex-microbench.json](../evidence/moonshot05/receipts/perf-regex-microbench.json) | `e25d6b224b0363ab71c10b2d42e364a7dba1ab90` |
@@ -776,7 +779,6 @@ These gates are not currently claimed as met:
 | WPT WebExtensions & real-world extension compatibility | `unmeasured` | not measured (no receipt) | — |
 | Interop focus areas and Baseline features (100%) | `unmeasured` | not measured (no receipt) | — |
 | 300-app journeys | `unmeasured` | not measured (no receipt) | — |
-| Deterministic local perf lab (startup, frames, memory, workload) | `inconclusive` | 2/6 perf gates pass, 4 unmeasured/inconclusive | [evidence/perf-lab-report.json](../evidence/perf-lab-report.json) |
 | Frame pacing (zero dropped compositor frames at 120–240 Hz) | `unmeasured` | unmeasured (no negative control; pending TRUTH-16/17/18) | — |
 | Input-to-photon latency, cold start < 150 ms, spare launch < 5 ms | `unmeasured` | not measured (no receipt) | — |
 | JetStream 3 vs Chrome (pinned lab) | `unmeasured` | not measured (no receipt) | — |

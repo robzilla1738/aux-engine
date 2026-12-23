@@ -1,0 +1,13 @@
+{
+  "entries": 3,
+  "manifestDigest": "990309177b6d262213761a84c32cbee181553366dbee1697620001bc57c0cbed",
+  "page": "self-made-own",
+  "problems": [],
+  "profile": {
+    "download_kbps": 1600,
+    "latency_ms": 150,
+    "upload_kbps": 768
+  },
+  "red": false,
+  "schema": "aux-engine/page-archive-check/1"
+}

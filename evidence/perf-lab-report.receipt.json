@@ -1,0 +1,85 @@
+{
+  "aa": null,
+  "argv": [
+    "target/release/perf_lab",
+    "--out",
+    "/tmp/evidence/perf-lab-report.json",
+    "--shell-bin",
+    "target/release/ae-shell",
+    "--renderer-bin",
+    "target/release/ae-renderer",
+    "--chrome-bin",
+    "/home/user/aux-engine/.corpora/oracles/chrome-for-testing/160.0.8195.7/chrome-linux64/chrome",
+    "--chromedriver-bin",
+    "/home/user/aux-engine/.corpora/oracles/chromedriver/160.0.8195.7/chromedriver-linux64/chromedriver",
+    "--chrome-headless"
+  ],
+  "binarySha256": "4337e61be9604f928ffee7fd53e63aba6bf4c10b49bcdb065f7edb1f2568d921",
+  "buildProfile": "release",
+  "corpus": {
+    "digest": null,
+    "name": "perf-lab-local",
+    "patchDigest": null,
+    "revision": null
+  },
+  "counts": {
+    "crash": 0,
+    "error": 0,
+    "executed": 4,
+    "fail": 0,
+    "manual": 0,
+    "pass": 4,
+    "skip": 3,
+    "timeout": 0,
+    "total": 7,
+    "unrun": 0
+  },
+  "design": {
+    "launches": 1,
+    "order": "fixed",
+    "runs": 7,
+    "seed": null
+  },
+  "dirty": false,
+  "endedAt": "2026-12-23T00:39:36Z",
+  "engineSha": "31735ff19344f3a5c89d12f8a32beac3a0405b9d",
+  "estimate": null,
+  "gate": "perf-lab/local",
+  "host": {
+    "cpu": "AMD EPYC 9255 24-Core Processor",
+    "governor": null,
+    "gpu": null,
+    "kernel": "7.0.0-44-generic",
+    "os": "linux",
+    "ramBytes": 16763166720,
+    "virtualized": true
+  },
+  "processModel": "multi-process",
+  "rawSamples": {
+    "path": "perf-lab-report.json",
+    "sha256": "a536cb6efd6076c954b4290fe41f3578881cb113384b32dc588b83645c3f0851"
+  },
+  "reference": {
+    "flags": [
+      "--disable-field-trial-config",
+      "--headless=new"
+    ],
+    "name": "chrome-for-testing",
+    "sha256": "f82fb1cf40f3c5d88fc086df427da7fb8f897510f4fbdefb8386866e21a223f1",
+    "version": "Google Chrome for Testing 160.0.8195.7"
+  },
+  "runId": "2026-12-23T00:33:56Z-31735ff1",
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "rustflags": null,
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": null,
+    "inventoryCount": 7,
+    "kind": "full"
+  },
+  "startedAt": "2026-12-23T00:33:56Z",
+  "timeoutMs": null,
+  "tolerance": null,
+  "toolSha": "31735ff19344f3a5c89d12f8a32beac3a0405b9d",
+  "treeHash": "954ae1929be1e4b63a73716f30344b95a4912c19"
+}

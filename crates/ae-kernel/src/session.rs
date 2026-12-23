@@ -497,20 +497,27 @@ impl SiteProcesses {
     /// renderers assigned or restarted later receive it before their first
     /// document (`R03`).
     fn set_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
+        // A bundle no renderer can receive must not stop later assignments.
+        if bundle.len() > ae_ipc_schema::MAX_FONT_SHM_BYTES {
+            return Err(KernelError::Inbound("font bundle exceeds 64 MiB"));
+        }
         self.font_bundle = Some(Arc::from(bundle));
         let ids: Vec<ProcessId> = self.handles.keys().copied().collect();
         for id in ids {
-            self.attach_fonts_to(id)?;
+            if let Some(handle) = self.handles.get_mut(&id) {
+                handle.attach_font_bundle(bundle)?;
+            }
         }
         Ok(())
     }
 
-    /// Attaches the stored font bundle (when any) to one renderer.
-    fn attach_fonts_to(&mut self, process_id: ProcessId) -> Result<(), KernelError> {
-        let Some(bundle) = self.font_bundle.clone() else {
-            return Ok(());
-        };
-        self.handle(process_id)?.attach_font_bundle(&bundle)
+    /// Attaches the stored font bundle (when any) to a renderer before it is
+    /// recorded, so none is ever assigned without its fonts.
+    fn attach_fonts_to(&self, handle: &mut ProcHandle) -> Result<(), KernelError> {
+        match &self.font_bundle {
+            Some(bundle) => handle.attach_font_bundle(bundle),
+            None => Ok(()),
+        }
     }
 
     fn assign(
@@ -547,9 +554,10 @@ impl SiteProcesses {
                     "cross-site navigation reused the parent process",
                 ));
             }
-            self.handles.insert(process_id, ProcHandle::Shared(shared));
+            let mut handle = ProcHandle::Shared(shared);
+            self.attach_fonts_to(&mut handle)?;
+            self.handles.insert(process_id, handle);
             self.assignments.insert(destination, process_id);
-            self.attach_fonts_to(process_id)?;
             return Ok(process_id);
         }
 
@@ -565,10 +573,10 @@ impl SiteProcesses {
                 Err(err) => Err(err),
             };
         }
-        self.handles
-            .insert(process_id, ProcHandle::Owned(Box::new(handle)));
+        let mut handle = ProcHandle::Owned(Box::new(handle));
+        self.attach_fonts_to(&mut handle)?;
+        self.handles.insert(process_id, handle);
         self.assignments.insert(destination, process_id);
-        self.attach_fonts_to(process_id)?;
         Ok(process_id)
     }
 
@@ -610,11 +618,12 @@ impl SiteProcesses {
                 .lock()
                 .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?
                 .restart_process(crashed_pid, primary, ping_nonce)?;
+            let mut handle = ProcHandle::Shared(shared);
+            self.attach_fonts_to(&mut handle)?;
             for key in keys {
                 self.assignments.insert(key, new_pid);
             }
-            self.handles.insert(new_pid, ProcHandle::Shared(shared));
-            self.attach_fonts_to(new_pid)?;
+            self.handles.insert(new_pid, handle);
             return Ok(new_pid);
         }
 
@@ -627,12 +636,12 @@ impl SiteProcesses {
             ));
         }
         replacement.ping(ping_nonce)?;
+        let mut handle = ProcHandle::Owned(Box::new(replacement));
+        self.attach_fonts_to(&mut handle)?;
         for key in keys {
             self.assignments.insert(key, new_pid);
         }
-        self.handles
-            .insert(new_pid, ProcHandle::Owned(Box::new(replacement)));
-        self.attach_fonts_to(new_pid)?;
+        self.handles.insert(new_pid, handle);
         Ok(new_pid)
     }
 
@@ -3108,6 +3117,26 @@ mod tests {
             "https://app.example.com/",
             IsolationMode::Site,
         )
+    }
+
+    #[test]
+    fn a_renderer_that_cannot_take_the_fonts_is_never_assigned()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = stub_session()?;
+        // Too large to hand over, placed past the size check of the setter.
+        session.processes.font_bundle = Some(vec![0; ae_ipc_schema::MAX_FONT_SHM_BYTES + 1].into());
+        let site = "https://other.example.net/";
+        for _ in 0..2 {
+            assert!(session.process_for_url(site, IsolationMode::Site).is_err());
+        }
+        session.processes.font_bundle = None;
+        let assigned = session.process_for_url(site, IsolationMode::Site)?;
+        // A replacement after a crash is held to the same rule.
+        session.processes.font_bundle = Some(vec![0; ae_ipc_schema::MAX_FONT_SHM_BYTES + 1].into());
+        assert!(session.restart_process(assigned, 0x51).is_err());
+        session.processes.font_bundle = None;
+        assert!(session.restart_process(assigned, 0x52).is_ok());
+        Ok(())
     }
 
     #[test]

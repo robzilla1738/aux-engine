@@ -40,9 +40,9 @@ pub struct SvgContent {
     pub unsupported: usize,
 }
 
-/// The natural pixel size of the image an `href` names, when it is loaded. The
-/// flag asks for the arrangement the file stores, without its orientation.
-pub type ImageSize<'a> = &'a dyn Fn(&str, bool) -> Option<(u32, u32)>;
+/// The natural pixel sizes of the image an `href` names, when it is loaded: as
+/// shown, and in the arrangement the file stores without its orientation.
+pub type ImageSize<'a> = &'a dyn Fn(&str) -> Option<[(u32, u32); 2]>;
 
 type Scope = Option<NodeSlot>;
 type Ids<'a> = HashMap<(Scope, &'a str), NodeSlot>;

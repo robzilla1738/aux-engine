@@ -386,6 +386,11 @@ fn image_references(draws: &[ae_layout::SvgDraw]) -> Vec<(&str, bool)> {
                 ae_layout::SvgDraw::Group(group) => {
                     pending.push(&group.draws);
                     pending.extend(group.masks.iter().map(AsRef::as_ref));
+                    let primitives = group.filter.iter().flat_map(|graph| &graph.primitives);
+                    pending.extend(primitives.filter_map(|primitive| match &primitive.kind {
+                        ae_layout::SvgFilterKind::Image { content } => Some(&content.0[..]),
+                        _ => None,
+                    }));
                 }
                 ae_layout::SvgDraw::Path(_) | ae_layout::SvgDraw::Text(_) => {}
             }
@@ -482,13 +487,22 @@ fn data_resource(href: &str) -> Option<(Vec<u8>, Option<&str>)> {
     Some((bytes, fragment))
 }
 
-/// The natural size of an image nested in an SVG image, for its `auto` sizes.
-fn nested_image_size(href: &str) -> Option<(u32, u32)> {
+/// The natural sizes, shown and stored, of an image nested in an SVG image, for
+/// its `auto` sizes.
+fn nested_image_size(href: &str) -> Option<[(u32, u32); 2]> {
     let (bytes, fragment) = data_resource(href)?;
-    match ae_codec::decode_image(&bytes) {
-        Ok(image) => Some((image.width(), image.height())),
-        Err(_) => svg_natural_intrinsic_px_for_fragment(&bytes, fragment),
-    }
+    let Ok(image) = ae_codec::decode_image(&bytes) else {
+        let size = svg_natural_intrinsic_px_for_fragment(&bytes, fragment)?;
+        return Some([size, size]);
+    };
+    let (width, height) = (image.width(), image.height());
+    // Orientations 5 to 8 are the quarter turns, which swap the axes.
+    let stored = if ae_codec::applied_orientation(&bytes) >= 5 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Some([(width, height), stored])
 }
 
 /// Copies the `[x, y, width, height]` region out of `image`.
@@ -657,7 +671,7 @@ pub(crate) fn load_page_images(
     // at their natural resolution (SVG 2 §12.3).
     document.visit_shadow_including_elements(|node, _| {
         if document.element_namespace_uri(node)? != Some("http://www.w3.org/2000/svg")
-            || document.element_local_name(node)? != "image"
+            || !matches!(document.element_local_name(node)?, "image" | "feImage")
         {
             return Ok(());
         }

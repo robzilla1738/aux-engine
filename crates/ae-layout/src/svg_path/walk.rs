@@ -27,12 +27,14 @@ use super::{
 };
 use crate::svg::{SvgDraw, SvgNode, SvgPaint, SvgPreserveAspectRatio, ViewBox, ViewportTransform};
 use crate::svg_filter::{
-    SvgFilterGraph, filter_function_graph, luminance_mask_graph, parse_filter_graph,
+    SvgFilterContent, SvgFilterGraph, filter_function_graph, luminance_mask_graph,
+    parse_filter_graph,
 };
 use crate::{ConstraintSpace, PhysicalRect, SvgSizing};
 
 /// The attribute a caller adds to an `<image>` with the referenced image's
-/// `width height`; markup attribute names cannot hold a space.
+/// natural `width height` as shown and then as the file stores it. Markup
+/// attribute names cannot hold a space.
 pub const SVG_NATURAL_SIZE: &str = "natural size";
 
 /// Elements one document may instantiate through `use`, markers, masks, and
@@ -813,6 +815,12 @@ impl<'a> Walker<'_, 'a> {
             size: Some(dimensions),
             ..site.clone()
         };
+        self.instantiate(target, placed);
+    }
+
+    /// Draws `target` as a `use` instance at `placed`; a `symbol` opens its
+    /// viewport with the instance's size.
+    fn instantiate(&mut self, target: &'a SvgNode<'a>, placed: Site) {
         if target.name != "symbol" {
             self.steps.push(Step::Visit(target, placed));
             return;
@@ -820,19 +828,20 @@ impl<'a> Walker<'_, 'a> {
         if !self.ctx.charge() || !self.open_element(target) {
             return;
         }
+        let [width, height] = placed.size.unwrap_or_default();
+        let viewport = placed.viewport;
         let symbol = Site {
             state: Rc::new(placed.state.child(target)),
             size: None,
             ..placed
         };
-        let [width, height] = dimensions;
         self.open_viewport(
             target,
             &symbol,
             [0.0, 0.0],
             [
-                width.or_else(|| attr_len(target, "width", site.viewport.0)),
-                height.or_else(|| attr_len(target, "height", site.viewport.1)),
+                width.or_else(|| attr_len(target, "width", viewport.0)),
+                height.or_else(|| attr_len(target, "height", viewport.1)),
             ],
         );
     }
@@ -1090,7 +1099,8 @@ fn svg_image_draw(node: &SvgNode<'_>, site: &Site) -> Option<SvgImageDraw> {
         .attribute("preserveAspectRatio")
         .and_then(SvgPreserveAspectRatio::parse)
         .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
-    let (width, height) = used_image_size(node, width, height);
+    let stored = site.state.stored_arrangement;
+    let (width, height) = used_image_size(node, width, height, stored);
     Some(SvgImageDraw {
         href: href.to_owned(),
         x: attr_len(node, "x", viewport.0).unwrap_or(0.0),
@@ -1115,10 +1125,12 @@ fn used_image_size(
     node: &SvgNode<'_>,
     width: Option<f64>,
     height: Option<f64>,
+    stored: bool,
 ) -> (Option<f64>, Option<f64>) {
     let natural = node.attribute(SVG_NATURAL_SIZE).and_then(|raw| {
-        let (width, height) = raw.split_once(' ')?;
-        let (width, height) = (width.parse::<f64>().ok()?, height.parse::<f64>().ok()?);
+        let mut sizes = raw.split(' ').skip(if stored { 2 } else { 0 });
+        let width = sizes.next()?.parse::<f64>().ok()?;
+        let height = sizes.next()?.parse::<f64>().ok()?;
         (width > 0.0 && height > 0.0).then_some((width, height))
     });
     let Some((natural_width, natural_height)) = natural else {
@@ -1269,7 +1281,9 @@ fn resolve_filter(
                 .copied()
                 .unwrap_or(state.current_color);
             let bbox = bbox.unwrap_or([0.0; 4]);
-            let Some(graph) = parse_filter_graph(node, bbox, site.tx, site.viewport, color) else {
+            let image = |primitive: &SvgNode<'_>, area| filter_image(ctx, primitive, area, site);
+            let Some(graph) = parse_filter_graph(node, bbox, site.tx, site.viewport, color, &image)
+            else {
                 return FilterResolution::Refused;
             };
             graph
@@ -1286,6 +1300,79 @@ fn resolve_filter(
         graphs.push(graph);
     }
     FilterResolution::Graphs(graphs)
+}
+
+/// What an `feImage` draws into `area`: an element reference as a `use` of it
+/// at the area's origin, an image reference fitted into the area.
+///
+/// Spec: Filter Effects 1 §9 (`feImage`) and SVG 2 §12.3.
+fn filter_image(
+    ctx: &WalkCtx<'_>,
+    primitive: &SvgNode<'_>,
+    area: [f64; 4],
+    site: &Site,
+) -> Option<SvgFilterContent> {
+    let content = |draws: Vec<SvgDraw>| Some(SvgFilterContent(Arc::from(draws)));
+    let href = primitive
+        .attribute("href")
+        .or_else(|| primitive.attribute("xlink:href"))
+        .map_or("", str::trim);
+    if href.is_empty() {
+        return content(Vec::new());
+    }
+    let [left, top, width, height] = area;
+    let Some(id) = href.strip_prefix('#') else {
+        return content(vec![SvgDraw::Image(Box::new(SvgImageDraw {
+            href: href.to_owned(),
+            x: left,
+            y: top,
+            width: Some(width),
+            height: Some(height),
+            preserve: primitive
+                .attribute("preserveAspectRatio")
+                .and_then(SvgPreserveAspectRatio::parse)
+                .unwrap_or(SvgPreserveAspectRatio::DEFAULT),
+            transform: IDENTITY,
+            opacity: 1.0,
+            stored_arrangement: site.state.stored_arrangement,
+        }))]);
+    };
+    // A missing or circular reference draws nothing.
+    let Some(&target) = ctx
+        .defs
+        .get(percent_decode_fragment(id).as_str())
+        .filter(|&&target| !ctx.is_open(target))
+    else {
+        return content(Vec::new());
+    };
+    if ctx.open_masks.get() >= MAX_OPEN_MASKS {
+        return None;
+    }
+    let mut tx = site.tx;
+    tx[4] = left;
+    tx[5] = top;
+    let placed = Site {
+        state: Rc::new(DrawState::root(site.state.current_color)),
+        tx,
+        referenced: true,
+        size: None,
+        ..site.clone()
+    };
+    let refused = ctx.unsupported.get();
+    ctx.open_masks.set(ctx.open_masks.get() + 1);
+    let mut walker = Walker {
+        ctx,
+        steps: Vec::new(),
+        layers: vec![Vec::new()],
+        measuring: None,
+    };
+    walker.instantiate(target, placed);
+    let draws = walker.run();
+    ctx.open_masks.set(ctx.open_masks.get() - 1);
+    if ctx.unsupported.get() > refused {
+        return None;
+    }
+    content(draws)
 }
 
 /// Which box [`bounds`] measures.

@@ -18,7 +18,7 @@ use ae_style::properties::validate_declaration_value;
 use ae_style::{Element as StyleElement, ElementState, MatchingContext, matches_complex};
 use ae_xml::{XmlDocument, XmlParser};
 
-use super::{SVG_NAMESPACE_URI, Viewport};
+use super::{ImageSize, SVG_NAMESPACE_URI, Viewport};
 use crate::dom::layout_tree::LayoutTreeError;
 
 /// Element nesting the copied tree keeps; deeper elements are counted.
@@ -27,8 +27,11 @@ const MAX_SVG_DEPTH: usize = 256;
 const MAX_SVG_NODES: usize = 65_536;
 /// Bytes of text, and text nodes, one viewport outlines.
 const MAX_OUTLINED_TEXT: usize = 1 << 20;
-fn natural_size((width, height): (u32, u32)) -> (String, String) {
-    (SVG_NATURAL_SIZE.to_owned(), format!("{width} {height}"))
+fn natural_size([(width, height), stored]: [(u32, u32); 2]) -> (String, String) {
+    (
+        SVG_NATURAL_SIZE.to_owned(),
+        format!("{width} {height} {} {}", stored.0, stored.1),
+    )
 }
 
 /// Copied elements to collect in one pass.
@@ -378,7 +381,7 @@ pub fn rasterizable_svg_image(
     fragment: Option<&str>,
     target: Option<(u32, u32)>,
     stats: &mut SvgDrawStats,
-    image_size: &dyn Fn(&str) -> Option<(u32, u32)>,
+    image_size: ImageSize<'_>,
 ) -> Option<SvgImageRender> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
@@ -1465,14 +1468,9 @@ impl Viewport<'_> {
         if self.document.element_local_name(node)? != "image" {
             return Ok(None);
         }
-        let stored = self.styles.style(node).is_some_and(|style| {
-            style
-                .get("image-orientation")
-                .is_some_and(|value| value.serialize() == "none")
-        });
         Ok(self
             .use_href_attr(node)?
-            .and_then(|href| (self.image_size)(href.trim(), stored))
+            .and_then(|href| (self.image_size)(href.trim()))
             .map(natural_size))
     }
 

@@ -11,10 +11,12 @@
 //! filter-space approximation the major engines use.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ae_css::Rgba;
 use ae_css::filter::ResolvedFilter;
 
+use crate::SvgDraw;
 use crate::svg::SvgNode;
 
 /// One parsed `<filter>` reference, resolved against the filtered element.
@@ -28,6 +30,20 @@ pub struct SvgFilterGraph {
     /// Filter Effects 1 §13).
     pub linear_rgb: bool,
 }
+
+/// The draws of one `feImage`, equal only to itself.
+#[derive(Debug, Clone)]
+pub struct SvgFilterContent(pub Arc<[SvgDraw]>);
+
+impl PartialEq for SvgFilterContent {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Builds what an `feImage` draws into its subregion; `None` when it cannot be
+/// reproduced.
+pub(crate) type FilterImage<'f> = &'f dyn Fn(&SvgNode<'_>, [f64; 4]) -> Option<SvgFilterContent>;
 
 /// One filter primitive with its resolved subregion and inputs.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,7 +64,9 @@ impl SvgFilterPrimitive {
     #[must_use]
     pub fn inputs(&self) -> Vec<SvgFilterInput> {
         match &self.kind {
-            SvgFilterKind::Flood { .. } | SvgFilterKind::Turbulence { .. } => Vec::new(),
+            SvgFilterKind::Flood { .. }
+            | SvgFilterKind::Image { .. }
+            | SvgFilterKind::Turbulence { .. } => Vec::new(),
             SvgFilterKind::Merge { inputs } => inputs.clone(),
             SvgFilterKind::Composite { .. }
             | SvgFilterKind::Blend { .. }
@@ -160,6 +178,12 @@ pub enum SvgLightSource {
 /// A primitive operation with resolved device-space parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SvgFilterKind {
+    /// `feImage`: draws of an image or element reference in device
+    /// coordinates (Filter Effects 1 §9).
+    Image {
+        /// What the primitive draws over transparent black.
+        content: SvgFilterContent,
+    },
     /// `feFlood`: fill the subregion with one color (Filter Effects 1 §9.13).
     Flood {
         /// Flood color with `flood-opacity` premultiplied into alpha.
@@ -512,6 +536,7 @@ pub(crate) fn parse_filter_graph(
     tx: [f64; 6],
     viewport: (f64, f64),
     current_color: Rgba,
+    image: FilterImage<'_>,
 ) -> Option<SvgFilterGraph> {
     let filter_units = FilterUnits {
         bbox,
@@ -557,6 +582,7 @@ pub(crate) fn parse_filter_graph(
             current_color,
             region,
             &earlier,
+            image,
         ));
         if let Some(name) = child
             .attribute("result")
@@ -591,14 +617,23 @@ fn parse_node(
     current_color: Rgba,
     region: [f64; 4],
     earlier: &Earlier<'_>,
+    image: FilterImage<'_>,
 ) -> Option<SvgFilterPrimitive> {
     let attrs = region_attr_values(node, units);
+    let subregion = attrs
+        .iter()
+        .any(Option::is_some)
+        .then(|| units.region(attrs, region));
+    let kind = if node.name == "feImage" {
+        SvgFilterKind::Image {
+            content: image(node, subregion.unwrap_or(region))?,
+        }
+    } else {
+        parse_primitive(node, units, current_color, earlier)?
+    };
     Some(SvgFilterPrimitive {
-        kind: parse_primitive(node, units, current_color, earlier)?,
-        subregion: attrs
-            .iter()
-            .any(Option::is_some)
-            .then(|| units.region(attrs, region)),
+        kind,
+        subregion,
         input: earlier.input(node, "in")?,
         input2: earlier.input(node, "in2")?,
     })

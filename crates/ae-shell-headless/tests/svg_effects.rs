@@ -738,3 +738,29 @@ fn luminance_masks_weigh_images_and_auto_image_sizes_reach_filters() -> TestResu
     sample(&image, 39, 9, [255, 255, 255])?;
     sample(&image, 5, 25, [255, 0, 0])
 }
+
+#[test]
+fn fe_image_draws_image_and_element_references() -> TestResult {
+    let image = render(&format!(
+        r##"<svg width="80" height="20">
+        <defs><rect id="g" width="5" height="5" fill="green"/></defs>
+        <filter id="element" filterUnits="userSpaceOnUse" x="10" y="0" width="20" height="10">
+          <feImage href="#g"/></filter>
+        <filter id="picture" x="0" y="0" width="1" height="1"
+          color-interpolation-filters="sRGB">
+          <feImage href="{RED_PIXEL}" preserveAspectRatio="none"/>
+          <feColorMatrix values="0 0 1 0 0  0 1 0 0 0  1 0 0 0 0  0 0 0 1 0"/></filter>
+        <filter id="self" x="0" y="0" width="1" height="1"><feImage href="#r"/></filter>
+        <rect width="10" height="10" filter="url(#element)"/>
+        <rect x="40" width="10" height="10" filter="url(#picture)"/>
+        <rect id="r" x="60" width="10" height="10" fill="red" filter="url(#self)"/>
+        </svg>"##
+    ))?;
+    // The referenced element is placed at the subregion's origin.
+    sample(&image, 12, 2, [0, 128, 0])?;
+    sample(&image, 2, 2, [255, 255, 255])?;
+    sample(&image, 17, 2, [255, 255, 255])?;
+    sample(&image, 45, 5, [0, 0, 255])?;
+    sample(&image, 52, 5, [255, 255, 255])?;
+    sample(&image, 65, 5, [255, 255, 255])
+}

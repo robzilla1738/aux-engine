@@ -60,7 +60,7 @@ pub use svg::{
     ViewportTransform,
 };
 pub use svg_filter::{
-    SvgBlendMode, SvgCompositeOp, SvgFilterGraph, SvgFilterInput, SvgFilterKind,
+    SvgBlendMode, SvgCompositeOp, SvgFilterContent, SvgFilterGraph, SvgFilterInput, SvgFilterKind,
     SvgFilterPrimitive, SvgLightSource, SvgTransferFn,
 };
 pub use svg_path::{

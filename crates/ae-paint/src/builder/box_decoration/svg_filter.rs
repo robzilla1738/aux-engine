@@ -12,7 +12,7 @@ use std::sync::Arc;
 use ae_css::Rgba;
 use ae_css::color::{linear_to_srgb, srgb_to_linear};
 use ae_layout::{
-    SvgBlendMode, SvgCompositeOp, SvgFilterGraph, SvgFilterInput, SvgFilterKind,
+    SvgBlendMode, SvgCompositeOp, SvgDraw, SvgFilterGraph, SvgFilterInput, SvgFilterKind,
     SvgFilterPrimitive, SvgGroupDraw, SvgLightSource, SvgTransferFn,
 };
 use ae_raster::scene::{Image, pixel_byte_len};
@@ -273,7 +273,15 @@ impl SvgPainter<'_> {
                     *channel = decode_channel(*channel, ctx.linear);
                 }
             }
-            buffer = evaluate_graph(&ctx, &buffer, graph)?;
+            let pictures = graph
+                .primitives
+                .iter()
+                .map(|primitive| match &primitive.kind {
+                    SvgFilterKind::Image { content } => self.picture(&ctx, &content.0).map(Some),
+                    _ => Some(None),
+                })
+                .collect::<Option<Vec<_>>>()?;
+            buffer = evaluate_graph(&ctx, &buffer, graph, pictures)?;
             clip_buffer(&ctx, &mut buffer, region);
             for px in &mut buffer.px {
                 for channel in &mut px[..3] {
@@ -288,6 +296,45 @@ impl SvgPainter<'_> {
             out.extend_from_slice(&Rgba::new(r, g, b, a).to_u8_rgba());
         }
         Image::new(width, height, out).ok()
+    }
+}
+
+impl SvgPainter<'_> {
+    /// The pixels of one `feImage`'s draws, in the graph's color space.
+    fn picture(&mut self, ctx: &EvalCtx, draws: &[SvgDraw]) -> Option<Buffer> {
+        let width = u32::try_from(ctx.width).ok()?;
+        let height = u32::try_from(ctx.height).ok()?;
+        let frame = Frame {
+            origin: [-ctx.origin[0], -ctx.origin[1]],
+            visible: BoxRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: f64::from(width),
+                y1: f64::from(height),
+            },
+        };
+        let mut kinds = Vec::new();
+        self.collect(frame, draws, &mut kinds);
+        let image = rasterize_kinds(width, height, &kinds)?;
+        let px = image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| {
+                let [r, g, b, a] = px.map(|channel| f32::from(channel) / 255.0);
+                [
+                    decode_channel(r, ctx.linear),
+                    decode_channel(g, ctx.linear),
+                    decode_channel(b, ctx.linear),
+                    a,
+                ]
+            })
+            .collect();
+        Some(Buffer {
+            px,
+            tile_rect: None,
+        })
     }
 }
 
@@ -355,7 +402,14 @@ fn peak_live_results(graph: &SvgFilterGraph) -> usize {
     peak
 }
 
-fn evaluate_graph(ctx: &EvalCtx, source: &Buffer, graph: &SvgFilterGraph) -> Option<Buffer> {
+/// Runs `graph` over `source`; `pictures` holds the output of each `feImage`
+/// at its primitive's index.
+fn evaluate_graph(
+    ctx: &EvalCtx,
+    source: &Buffer,
+    graph: &SvgFilterGraph,
+    pictures: Vec<Option<Buffer>>,
+) -> Option<Buffer> {
     if graph.primitives.is_empty() {
         // Spec: Filter Effects 1 §5 — a filter with no primitives has no
         // filter primitive tree, so the element renders nothing.
@@ -363,8 +417,12 @@ fn evaluate_graph(ctx: &EvalCtx, source: &Buffer, graph: &SvgFilterGraph) -> Opt
     }
     let mut reads = read_counts(graph);
     let mut results: Vec<Option<Buffer>> = vec![None; graph.primitives.len()];
+    let mut pictures = pictures.into_iter();
     for (index, primitive) in graph.primitives.iter().enumerate() {
-        let mut result = apply_primitive(ctx, source, primitive, &results)?;
+        let mut result = match pictures.next().flatten() {
+            Some(picture) => picture,
+            None => apply_primitive(ctx, source, primitive, &results)?,
+        };
         if let Some(sub) = primitive.subregion {
             let local = clip_rect_to_buffer(ctx, sub);
             clip_buffer(ctx, &mut result, local);
@@ -429,6 +487,8 @@ fn apply_primitive(
     let input = || resolve_input(source, primitive.input, results);
     let input2 = || resolve_input(source, primitive.input2, results);
     Some(match &primitive.kind {
+        // Drawn before the graph runs.
+        SvgFilterKind::Image { .. } => return None,
         SvgFilterKind::Flood { color } => {
             let fill = convert_color(*color, ctx.linear);
             Buffer {

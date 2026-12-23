@@ -189,6 +189,17 @@ pub struct ImagePaintStore {
 }
 
 impl ImagePaintStore {
+    /// The natural sizes of the image an SVG `<image href>` names: as shown,
+    /// and as the file stores it.
+    #[must_use]
+    pub fn svg_image_sizes(&self, href: &str) -> Option<[(u32, u32); 2]> {
+        let size = |stored| {
+            let image = self.svg_image(href, stored)?;
+            Some((image.width, image.height))
+        };
+        Some([size(false)?, size(true)?])
+    }
+
     /// The pixels an SVG `<image href>` shows; `stored` asks for the
     /// arrangement the file stores (CSS Images 3 §5.3).
     #[must_use]

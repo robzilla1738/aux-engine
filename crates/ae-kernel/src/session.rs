@@ -265,6 +265,18 @@ impl ProcHandle {
         }
     }
 
+    /// See [`RendererHandle::bind_document`].
+    fn bind_document(&self, view: ViewId, url: &str, top_url: &str) {
+        match self {
+            Self::Owned(handle) => handle.bind_document(view, url, top_url),
+            Self::Shared(shared) => {
+                if let Ok(guard) = shared.lock() {
+                    guard.bind_document(view, url, top_url);
+                }
+            }
+        }
+    }
+
     /// Delivers a host-brokered `AEFB` font bundle over read-only sealed SHM (`R03`).
     fn attach_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
         match self {
@@ -671,6 +683,8 @@ pub struct IsolatedSession {
     next_frame: u64,
     next_task: u64,
     partition_id: StoragePartitionId,
+    /// URL of the top-level document, which partitions its frames' storage.
+    top_url: String,
     extent: Extent,
     request_deadline: Duration,
     input_ack_timeout: Duration,
@@ -726,6 +740,7 @@ impl IsolatedSession {
             next_frame: reg.root_frame.raw().saturating_add(1),
             next_task: 1,
             partition_id: partition,
+            top_url: root_url.to_owned(),
             extent: Extent::new(800, 600, 2000),
             request_deadline: DEFAULT_REQUEST_TIMEOUT,
             input_ack_timeout: DEFAULT_INPUT_ACK_TIMEOUT,
@@ -824,6 +839,7 @@ impl IsolatedSession {
             next_frame: 2,
             next_task: 1,
             partition_id: partition,
+            top_url: root_url.to_owned(),
             extent: Extent::new(800, 600, 2000),
             request_deadline: DEFAULT_REQUEST_TIMEOUT,
             input_ack_timeout: DEFAULT_INPUT_ACK_TIMEOUT,
@@ -1259,7 +1275,11 @@ impl IsolatedSession {
         let task = self.alloc_task()?;
         let id = self.alloc_request()?;
         let extent = self.extent;
+        if frame == self.frames.root() {
+            url.clone_into(&mut self.top_url);
+        }
         let handle = self.processes.handle(process_id)?;
+        handle.bind_document(view, url, &self.top_url);
         handle.send(&KernelToRenderer::CreateView {
             view,
             width: extent.width,

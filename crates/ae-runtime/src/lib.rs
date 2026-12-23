@@ -108,9 +108,9 @@ pub const WINDOW_NAMED_ELEMENTS: &str = "\
 })()";
 pub use scripts::{ClassicScriptLoad, ClassicScriptReport, SCRIPT_ELEMENT_REFLECTION};
 pub use storage::{
-    DEFAULT_STORAGE_QUOTA, LocalStorageBackend, StorageContext, StorageEstimate, TraversableId,
-    WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId, WebStorageError, WebStorageEvent,
-    WebStorageKind, WebStorageRuntime,
+    DEFAULT_STORAGE_QUOTA, DatabaseTransport, LocalStorageBackend, StorageContext, StorageEstimate,
+    TraversableId, WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId, WebStorageError,
+    WebStorageEvent, WebStorageKind, WebStorageRuntime,
 };
 
 /// One `WindowProxy` and its task queues.

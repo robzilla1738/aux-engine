@@ -117,6 +117,21 @@ pub enum WebStorageError {
     StateBusy,
 }
 
+/// Carries a runtime's `IndexedDB` batches to a database server elsewhere, as
+/// a renderer process does to reach the browser's.
+pub trait DatabaseTransport {
+    /// Sends commands from page `page` for the databases of `key`, without
+    /// waiting for them to be carried out.
+    fn send(&mut self, key: &StorageBucketKey, page: u64, commands: Vec<idb::Command>);
+
+    /// The events waiting for page `page`, waiting up to `wait` for the reply
+    /// to commands already sent when there are none.
+    fn receive(&mut self, key: &StorageBucketKey, page: u64, wait: Duration) -> Vec<idb::Event>;
+
+    /// Whether commands from `page` still await their reply.
+    fn awaiting(&self, page: u64) -> bool;
+}
+
 /// Pluggable backend owning persistent `localStorage` buckets for a partition.
 ///
 /// Embedders back persistent partitions with an out-of-process sandboxed
@@ -429,6 +444,8 @@ struct State {
     next_traversable: u64,
     contexts: BTreeMap<WebStorageContextId, ContextState>,
     session_areas: BTreeMap<TraversableId, BTreeSet<(String, String)>>,
+    /// Where `IndexedDB` goes instead of the local backend.
+    databases: Option<Box<dyn DatabaseTransport>>,
 }
 
 struct ContextState {
@@ -571,6 +588,14 @@ impl WebStorageRuntime {
         Ok(Self::from_service(partition, service, bottle_quota))
     }
 
+    /// Sends the `IndexedDB` batches of this runtime's documents through
+    /// `transport` instead of the local backend.
+    pub fn route_databases(&self, transport: Box<dyn DatabaseTransport>) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.databases = Some(transport);
+        }
+    }
+
     /// Wraps an existing [`StorageService`] for `localStorage` while keeping
     /// `sessionStorage` traversable-scoped in memory.
     #[must_use]
@@ -598,6 +623,7 @@ impl WebStorageRuntime {
                 local_backend,
                 session_partition: Partition::new(partition, session_quota),
                 bottle_quota,
+                databases: None,
                 storage_enabled: true,
                 next_context: 1,
                 next_traversable: 1,
@@ -1451,22 +1477,32 @@ impl IdbHost for DatabaseHost {
 
     fn send(&mut self, commands: Vec<idb::Command>) {
         if let Ok(mut state) = self.runtime.state.try_borrow_mut() {
-            state.local_backend.idb_send(&self.key, self.page, commands);
+            let state = &mut *state;
+            match state.databases.as_mut() {
+                Some(transport) => transport.send(&self.key, self.page, commands),
+                None => state.local_backend.idb_send(&self.key, self.page, commands),
+            }
         }
     }
 
     fn receive(&mut self, wait: Duration) -> Vec<idb::Event> {
-        match self.runtime.state.try_borrow_mut() {
-            Ok(mut state) => state.local_backend.idb_receive(&self.key, self.page, wait),
-            Err(_) => Vec::new(),
+        let Ok(mut state) = self.runtime.state.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let state = &mut *state;
+        match state.databases.as_mut() {
+            Some(transport) => transport.receive(&self.key, self.page, wait),
+            None => state.local_backend.idb_receive(&self.key, self.page, wait),
         }
     }
 
     fn awaiting_reply(&self) -> bool {
-        self.runtime
-            .state
-            .try_borrow()
-            .is_ok_and(|state| state.local_backend.idb_awaiting(self.page))
+        self.runtime.state.try_borrow().is_ok_and(|state| {
+            state.databases.as_ref().map_or_else(
+                || state.local_backend.idb_awaiting(self.page),
+                |transport| transport.awaiting(self.page),
+            )
+        })
     }
 }
 

@@ -1,4 +1,4 @@
-//! Carries `IndexedDB` batches to the storage process off the page's thread, so
+//! Carries `IndexedDB` batches to the database server off the page's thread, so
 //! a commit that waits for the disk never holds a frame.
 
 use std::collections::BTreeMap;
@@ -14,6 +14,44 @@ use ae_storage::{StorageBucketKey, idb_wire};
 /// How often a page with nothing outstanding asks for other pages' effects.
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 
+/// The blocking channel to a database server: the embedder's to its storage
+/// process, or a renderer's to the browser process.
+pub(crate) trait DatabaseLink: Send + 'static {
+    /// Carries one encoded command batch and returns the encoded event batches
+    /// waiting for the page. `None` if the outcome is unknown.
+    fn exchange(
+        &mut self,
+        key: &StorageBucketKey,
+        page: u64,
+        commands: Vec<u8>,
+    ) -> Option<Vec<Vec<u8>>>;
+
+    /// How often the server has been restarted, which forgets every page.
+    fn generation(&self) -> u64;
+}
+
+impl DatabaseLink for StorageProcessClient {
+    fn exchange(
+        &mut self,
+        key: &StorageBucketKey,
+        page: u64,
+        commands: Vec<u8>,
+    ) -> Option<Vec<Vec<u8>>> {
+        let scope = StorageScopeHeader::from_parts(
+            key.partition.raw(),
+            &key.top_level_site,
+            &key.origin,
+            &key.bucket,
+        )
+        .ok()?;
+        self.idb_exchange(&scope, page, commands).ok()
+    }
+
+    fn generation(&self) -> u64 {
+        self.restart_count()
+    }
+}
+
 struct Job {
     key: StorageBucketKey,
     page: u64,
@@ -25,7 +63,7 @@ struct Reply {
     events: Vec<Event>,
     /// Answered a batch of commands rather than a poll.
     batch: bool,
-    /// How often the storage process had been restarted.
+    /// How often the server had been restarted.
     generation: u64,
 }
 
@@ -49,7 +87,7 @@ struct Worker {
     thread: JoinHandle<()>,
 }
 
-/// The I/O thread of one storage process, started on first use.
+/// The I/O thread of one database link, started on first use.
 #[derive(Debug, Default)]
 pub(crate) struct DatabaseThread {
     worker: Option<Worker>,
@@ -57,14 +95,14 @@ pub(crate) struct DatabaseThread {
 }
 
 impl DatabaseThread {
-    fn worker(&mut self, client: &Arc<Mutex<StorageProcessClient>>) -> Option<&Worker> {
+    fn worker<L: DatabaseLink>(&mut self, link: &Arc<Mutex<L>>) -> Option<&Worker> {
         if self.worker.is_none() {
             let (jobs, incoming) = mpsc::channel::<Job>();
             let (outgoing, replies) = mpsc::channel::<Reply>();
-            let client = Arc::clone(client);
+            let link = Arc::clone(link);
             let thread = std::thread::Builder::new()
                 .name("ae-idb-io".to_owned())
-                .spawn(move || serve(&client, &incoming, &outgoing))
+                .spawn(move || serve(&link, &incoming, &outgoing))
                 .ok()?;
             self.worker = Some(Worker {
                 jobs,
@@ -77,9 +115,9 @@ impl DatabaseThread {
 
     /// Queues a batch; an empty one is a poll. A batch that cannot be queued
     /// is reported as failed, never dropped.
-    pub(crate) fn send(
+    pub(crate) fn send<L: DatabaseLink>(
         &mut self,
-        client: &Arc<Mutex<StorageProcessClient>>,
+        link: &Arc<Mutex<L>>,
         key: &StorageBucketKey,
         page: u64,
         commands: Vec<Command>,
@@ -91,7 +129,7 @@ impl DatabaseThread {
             page,
             commands,
         };
-        let sent = self.worker(client).map(|worker| worker.jobs.send(job));
+        let sent = self.worker(link).map(|worker| worker.jobs.send(job));
         let state = self.pages.entry(page).or_default();
         state.gone |= gone;
         match sent {
@@ -128,9 +166,9 @@ impl DatabaseThread {
         state.events.extend(reply.events);
     }
 
-    pub(crate) fn receive(
+    pub(crate) fn receive<L: DatabaseLink>(
         &mut self,
-        client: &Arc<Mutex<StorageProcessClient>>,
+        link: &Arc<Mutex<L>>,
         key: &StorageBucketKey,
         page: u64,
         wait: Duration,
@@ -162,7 +200,7 @@ impl DatabaseThread {
             .polled
             .is_none_or(|last| last.elapsed() >= POLL_INTERVAL);
         if events.is_empty() && quiet && due {
-            self.send(client, key, page, Vec::new());
+            self.send(link, key, page, Vec::new());
         }
         events
     }
@@ -184,15 +222,14 @@ impl Drop for DatabaseThread {
     }
 }
 
-fn serve(client: &Mutex<StorageProcessClient>, jobs: &Receiver<Job>, replies: &Sender<Reply>) {
+fn serve<L: DatabaseLink>(link: &Mutex<L>, jobs: &Receiver<Job>, replies: &Sender<Reply>) {
     for job in jobs {
-        let events = exchange(client, &job).unwrap_or_else(|| failures(&job.commands));
-        let generation = client.lock().map_or(0, |client| client.restart_count());
+        let events = exchange(link, &job).unwrap_or_else(|| failures(&job.commands));
         let reply = Reply {
             page: job.page,
+            generation: link.lock().map_or(0, |link| link.generation()),
             events,
             batch: !job.commands.is_empty(),
-            generation,
         };
         // The receiver goes away first when the partition is dropped; queued
         // writes are still carried out.
@@ -200,27 +237,16 @@ fn serve(client: &Mutex<StorageProcessClient>, jobs: &Receiver<Job>, replies: &S
     }
 }
 
-fn exchange(client: &Mutex<StorageProcessClient>, job: &Job) -> Option<Vec<Event>> {
-    let scope = StorageScopeHeader::from_parts(
-        job.key.partition.raw(),
-        &job.key.top_level_site,
-        &job.key.origin,
-        &job.key.bucket,
-    )
-    .ok()?;
+fn exchange<L: DatabaseLink>(link: &Mutex<L>, job: &Job) -> Option<Vec<Event>> {
     let commands = if job.commands.is_empty() {
         Vec::new()
     } else {
         idb_wire::encode_commands(&job.commands)
     };
-    let replies = client
-        .lock()
-        .ok()?
-        .idb_exchange(&scope, job.page, commands)
-        .ok()?;
+    let batches = link.lock().ok()?.exchange(&job.key, job.page, commands)?;
     let mut events = Vec::new();
-    for reply in replies {
-        events.extend(idb_wire::decode_events(&reply).ok()?);
+    for batch in batches {
+        events.extend(idb_wire::decode_events(&batch).ok()?);
     }
     Some(events)
 }

@@ -35,7 +35,7 @@ pub(crate) fn open_remote_runtime(
     total_quota: u64,
     bottle_quota: u64,
 ) -> Result<WebStorageRuntime, EmbedError> {
-    let exe = find_storage_proc_exe()?;
+    let exe = storage_process_binary()?;
     let client =
         StorageProcessClient::spawn_with_bottle_quota(&exe, profile_dir, total_quota, bottle_quota)
             .map_err(|err| EmbedError::Response(format!("spawn storage process: {err}")))?;
@@ -55,7 +55,10 @@ pub(crate) fn open_remote_runtime(
 }
 
 /// Locates `ae-storage-proc` from `AE_STORAGE_PROC_BIN` or next to/above `current_exe`.
-fn find_storage_proc_exe() -> Result<PathBuf, EmbedError> {
+///
+/// # Errors
+/// Returns [`EmbedError::Response`] when no such file is found.
+pub fn storage_process_binary() -> Result<PathBuf, EmbedError> {
     if let Some(path) = std::env::var_os(STORAGE_PROC_BIN_ENV) {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {

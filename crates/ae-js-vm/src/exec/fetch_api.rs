@@ -11,6 +11,15 @@ use std::time::Duration;
 use ae_gc::{ExternalTypeTag, Gc, GcError, GcScope};
 use ae_url::Url as ParsedUrl;
 
+use ae_fetch::{
+    FetchHopState, HeadDecision, HopPlan, evaluate_fetch_head, is_cors_safelisted_request_header,
+    is_no_cors_safelisted_request_header, prepare_fetch_hop, verify_cors_preflight,
+};
+pub(crate) use ae_fetch::{
+    HeaderList, is_forbidden_request_header, is_valid_header_name, parse_simple_mime_essence,
+};
+pub use ae_fetch::{HostFetchHead, HostFetchRequest, HostFetchResponse};
+
 use super::exec_run::fail_gc;
 use super::streams_blob::normalize_blob_mime;
 use super::{CallMode, Fail, Interp, PKey, Val, host};
@@ -23,48 +32,6 @@ use crate::native::{
     def_accessor_pair, def_gc, def_gc_key, make_fn,
 };
 
-pub(crate) type HeaderList = Vec<(String, String)>;
-
-/// Request record passed from JavaScript `fetch()` to the embedder's [`FetchHost`].
-///
-/// Spec: WHATWG Fetch §2.2.5 (`request`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostFetchRequest {
-    /// Resolved absolute URL.
-    pub url: String,
-    /// Normalized HTTP method token.
-    pub method: String,
-    /// Ordered `(lowercase_name, value)` header pairs.
-    pub headers: HeaderList,
-    /// Raw request body bytes.
-    pub body: Vec<u8>,
-    /// Request mode (`"cors"`, `"no-cors"`, `"same-origin"`, `"navigate"`).
-    pub mode: String,
-    /// Request credentials mode (`"same-origin"`, `"include"`, `"omit"`).
-    pub credentials: String,
-    /// Request redirect mode (`"follow"`, `"error"`, `"manual"`).
-    pub redirect: String,
-}
-
-/// Response record returned by the embedder's [`FetchHost`].
-///
-/// Spec: WHATWG Fetch §2.2.6 (`response`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostFetchResponse {
-    /// Final URL after any redirects.
-    pub url: String,
-    /// HTTP status code (`200..=599`, or `0` for filtered opaque responses).
-    pub status: u16,
-    /// HTTP status reason phrase.
-    pub status_text: String,
-    /// Ordered `(name, value)` response header pairs.
-    pub headers: HeaderList,
-    /// Decoded response body bytes.
-    pub body: Vec<u8>,
-    /// Whether the fetch traversed one or more redirects.
-    pub redirected: bool,
-}
-
 /// Maximum total body bytes permitted across all in-flight keepalive/beacon fetches.
 ///
 /// Spec: WHATWG Fetch §4.6, W3C Beacon §3.1.
@@ -74,21 +41,6 @@ pub(crate) const KEEPALIVE_BYTE_BUDGET: usize = 64 * 1024;
 /// [`FetchHost::start`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FetchId(pub u64);
-
-/// Response status line and headers delivered before body chunks on an async fetch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostFetchHead {
-    /// Final URL for this response hop.
-    pub url: String,
-    /// HTTP status code.
-    pub status: u16,
-    /// HTTP status reason phrase.
-    pub status_text: String,
-    /// Ordered `(name, value)` response header pairs.
-    pub headers: HeaderList,
-    /// Whether this response already traversed redirects inside the host.
-    pub redirected: bool,
-}
 
 /// Non-blocking event emitted for one in-flight [`FetchId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,26 +106,6 @@ pub trait FetchHost {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct FetchHopState {
-    pub(crate) url: String,
-    pub(crate) method: String,
-    pub(crate) mode: String,
-    pub(crate) credentials: String,
-    pub(crate) redirect: String,
-    pub(crate) headers: HeaderList,
-    pub(crate) body: Vec<u8>,
-    pub(crate) reject_url_credentials: bool,
-    pub(crate) doc_origin: Option<ae_url::Origin>,
-    pub(crate) doc_origin_serialized: String,
-    pub(crate) redirects: u8,
-    pub(crate) crossed_origin: bool,
-    pub(crate) is_same_origin: bool,
-    pub(crate) with_cors_credentials: bool,
-    pub(crate) wire_credentials: &'static str,
-    pub(crate) keepalive: bool,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) enum PendingOpOwner {
     Fetch,
     Xhr {
@@ -223,40 +155,6 @@ impl PendingFetches {
             _ => None,
         })
     }
-}
-
-enum HopPlan {
-    Send {
-        hop: FetchHopState,
-        host_req: HostFetchRequest,
-    },
-    Preflight {
-        hop: FetchHopState,
-        pre_req: HostFetchRequest,
-        host_req: HostFetchRequest,
-        unsafe_headers: Vec<String>,
-    },
-    Error(String),
-}
-
-enum HeadDecision {
-    Redirect {
-        next_hop: FetchHopState,
-    },
-    OpaqueRedirect {
-        url: String,
-    },
-    Opaque,
-    Response {
-        resp_type: &'static str,
-        final_url: String,
-        redirected: bool,
-        status: u16,
-        status_text: String,
-        headers: HeaderList,
-        suppress_body: bool,
-    },
-    Error(String),
 }
 
 const KEY_PENDING_FETCHES: &str = "\0pendingFetches";
@@ -735,31 +633,6 @@ pub(crate) fn install<'gc>(
     Ok(())
 }
 
-/// RFC 9110 §5.6.2 HTTP token characters.
-pub(crate) fn is_valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
 pub(crate) fn is_byte_string(s: &str) -> bool {
     s.chars().all(|c| (c as u32) <= 0xFF)
 }
@@ -774,155 +647,6 @@ pub(crate) fn normalize_header_value(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
-}
-
-/// WHATWG Fetch §2.2.2 forbidden request-header check.
-pub(crate) fn is_forbidden_request_header(lower_name: &str, value: &str) -> bool {
-    match lower_name {
-        "accept-charset"
-        | "accept-encoding"
-        | "access-control-request-headers"
-        | "access-control-request-method"
-        | "access-control-request-private-network"
-        | "connection"
-        | "content-length"
-        | "cookie"
-        | "cookie2"
-        | "date"
-        | "dnt"
-        | "expect"
-        | "host"
-        | "keep-alive"
-        | "origin"
-        | "referer"
-        | "set-cookie"
-        | "te"
-        | "trailer"
-        | "transfer-encoding"
-        | "upgrade"
-        | "via" => true,
-        "x-http-method" | "x-http-method-override" | "x-method-override" => value
-            .split(',')
-            .map(|m| m.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n')))
-            .any(|m| {
-                m.eq_ignore_ascii_case("CONNECT")
-                    || m.eq_ignore_ascii_case("TRACE")
-                    || m.eq_ignore_ascii_case("TRACK")
-            }),
-        _ => lower_name.starts_with("proxy-") || lower_name.starts_with("sec-"),
-    }
-}
-
-fn is_cors_unsafe_request_header_byte(b: u8) -> bool {
-    (b < 0x20 && b != 0x09)
-        || matches!(
-            b,
-            b'"' | b'('
-                | b')'
-                | b':'
-                | b'<'
-                | b'>'
-                | b'?'
-                | b'@'
-                | b'['
-                | b'\\'
-                | b']'
-                | b'{'
-                | b'}'
-                | 0x7F
-        )
-}
-
-pub(crate) fn parse_simple_mime_essence(raw: &str) -> Option<String> {
-    let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
-    let (essence, params) = match trimmed.split_once(';') {
-        Some((e, p)) => (e, Some(p)),
-        None => (trimmed, None),
-    };
-    let (ty, sub) = essence.split_once('/')?;
-    let ty = ty.trim_end_matches([' ', '\t']);
-    if ty != essence.split_once('/')?.0 || !is_valid_header_name(ty) {
-        return None;
-    }
-    let sub_trimmed = sub.trim_end_matches([' ', '\t', '\r', '\n']);
-    if sub.starts_with([' ', '\t']) || !is_valid_header_name(sub_trimmed) {
-        return None;
-    }
-    if let Some(rest) = params {
-        for seg in rest.split(';') {
-            let s = seg.trim_matches([' ', '\t', '\r', '\n']);
-            if s.is_empty() {
-                continue;
-            }
-            let Some((pk, pv)) = s.split_once('=') else {
-                continue;
-            };
-            if pk.is_empty() || pk.ends_with([' ', '\t']) || !is_valid_header_name(pk) {
-                continue;
-            }
-            if pv.starts_with('"') && !pv.ends_with('"') {
-                return None;
-            }
-        }
-    }
-    Some(format!(
-        "{}/{}",
-        ty.to_ascii_lowercase(),
-        sub_trimmed.to_ascii_lowercase()
-    ))
-}
-
-/// WHATWG Fetch §2.2.2 CORS-safelisted request-header check (also used for
-/// `no-cors` request guard and CORS preflight detection).
-fn is_cors_safelisted_request_header(lower_name: &str, value: &str) -> bool {
-    if value.len() > 128 {
-        return false;
-    }
-    match lower_name {
-        "accept" => !value.bytes().any(is_cors_unsafe_request_header_byte),
-        "accept-language" | "content-language" => value.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'*' | b',' | b'-' | b'.' | b';' | b'=')
-        }),
-        "content-type" => {
-            if value.bytes().any(is_cors_unsafe_request_header_byte) {
-                return false;
-            }
-            matches!(
-                parse_simple_mime_essence(value).as_deref(),
-                Some("application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain")
-            )
-        }
-        "range" => {
-            // Simple single range `bytes=start-end` without commas.
-            let lower = value.to_ascii_lowercase();
-            let Some(spec) = lower.strip_prefix("bytes=") else {
-                return false;
-            };
-            let Some((start, end)) = spec.split_once('-') else {
-                return false;
-            };
-            if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-            if !end.is_empty() && !end.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-            if let (Ok(s_num), Ok(e_num)) = (start.parse::<u64>(), end.parse::<u64>())
-                && s_num > e_num
-            {
-                return false;
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-fn is_no_cors_safelisted_request_header(lower_name: &str, value: &str) -> bool {
-    matches!(
-        lower_name,
-        "accept" | "accept-language" | "content-language" | "content-type"
-    ) && is_cors_safelisted_request_header(lower_name, value)
 }
 
 /// WHATWG Fetch §2.2.1 forbidden method check (`CONNECT`, `TRACE`, `TRACK`).
@@ -948,80 +672,6 @@ pub(crate) fn normalize_method(raw: &str) -> Option<String> {
         return None;
     }
     Some(normalize_method_casing(raw))
-}
-
-/// WHATWG Fetch §2.8 bad ports list.
-fn is_bad_port(port: u16) -> bool {
-    matches!(
-        port,
-        1 | 7
-            | 9
-            | 11
-            | 13
-            | 15
-            | 17
-            | 19
-            | 20
-            | 21
-            | 22
-            | 23
-            | 25
-            | 37
-            | 42
-            | 43
-            | 53
-            | 69
-            | 77
-            | 79
-            | 87
-            | 95
-            | 101..=104
-            | 109..=111
-            | 113
-            | 115
-            | 117
-            | 119
-            | 123
-            | 135
-            | 137
-            | 139
-            | 143
-            | 161
-            | 179
-            | 389
-            | 427
-            | 465
-            | 512..=515
-            | 526
-            | 530..=532
-            | 540
-            | 548
-            | 554
-            | 556
-            | 563
-            | 587
-            | 601
-            | 636
-            | 989
-            | 990
-            | 993
-            | 995
-            | 1719
-            | 1720
-            | 1723
-            | 2049
-            | 3659
-            | 4045
-            | 4190
-            | 5060
-            | 5061
-            | 6000..=6063
-            | 6566
-            | 6665..=6669
-            | 6679
-            | 6697
-            | 10080
-    )
 }
 
 fn decode_percent_bytes(input: &str) -> Vec<u8> {
@@ -3315,8 +2965,6 @@ impl<'gc> Interp<'gc> {
             doc_origin_serialized,
             redirects: 0,
             crossed_origin: false,
-            is_same_origin: false,
-            with_cors_credentials: false,
             wire_credentials: "omit",
             keepalive,
         })
@@ -3473,7 +3121,7 @@ impl<'gc> Interp<'gc> {
                         head.redirected,
                         &head.headers,
                         &op.hop.doc_origin_serialized,
-                        op.hop.with_cors_credentials,
+                        op.hop.with_cors_credentials(),
                         &op.hop.method,
                         &unsafe_headers,
                     )
@@ -3970,7 +3618,7 @@ impl<'gc> Interp<'gc> {
                         pre_resp.redirected,
                         &pre_resp.headers,
                         &hop.doc_origin_serialized,
-                        hop.with_cors_credentials,
+                        hop.with_cors_credentials(),
                         &hop.method,
                         &unsafe_headers,
                     ) {
@@ -4045,352 +3693,4 @@ impl<'gc> Interp<'gc> {
         self.fetch_host = Some(fetch_host);
         res
     }
-}
-
-fn prepare_fetch_hop(mut hop: FetchHopState) -> HopPlan {
-    let Ok(target_parsed) = ParsedUrl::parse(&hop.url) else {
-        return HopPlan::Error("Invalid fetch URL".to_owned());
-    };
-    if !matches!(target_parsed.scheme(), "http" | "https") {
-        return HopPlan::Error(format!(
-            "Fetch scheme '{}' is not supported",
-            target_parsed.scheme()
-        ));
-    }
-    if hop.reject_url_credentials
-        && (!target_parsed.username().is_empty() || !target_parsed.password().is_empty())
-    {
-        return HopPlan::Error("Fetch URL cannot include credentials".to_owned());
-    }
-    if let Some(port) = target_parsed.port()
-        && is_bad_port(port)
-    {
-        return HopPlan::Error(format!("Fetch blocked bad port {port}"));
-    }
-
-    let is_same_origin =
-        !hop.crossed_origin && hop.doc_origin.as_ref() == Some(&target_parsed.origin());
-    hop.is_same_origin = is_same_origin;
-    hop.crossed_origin = !is_same_origin;
-    if !is_same_origin && hop.mode == "same-origin" {
-        return HopPlan::Error("Fetch blocked by 'same-origin' mode".to_owned());
-    }
-
-    if (!is_same_origin || !matches!(hop.method.as_str(), "GET" | "HEAD"))
-        && !hop.headers.iter().any(|(k, _)| k == "origin")
-    {
-        hop.headers
-            .push(("origin".to_owned(), hop.doc_origin_serialized.clone()));
-    }
-
-    hop.wire_credentials = match hop.credentials.as_str() {
-        "include" => "include",
-        "same-origin" if is_same_origin => "same-origin",
-        _ => "omit",
-    };
-    hop.with_cors_credentials = hop.credentials == "include";
-
-    let host_req = HostFetchRequest {
-        url: hop.url.clone(),
-        method: hop.method.clone(),
-        headers: hop.headers.clone(),
-        body: hop.body.clone(),
-        mode: hop.mode.clone(),
-        credentials: hop.wire_credentials.to_owned(),
-        redirect: "manual".to_owned(),
-    };
-
-    if !is_same_origin && hop.mode == "cors" {
-        let mut unsafe_headers: Vec<String> = hop
-            .headers
-            .iter()
-            .filter(|(k, v)| k != "origin" && !is_cors_safelisted_request_header(k, v))
-            .map(|(k, _)| k.clone())
-            .collect();
-        unsafe_headers.sort();
-        unsafe_headers.dedup();
-        let needs_preflight =
-            !matches!(hop.method.as_str(), "GET" | "HEAD" | "POST") || !unsafe_headers.is_empty();
-        if needs_preflight {
-            let mut pre_headers = vec![
-                ("origin".to_owned(), hop.doc_origin_serialized.clone()),
-                (
-                    "access-control-request-method".to_owned(),
-                    hop.method.clone(),
-                ),
-            ];
-            if !unsafe_headers.is_empty() {
-                pre_headers.push((
-                    "access-control-request-headers".to_owned(),
-                    unsafe_headers.join(","),
-                ));
-            }
-            let pre_req = HostFetchRequest {
-                url: hop.url.clone(),
-                method: "OPTIONS".to_owned(),
-                headers: pre_headers,
-                body: Vec::new(),
-                mode: "cors".to_owned(),
-                credentials: "omit".to_owned(),
-                redirect: "error".to_owned(),
-            };
-            return HopPlan::Preflight {
-                hop,
-                pre_req,
-                host_req,
-                unsafe_headers,
-            };
-        }
-    }
-    HopPlan::Send { hop, host_req }
-}
-
-fn evaluate_fetch_head(
-    hop: &FetchHopState,
-    host_req: &HostFetchRequest,
-    head: &HostFetchHead,
-) -> HeadDecision {
-    let final_url = if head.url.is_empty() {
-        hop.url.clone()
-    } else {
-        head.url.clone()
-    };
-    let location = head
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-        .map(|(_, v)| v);
-    let is_redirect = matches!(head.status, 301 | 302 | 303 | 307 | 308);
-    if is_redirect
-        && !hop.is_same_origin
-        && hop.mode == "cors"
-        && !verify_cors_response(
-            &head.headers,
-            &hop.doc_origin_serialized,
-            hop.with_cors_credentials,
-        )
-    {
-        return HeadDecision::Error("Redirect blocked by CORS policy".to_owned());
-    }
-    if hop.redirect == "manual" && is_redirect && location.is_some() {
-        return HeadDecision::OpaqueRedirect {
-            url: hop.url.clone(),
-        };
-    }
-    if hop.redirect == "error" && (head.redirected || (is_redirect && location.is_some())) {
-        return HeadDecision::Error("Fetch redirect blocked by redirect: 'error'".to_owned());
-    }
-    if is_redirect && let Some(location) = location {
-        let Ok(target_parsed) = ParsedUrl::parse(&hop.url) else {
-            return HeadDecision::Error("Invalid fetch URL".to_owned());
-        };
-        let Ok(next) = ParsedUrl::parse_with_base(location, Some(&target_parsed)) else {
-            return HeadDecision::Error("Invalid redirect URL".to_owned());
-        };
-        if hop.redirects == 20 {
-            return HeadDecision::Error("Too many redirects".to_owned());
-        }
-        let mut next_hop = hop.clone();
-        next_hop.redirects += 1;
-        next_hop.headers.clone_from(&host_req.headers);
-        next_hop.body.clone_from(&host_req.body);
-        next_hop.headers.retain(|(k, _)| k != "origin");
-        if next.origin() != target_parsed.origin() {
-            next_hop.headers.retain(|(k, _)| k != "authorization");
-            if !hop.is_same_origin {
-                "null".clone_into(&mut next_hop.doc_origin_serialized);
-            }
-        }
-        if (matches!(head.status, 301 | 302) && next_hop.method == "POST")
-            || (head.status == 303 && !matches!(next_hop.method.as_str(), "GET" | "HEAD"))
-        {
-            "GET".clone_into(&mut next_hop.method);
-            next_hop.body.clear();
-            next_hop.headers.retain(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "content-encoding" | "content-language" | "content-location" | "content-type"
-                )
-            });
-        }
-        next_hop.url = next.serialize(true);
-        return HeadDecision::Redirect { next_hop };
-    }
-
-    let final_same_origin =
-        ParsedUrl::parse(&final_url).is_ok_and(|u| hop.doc_origin.as_ref() == Some(&u.origin()));
-    let effective_cross_origin = !hop.is_same_origin || !final_same_origin;
-    if effective_cross_origin {
-        if hop.mode == "same-origin" {
-            return HeadDecision::Error("Cross-origin fetch redirect blocked".to_owned());
-        }
-        if hop.mode == "no-cors" {
-            return HeadDecision::Opaque;
-        }
-        if !verify_cors_response(
-            &head.headers,
-            &hop.doc_origin_serialized,
-            hop.with_cors_credentials,
-        ) {
-            return HeadDecision::Error("Cross-origin response blocked by CORS policy".to_owned());
-        }
-    }
-    let resp_type = if effective_cross_origin {
-        "cors"
-    } else {
-        "basic"
-    };
-    let filtered_headers = filter_response_headers(
-        &head.headers,
-        effective_cross_origin,
-        hop.with_cors_credentials,
-    );
-    let suppress_body = hop.method == "HEAD" || matches!(head.status, 101 | 204 | 205 | 304);
-    HeadDecision::Response {
-        resp_type,
-        final_url,
-        redirected: hop.redirects > 0 || head.redirected,
-        status: head.status,
-        status_text: head.status_text.clone(),
-        headers: filtered_headers,
-        suppress_body,
-    }
-}
-
-fn verify_cors_response(
-    headers: &[(String, String)],
-    origin: &str,
-    with_credentials: bool,
-) -> bool {
-    let acao: Vec<&str> = headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
-        .map(|(_, v)| v.trim())
-        .collect();
-    if acao.len() != 1 {
-        return false;
-    }
-    let allowed = acao[0];
-    if allowed.is_empty() || allowed.contains(',') {
-        return false;
-    }
-    if allowed == "*" && !with_credentials {
-        return true;
-    }
-    if allowed != origin {
-        return false;
-    }
-    if with_credentials {
-        let acac: Vec<&str> = headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-credentials"))
-            .map(|(_, v)| v.trim())
-            .collect();
-        return acac.len() == 1 && acac[0] == "true";
-    }
-    true
-}
-
-fn verify_cors_preflight(
-    status: u16,
-    redirected: bool,
-    headers: &[(String, String)],
-    origin: &str,
-    with_credentials: bool,
-    method: &str,
-    unsafe_headers: &[String],
-) -> bool {
-    if !(200..=299).contains(&status) || redirected {
-        return false;
-    }
-    if !verify_cors_response(headers, origin, with_credentials) {
-        return false;
-    }
-    let allowed_methods: Vec<String> = headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-methods"))
-        .flat_map(|(_, v)| v.split(','))
-        .map(|m| m.trim().to_owned())
-        .filter(|m| !m.is_empty())
-        .collect();
-    let method_ok = matches!(method, "GET" | "HEAD" | "POST")
-        || (!with_credentials && allowed_methods.iter().any(|m| m == "*"))
-        || allowed_methods.iter().any(|m| {
-            if matches!(
-                method,
-                "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT"
-            ) {
-                m.eq_ignore_ascii_case(method)
-            } else {
-                m == method
-            }
-        });
-    if !method_ok {
-        return false;
-    }
-    if !unsafe_headers.is_empty() {
-        let allowed_headers: Vec<String> = headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-headers"))
-            .flat_map(|(_, v)| v.split(','))
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect();
-        let wildcard = !with_credentials && allowed_headers.iter().any(|h| h == "*");
-        for needed in unsafe_headers {
-            if needed == "authorization" {
-                if !allowed_headers.iter().any(|h| h == "authorization") {
-                    return false;
-                }
-            } else if !wildcard && !allowed_headers.iter().any(|h| h == needed) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn filter_response_headers(
-    headers: &[(String, String)],
-    is_cors_filtered: bool,
-    with_credentials: bool,
-) -> HeaderList {
-    let mut exposed: Vec<String> = Vec::new();
-    let mut expose_all = false;
-    if is_cors_filtered {
-        for (k, v) in headers {
-            if k.eq_ignore_ascii_case("access-control-expose-headers") {
-                for token in v.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                    if token == "*" && !with_credentials {
-                        expose_all = true;
-                    } else {
-                        exposed.push(token.to_ascii_lowercase());
-                    }
-                }
-            }
-        }
-    }
-    headers
-        .iter()
-        .filter(|(k, _)| {
-            let lower = k.to_ascii_lowercase();
-            if matches!(lower.as_str(), "set-cookie" | "set-cookie2") {
-                return false;
-            }
-            if !is_cors_filtered || expose_all {
-                return true;
-            }
-            matches!(
-                lower.as_str(),
-                "cache-control"
-                    | "content-language"
-                    | "content-length"
-                    | "content-type"
-                    | "expires"
-                    | "last-modified"
-                    | "pragma"
-            ) || exposed.contains(&lower)
-        })
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-        .collect()
 }

@@ -163,6 +163,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-fetch"
+version = "0.1.0"
+dependencies = [
+ "ae-url",
+]
+
+[[package]]
 name = "ae-gc"
 version = "0.1.0"
 dependencies = [
@@ -243,6 +250,7 @@ dependencies = [
  "ae-base",
  "ae-css",
  "ae-encoding",
+ "ae-fetch",
  "ae-gc",
  "ae-jit-masm",
  "ae-js-bytecode",
@@ -305,6 +313,8 @@ dependencies = [
  "ae-base",
  "ae-codec",
  "ae-encoding",
+ "ae-fetch",
+ "ae-js-syntax",
  "ae-specgen",
  "ae-url",
  "aws-lc-rs",

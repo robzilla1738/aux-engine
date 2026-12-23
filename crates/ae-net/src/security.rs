@@ -564,40 +564,19 @@ pub fn cors_response_check(
         CorsMode::SameOrigin => CorsDecision::Denied,
         CorsMode::NoCors => CorsDecision::Opaque,
         CorsMode::Cors => {
-            // Fetch §4.9 CORS check: there MUST be exactly one
-            // `Access-Control-Allow-Origin` header, never multiple headers or
-            // comma-separated origin lists.
-            let acao_values = response_headers.get_all("access-control-allow-origin");
-            if acao_values.len() != 1 {
-                return CorsDecision::Denied;
-            }
-            let value = acao_values
-                .first()
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim();
-            if value.is_empty() || value.contains(',') {
-                return CorsDecision::Denied;
-            }
-            if value == "*" && !with_credentials {
-                return CorsDecision::Allowed;
-            }
-            if value == request_origin.serialize() {
-                if with_credentials {
-                    let acac = response_headers.get_all("access-control-allow-credentials");
-                    if acac.len() == 1
-                        && acac
-                            .first()
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|v| v.trim() == "true")
-                    {
-                        CorsDecision::Allowed
-                    } else {
-                        CorsDecision::Denied
-                    }
-                } else {
-                    CorsDecision::Allowed
-                }
+            let headers: Vec<(String, String)> = response_headers
+                .iter()
+                .map(|(name, value)| {
+                    let value = value.as_bytes().iter().copied().map(char::from).collect();
+                    (name.as_str().to_owned(), value)
+                })
+                .collect();
+            if ae_fetch::verify_cors_response(
+                &headers,
+                &request_origin.serialize(),
+                with_credentials,
+            ) {
+                CorsDecision::Allowed
             } else {
                 CorsDecision::Denied
             }
@@ -609,95 +588,15 @@ pub fn cors_response_check(
 /// Spec: Fetch §5.2 — safelist: GET, HEAD, POST.
 #[must_use]
 pub fn method_requires_preflight(method: &str) -> bool {
-    !matches!(
-        method.to_ascii_uppercase().as_str(),
-        "GET" | "HEAD" | "POST"
-    )
-}
-
-/// A Fetch §2.2.2 CORS-unsafe request-header byte: controls other than HTAB,
-/// DEL, and `"():<>?@[\]{}`.
-fn is_cors_unsafe_header_byte(byte: u8) -> bool {
-    (byte < 0x20 && byte != 0x09)
-        || matches!(
-            byte,
-            0x22 | 0x28
-                | 0x29
-                | 0x3A
-                | 0x3C
-                | 0x3F
-                | 0x40
-                | 0x5B
-                | 0x5C
-                | 0x5D
-                | 0x7B
-                | 0x7D
-                | 0x7F
-        )
-}
-
-/// Whether a single byte-range header value is a CORS-safelisted `range`
-/// value: `bytes=<first>-<last?>` with no suffix range (`bytes=-500`) and no
-/// multiple ranges. Spec: Fetch §2.2.2 `range` branch / HTTP §14.1.
-fn is_safelisted_byte_range(value: &str) -> bool {
-    let Some(spec) = value.strip_prefix("bytes=") else {
-        return false;
-    };
-    if spec.contains(',') {
-        return false;
-    }
-    let Some((first, last)) = spec.split_once('-') else {
-        return false;
-    };
-    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let Ok(first) = first.parse::<u64>() else {
-        return false;
-    };
-    if last.is_empty() {
-        return true;
-    }
-    if !last.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    last.parse::<u64>().is_ok_and(|last| last >= first)
+    !ae_fetch::is_cors_safelisted_method(&method.to_ascii_uppercase())
 }
 
 /// Whether a header name/value is CORS-safelisted for requests.
 ///
-/// Spec: Fetch §2.2.2 — safelisted request-headers: value at most 128 bytes,
-/// no CORS-unsafe request-header byte for `accept`/`content-type`,
-/// restricted byte set for `accept-language`/`content-language`, parsed MIME
-/// essence for `content-type`, and a single non-suffix byte range for `range`.
+/// Spec: Fetch §2.2.2 (CORS-safelisted request-header).
 #[must_use]
 pub fn is_cors_safelisted_header(name: &str, value: &str) -> bool {
-    if value.len() > 128 {
-        return false;
-    }
-    let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
-        "accept" => !value.bytes().any(is_cors_unsafe_header_byte),
-        "accept-language" | "content-language" => value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, 0x20 | 0x2A | 0x2C | 0x2D | 0x2E | 0x3B | 0x3D)
-        }),
-        "content-type" => {
-            if value.bytes().any(is_cors_unsafe_header_byte) {
-                return false;
-            }
-            let Some(mime) = crate::mime::MimeType::parse(value) else {
-                return false;
-            };
-            let essence = format!("{}/{}", mime.type_name, mime.subtype);
-            matches!(
-                essence.as_str(),
-                "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
-            )
-        }
-        "range" => is_safelisted_byte_range(value),
-        _ => false,
-    }
+    ae_fetch::is_cors_safelisted_request_header(&name.to_ascii_lowercase(), value)
 }
 
 // ---------------------------------------------------------------------------

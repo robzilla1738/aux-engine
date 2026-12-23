@@ -418,39 +418,8 @@ fn trim_http_whitespace(mut bytes: &[u8]) -> &[u8] {
 /// Spec: WHATWG Fetch §2.2.2 (forbidden request-header).
 #[must_use]
 pub fn script_header_allowed(name: &str, value: &str) -> bool {
-    match name {
-        "accept-charset"
-        | "accept-encoding"
-        | "access-control-request-headers"
-        | "access-control-request-method"
-        | "connection"
-        | "content-length"
-        | "cookie"
-        | "cookie2"
-        | "date"
-        | "dnt"
-        | "expect"
-        | "host"
-        | "keep-alive"
-        | "referer"
-        | "set-cookie"
-        | "te"
-        | "trailer"
-        | "transfer-encoding"
-        | "upgrade"
-        | "via" => false,
-        "x-http-method" | "x-http-method-override" | "x-method-override" => {
-            !value.split(',').any(|method| {
-                matches!(
-                    method.trim().to_ascii_uppercase().as_str(),
-                    "CONNECT" | "TRACE" | "TRACK"
-                )
-            })
-        }
-        // `origin` is allowed when synthesized by the VM's Fetch CORS layer.
-        "origin" => true,
-        _ => !name.starts_with("proxy-") && !name.starts_with("sec-"),
-    }
+    // `origin` is allowed when synthesized by the VM's Fetch CORS layer.
+    name == "origin" || !ae_fetch::is_forbidden_request_header(name, value)
 }
 
 #[cfg(test)]

@@ -7,7 +7,9 @@
 //! control values and selections come back.
 
 use ae_embed::sdk::HostSurface;
-use ae_shell::{ClickNavigation, InteractiveBrowser, ProcessLauncher, locate_renderer_binary};
+use ae_shell::{
+    ClickNavigation, InteractiveBrowser, ProcessLauncher, clipboard, locate_renderer_binary,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -167,5 +169,28 @@ fn script_cannot_block_or_forge_the_state_a_page_is_left_in() -> TestResult {
         )?,
         "real:typed:CSS1Compat"
     );
+    Ok(())
+}
+
+#[test]
+fn cutting_more_than_a_few_mebibytes_reaches_the_clipboard_whole() -> TestResult {
+    let length = (4 << 20) + 64;
+    let mut browser = open("<!doctype html><textarea id=t></textarea>")?;
+    let _ = browser.tab_next()?;
+    // Hidden, so that no time goes into laying the text out.
+    let root = browser.root_frame();
+    browser.evaluate_in_frame(
+        root,
+        &format!(
+            "var t = document.getElementById('t'); t.style.display = 'none'; \
+             t.value = 'c'.repeat({length})"
+        ),
+    )?;
+    assert!(browser.select_all_in_root()?);
+    let cut = browser.cut_in_focused()?;
+    assert_eq!(cut.text.len(), length, "the cut returned part of the value");
+    // The text has left the page, so the clipboard has to take all of it.
+    clipboard::write_isolated_memory(&cut.text)?;
+    assert_eq!(clipboard::read_isolated_memory()?.len(), length);
     Ok(())
 }

@@ -22,8 +22,9 @@ pub const CLIPBOARD_FILE_ENV: &str = "AUX_CLIPBOARD_FILE";
 /// Environment variable enabling a process-local in-memory clipboard for tests.
 pub const CLIPBOARD_ISOLATED_ENV: &str = "AUX_CLIPBOARD_ISOLATED";
 
-/// Maximum clipboard text payload read or written (4 MiB).
-const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum clipboard text read or written: all that a page can hand over in one
+/// message, so that what is cut from a page is never too large to keep.
+const MAX_CLIPBOARD_BYTES: usize = ae_kernel::MAX_BULK_BYTES;
 
 fn memory_clipboard() -> &'static Mutex<String> {
     static BUFFER: OnceLock<Mutex<String>> = OnceLock::new();
@@ -58,7 +59,7 @@ fn active_mode() -> ClipboardMode {
 /// backing store fails.
 pub fn write_text(text: &str) -> Result<(), String> {
     if text.len() > MAX_CLIPBOARD_BYTES {
-        return Err("clipboard payload exceeds 4 MiB limit".to_owned());
+        return Err("clipboard payload exceeds the size limit".to_owned());
     }
     match active_mode() {
         ClipboardMode::File(path) => {
@@ -98,7 +99,7 @@ pub fn read_text() -> Result<String, String> {
                 Err(err) => return Err(format!("isolated clipboard read failed: {err}")),
             };
             if bytes.len() > MAX_CLIPBOARD_BYTES {
-                return Err("clipboard content exceeds 4 MiB limit".to_owned());
+                return Err("clipboard content exceeds the size limit".to_owned());
             }
             String::from_utf8(bytes).map_err(|err| format!("clipboard not UTF-8: {err}"))
         }
@@ -118,7 +119,7 @@ pub fn read_text() -> Result<String, String> {
 /// Returns an error if the payload exceeds the limit or the lock is poisoned.
 pub fn write_isolated_memory(text: &str) -> Result<(), String> {
     if text.len() > MAX_CLIPBOARD_BYTES {
-        return Err("clipboard payload exceeds 4 MiB limit".to_owned());
+        return Err("clipboard payload exceeds the size limit".to_owned());
     }
     let mut guard = memory_clipboard()
         .lock()
@@ -180,7 +181,7 @@ fn read_system_clipboard() -> Result<String, String> {
         return Err(format!("pbpaste exited {}: {err}", output.status));
     }
     if output.stdout.len() > MAX_CLIPBOARD_BYTES {
-        return Err("clipboard content exceeds 4 MiB limit".to_owned());
+        return Err("clipboard content exceeds the size limit".to_owned());
     }
     String::from_utf8(output.stdout).map_err(|error| format!("clipboard not UTF-8: {error}"))
 }

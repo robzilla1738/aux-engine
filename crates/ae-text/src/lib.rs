@@ -254,7 +254,7 @@ impl DecorationMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{DecorationMetrics, TextMetrics, builtin_face};
+    use super::{DecorationMetrics, MetricOverrides, TextMetrics, builtin_face};
 
     const EPSILON: f64 = 1e-9;
 
@@ -289,9 +289,28 @@ mod tests {
     fn builtin_line_metrics_scale_with_size() -> Result<(), String> {
         let face = builtin()?;
         let metrics = TextMetrics::for_face(&face, 32.0);
-        expect_near("ascent", metrics.ascent, 25.6)?;
-        expect_near("descent", metrics.descent, 6.4)?;
+        // 0.8 and 0.2 of the em, each rounded to a whole CSS pixel.
+        expect_near("ascent", metrics.ascent, 26.0)?;
+        expect_near("descent", metrics.descent, 6.0)?;
         expect_near("content height", metrics.content_height(), 32.0)
+    }
+
+    #[test]
+    fn ascent_and_descent_round_to_whole_pixels_with_and_without_overrides() -> Result<(), String> {
+        let plain = TextMetrics::for_face(&builtin()?, 18.0);
+        expect_near("ascent", plain.ascent, 14.0)?;
+        expect_near("descent", plain.descent, 4.0)?;
+        let overridden = builtin()?.with_metric_overrides(MetricOverrides {
+            ascent: Some(0.91),
+            descent: Some(0.23),
+            line_gap: Some(0.11),
+            ..MetricOverrides::default()
+        });
+        let overridden = TextMetrics::for_face(&overridden, 18.0);
+        expect_near("overridden ascent", overridden.ascent, 16.0)?;
+        expect_near("overridden descent", overridden.descent, 4.0)?;
+        // The line gap is used as the font or the override states it.
+        expect_near("overridden line gap", overridden.line_gap, 1.98)
     }
 
     #[test]

@@ -2341,7 +2341,14 @@ document.getElementById('t').style.backgroundColor = 'green';
         let inline_options = options(240.0);
         let page = render_html(html, &inline_options)?;
         let image = decode(&page)?;
-        let bands = image.ink_row_bands(0, 80);
+        // The dot of an `i` or `j` is a band of its own: join it to its line.
+        let mut bands: Vec<(u32, u32)> = Vec::new();
+        for (top, bottom) in image.ink_row_bands(0, 80) {
+            match bands.last_mut() {
+                Some(last) if top.saturating_sub(last.1) <= 2 => last.1 = bottom,
+                _ => bands.push((top, bottom)),
+            }
+        }
         assert!(
             bands.len() >= 3,
             "wrapped lines must occupy distinct ink bands, got {bands:?}"

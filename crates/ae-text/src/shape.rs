@@ -2156,12 +2156,13 @@ mod tests {
         // at full weight add 200 units each.
         let light = shape_with("A", &weight_query(400, 14.0), &fonts)?;
         assert!(near(light[0].advance, 14.0), "{light:?}");
-        assert!(near(light[0].ascent, 11.2), "{light:?}");
-        assert!(near(light[0].descent, 2.8), "{light:?}");
+        // Line metrics round to whole pixels; advances do not.
+        assert!(near(light[0].ascent, 11.0), "{light:?}");
+        assert!(near(light[0].descent, 3.0), "{light:?}");
         let heavy = shape_with("A", &weight_query(900, 14.0), &fonts)?;
         assert!(near(heavy[0].advance, 16.8), "{heavy:?}");
         assert!(near(heavy[0].ascent, 14.0), "{heavy:?}");
-        assert!(near(heavy[0].descent, 2.8), "{heavy:?}");
+        assert!(near(heavy[0].descent, 3.0), "{heavy:?}");
         assert_eq!(heavy[0].glyphs[0].glyph_id, u32::from(GLYPH_A));
         // A cluster the face does not cover keeps the instance's `.notdef`
         // advance, which the weight axis moves by 100 units in this fixture.
@@ -2192,7 +2193,7 @@ mod tests {
         explicit.variations = vec![("wght".to_owned(), 400.0)];
         let clusters = shape_with("A", &explicit, &fonts)?;
         assert!(near(clusters[0].advance, 14.0), "{clusters:?}");
-        assert!(near(clusters[0].ascent, 11.2), "{clusters:?}");
+        assert!(near(clusters[0].ascent, 11.0), "{clusters:?}");
         Ok(())
     }
 

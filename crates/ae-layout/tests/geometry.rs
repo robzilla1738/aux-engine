@@ -5530,7 +5530,7 @@ fn inline_block_sits_on_the_line_and_wraps_when_it_does_not_fit() -> Result<(), 
         })
         .ok_or("missing B")?;
     near("B width", bee.rect.width, 16.0)?;
-    near("line height", tree.fragment_tree.root.rect.height, 23.2)?;
+    near("line height", tree.fragment_tree.root.rect.height, 23.0)?;
 
     let narrow_style = styles(&[
         ("font-size", "16px"),
@@ -9727,13 +9727,13 @@ fn math_superscript_raises_and_scales_script() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("sup width", math.rect.width, 34.0)?;
-    near("sup height", math.rect.height, 24.2)?;
+    near("sup height", math.rect.height, 24.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     near("base x", texts[0].glyphs[0].x, 0.0)?;
-    near("base baseline", texts[0].glyphs[0].y, 20.2)?;
+    near("base baseline", texts[0].glyphs[0].y, 20.0)?;
     near("script x", texts[1].glyphs[0].x, 20.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 11.2)?;
+    near("script baseline", texts[1].glyphs[0].y, 11.0)?;
     near("script advance", texts[1].glyphs[0].advance, 14.0)?;
     Ok(())
 }
@@ -9755,7 +9755,7 @@ fn math_subscript_lowers_script() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("sub width", math.rect.width, 34.0)?;
-    near("sub height", math.rect.height, 22.8)?;
+    near("sub height", math.rect.height, 23.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     near("base baseline", texts[0].glyphs[0].y, 16.0)?;
@@ -9788,8 +9788,8 @@ fn math_subsup_combines_both_scripts() -> Result<(), String> {
         return Err(format!("{} text runs", texts.len()));
     }
     near("script x", texts[1].glyphs[0].x, 20.0)?;
-    near("sup baseline", texts[1].glyphs[0].y, 11.2)?;
-    near("sub baseline", texts[2].glyphs[0].y, 24.2)?;
+    near("sup baseline", texts[1].glyphs[0].y, 11.0)?;
+    near("sub baseline", texts[2].glyphs[0].y, 24.0)?;
     Ok(())
 }
 
@@ -9877,11 +9877,11 @@ fn math_root_places_index_before_radicand() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("root width", math.rect.width, 44.0)?;
-    near("root height", math.rect.height, 30.2)?;
+    near("root height", math.rect.height, 30.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     near("index x", texts[0].glyphs[0].x, 0.0)?;
-    near("index baseline", texts[0].glyphs[0].y, 11.2)?;
+    near("index baseline", texts[0].glyphs[0].y, 11.0)?;
     near("radicand x", texts[1].glyphs[0].x, 24.0)?;
     let overbar = math
         .children
@@ -9889,7 +9889,7 @@ fn math_root_places_index_before_radicand() -> Result<(), String> {
         .find(|fragment| matches!(fragment.kind, FragmentKind::MathRule))
         .ok_or("missing radical rule")?;
     near("overbar x", overbar.rect.x, 14.0)?;
-    near("overbar y", overbar.rect.y, 7.0)?;
+    near("overbar y", overbar.rect.y, 6.8)?;
     Ok(())
 }
 
@@ -10012,7 +10012,7 @@ fn math_inline_box_sits_on_line_baseline() -> Result<(), String> {
     );
     let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
         .map_err(|err| err.to_string())?;
-    near("root height", tree.fragment_tree.root.rect.height, 24.2)?;
+    near("root height", tree.fragment_tree.root.rect.height, 24.0)?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("math x", math.rect.x, 20.0)?;
     near("math y", math.rect.y, 0.0)?;
@@ -10021,11 +10021,11 @@ fn math_inline_box_sits_on_line_baseline() -> Result<(), String> {
     if texts.len() != 4 {
         return Err(format!("{} text runs", texts.len()));
     }
-    near("leading baseline", texts[0].glyphs[0].y, 20.2)?;
-    near("base baseline", texts[1].glyphs[0].y, 20.2)?;
-    near("script baseline", texts[2].glyphs[0].y, 11.2)?;
+    near("leading baseline", texts[0].glyphs[0].y, 20.0)?;
+    near("base baseline", texts[1].glyphs[0].y, 20.0)?;
+    near("script baseline", texts[2].glyphs[0].y, 11.0)?;
     near("trailing x", texts[3].glyphs[0].x, 54.0)?;
-    near("trailing baseline", texts[3].glyphs[0].y, 20.2)?;
+    near("trailing baseline", texts[3].glyphs[0].y, 20.0)?;
     Ok(())
 }
 
@@ -12211,7 +12211,7 @@ fn math_underscript_stacks_below_the_base() -> Result<(), String> {
     near("base x", texts[0].glyphs[0].x, 0.0)?;
     near("base baseline", texts[0].glyphs[0].y, 16.0)?;
     near("script x", texts[1].glyphs[0].x, 3.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 33.6)?;
+    near("script baseline", texts[1].glyphs[0].y, 33.4)?;
     near("script advance", texts[1].glyphs[0].advance, 14.0)?;
     Ok(())
 }
@@ -12241,7 +12241,7 @@ fn math_overscript_stacks_above_the_base() -> Result<(), String> {
     }
     near("base baseline", texts[0].glyphs[0].y, 32.4)?;
     near("script x", texts[1].glyphs[0].x, 3.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 11.2)?;
+    near("script baseline", texts[1].glyphs[0].y, 11.0)?;
     Ok(())
 }
 
@@ -12270,8 +12270,8 @@ fn math_limits_combine_under_and_over() -> Result<(), String> {
         return Err(format!("{} text runs", texts.len()));
     }
     near("base baseline", texts[0].glyphs[0].y, 32.4)?;
-    near("underscript baseline", texts[1].glyphs[0].y, 50.0)?;
-    near("overscript baseline", texts[2].glyphs[0].y, 11.2)?;
+    near("underscript baseline", texts[1].glyphs[0].y, 49.8)?;
+    near("overscript baseline", texts[2].glyphs[0].y, 11.0)?;
     Ok(())
 }
 
@@ -12346,7 +12346,7 @@ fn math_display_large_operator_keeps_stacked_limits() -> Result<(), String> {
     }
     near("base baseline", texts[0].glyphs[0].y, 24.0)?;
     near("script x", texts[1].glyphs[0].x, 8.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 43.6)?;
+    near("script baseline", texts[1].glyphs[0].y, 43.4)?;
     Ok(())
 }
 
@@ -12368,7 +12368,7 @@ fn math_inline_movable_limits_become_subscripts() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("movable width", math.rect.width, 34.0)?;
-    near("movable height", math.rect.height, 22.8)?;
+    near("movable height", math.rect.height, 23.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     if texts.len() != 2 {
@@ -12405,7 +12405,7 @@ fn math_inline_limits_stay_stacked_without_movablelimits() -> Result<(), String>
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     near("base baseline", texts[0].glyphs[0].y, 16.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 33.6)?;
+    near("script baseline", texts[1].glyphs[0].y, 33.4)?;
     Ok(())
 }
 
@@ -12443,12 +12443,12 @@ fn math_fence_stretches_to_the_row_height() -> Result<(), String> {
     }
     near("open x", texts[0].glyphs[0].x, 0.0)?;
     near("open advance", texts[0].glyphs[0].advance, 46.0)?;
-    near("open baseline", texts[0].glyphs[0].y, 36.8)?;
+    near("open baseline", texts[0].glyphs[0].y, 37.0)?;
     near("numerator x", texts[1].glyphs[0].x, 46.0)?;
     near("numerator baseline", texts[1].glyphs[0].y, 16.0)?;
     near("denominator baseline", texts[2].glyphs[0].y, 42.0)?;
     near("close x", texts[3].glyphs[0].x, 66.0)?;
-    near("close baseline", texts[3].glyphs[0].y, 36.8)?;
+    near("close baseline", texts[3].glyphs[0].y, 37.0)?;
     Ok(())
 }
 
@@ -12501,9 +12501,9 @@ fn math_mover_stretches_an_inline_axis_base_to_the_script() -> Result<(), String
         return Err(format!("{} text runs", texts.len()));
     }
     near("arrow advance", texts[0].glyphs[0].advance, 42.0)?;
-    near("arrow baseline", texts[0].glyphs[0].y, 50.0)?;
+    near("arrow baseline", texts[0].glyphs[0].y, 50.4)?;
     near("overscript x", texts[1].glyphs[0].x, 0.0)?;
-    near("overscript baseline", texts[1].glyphs[0].y, 11.2)?;
+    near("overscript baseline", texts[1].glyphs[0].y, 11.0)?;
     Ok(())
 }
 
@@ -12535,9 +12535,9 @@ fn math_inline_fraction_scales_its_operands() -> Result<(), String> {
     near("bar width", bar.rect.width, 14.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
-    near("numerator baseline", texts[0].glyphs[0].y, 11.2)?;
+    near("numerator baseline", texts[0].glyphs[0].y, 11.0)?;
     near("numerator advance", texts[0].glyphs[0].advance, 14.0)?;
-    near("denominator baseline", texts[1].glyphs[0].y, 31.2)?;
+    near("denominator baseline", texts[1].glyphs[0].y, 31.0)?;
     Ok(())
 }
 

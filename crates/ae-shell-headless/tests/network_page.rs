@@ -89,7 +89,9 @@ fn external_page_paints_css_script_image_and_font() -> Result<(), TestError> {
     assert_eq!(decoded.pixel(2, 2), [0, 255, 0, 255], "external css");
     assert_eq!(decoded.pixel(10, 2), [255, 0, 0, 255], "script onload");
     assert_eq!(decoded.pixel(18, 2), [0, 0, 255, 255], "background image");
-    assert_eq!(decoded.pixel(0, 11), [0, 0, 255, 255], "inline image");
+    // The 1 px image stands on the baseline: the ascent of the 16 px font is a
+    // whole 13 px.
+    assert_eq!(decoded.pixel(0, 12), [0, 0, 255, 255], "inline image");
     assert!(first.diagnostics.paint.image_items > 0);
     assert_golden(&first.png)?;
     let cli = render_cli(&url)?;

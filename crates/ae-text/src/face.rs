@@ -980,8 +980,15 @@ impl Face {
     /// Ascent, descent (positive down), and line gap in CSS pixels at the used
     /// size `size_px`, with `MVAR` and the `@font-face` overrides applied.
     ///
-    /// Spec: CSS Fonts 5 §2.1 — an override is a percentage of the used font
-    /// size, which `size-adjust` has already scaled.
+    /// These are the used metrics of the face: line layout, decorations, and
+    /// glyph placement all read them here. Ascent and descent are each rounded
+    /// to a whole CSS pixel, as browsers do, so that a baseline lies on the
+    /// pixel grid. The line gap is used as stated, and advances are not read
+    /// here and stay fractional.
+    ///
+    /// Spec: CSS 2.2 §10.8.1 leaves the source of a font's ascent and descent
+    /// to the UA; CSS Fonts 5 §2.1 makes an override a percentage of the used
+    /// font size, which `size-adjust` has already scaled.
     #[must_use]
     pub fn line_metrics_px(&self, size_px: f64, variations: &[Variation]) -> (f64, f64, f64) {
         let (ascent, descent, gap) = self.instance_line_box(variations);
@@ -989,8 +996,8 @@ impl Face {
             override_ratio.map_or_else(|| self.scale_px(units, size_px), |ratio| ratio * size_px)
         };
         (
-            pick(self.author.overrides.ascent, ascent),
-            pick(self.author.overrides.descent, descent.abs()),
+            pick(self.author.overrides.ascent, ascent).round(),
+            pick(self.author.overrides.descent, descent.abs()).round(),
             pick(self.author.overrides.line_gap, gap),
         )
     }

@@ -1220,25 +1220,27 @@ fn mark_auto_hyphen_points(
     lim: crate::used::HyphenateLimitChars,
     hyphen_break_before: &mut [bool],
 ) {
-    let mut byte_idx = 0;
-    let bytes = prepared.as_bytes();
-    while byte_idx < bytes.len() {
-        if !bytes[byte_idx].is_ascii_alphabetic() {
-            byte_idx += 1;
-            continue;
-        }
-        let start = byte_idx;
-        while byte_idx < bytes.len() && bytes[byte_idx].is_ascii_alphabetic() {
-            byte_idx += 1;
-        }
-        if let Some(word) = prepared.get(start..byte_idx) {
-            for rel in ae_text::auto_hyphenate_points(word, lim.word, lim.before, lim.after) {
+    let ends_word = |c: char| !(c.is_alphabetic() || c == '\u{AD}');
+    let mut start = 0;
+    for part in prepared.split_inclusive(|c: char| !c.is_ascii_alphabetic()) {
+        let letters = part.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        // Spec: CSS Text 3 §5.4 — a word holding a soft hyphen breaks only
+        // there, never at an automatic opportunity.
+        let before = prepared[..start].rsplit(ends_word).next();
+        let after = prepared[start..].split(ends_word).next();
+        let conditional = [before, after]
+            .into_iter()
+            .flatten()
+            .any(|piece| piece.contains('\u{AD}'));
+        if !letters.is_empty() && !conditional {
+            for rel in ae_text::auto_hyphenate_points(letters, lim.word, lim.before, lim.after) {
                 let abs = start + rel;
                 if let Some(ci) = clusters.iter().position(|c| c.start == abs) {
                     hyphen_break_before[ci] = true;
                 }
             }
         }
+        start += part.len();
     }
 }
 
@@ -3745,7 +3747,29 @@ fn apply_line_ellipsis(line: &mut Fragment, ellipsis: &str, available: f64, ctx:
 
 #[cfg(test)]
 mod tests {
-    use super::{split_leading, visual_order};
+    use super::{mark_auto_hyphen_points, split_leading, visual_order};
+
+    #[test]
+    fn a_soft_hyphen_suppresses_automatic_opportunities_in_its_word() -> Result<(), String> {
+        let face = ae_text::builtin_face().map_err(|err| err.to_string())?;
+        let fonts = ae_text::FontSet::new(vec![face]);
+        let marks = |text: &str| -> Result<usize, String> {
+            let shaped = ae_text::shape_text(text, &ae_text::FontQuery::default(), &fonts)
+                .map_err(|err| err.to_string())?;
+            let mut breaks = vec![false; shaped.clusters.len()];
+            mark_auto_hyphen_points(
+                text,
+                &shaped.clusters,
+                crate::used::HyphenateLimitChars::default(),
+                &mut breaks,
+            );
+            Ok(breaks.into_iter().filter(|marked| *marked).count())
+        };
+        assert!(marks("fragilistic")? > 0);
+        assert_eq!(marks("fragilistic\u{AD}expiali")?, 0);
+        assert_eq!(marks("fragilistic ex\u{AD}piali")?, marks("fragilistic")?);
+        Ok(())
+    }
 
     #[test]
     fn split_leading_keeps_upper_half_on_the_pixel_grid() {

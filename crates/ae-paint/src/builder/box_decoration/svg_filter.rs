@@ -639,20 +639,26 @@ fn gaussian_blur(ctx: &EvalCtx, buffer: &mut Buffer, std_x: f64, std_y: f64) {
     buffer.tile_rect = None;
 }
 
-fn box_sizes(std_dev: f64) -> [usize; 3] {
+/// The three box windows as `(size, pixels before the output pixel)`. An even
+/// size has no centre pixel: the first window leans left, the second right.
+fn box_windows(std_dev: f64) -> Option<[(usize, usize); 3]> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let d = (std_dev * 3.0 * (2.0 * std::f64::consts::PI).sqrt() / 4.0 + 0.5).floor() as usize;
     if d == 0 {
-        return [0, 0, 0];
+        return None;
     }
-    if d % 2 == 1 { [d, d, d] } else { [d, d, d + 1] }
+    let centred = (d, d / 2);
+    Some(if d % 2 == 1 {
+        [centred; 3]
+    } else {
+        [centred, (d, d / 2 - 1), (d.saturating_add(1), d / 2)]
+    })
 }
 
 fn blur_axis(ctx: &EvalCtx, buffer: &mut Buffer, std_dev: f64, horizontal: bool) {
-    let sizes = box_sizes(std_dev);
-    if sizes[0] == 0 {
+    let Some(windows) = box_windows(std_dev) else {
         return;
-    }
+    };
     let (len, lines) = if horizontal {
         (ctx.width, ctx.height)
     } else {
@@ -672,8 +678,8 @@ fn blur_axis(ctx: &EvalCtx, buffer: &mut Buffer, std_dev: f64, horizontal: bool)
             };
             *slot = buffer.px[idx];
         }
-        for &d in &sizes {
-            box_blur_line(&line, &mut temp, d);
+        for &(size, before) in &windows {
+            box_blur_line(&line, &mut temp, size, before);
             std::mem::swap(&mut line, &mut temp);
         }
         for (i, slot) in line.iter().enumerate() {
@@ -687,13 +693,12 @@ fn blur_axis(ctx: &EvalCtx, buffer: &mut Buffer, std_dev: f64, horizontal: bool)
     }
 }
 
-fn box_blur_line(src: &[[f32; 4]], dst: &mut [[f32; 4]], d: usize) {
+fn box_blur_line(src: &[[f32; 4]], dst: &mut [[f32; 4]], d: usize, half_left: usize) {
     let len = src.len();
     if d <= 1 || len == 0 {
         dst.copy_from_slice(src);
         return;
     }
-    let half_left = d / 2;
     let half_right = d - half_left - 1;
     #[allow(clippy::cast_precision_loss)]
     let inv = 1.0 / d as f32;
@@ -1232,6 +1237,27 @@ fn turbulence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blurred_impulse_stays_centred_for_odd_and_even_windows() -> Result<(), String> {
+        for std_dev in [1.0, 1.5, 2.0, 2.5, 4.0] {
+            let mut line = vec![[0.0_f32; 4]; 41];
+            line[20] = [1.0; 4];
+            let mut next = line.clone();
+            for (size, before) in box_windows(std_dev).ok_or("windows")? {
+                box_blur_line(&line, &mut next, size, before);
+                std::mem::swap(&mut line, &mut next);
+            }
+            for reach in 1..=20 {
+                let (left, right) = (line[20 - reach][3], line[20 + reach][3]);
+                assert!(
+                    (left - right).abs() < 1e-6,
+                    "{std_dev} at {reach}: {left} {right}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     fn noise(width: usize, height: usize) -> (EvalCtx, Buffer) {
         let ctx = EvalCtx {

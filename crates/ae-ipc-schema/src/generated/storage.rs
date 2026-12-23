@@ -43,13 +43,14 @@ pub const MAX_NAME_BYTES: usize = 1024;
 pub const MAX_KEY_BYTES: usize = 16384;
 
 /// Maximum bytes in an inline value chunk; larger payloads stream over `BlobPipeHandle`.
-pub const MAX_INLINE_VALUE_BYTES: usize = 65536;
+/// A message longer than a transport frame is split by the transport.
+pub const MAX_INLINE_VALUE_BYTES: usize = 16_777_216;
 
 /// Maximum operations in one atomic write-set commit.
 pub const MAX_WRITE_OPS: usize = 256;
 
 /// Maximum entries returned in one scan batch.
-pub const MAX_SCAN_BATCH: usize = 256;
+pub const MAX_SCAN_BATCH: usize = 524_288;
 
 /// Maximum UTF-8 bytes in an error detail message.
 pub const MAX_ERROR_BYTES: usize = 1024;

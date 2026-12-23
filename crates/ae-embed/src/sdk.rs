@@ -1445,6 +1445,55 @@ mod tests {
     }
 
     #[test]
+    fn persistent_local_storage_holds_large_values_and_many_keys() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "ae-embed-large-values-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition = engine
+            .open_partition(PartitionSpec::persistent_at("profile", &dir))
+            .map_err(|e| e.to_string())?;
+        let mut tab = partition
+            .create_view(
+                HostSurface::Headless {
+                    width: 64,
+                    height: 48,
+                },
+                Box::new(AllowAllDelegate),
+            )
+            .map_err(|e| e.to_string())?;
+        tab.navigate_html("https://app.example/large", "<!doctype html><p>ok</p>")
+            .map_err(|e| e.to_string())?;
+        // Many small entries first, while the store is still small.
+        let many = tab.evaluate(
+            "for (var i = 0; i < 300; i++) { localStorage.setItem('k' + i, 'n' + i); } \
+             localStorage.length + ':' + localStorage.getItem('k299') + ':' + \
+             (localStorage.key(299) !== null)",
+        );
+        // Longer than one message between the engine and its storage process.
+        let large = tab.evaluate(
+            "localStorage.setItem('large', 'v'.repeat(1 << 20)); \
+             var read = localStorage.getItem('large'); \
+             read.length + ':' + (read === 'v'.repeat(1 << 20))",
+        );
+        let over = tab.evaluate(
+            "try { localStorage.setItem('over', 'v'.repeat(10 << 20)); 'stored' } \
+             catch (e) { e.name }",
+        );
+        drop(tab);
+        drop(partition);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(over.map_err(|e| e.to_string())?, "QuotaExceededError");
+        assert_eq!(large.map_err(|e| e.to_string())?, "1048576:true");
+        assert_eq!(many.map_err(|e| e.to_string())?, "300:n299:true");
+        Ok(())
+    }
+
+    #[test]
     fn reopened_profile_directories_keep_local_storage_regardless_of_open_order()
     -> Result<(), String> {
         let dir_a = std::env::temp_dir().join(format!(

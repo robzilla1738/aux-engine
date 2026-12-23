@@ -164,7 +164,7 @@ fuzz_target!(|data: &[u8]| {
                 },
                 store: cur.string(1024),
                 key: cur.bytes(16384),
-                value: cur.bytes(65536),
+                value: cur.bytes(16777216),
                 blob_pipe: if (cur.byte() & 1) == 0 {
                     None
                 } else {
@@ -205,7 +205,7 @@ fuzz_target!(|data: &[u8]| {
                             0 => ae_ipc_schema::generated::storage::WriteOp::PutInline(
                                 ae_ipc_schema::generated::storage::KvEntry {
                                     key: cur.bytes(16384),
-                                    value: cur.bytes(65536),
+                                    value: cur.bytes(16777216),
                                     total_len: cur.u64(),
                                     is_blob: (cur.byte() & 1) != 0,
                                 },
@@ -343,7 +343,7 @@ fuzz_target!(|data: &[u8]| {
                     None => return,
                 },
                 found: (cur.byte() & 1) != 0,
-                bytes: cur.bytes(65536),
+                bytes: cur.bytes(16777216),
                 total_len: cur.u64(),
                 blob_pipe: if (cur.byte() & 1) == 0 {
                     None
@@ -374,7 +374,7 @@ fuzz_target!(|data: &[u8]| {
                     for _ in 0..n {
                         v.push(ae_ipc_schema::generated::storage::KvEntry {
                             key: cur.bytes(16384),
-                            value: cur.bytes(65536),
+                            value: cur.bytes(16777216),
                             total_len: cur.u64(),
                             is_blob: (cur.byte() & 1) != 0,
                         });

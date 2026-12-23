@@ -11,11 +11,12 @@ interface Storage @id(4) @version(1) {
     /// Maximum bytes in a single storage key.
     const MAX_KEY_BYTES = 16384;
     /// Maximum bytes in an inline value chunk; larger payloads stream over `BlobPipeHandle`.
-    const MAX_INLINE_VALUE_BYTES = 65536;
+    /// A message longer than a transport frame is split by the transport.
+    const MAX_INLINE_VALUE_BYTES = 16777216;
     /// Maximum operations in one atomic write-set commit.
     const MAX_WRITE_OPS = 256;
     /// Maximum entries returned in one scan batch.
-    const MAX_SCAN_BATCH = 256;
+    const MAX_SCAN_BATCH = 524288;
     /// Maximum UTF-8 bytes in an error detail message.
     const MAX_ERROR_BYTES = 1024;
     /// Maximum bytes of an encoded IndexedDB batch carried by one message.

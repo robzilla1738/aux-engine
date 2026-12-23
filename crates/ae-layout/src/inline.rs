@@ -1099,20 +1099,25 @@ fn build_shaped_run(
     let mut clusters = Arc::unwrap_or_clone(shaped).clusters;
     let n = clusters.len();
     let mut autospace_before = vec![0.0; n];
-    let mut emphasis_ok = vec![false; n];
+    // Empty unless emphasis marks are asked for.
+    let mut emphasis_ok = Vec::new();
     let mut hyphen_break_before = vec![false; n];
-    let (skip_sp, skip_punct, skip_sym, skip_narrow) = used.emphasis_skip;
-    let skip_opts = ae_text::EmphasisSkip {
-        spaces: skip_sp,
-        punctuation: skip_punct,
-        symbols: skip_sym,
-        narrow: skip_narrow,
-    };
+    let skip_opts =
+        used.emphasis_skip.map(
+            |(spaces, punctuation, symbols, narrow)| ae_text::EmphasisSkip {
+                spaces,
+                punctuation,
+                symbols,
+                narrow,
+            },
+        );
     let mut prev_ch = prev_run_char;
     let mut prev_was_soft_hyphen = false;
     for (i, cluster) in clusters.iter_mut().enumerate() {
         let slice = prepared.get(cluster.start..cluster.end).unwrap_or("");
-        emphasis_ok[i] = !cluster.is_newline && !ae_text::should_skip_emphasis(slice, skip_opts);
+        if let Some(skip) = skip_opts {
+            emphasis_ok.push(!cluster.is_newline && !ae_text::should_skip_emphasis(slice, skip));
+        }
         let cur_ch = slice.chars().next();
         if let (Some(p), Some(c)) = (prev_ch, cur_ch)
             && !cluster.is_newline
@@ -2525,6 +2530,9 @@ impl<'a, 'b> Painter<'a, 'b> {
             }
         }
         if !glyphs.is_empty() {
+            // The fragment keeps these as long as the page does.
+            glyphs.shrink_to_fit();
+            emphasis_marks.shrink_to_fit();
             let mut fragment = text_fragment(
                 origin,
                 self.frame.y,

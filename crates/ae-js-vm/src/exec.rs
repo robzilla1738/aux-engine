@@ -2015,10 +2015,15 @@ impl Realm {
     fn release_dead_buffers(&mut self) {
         let records = self.heap.drain_finalization_registry(self.buffer_registry);
         for record in records {
+            // Entries with the high bit set belong to `wasm_api`'s collectable Arena.
+            if record.held_value & wasm_api::FINALIZER_TAG != 0 {
+                wasm_api::release_dead_entry(record.held_value & !wasm_api::FINALIZER_TAG);
+                continue;
+            }
             let Ok(raw) = u32::try_from(record.held_value) else {
                 continue;
             };
-            let _removed = self.heap.remove_external::<Vec<u8>>(
+            let _removed = self.heap.remove_external::<crate::buffer::DataBlock>(
                 ExternalHandle::from_raw(raw),
                 ExternalTypeTag::BACKING_STORE,
             );
@@ -2122,12 +2127,12 @@ fn array_buffer_entries(heap: &GcHeap) -> Result<Vec<(u32, Vec<u8>)>, VmError> {
             continue;
         }
         let bytes = heap
-            .external::<Vec<u8>>(
+            .external::<crate::buffer::DataBlock>(
                 ExternalHandle::from_raw(handle_raw),
                 ExternalTypeTag::BACKING_STORE,
             )
             .map_err(host_gc)?
-            .clone();
+            .to_vec();
         entries.push((ptr.raw(), bytes));
     }
     Ok(entries)
@@ -2153,7 +2158,10 @@ fn rehydrate_buffers(
             ));
         }
         let handle = heap
-            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
+            .insert_external(
+                ExternalTypeTag::BACKING_STORE,
+                crate::buffer::DataBlock::owned(bytes),
+            )
             .map_err(host_gc)?;
         heap.write_cell(ptr, |cell: &mut JsCell| {
             cell.set_primitive_id(handle.raw());
@@ -2530,6 +2538,13 @@ struct TryRec {
     finally_pc: u32,
     end_pc: u32,
     env_len: usize,
+    /// Shared argument-stack and mark depths at the `Try` instruction. An
+    /// abrupt completion inside the region can strike between `ArgMark` and
+    /// the call that drains it, so entering the catch or finally handler
+    /// restores both depths — otherwise the leaked values surface as extra
+    /// leading arguments of the next call's `take_args`.
+    arg_len: usize,
+    mark_len: usize,
     phase: Phase,
 }
 
@@ -2539,6 +2554,8 @@ struct TryView {
     finally_pc: u32,
     end_pc: u32,
     env_len: usize,
+    arg_len: usize,
+    mark_len: usize,
     phase: Phase,
 }
 

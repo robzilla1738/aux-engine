@@ -163,6 +163,9 @@ pub struct SvgImageDraw {
     pub transform: [f64; 6],
     /// Resolved opacity multiplier.
     pub opacity: f64,
+    /// Whether `image-orientation: none` asks for the pixels as the file
+    /// stores them (CSS Images 3 §5.3).
+    pub stored_arrangement: bool,
 }
 
 /// Content composited as one unit: filtered, then multiplied by every mask.

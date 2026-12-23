@@ -153,6 +153,11 @@ pub type ImageNaturalSize = (Option<f64>, Option<f64>, Option<f64>);
 pub struct ImagePaintStore {
     /// Decoded pixels by resolved URL key.
     pub by_url: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
+    /// Pixels in the arrangement the file stores them in, for the keys an
+    /// `image-orientation: none` element uses.
+    ///
+    /// Spec: CSS Images 3 §5.3.
+    pub stored: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
     /// DOM slots of `img` and CSS replacement elements to their image URL keys.
     pub by_slot: std::collections::HashMap<ae_base::NodeSlot, String>,
     /// Natural (intrinsic) CSS-pixel dimensions of `by_url` assets whose
@@ -183,10 +188,34 @@ pub struct ImagePaintStore {
         std::collections::HashMap<ae_base::NodeSlot, std::sync::Arc<ae_raster::scene::Image>>,
 }
 
+impl ImagePaintStore {
+    /// The pixels an element styled by `style` shows for `key`.
+    #[must_use]
+    pub fn pixels(
+        &self,
+        key: &str,
+        style: &ae_style::ComputedStyle,
+    ) -> Option<&std::sync::Arc<ae_raster::scene::Image>> {
+        let stored = ignores_image_orientation(style)
+            .then(|| self.stored.get(key))
+            .flatten();
+        stored.or_else(|| self.by_url.get(key))
+    }
+}
+
+/// Whether `image-orientation` is `none` on an element.
+#[must_use]
+pub fn ignores_image_orientation(style: &ae_style::ComputedStyle) -> bool {
+    style
+        .get("image-orientation")
+        .is_some_and(|value| value.serialize().eq_ignore_ascii_case("none"))
+}
+
 impl std::fmt::Debug for ImagePaintStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImagePaintStore")
             .field("by_url", &self.by_url.keys().collect::<Vec<_>>())
+            .field("stored", &self.stored.keys().collect::<Vec<_>>())
             .field("by_slot", &self.by_slot)
             .field("resolve_url", &self.resolve_url.is_some())
             .field("natural", &self.natural)

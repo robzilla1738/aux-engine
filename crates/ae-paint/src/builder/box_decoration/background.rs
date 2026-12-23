@@ -245,7 +245,7 @@ pub(in crate::builder) fn emit_element_image(
     let Some(key) = fragment.node.and_then(|node| store.by_slot.get(&node)) else {
         return;
     };
-    let Some(image) = store.by_url.get(key) else {
+    let Some(image) = store.pixels(key, computed) else {
         diagnostics.unresolved_images += 1;
         return;
     };
@@ -340,14 +340,18 @@ pub(in crate::builder) fn emit_svg(
     };
     let start = items.len();
     let mut overflows = false;
-    let lookup = |href: &str| {
+    let lookup = |draw: &ae_layout::SvgImageDraw| {
         let store = images?;
         let key = store
             .resolve_url
             .as_ref()
-            .and_then(|resolve| resolve(href))
-            .unwrap_or_else(|| href.to_owned());
-        store.by_url.get(&key).cloned()
+            .and_then(|resolve| resolve(&draw.href))
+            .unwrap_or_else(|| draw.href.clone());
+        let stored = draw
+            .stored_arrangement
+            .then(|| store.stored.get(&key))
+            .flatten();
+        stored.or_else(|| store.by_url.get(&key)).cloned()
     };
     let mut kinds = Vec::new();
     for draw in draws {
@@ -1383,7 +1387,7 @@ fn emit_url_background_layer(
         diagnostics.unresolved_images += 1;
         return;
     };
-    let Some(image) = store.by_url.get(&key) else {
+    let Some(image) = store.pixels(&key, computed) else {
         diagnostics.unresolved_images += 1;
         return;
     };

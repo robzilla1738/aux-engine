@@ -31,7 +31,7 @@ pub use cache::{CacheVersion, CachedBoxDisplayItems, DisplayListCache};
 pub use display::{
     DisplayItem, DisplayItemKind, DisplayList, HitTestRegion, HitTestResult, HitTestScene,
     ImagePaintStore, ImageTile, PaintPropertyTrees, ScrollContainerInfo, UrlResolver, hit_test,
-    region_visual_rect,
+    ignores_image_orientation, region_visual_rect,
 };
 pub use lower::{
     DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,

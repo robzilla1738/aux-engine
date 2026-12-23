@@ -135,6 +135,7 @@ struct DrawState {
     dash_offset_raw: Option<String>,
     non_scaling_stroke: bool,
     visible: bool,
+    stored_arrangement: bool,
     marker_start_raw: Option<String>,
     marker_mid_raw: Option<String>,
     marker_end_raw: Option<String>,
@@ -159,10 +160,29 @@ impl DrawState {
             dash_offset_raw: None,
             non_scaling_stroke: false,
             visible: true,
+            stored_arrangement: false,
             marker_start_raw: None,
             marker_mid_raw: None,
             marker_end_raw: None,
             font_size: 16.0,
+        }
+    }
+
+    fn apply_markers(&mut self, node: &SvgNode<'_>) {
+        // Spec: SVG 2 §13.7 — `marker` is a shorthand for all three positions.
+        if let Some(v) = svg_prop(node, "marker") {
+            self.marker_start_raw = Some(v.to_owned());
+            self.marker_mid_raw = Some(v.to_owned());
+            self.marker_end_raw = Some(v.to_owned());
+        }
+        if let Some(v) = svg_prop(node, "marker-start") {
+            self.marker_start_raw = Some(v.to_owned());
+        }
+        if let Some(v) = svg_prop(node, "marker-mid") {
+            self.marker_mid_raw = Some(v.to_owned());
+        }
+        if let Some(v) = svg_prop(node, "marker-end") {
+            self.marker_end_raw = Some(v.to_owned());
         }
     }
 
@@ -235,25 +255,17 @@ impl DrawState {
                 _ => {}
             }
         }
+        // Spec: CSS Images 3 §5.3 — `image-orientation` inherits.
+        match svg_prop(node, "image-orientation").map(str::trim) {
+            Some("none") => next.stored_arrangement = true,
+            Some("from-image" | "initial") => next.stored_arrangement = false,
+            _ => {}
+        }
         // Spec: SVG 2 §13.6 — `vector-effect` is not inherited; it resets on
         // every element.
         next.non_scaling_stroke = svg_prop(node, "vector-effect")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("non-scaling-stroke"));
-        // Spec: SVG 2 §13.7 — `marker` is a shorthand for all three positions.
-        if let Some(v) = svg_prop(node, "marker") {
-            next.marker_start_raw = Some(v.to_owned());
-            next.marker_mid_raw = Some(v.to_owned());
-            next.marker_end_raw = Some(v.to_owned());
-        }
-        if let Some(v) = svg_prop(node, "marker-start") {
-            next.marker_start_raw = Some(v.to_owned());
-        }
-        if let Some(v) = svg_prop(node, "marker-mid") {
-            next.marker_mid_raw = Some(v.to_owned());
-        }
-        if let Some(v) = svg_prop(node, "marker-end") {
-            next.marker_end_raw = Some(v.to_owned());
-        }
+        next.apply_markers(node);
         if let Some(px) = svg_prop(node, "font-size")
             .and_then(|v| LengthPercentage::parse(&parse_component_values_str(v)).ok())
             .and_then(|size| {
@@ -1085,6 +1097,7 @@ fn svg_image_draw(node: &SvgNode<'_>, site: &Site) -> Option<SvgImageDraw> {
         } else {
             0.0
         },
+        stored_arrangement: site.state.stored_arrangement,
     })
 }
 

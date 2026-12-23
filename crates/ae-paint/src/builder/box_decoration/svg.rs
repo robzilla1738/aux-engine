@@ -26,7 +26,7 @@ pub(super) const MAX_SURFACE_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_IMAGE_FILTER_PIXELS: usize = 4 * MAX_SURFACE_PIXELS;
 
 /// Resolves an `<image>` reference to decoded pixels.
-pub(super) type ImageLookup<'a> = &'a dyn Fn(&str) -> Option<Arc<Image>>;
+pub(super) type ImageLookup<'a> = &'a dyn Fn(&SvgImageDraw) -> Option<Arc<Image>>;
 
 /// Where SVG viewport coordinates land in the target.
 #[derive(Clone, Copy)]
@@ -148,7 +148,7 @@ impl SvgPainter<'_> {
         if opacity <= 0.0 {
             return false;
         }
-        let Some(image) = (self.images)(&draw.href) else {
+        let Some(image) = (self.images)(draw) else {
             self.diagnostics.unresolved_images += 1;
             return false;
         };
@@ -501,7 +501,7 @@ pub fn rasterize_svg_draws_with_images(
     width: u32,
     height: u32,
     draws: &[SvgDraw],
-    images: &dyn Fn(&str) -> Option<Arc<Image>>,
+    images: &dyn Fn(&SvgImageDraw) -> Option<Arc<Image>>,
     filter_pixels: &mut usize,
 ) -> Option<Image> {
     let pixels = usize::try_from(width)

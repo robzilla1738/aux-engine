@@ -3,7 +3,7 @@
 //! Spec: WHATWG HTML §4.8.4.3.5 (supported image MIME types); CSS Images 3 §4.3.1
 //! (intrinsic sizing); SVG 2 §7.2 / §8.12 / §14.1.2 (standalone SVG viewports).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
@@ -372,14 +372,17 @@ struct SvgBudget {
     filter_pixels: usize,
 }
 
-/// The `<image>` references in `draws`, masks included.
-fn image_references(draws: &[ae_layout::SvgDraw]) -> Vec<&str> {
+/// The `<image>` references in `draws`, masks included, each with whether it
+/// wants the stored arrangement.
+fn image_references(draws: &[ae_layout::SvgDraw]) -> Vec<(&str, bool)> {
     let mut found = Vec::new();
     let mut pending: Vec<&[ae_layout::SvgDraw]> = vec![draws];
     while let Some(draws) = pending.pop() {
         for draw in draws {
             match draw {
-                ae_layout::SvgDraw::Image(image) => found.push(image.href.as_str()),
+                ae_layout::SvgDraw::Image(image) => {
+                    found.push((image.href.as_str(), image.stored_arrangement));
+                }
                 ae_layout::SvgDraw::Group(group) => {
                     pending.push(&group.draws);
                     pending.extend(group.masks.iter().map(AsRef::as_ref));
@@ -408,8 +411,10 @@ fn decode_svg_asset(
     )?;
     let (full_w, full_h) = render.full_size;
     let mut nested: HashMap<String, Arc<ae_raster::scene::Image>> = HashMap::new();
+    let mut stored: HashMap<String, Arc<ae_raster::scene::Image>> = HashMap::new();
     if depth < 3 {
-        for href in image_references(&render.draws) {
+        let references = image_references(&render.draws);
+        for &(href, _) in &references {
             if !href
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
@@ -445,6 +450,11 @@ fn decode_svg_asset(
                 decode_svg_asset(&data_bytes, data_fragment, None, depth + 1, budget)
             };
             if let Some(asset) = decoded {
+                if references.contains(&(href, true))
+                    && let Some(pixels) = stored_pixels(&data_bytes, &asset.image)
+                {
+                    stored.insert(href.to_owned(), pixels);
+                }
                 nested.insert(href.to_owned(), asset.image);
             }
         }
@@ -453,7 +463,13 @@ fn decode_svg_asset(
         full_w,
         full_h,
         &render.draws,
-        &|href| nested.get(href).cloned(),
+        &|draw| {
+            let unrotated = draw
+                .stored_arrangement
+                .then(|| stored.get(&draw.href))
+                .flatten();
+            unrotated.or_else(|| nested.get(&draw.href)).cloned()
+        },
         &mut budget.filter_pixels,
     )?;
     let image = match render.crop {
@@ -628,6 +644,7 @@ pub(crate) fn load_page_images(
             target_hints.insert(key, None);
         }
     }
+    let mut stored_keys = stored_arrangement_keys(styles, &by_slot, &mut record_url);
     // SVG `<image>` references paint through the vector pipeline's URL store
     // at their natural resolution (SVG 2 §12.3).
     document.visit_shadow_including_elements(|node, _| {
@@ -650,10 +667,20 @@ pub(crate) fn load_page_images(
         if let Some(href) = href.map(str::trim).filter(|href| !href.is_empty())
             && let Some(key) = record_url(href)
         {
+            if styles
+                .style(node)
+                .is_some_and(|style| ae_paint::ignores_image_orientation(style))
+            {
+                stored_keys.insert(key.clone());
+            }
             target_hints.entry(key).or_insert(None);
         }
         Ok(())
     })?;
+    // A display-size hint names the oriented axes, so these decode in full.
+    for key in &stored_keys {
+        target_hints.insert(key.clone(), None);
+    }
 
     let mut pending_jobs: Vec<PendingImageJob> = Vec::new();
     let mut record_natural = |loader: &dyn PageLoader, raw: &str, key: &str| {
@@ -734,8 +761,24 @@ pub(crate) fn load_page_images(
         }
     }
 
+    let stored: HashMap<String, Arc<ae_raster::scene::Image>> = stored_keys
+        .into_iter()
+        .filter_map(|key| {
+            let bytes = loader?.read_bytes(raw_by_key.get(&key)?)?;
+            let image = stored_pixels(&bytes, pixels.get(&key)?)?;
+            Some((key, image))
+        })
+        .collect();
+
     for (slot, key) in &by_slot {
-        if let Some(&dims) = svg_intrinsic.get(key) {
+        let unrotated = stored.get(key).filter(|_| {
+            styles
+                .style(*slot)
+                .is_some_and(|style| ae_paint::ignores_image_orientation(style))
+        });
+        if let Some(image) = unrotated {
+            intrinsic.insert(*slot, (image.width, image.height));
+        } else if let Some(&dims) = svg_intrinsic.get(key) {
             intrinsic.insert(*slot, dims);
         } else if let Some(&dims) = natural_dims.get(key) {
             intrinsic.insert(*slot, dims);
@@ -775,6 +818,7 @@ pub(crate) fn load_page_images(
         shape_images,
         paint: ae_paint::ImagePaintStore {
             by_url: pixels,
+            stored,
             by_slot,
             natural: image_natural,
             resolve_url: loader.map(|l| {
@@ -796,30 +840,79 @@ pub(crate) fn load_page_images(
 pub(crate) fn style_image_references(styles: &ae_render_tree::StyleMap) -> Vec<String> {
     let mut hrefs = Vec::new();
     for (&slot, element_style) in styles.map() {
-        for style in [Some(element_style), styles.before(slot), styles.after(slot)]
-            .into_iter()
-            .flatten()
-        {
-            for property in [
-                "background-image",
-                "background",
-                "mask-image",
-                "-webkit-mask-image",
-                "mask",
-                "-webkit-mask",
-                "list-style-image",
-                "content",
-                "shape-outside",
-            ] {
-                let Some(ae_style::computed::PropertyValue::Tokens(tokens)) = style.get(property)
-                else {
-                    continue;
-                };
-                collect_page_urls(tokens, &mut hrefs);
-            }
-        }
+        element_image_references(styles, slot, element_style, &mut hrefs);
     }
     hrefs
+}
+
+/// The image URLs one element's style and pseudo-element styles name.
+fn element_image_references(
+    styles: &ae_render_tree::StyleMap,
+    slot: NodeSlot,
+    element_style: &Arc<ae_style::ComputedStyle>,
+    hrefs: &mut Vec<String>,
+) {
+    for style in [Some(element_style), styles.before(slot), styles.after(slot)]
+        .into_iter()
+        .flatten()
+    {
+        for property in [
+            "background-image",
+            "background",
+            "mask-image",
+            "-webkit-mask-image",
+            "mask",
+            "-webkit-mask",
+            "list-style-image",
+            "content",
+            "shape-outside",
+        ] {
+            let Some(ae_style::computed::PropertyValue::Tokens(tokens)) = style.get(property)
+            else {
+                continue;
+            };
+            collect_page_urls(tokens, hrefs);
+        }
+    }
+}
+
+/// The image keys `image-orientation: none` elements use, which also need their
+/// pixels as the files store them.
+///
+/// Spec: CSS Images 3 §5.3.
+fn stored_arrangement_keys(
+    styles: &ae_render_tree::StyleMap,
+    by_slot: &HashMap<NodeSlot, String>,
+    record_url: &mut dyn FnMut(&str) -> Option<String>,
+) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    let mut hrefs = Vec::new();
+    for (&slot, element_style) in styles.map() {
+        if ae_paint::ignores_image_orientation(element_style) {
+            keys.extend(by_slot.get(&slot).cloned());
+            element_image_references(styles, slot, element_style, &mut hrefs);
+        }
+    }
+    keys.extend(hrefs.iter().filter_map(|raw| record_url(raw)));
+    keys
+}
+
+/// The pixels of `image`, decoded from `bytes`, in the arrangement the file
+/// stores them; `None` when decoding did not rearrange them.
+fn stored_pixels(
+    bytes: &[u8],
+    image: &ae_raster::scene::Image,
+) -> Option<Arc<ae_raster::scene::Image>> {
+    let orientation = ae_codec::applied_orientation(bytes);
+    if orientation <= 1 {
+        return None;
+    }
+    let stored =
+        ae_codec::stored_arrangement(image.width, image.height, image.pixels.clone(), orientation)
+            .ok()?;
+    ae_raster::scene::Image::new(stored.width(), stored.height(), stored.rgba().to_vec())
+        .ok()
+        .map(Arc::new)
 }
 
 fn collect_canvas_bitmaps(document: &Document) -> HashMap<NodeSlot, Arc<ae_raster::Image>> {

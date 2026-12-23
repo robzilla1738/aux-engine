@@ -616,3 +616,46 @@ fn css_transforms_apply_in_standalone_svg_images() -> TestResult {
     sample(&image, 15, 5, [0, 128, 0])?;
     sample(&image, 5, 5, [255, 255, 255])
 }
+
+/// A 16x8 JPEG, red left and blue right as stored, with Exif orientation 6:
+/// shown upright it is 8x16, red above blue.
+const ROTATED_JPEG: &str = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/2wBDAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCAAIABADAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8X6/ynP8Av4PyHr/1UD/zXz//2Q==";
+
+#[test]
+fn image_orientation_none_shows_the_stored_arrangement() -> TestResult {
+    let image = render(&format!(
+        r#"<div style="display:flex;align-items:flex-start;height:20px">
+          <img src="{ROTATED_JPEG}">
+          <img src="{ROTATED_JPEG}" style="image-orientation:none">
+          <div style="image-orientation:none;width:16px;height:8px;
+            background:url({ROTATED_JPEG}) no-repeat"></div>
+        </div>
+        <div style="image-orientation:none">
+          <svg width="80" height="20">
+            <image href="{ROTATED_JPEG}"/>
+            <image x="20" href="{ROTATED_JPEG}" style="image-orientation:from-image"/>
+          </svg>
+        </div>
+        <img style="display:block" src="data:image/svg+xml,%3Csvg
+          xmlns='http://www.w3.org/2000/svg' width='16' height='8'%3E%3Cimage
+          style='image-orientation:none' href='{ROTATED_JPEG}'/%3E%3C/svg%3E">"#
+    ))?;
+    let (red, blue, white) = ([254, 0, 0], [0, 0, 254], [255, 255, 255]);
+    // The upright `<img>` is 8x16.
+    sample(&image, 4, 4, red)?;
+    sample(&image, 4, 12, blue)?;
+    // `none` keeps the stored 16x8, which also sizes the box.
+    for x in [8, 24] {
+        sample(&image, x + 4, 4, red)?;
+        sample(&image, x + 12, 4, blue)?;
+        sample(&image, x + 4, 12, white)?;
+    }
+    // Inherited by SVG `<image>`, and overridden on one.
+    sample(&image, 4, 24, red)?;
+    sample(&image, 12, 24, blue)?;
+    sample(&image, 24, 24, red)?;
+    sample(&image, 24, 32, blue)?;
+    // Inside a standalone SVG image.
+    sample(&image, 4, 44, red)?;
+    sample(&image, 12, 44, blue)
+}

@@ -1077,6 +1077,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "content" => "normal",
         "cursor" => "auto",
         "isolation" => "auto",
+        "image-orientation" => "from-image",
         "top" | "right" | "bottom" | "left" => "auto",
         "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
         | "inline-size" | "block-size" | "min-inline-size" | "min-block-size"

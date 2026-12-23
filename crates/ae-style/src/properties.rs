@@ -720,6 +720,8 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         // Spec: CSS Compositing 1 §3.1 — `isolation: auto | isolate`.
         "isolation" => (Keywords(&["auto", "isolate"]), full),
         "forced-color-adjust" => (Keywords(&["auto", "none"]), full),
+        // Spec: CSS Images 3 §5.3.
+        "image-orientation" => (Keywords(&["from-image", "none"]), full),
         "image-rendering" => (
             Keywords(&["auto", "crisp-edges", "pixelated", "smooth"]),
             full,
@@ -1690,6 +1692,7 @@ const EFFECTFUL_PROPERTIES: &[&str] = &[
     "height",
     "hue-rotate",
     "hyphens",
+    "image-orientation",
     "inline-size",
     "inset",
     "inset-block",

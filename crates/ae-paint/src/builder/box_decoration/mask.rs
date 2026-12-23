@@ -486,7 +486,7 @@ pub(in crate::builder) fn emit_masked_background(
     let Some(key) = resolve(mask_url) else {
         return false;
     };
-    let Some(mask) = store.by_url.get(&key) else {
+    let Some(mask) = store.pixels(&key, computed) else {
         return false;
     };
     if mask.width == 0 || mask.height == 0 {
@@ -654,7 +654,7 @@ pub(in crate::builder) fn emit_masked_gradient_layer(
     let Some(key) = resolve(mask_url) else {
         return false;
     };
-    let Some(mask) = store.by_url.get(&key) else {
+    let Some(mask) = store.pixels(&key, computed) else {
         return false;
     };
     if mask.width == 0 || mask.height == 0 {
@@ -1138,7 +1138,7 @@ fn resolve_mask_layer_image(
     if let Some(url) = first_url(&owned) {
         let store = images?;
         let key = store.resolve_url.as_ref()?(&url)?;
-        let img = store.by_url.get(&key)?;
+        let img = store.pixels(&key, computed)?;
         return (img.width > 0 && img.height > 0).then(|| std::sync::Arc::clone(img));
     }
     if let gradient::LayerResult::Gradient(resolved) =

@@ -1375,6 +1375,10 @@ impl Viewport<'_> {
             filter.unwrap_or_else(|| "none".to_owned()),
         ));
         if let Some(style) = self.styles.style(node) {
+            // Inherited from HTML ancestors too, so the computed value counts.
+            if let Some(value) = style.get("image-orientation") {
+                attrs.push(("image-orientation".to_owned(), value.serialize()));
+            }
             for &prop in SVG_CSS_PROPERTIES {
                 if style.specified.contains(prop)
                     && let Some(value) = style.get(prop)

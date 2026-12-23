@@ -119,6 +119,9 @@ pub(crate) fn compute_resource_signature(
         url_xor ^= h;
     }
     sig = mix_fnv64(sig, url_xor);
+    // Which keys have stored-arrangement pixels follows from `by_url` and the
+    // styles hashed above, so their count is enough.
+    sig = mix_fnv64(sig, paint.stored.len() as u64);
 
     sig = mix_fnv64(sig, paint.by_slot.len() as u64);
     let mut slot_xor: u64 = 0;

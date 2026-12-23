@@ -213,6 +213,9 @@ pub(crate) struct LineLayout {
 
 struct ShapedRun {
     clusters: Vec<Cluster>,
+    /// Content ascent and descent of the run's first available font, which
+    /// alone sizes the inline box under a definite `line-height`.
+    primary_content: (f64, f64),
     letter_spacing: f64,
     word_spacing: f64,
     word_break: WordBreak,
@@ -1190,8 +1193,10 @@ fn build_shaped_run(
     } else {
         (Vec::new(), 0.0, 0, 1.0)
     };
+    let (primary_ascent, primary_descent, _) = font_line(fonts, &used.font, used.font_size);
     ShapedRun {
         clusters,
+        primary_content: (primary_ascent, primary_descent),
         letter_spacing: used.letter_spacing,
         word_spacing: used.word_spacing,
         word_break: used.word_break,
@@ -1800,7 +1805,7 @@ fn consume_text(
             } else {
                 run_line_height(run, first_line)
             };
-            let (ascent, descent) = cluster_extent(cluster, lh);
+            let (ascent, descent) = cluster_extent(cluster, shaped.primary_content, lh);
             let align = run_align(run, first_line);
             if align.detached() {
                 line.detached_height = line.detached_height.max(ascent + descent);
@@ -1949,17 +1954,22 @@ fn trim_trailing_collapsible_spaces(line: &mut LineInk) {
 
 /// Line box ascent and descent a text cluster contributes.
 ///
-/// Spec: CSS 2.2 §10.8.1. When the inline box has a used `line-height`, the
-/// font's content area is centered in it and the half-leading extends the
-/// box above and below; `line-height: normal` contributes the font's own
-/// content area plus its line gap.
-fn cluster_extent(cluster: &Cluster, line_height: Option<f64>) -> (f64, f64) {
+/// Spec: CSS 2.2 §10.8.1 and CSS Inline 3 §5. When the inline box has a used
+/// `line-height`, the content area of its first available font is centered in
+/// it, so a glyph drawn from another face does not grow the line;
+/// `line-height: normal` contributes each glyph's own content area plus its
+/// line gap.
+fn cluster_extent(
+    cluster: &Cluster,
+    primary_content: (f64, f64),
+    line_height: Option<f64>,
+) -> (f64, f64) {
     match line_height {
         None => (
             cluster.ascent + cluster.line_gap / 2.0,
             cluster.descent + cluster.line_gap / 2.0,
         ),
-        Some(height) => split_leading(cluster.ascent, cluster.descent, height),
+        Some(height) => split_leading(primary_content.0, primary_content.1, height),
     }
 }
 
@@ -2484,7 +2494,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                 *slot += 1;
                 continue;
             };
-            let (ascent, descent) = cluster_extent(cluster, line_height);
+            let (ascent, descent) = cluster_extent(cluster, shaped.primary_content, line_height);
             let shift = align.shift(ascent, descent, &basis);
             let autospace = shaped.autospace_before.get(index).copied().unwrap_or(0.0);
             if !cluster.is_newline {

@@ -28,6 +28,9 @@ pub(super) enum PaintRequest {
 pub(super) struct Units {
     pub(super) transform: ViewportTransform,
     pub(super) basis: [f64; 2],
+    /// Text lays out in user units and is drawn from its glyph outlines, which
+    /// take any paint, transform, and effect a shape does.
+    pub(super) outlines: bool,
 }
 
 impl Units {
@@ -72,11 +75,13 @@ impl Viewport<'_> {
             return Units {
                 transform: ViewportTransform::for_viewport(self.bounds, view_box, preserve),
                 basis: [view_box.width, view_box.height],
+                outlines: false,
             };
         }
         Units {
             transform: ViewportTransform::IDENTITY,
             basis: [self.bounds.width, self.bounds.height],
+            outlines: false,
         }
     }
 

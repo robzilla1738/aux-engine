@@ -659,3 +659,55 @@ fn image_orientation_none_shows_the_stored_arrangement() -> TestResult {
     sample(&image, 4, 44, red)?;
     sample(&image, 12, 44, blue)
 }
+
+fn green_pixels(image: &Image) -> usize {
+    image
+        .rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] < 16 && px[1].abs_diff(128) <= 16 && px[2] < 16)
+        .count()
+}
+
+#[test]
+fn text_is_transformed_clipped_masked_and_filtered_by_its_glyphs() -> TestResult {
+    let svg = |content: &str| {
+        render(&format!(
+            r#"<svg width="80" height="40" font-size="30">
+            <defs><filter id="same"><feOffset/></filter>
+            <clipPath id="c"><text x="10" y="30">HH</text></clipPath>
+            <mask id="m" mask-type="alpha"><text x="10" y="30">HH</text></mask>
+            <linearGradient id="g"><stop stop-color="green"/></linearGradient>
+            <text id="t" x="10" y="30">HH</text></defs>{content}</svg>"#
+        ))
+    };
+    let expected = svg(r#"<text y="30" fill="green" transform="translate(10)">HH</text>"#)?;
+    let green = green_pixels(&expected);
+    assert!(green > 100, "{green}");
+    for content in [
+        r#"<text y="30" fill="green" style="transform:translate(10px)">HH</text>"#,
+        r#"<rect width="80" height="40" fill="green" clip-path="url(#c)"/>"#,
+        r#"<rect width="80" height="40" fill="green" mask="url(#m)"/>"#,
+        r##"<use href="#t" fill="green" transform="translate(0)"/>"##,
+    ] {
+        assert_eq!(svg(content)?.rgba(), expected.rgba(), "{content}");
+    }
+    // A filter composites its own tile, which rounds edge pixels.
+    for content in [
+        r#"<g filter="url(#same)"><text x="10" y="30" fill="green">HH</text></g>"#,
+        r#"<g filter="url(#same)"><text x="10" y="30" fill="url(#g)">HH</text></g>"#,
+        r#"<g filter="url(#same)"><text y="30" fill="green"><tspan x="10">H</tspan><tspan>H</tspan></text></g>"#,
+    ] {
+        assert_eq!(green_pixels(&svg(content)?), green, "{content}");
+    }
+    // Each span keeps its own paint.
+    let spans = svg(
+        r#"<g filter="url(#same)"><text x="10" y="30" fill="green">H<tspan fill="red">H</tspan></text></g>"#,
+    )?;
+    assert!(
+        green_pixels(&spans) > 40 && green_pixels(&spans) < green,
+        "{green}"
+    );
+    Ok(())
+}

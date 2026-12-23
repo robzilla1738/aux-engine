@@ -19,11 +19,14 @@ use ae_style::{Element as StyleElement, ElementState, MatchingContext, matches_c
 use ae_xml::{XmlDocument, XmlParser};
 
 use super::{SVG_NAMESPACE_URI, Viewport};
+use crate::dom::layout_tree::LayoutTreeError;
 
 /// Element nesting the copied tree keeps; deeper elements are counted.
 const MAX_SVG_DEPTH: usize = 256;
 /// Elements the copied tree keeps; further ones are counted.
 const MAX_SVG_NODES: usize = 65_536;
+/// Bytes of text, and text nodes, one viewport outlines.
+const MAX_OUTLINED_TEXT: usize = 1 << 20;
 /// Copied elements to collect in one pass.
 const BATCH_NODES: usize = 4096;
 const MAX_RASTER_EDGE: u32 = 2048;
@@ -123,8 +126,11 @@ pub(super) struct ArenaNode {
 
 pub(super) struct SvgArena {
     pub(super) nodes: Vec<ArenaNode>,
-    /// Elements left out because of the copy limits.
+    /// Elements left out because of the copy limits, or text that cannot be
+    /// outlined.
     omitted: usize,
+    /// Characters and text nodes that may still be outlined.
+    text_budget: usize,
 }
 
 impl SvgArena {
@@ -132,6 +138,7 @@ impl SvgArena {
         Self {
             nodes: Vec::new(),
             omitted: 0,
+            text_budget: MAX_OUTLINED_TEXT,
         }
     }
 
@@ -143,6 +150,13 @@ impl SvgArena {
             children: Vec::new(),
             source: None,
         });
+        id
+    }
+
+    /// A `path` standing for the element `source`.
+    fn push_shape(&mut self, attrs: Vec<(String, String)>, source: NodeSlot) -> usize {
+        let id = self.push("path", attrs);
+        self.nodes[id].source = Some(source);
         id
     }
 
@@ -1079,7 +1093,7 @@ pub(super) struct VectorContext {
 }
 
 impl VectorContext {
-    pub(super) fn build(view: &Viewport<'_>, root: NodeSlot) -> Result<Self, DomError> {
+    pub(super) fn build(view: &Viewport<'_>, root: NodeSlot) -> Result<Self, LayoutTreeError> {
         let mut arena = SvgArena::new();
         let mut root_attrs = view.svg_node_attrs(root)?;
         // The outermost `transform` attribute maps onto the CSS `transform`
@@ -1107,7 +1121,7 @@ impl VectorContext {
             if !internal_ids.contains(id.as_str())
                 && imported.insert(id.clone())
                 && let Some(&target) = view.ids.get(&(view.scope, id.as_str()))
-                && let Some(idx) = clone_dom_subtree(view, target, &mut arena, 0)?
+                && let Some(idx) = clone_dom_subtree(view, target, &mut arena, 0, false)?
             {
                 def_children.push(idx);
             }
@@ -1154,11 +1168,11 @@ impl VectorContext {
         node: NodeSlot,
         fills: &mut Vec<SvgDraw>,
         stats: &mut SvgDrawStats,
-    ) -> Result<(), DomError> {
-        let Some(subtree_idx) = clone_dom_subtree(view, node, &mut self.arena, 0)? else {
+    ) -> Result<(), LayoutTreeError> {
+        let Some(subtree_idx) = clone_dom_subtree(view, node, &mut self.arena, 0, false)? else {
             return Ok(());
         };
-        self.emit_wrapped(view, root, node, subtree_idx, fills, stats)
+        Ok(self.emit_wrapped(view, root, node, subtree_idx, fills, stats)?)
     }
 
     fn emit_wrapped(
@@ -1223,7 +1237,7 @@ fn collect_local_defs(
     internal_ids: &mut HashSet<String>,
     external_refs: &mut Vec<String>,
     depth: usize,
-) -> Result<(), DomError> {
+) -> Result<(), LayoutTreeError> {
     if !arena.admits(depth) {
         return Ok(());
     }
@@ -1259,7 +1273,7 @@ fn collect_local_defs(
             .document
             .attribute(slot, "id")?
             .is_some_and(|s| !s.is_empty());
-        if is_def && let Some(idx) = clone_dom_subtree(view, slot, arena, depth + 1)? {
+        if is_def && let Some(idx) = clone_dom_subtree(view, slot, arena, depth + 1, false)? {
             def_children.push(idx);
         }
         if !is_def {
@@ -1313,24 +1327,78 @@ fn clone_dom_subtree(
     node: NodeSlot,
     arena: &mut SvgArena,
     depth: usize,
-) -> Result<Option<usize>, DomError> {
+    in_clip_path: bool,
+) -> Result<Option<usize>, LayoutTreeError> {
     if view.document.node_type(node)? != 1
         || view.document.element_namespace_uri(node)? != Some(SVG_NAMESPACE_URI)
         || !arena.admits(depth)
     {
         return Ok(None);
     }
+    let name = view.document.element_local_name(node)?;
+    if name == "text" {
+        return clone_text(view, node, arena, in_clip_path);
+    }
+    let clip_path = name == "clipPath";
     let idx = arena.push_element(view, node)?;
     let mut children = Vec::new();
     let mut child = view.document.first_child(node)?;
     while let Some(slot) = child {
         child = view.document.next_sibling(slot)?;
-        if let Some(child_idx) = clone_dom_subtree(view, slot, arena, depth + 1)? {
+        if let Some(child_idx) = clone_dom_subtree(view, slot, arena, depth + 1, clip_path)? {
             children.push(child_idx);
         }
     }
     arena.nodes[idx].children = children;
     Ok(Some(idx))
+}
+
+/// Copies a `<text>` as paths of its glyph outlines, which take paint,
+/// transforms, clips, masks, and filters like any shape. A `<clipPath>` reads
+/// only direct shapes, so there the whole text is one path.
+fn clone_text(
+    view: &Viewport<'_>,
+    node: NodeSlot,
+    arena: &mut SvgArena,
+    in_clip_path: bool,
+) -> Result<Option<usize>, LayoutTreeError> {
+    let Some(mut pieces) = view.text_outlines(node, &mut arena.text_budget, &mut arena.omitted)?
+    else {
+        return Ok(None);
+    };
+    if in_clip_path {
+        let joined: String = pieces.drain(..).map(|(_, data)| data).collect();
+        pieces.push((node, joined));
+    }
+    if let [(parent, data)] = pieces.as_slice()
+        && *parent == node
+    {
+        let mut attrs = vec![("d".to_owned(), data.clone())];
+        attrs.extend(view.svg_node_attrs(node)?);
+        return Ok(Some(arena.push_shape(attrs, node)));
+    }
+    let text = arena.push("g", view.svg_node_attrs(node)?);
+    arena.nodes[text].source = Some(node);
+    let mut children = Vec::new();
+    for (parent, data) in pieces {
+        let mut child = arena.push("path", vec![("d".to_owned(), data)]);
+        // Each span between the text and its characters keeps its paint.
+        let mut span = parent;
+        while span != node {
+            let mut attrs = view.svg_node_attrs(span)?;
+            attrs.retain(|(key, _)| key != "transform" && !key.starts_with(SVG_CSS_PREFIX));
+            let group = arena.push("g", attrs);
+            arena.nodes[group].children = vec![child];
+            child = group;
+            let Some(above) = view.document.parent(span)? else {
+                break;
+            };
+            span = above;
+        }
+        children.push(child);
+    }
+    arena.nodes[text].children = children;
+    Ok(Some(text))
 }
 
 impl Viewport<'_> {

@@ -230,27 +230,17 @@ impl Viewport<'_> {
             // the effect applies to the group, not each leaf.
             "g" | "a" | "svg" if name != "svg" || contents => {
                 if !contents && self.isolates(node)? {
-                    if self.subtree_has_text(node, budget)? {
-                        stats.unsupported += 1;
-                    } else {
-                        self.emit_subtree(root, node, vector_ctx, fills, stats)?;
-                    }
+                    self.emit_subtree(root, node, vector_ctx, fills, stats)?;
                 } else if let Some(first) = self.document.first_child(node)? {
                     pending.push((Some(first), context, branch_tx));
                 }
             }
             // Spec: SVG 2 §8.8 — a nested `svg` establishes a new viewport
             // that clips its content by default.
-            "svg" => {
-                if self.subtree_has_text(node, budget)? {
-                    stats.unsupported += 1;
-                } else {
-                    self.emit_subtree(root, node, vector_ctx, fills, stats)?;
-                }
-            }
+            "svg" => self.emit_subtree(root, node, vector_ctx, fills, stats)?,
             "text" if !contents => {
-                if branch_tx {
-                    stats.unsupported += 1;
+                if branch_tx || self.text_needs_outlines(node)? {
+                    self.emit_subtree(root, node, vector_ctx, fills, stats)?;
                 } else {
                     if let Some(ctx) = vector_ctx {
                         ctx.flush(self, fills, stats);
@@ -260,7 +250,7 @@ impl Viewport<'_> {
                         context,
                         [0.0; 2],
                         budget,
-                        fills,
+                        &mut text::TextSink::Runs(fills),
                         &mut stats.unsupported,
                     )?;
                 }
@@ -381,32 +371,6 @@ impl Viewport<'_> {
         Ok(false)
     }
 
-    /// Whether any SVG `<text>` lives under `node` (text renders through the
-    /// shaped-glyph path, which group effects cannot composite yet).
-    fn subtree_has_text(&self, node: NodeSlot, budget: &mut usize) -> Result<bool, DomError> {
-        let mut pending = vec![node];
-        while let Some(current) = pending.pop() {
-            let Some(remaining) = budget.checked_sub(1) else {
-                return Ok(true);
-            };
-            *budget = remaining;
-            let mut child = self.document.first_child(current)?;
-            while let Some(slot) = child {
-                child = self.document.next_sibling(slot)?;
-                if self.document.node_type(slot)? != 1 {
-                    continue;
-                }
-                if self.document.element_namespace_uri(slot)? == Some(SVG_NAMESPACE_URI)
-                    && self.document.element_local_name(slot)? == "text"
-                {
-                    return Ok(true);
-                }
-                pending.push(slot);
-            }
-        }
-        Ok(false)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn draw_use<'a>(
         &self,
@@ -426,16 +390,18 @@ impl Viewport<'_> {
             .use_href_attr(node)?
             .and_then(|href| href.trim().strip_prefix('#'))
             .and_then(|id| self.ids.get(&(self.scope, id)).copied())
-            .is_some_and(|target| is_svg(self.document, target, "text").unwrap_or(false));
-        if text_target {
-            if branch_tx {
-                stats.unsupported += 1;
-            } else {
-                if let Some(ctx) = vector_ctx {
-                    ctx.flush(self, fills, stats);
-                }
-                self.use_text(node, context, budget, fills, &mut stats.unsupported)?;
+            .filter(|&target| is_svg(self.document, target, "text").unwrap_or(false));
+        let outlined = match text_target.as_ref() {
+            Some(&target) => {
+                branch_tx || self.isolates(node)? || self.text_needs_outlines(target)?
             }
+            None => false,
+        };
+        if text_target.is_some() && !outlined {
+            if let Some(ctx) = vector_ctx {
+                ctx.flush(self, fills, stats);
+            }
+            self.use_text(node, context, budget, fills, &mut stats.unsupported)?;
         } else if let Some(href) = self.use_href_attr(node)?
             && !href.trim().starts_with('#')
         {

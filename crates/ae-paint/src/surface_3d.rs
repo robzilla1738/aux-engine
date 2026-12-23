@@ -25,6 +25,7 @@ use ae_raster::{
 use crate::PaintError;
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, ImageTile, PaintPropertyTrees};
 use crate::lower::{TextProvider, isolation_layers, lower_surface};
+use crate::pass::FilterPass;
 use crate::properties::{
     ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect, GroupMask,
     Matrix4, ScrollNodeId, TransformNodeId, TransformTree,
@@ -94,6 +95,7 @@ pub(crate) fn flatten_planes(
     trees: &PaintPropertyTrees,
     layers: &HashSet<EffectNodeId>,
     extent: SceneExtent,
+    pass: &mut FilterPass,
     text: &mut dyn TextProvider,
 ) -> Result<Option<Flattened>, PaintError> {
     if extent.depth >= MAX_SURFACE_DEPTH
@@ -139,7 +141,7 @@ pub(crate) fn flatten_planes(
             drop_group_filter(&mut surface)?;
         }
         items.extend(render(
-            &group, surface, shadow, trees, working, extent, text,
+            &group, surface, shadow, trees, working, extent, pass, text,
         )?);
         if shadow.is_some() {
             items.extend(source_over_shadow(&group, trees)?);
@@ -581,6 +583,7 @@ fn graft_effects(
 
 /// Rasterizes the surface into the image planes that stand for the group, or
 /// for its `shadow` alone; none when nothing of them can be seen.
+#[allow(clippy::too_many_arguments)]
 fn render(
     group: &Group<'_>,
     mut surface: Surface,
@@ -588,6 +591,7 @@ fn render(
     trees: &PaintPropertyTrees,
     working: &mut PaintPropertyTrees,
     extent: SceneExtent,
+    pass: &mut FilterPass,
     text: &mut dyn TextProvider,
 ) -> Result<Vec<DisplayItem>, PaintError> {
     // How far a pixel of the planes reaches into the source, and where the
@@ -624,9 +628,27 @@ fn render(
                 .effects
                 .insert_full(effect, 1.0, FilterEffect::None, node.blend_mode, None)?;
     }
-    let mut list = DisplayList {
-        items: std::mem::take(&mut surface.items),
-    };
+    let pixels = tile_pixels(&tiles);
+    let factor = pass.fit(pixels);
+    for (_, scale) in &mut tiles {
+        *scale *= factor;
+    }
+    let mark = pass.held();
+    let source = translate(
+        region,
+        Point {
+            x: -offset.x,
+            y: -offset.y,
+        },
+    );
+    let list = flatten_inner(
+        &mut surface,
+        padded_area(source, spread),
+        &tiles,
+        extent.depth,
+        pass,
+        text,
+    )?;
     let mut planes = Vec::with_capacity(tiles.len());
     let mut origin = Point { x: 0.0, y: 0.0 };
     for (tile, scale) in tiles {
@@ -637,14 +659,7 @@ fn render(
                 y: -offset.y,
             },
         );
-        let padded = inflate(source, spread);
-        // Whole CSS pixels, so the raster lines up with the tile.
-        let padded = Rect {
-            x0: padded.x0.floor(),
-            y0: padded.y0.floor(),
-            x1: padded.x1.ceil(),
-            y1: padded.y1.ceil(),
-        };
+        let padded = padded_area(source, spread);
         surface.trees.transforms.set_local(
             surface.origin,
             AffineTransform::translation(-padded.x0, -padded.y0),
@@ -658,19 +673,7 @@ fn render(
             x: padded.x0,
             y: padded.y0,
         };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let scene = lower_surface(
-            (padded.width() as u32, padded.height() as u32),
-            f64::from(scale),
-            LinearColor::TRANSPARENT,
-            &list,
-            &surface.trees,
-            extent.depth + 1,
-            text,
-        )?;
-        let mut pixels = CpuRasterizer::new()
-            .rasterize(&scene)
-            .map_err(|error| PaintError::Raster(error.to_string()))?;
+        let mut pixels = rasterize_tile(&list, &surface.trees, padded, scale, pass, text)?;
         if let Some(shadow) = shadow {
             pixels = cast(pixels, shadow, scale)?;
         }
@@ -691,8 +694,94 @@ fn render(
             scroll: ScrollNodeId::ROOT,
         });
     }
-    list.items.clear();
+    // The planes inside go with the list; these stay.
+    pass.release_to(mark);
+    pass.hold(pixels * f64::from(factor) * f64::from(factor));
     Ok(planes)
+}
+
+/// Rasterizes the part of a flattened surface that `area` holds.
+fn rasterize_tile(
+    list: &DisplayList,
+    trees: &PaintPropertyTrees,
+    area: Rect,
+    scale: f32,
+    pass: &mut FilterPass,
+    text: &mut dyn TextProvider,
+) -> Result<Image, PaintError> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let scene = lower_surface(
+        (area.width() as u32, area.height() as u32),
+        f64::from(scale),
+        LinearColor::TRANSPARENT,
+        list,
+        trees,
+        // The groups inside are planes already.
+        MAX_SURFACE_DEPTH,
+        pass,
+        text,
+    )?;
+    CpuRasterizer::new()
+        .rasterize(&scene)
+        .map_err(|error| PaintError::Raster(error.to_string()))
+}
+
+/// `source` widened by what filters reach, on whole CSS pixels so that rasters
+/// line up with their tiles.
+fn padded_area(source: Rect, spread: f32) -> Rect {
+    let padded = inflate(source, spread);
+    Rect {
+        x0: padded.x0.floor(),
+        y0: padded.y0.floor(),
+        x1: padded.x1.ceil(),
+        y1: padded.y1.ceil(),
+    }
+}
+
+/// The device pixels of the rasters of `tiles`.
+fn tile_pixels(tiles: &[(Rect, f32)]) -> f64 {
+    tiles
+        .iter()
+        .map(|(tile, scale)| {
+            f64::from(tile.width()) * f64::from(tile.height()) * f64::from(*scale).powi(2)
+        })
+        .sum()
+}
+
+/// The surface's list with the groups inside it drawn as planes: once, for all
+/// the tiles that cover `area`. Work and memory would otherwise multiply with
+/// every level of nesting.
+fn flatten_inner(
+    surface: &mut Surface,
+    area: Rect,
+    tiles: &[(Rect, f32)],
+    depth: u32,
+    pass: &mut FilterPass,
+    text: &mut dyn TextProvider,
+) -> Result<DisplayList, PaintError> {
+    let list = DisplayList {
+        items: std::mem::take(&mut surface.items),
+    };
+    let scale = tiles
+        .iter()
+        .fold(MIN_MAGNIFICATION, |most, (_, scale)| most.max(*scale));
+    surface.trees.transforms.set_local(
+        surface.origin,
+        AffineTransform::translation(-area.x0, -area.y0),
+    )?;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let extent = SceneExtent {
+        width: (area.width() * scale).ceil() as u32,
+        height: (area.height() * scale).ceil() as u32,
+        scale,
+        depth: depth + 1,
+    };
+    let layers = isolation_layers(&list, &surface.trees)?;
+    let Some(inner) = flatten_planes(&list, &surface.trees, &layers, extent, pass, text)? else {
+        return Ok(list);
+    };
+    surface.trees = inner.trees;
+    Ok(inner.list)
 }
 
 /// Halves `rect` until each part rasterizes within one tile at the resolution

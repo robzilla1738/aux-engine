@@ -16,6 +16,7 @@ use crate::builder::text::{
     FontFaceId, GlyphRun, TextDecoration, TextDecorationLine, TextDecorationStyle,
 };
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
+use crate::pass::FilterPass;
 use crate::properties::{ClipNodeId, ClipShape, EffectNode, EffectNodeId, FilterEffect};
 
 /// Decoration stroke geometry resolved from one face at one size.
@@ -342,6 +343,7 @@ fn lower_with(
     trees: &PaintPropertyTrees,
     text: &mut dyn TextProvider,
 ) -> Result<DisplayScene, PaintError> {
+    let (_, scene_w, scene_h) = scaled_scene(width, height, device_scale)?;
     lower_surface(
         (width, height),
         device_scale,
@@ -349,12 +351,14 @@ fn lower_with(
         display_list,
         trees,
         0,
+        &mut FilterPass::new(scene_w, scene_h),
         text,
     )
 }
 
 /// [`lower_display_list_with_text_scaled`] for a scene `depth` 3D surfaces
 /// inside the page's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_surface(
     (width, height): (u32, u32),
     device_scale: f64,
@@ -362,6 +366,7 @@ pub(crate) fn lower_surface(
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
     depth: u32,
+    pass: &mut FilterPass,
     text: &mut dyn TextProvider,
 ) -> Result<DisplayScene, PaintError> {
     let (scale_f32, scene_w, scene_h) = scaled_scene(width, height, device_scale)?;
@@ -374,7 +379,8 @@ pub(crate) fn lower_surface(
         scale: scale_f32,
         depth,
     };
-    let flattened = crate::surface_3d::flatten_planes(display_list, trees, &layers, extent, text)?;
+    let flattened =
+        crate::surface_3d::flatten_planes(display_list, trees, &layers, extent, pass, text)?;
     let (display_list, trees, layers) = match &flattened {
         Some(planes) => (&planes.list, &planes.trees, &planes.layers),
         None => (display_list, trees, &layers),

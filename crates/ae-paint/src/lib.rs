@@ -16,6 +16,7 @@ pub mod cache;
 pub mod display;
 pub mod lower;
 mod lower_3d;
+mod pass;
 pub mod properties;
 mod surface_3d;
 

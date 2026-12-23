@@ -1305,7 +1305,11 @@ impl Reactor {
             .and_then(Option::as_ref)
             .and_then(ActiveLoad::desired_interest)
         else {
-            if let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) {
+            if let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut)
+                && !matches!(load.stage, LoadStage::Racing { .. })
+            {
+                // Racing owns per-attempt mio registrations directly; only
+                // deregister load.token stages here.
                 load.deregister(&self.poll, &mut self.token_owners);
             }
             return Ok(());
@@ -2329,7 +2333,7 @@ impl Reactor {
     fn demote_conn_to_http1(
         &mut self,
         conn_idx: usize,
-        tcp: TcpStream,
+        mut tcp: TcpStream,
         tls: Box<ClientConnection>,
     ) {
         let Some(mut conn) = self.pool.remove_conn(conn_idx) else {
@@ -2342,6 +2346,11 @@ impl Reactor {
             &mut self.conn_tokens,
             &mut self.token_owners,
         );
+        // The socket was moved out of the pooled state before this call, so
+        // the deregistration above cannot reach it; take it out of the poll
+        // here or the adopting load's registration is refused as a
+        // double-register.
+        let _ = self.poll.registry().deregister(&mut tcp);
         let primary_pos = conn.waiters.iter().position(|&wid| {
             self.by_id
                 .get(&wid)

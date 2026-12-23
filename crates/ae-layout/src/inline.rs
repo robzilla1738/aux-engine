@@ -37,7 +37,9 @@ use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, ExclusionSpace, FloatSide};
 use crate::flow::{EPS, near, shift_fragment};
-use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate};
+use crate::fragment::{
+    FaceIndex, Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate,
+};
 use crate::token::BreakToken;
 use crate::tree::{ElementNode, Node};
 use crate::used::{
@@ -2524,7 +2526,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                     y: self.baseline - hg.y_offset,
                     advance: hg.advance,
                     missing: hg.missing,
-                    face_index: Some(shaped.hyphen_face_index),
+                    face_index: FaceIndex::new(shaped.hyphen_face_index),
                 });
                 self.pen += hg.advance;
             }
@@ -2848,7 +2850,7 @@ pub(crate) fn paint_cluster(
             y: baseline - glyph.y_offset,
             advance: glyph.advance,
             missing: glyph.missing,
-            face_index: Some(cluster.face_index),
+            face_index: FaceIndex::new(cluster.face_index),
         });
         *pen += glyph.advance;
     }

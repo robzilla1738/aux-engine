@@ -100,3 +100,9 @@ fn emphasis_marks_are_placed_when_the_style_asks_for_them() -> Result<(), String
     assert_eq!(marks, 4);
     Ok(())
 }
+
+/// A page holds one of these for every glyph it lays out.
+#[test]
+fn a_positioned_glyph_is_forty_bytes() {
+    assert!(std::mem::size_of::<ae_layout::PositionedGlyph>() <= 40);
+}

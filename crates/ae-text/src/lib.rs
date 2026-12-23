@@ -20,8 +20,10 @@ mod discovery;
 mod error;
 mod face;
 mod linebreak;
+mod matching;
 mod shape;
 mod transform;
+mod tuning;
 mod woff2;
 
 pub use bidi::{BaseDirection, BidiParams, UnicodeBidi, resolved_levels};
@@ -54,6 +56,11 @@ pub use shape::{
     shape_text_with_settings,
 };
 pub use transform::{CaseTransform, transform_case};
+pub use tuning::{
+    AdjustMetric, AlternateKind, FeatureSettings, FontFeatureValues, FontSizeAdjust, FontTuning,
+    FontVariantCaps, FontVariantEmoji, FontVariantPosition, MetricOverrides,
+    SYNTHETIC_SMALL_CAP_SCALE, language_system_tag,
+};
 pub use woff2::decode_woff2_with;
 
 /// Horizontal text metrics for one face at one used font size.
@@ -101,13 +108,8 @@ impl TextMetrics {
     /// typographic (`OS/2`), or clipping line and scales by units per em.
     #[must_use]
     pub fn for_face(face: &Face, size_px: f64) -> Self {
-        let (ascent, descent, line_gap) = face.line_box();
-        Self::new(
-            face.scale_px(ascent, size_px),
-            face.scale_px(descent.abs(), size_px),
-            face.scale_px(line_gap, size_px),
-            size_px,
-        )
+        let (ascent, descent, line_gap) = face.line_metrics_px(size_px, &[]);
+        Self::new(ascent, descent, line_gap, size_px)
     }
 
     /// Height of the content box: ascent plus descent.

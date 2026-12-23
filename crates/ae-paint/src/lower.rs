@@ -624,14 +624,14 @@ fn lower_glyph_run(
 ) -> Result<(), PaintError> {
     // A zero used size has no ink and no decoration extent; paint nothing rather
     // than asking the font for a 0 px glyph.
-    if !run.face.size_px.is_finite() || run.face.size_px <= 0.0 {
+    if !run.face.glyph_size_px().is_finite() || run.face.glyph_size_px() <= 0.0 {
         return Ok(());
     }
     let Some(face_key) = text.face_key(&run.face) else {
         return Err(PaintError::Unsupported(format!(
             "the font set has no face matching {} for a {} px run",
             face_description(&run.face),
-            run.face.size_px
+            run.face.glyph_size_px()
         )));
     };
 
@@ -651,7 +651,7 @@ fn lower_glyph_run(
         && transform.a > 0.0
         && transform.a.to_bits() == transform.d.to_bits();
     if plain {
-        let device_ppem = run.face.size_px * transform.a;
+        let device_ppem = run.face.glyph_size_px() * transform.a;
         if !device_ppem.is_finite() || device_ppem <= 0.0 {
             return Ok(());
         }
@@ -671,7 +671,7 @@ fn lower_glyph_run(
             if text.lower_color_glyph(
                 face_key,
                 glyph.glyph_id,
-                run.face.size_px,
+                run.face.glyph_size_px(),
                 origin,
                 transform,
                 run_color,
@@ -734,7 +734,7 @@ fn emit_plain_glyph_run(
     text: &mut dyn TextProvider,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
-    let device_ppem = run.face.size_px * transform.a;
+    let device_ppem = run.face.glyph_size_px() * transform.a;
     if !device_ppem.is_finite() || device_ppem <= 0.0 {
         return Ok(());
     }
@@ -1044,7 +1044,7 @@ fn lower_glyph_outlines(
         if text.lower_color_glyph(
             face_key,
             glyph.glyph_id,
-            run.face.size_px,
+            run.face.glyph_size_px(),
             origin,
             transform,
             run_color,
@@ -1064,7 +1064,9 @@ fn lower_glyph_outlines(
             commands.extend(color_cmds);
             continue;
         }
-        let Some(outline) = text.glyph_outline(face_key, glyph.glyph_id, run.face.size_px)? else {
+        let Some(outline) =
+            text.glyph_outline(face_key, glyph.glyph_id, run.face.glyph_size_px())?
+        else {
             continue;
         };
         let place = |local: Point| {

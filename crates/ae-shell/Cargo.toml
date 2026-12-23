@@ -18,6 +18,7 @@ ae-js-vm = { workspace = true }
 ae-kernel = { workspace = true }
 ae-layout = { workspace = true }
 ae-net = { workspace = true }
+ae-page = { workspace = true }
 ae-paint = { workspace = true }
 ae-raster = { workspace = true }
 ae-render-tree = { workspace = true }

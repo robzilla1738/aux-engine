@@ -23,6 +23,7 @@ mod error;
 mod exclusion;
 mod flex;
 mod flow;
+mod font_tuning;
 mod fragment;
 mod grid;
 mod inline;

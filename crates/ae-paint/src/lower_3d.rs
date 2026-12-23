@@ -648,7 +648,7 @@ fn emit_kind_3d(
             );
         }
         DisplayItemKind::GlyphRun(run) => {
-            if !run.face.size_px.is_finite() || run.face.size_px <= 0.0 {
+            if !run.face.glyph_size_px().is_finite() || run.face.glyph_size_px() <= 0.0 {
                 return Ok(());
             }
             let Some(face_key) = text.face_key(&run.face) else {
@@ -660,7 +660,7 @@ fn emit_kind_3d(
                     continue;
                 }
                 let Some(outline) =
-                    text.glyph_outline(face_key, glyph.glyph_id, run.face.size_px)?
+                    text.glyph_outline(face_key, glyph.glyph_id, run.face.glyph_size_px())?
                 else {
                     continue;
                 };

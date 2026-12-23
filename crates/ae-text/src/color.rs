@@ -177,7 +177,7 @@ impl SyntheticStyle {
         let bold_offset_px = if allow_weight
             && want_weight >= 600
             && max_weight < 600
-            && !face.has_weight_axis()
+            && !face.has_free_weight_axis()
             && size_px.is_finite()
         {
             (size_px.max(0.0)) * SYNTHETIC_BOLD_EM_RATIO

@@ -231,6 +231,8 @@ struct ShapedRun {
     hyphen_glyphs: Vec<ae_text::ShapedGlyph>,
     hyphen_advance: f64,
     hyphen_face_index: usize,
+    /// [`ae_text::Cluster::size_scale`] of the hyphenation string.
+    hyphen_size_scale: f64,
     hyphen_limit_lines: Option<usize>,
 }
 
@@ -1165,7 +1167,7 @@ fn build_shaped_run(
         );
     }
     let has_hyphen = hyphen_break_before.iter().any(|&h| h);
-    let (hyphen_glyphs, hyphen_advance, hyphen_face_index) = if has_hyphen
+    let (hyphen_glyphs, hyphen_advance, hyphen_face_index, hyphen_size_scale) = if has_hyphen
         && !used.hyphenate_character.is_empty()
         && let Ok(hshaped) = shape_cached(
             &used.hyphenate_character,
@@ -1177,14 +1179,16 @@ fn build_shaped_run(
         let mut gs = Vec::new();
         let mut adv = 0.0;
         let mut fi = 0;
+        let mut scale = 1.0;
         for c in &hshaped.clusters {
             fi = c.face_index;
+            scale = c.size_scale;
             adv += c.advance;
             gs.extend_from_slice(&c.glyphs);
         }
-        (gs, adv, fi)
+        (gs, adv, fi, scale)
     } else {
-        (Vec::new(), 0.0, 0)
+        (Vec::new(), 0.0, 0, 1.0)
     };
     ShapedRun {
         clusters,
@@ -1200,6 +1204,7 @@ fn build_shaped_run(
         hyphen_glyphs,
         hyphen_advance,
         hyphen_face_index,
+        hyphen_size_scale,
         hyphen_limit_lines: used.hyphenate_limit_lines,
     }
 }
@@ -1434,17 +1439,10 @@ fn strut(ctx: &LineContext<'_>) -> Strut {
 
 /// Font content ascent, descent, and line gap at `size`, in pixels.
 fn font_line(fonts: &FontSet, font: &FontQuery, size: f64) -> (f64, f64, f64) {
-    let index = fonts.match_family(font).unwrap_or(0);
-    let Some(face) = fonts.get(index) else {
+    fonts.first_available_line(font, size).unwrap_or_else(|| {
         let ascent = size * 0.8;
-        return (ascent, size - ascent, 0.0);
-    };
-    let (ascent, descent, gap) = face.line_box();
-    (
-        face.scale_px(ascent, size),
-        face.scale_px(descent.abs(), size),
-        face.scale_px(gap, size),
-    )
+        (ascent, size - ascent, 0.0)
+    })
 }
 
 /// Ascent and descent of an inline strut.
@@ -2533,6 +2531,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                     advance: hg.advance,
                     missing: hg.missing,
                     face_index: Some(shaped.hyphen_face_index),
+                    size_scale: shaped.hyphen_size_scale,
                 });
                 self.pen += hg.advance;
             }
@@ -2854,6 +2853,7 @@ pub(crate) fn paint_cluster(
             advance: glyph.advance,
             missing: glyph.missing,
             face_index: Some(cluster.face_index),
+            size_scale: cluster.size_scale,
         });
         *pen += glyph.advance;
     }

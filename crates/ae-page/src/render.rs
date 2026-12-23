@@ -126,13 +126,14 @@ use ae_text::TextError;
 pub use crate::load::net_loader::SharedSubresourceCache;
 
 use crate::frames::{LoadedFrame, rasterize_nested_frames, sync_live_frames};
+use crate::glyph_text::{GlyphText, PaletteRules};
 use crate::layout::{
     Cascade, PageLayout, layout_page_with_frames, layout_with_clamped_scroll, resolve_styles,
 };
 use crate::load::{OpenedLoader, open_loader, open_loader_with_profile};
 use crate::paint::{
-    CachedFontSet, GlyphText, compute_resource_signature, encode_rgba_png,
-    rasterize_document_image, rasterize_document_image_with_glyph_cache,
+    CachedFontSet, compute_resource_signature, encode_rgba_png, rasterize_document_image,
+    rasterize_document_image_with_glyph_cache,
 };
 use crate::script::{prepare_document_loop, prepare_xhtml_document_loop, run_interaction_probe};
 use crate::settle::{PostLoadReport, has_reftest_wait_class};
@@ -564,6 +565,9 @@ pub struct PreparedLiveScene {
     pub styles: Arc<StyleMap>,
     /// Assembled font set (including any authored `@font-face` faces).
     pub fonts: Arc<FontSet>,
+    /// The document's `@font-palette-values` rules, which
+    /// [`GlyphText`] resolves `font-palette` against.
+    pub palette_rules: PaletteRules,
     /// Un-scrolled document-space fragment tree.
     pub fragment_tree: ae_layout::FragmentTree,
     /// Decoded `<img>`, inline `<svg>`, `<canvas>`, and nested frame bitmaps.
@@ -709,7 +713,7 @@ impl LiveRenderCache {
         let glyph_bytes = self
             .glyph_text
             .as_ref()
-            .map_or(0, |gt| gt.atlas.len().saturating_mul(256));
+            .map_or(0, |gt| gt.atlas().len().saturating_mul(256));
         image_bytes.saturating_add(glyph_bytes)
     }
 
@@ -971,6 +975,7 @@ pub fn prepare_live_document_scene(
     );
     let resource_revision = cache.update_resource_revision(resource_sig);
     Ok(PreparedLiveScene {
+        palette_rules: PaletteRules::collect(&cascade.sheets),
         styles: Arc::new(cascade.styles),
         fonts,
         fragment_tree: laid.fragment_tree,

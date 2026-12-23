@@ -52,6 +52,7 @@ fn face() -> FontFaceId {
         oblique_deg: None,
         stretch: 100.0,
         size_px: 16.0,
+        glyph_scale: 1.0,
         face_index: None,
         variations: Vec::new(),
         optical_sizing: true,

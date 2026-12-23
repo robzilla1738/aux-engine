@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 use skrifa::raw::model::Blob;
 
 use crate::error::TextError;
-use crate::face::{Face, FontQuery, GenericFamily, generic_default_rank, weight_rank};
+use crate::face::{Face, FontQuery, GenericFamily, generic_default_rank};
+use crate::matching::weight_rank;
 
 /// A face Core Text (or another enumerator) can load from a file.
 #[derive(Debug, Clone, PartialEq)]

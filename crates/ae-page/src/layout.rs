@@ -514,6 +514,7 @@ pub(crate) fn layout_page_with_frames(
         base.system_fonts,
         caches.brokered_fonts.as_ref(),
         &cascade.sheets,
+        &cascade.media,
         &charset,
         page_loader,
         Some(&mut caches.font_set),

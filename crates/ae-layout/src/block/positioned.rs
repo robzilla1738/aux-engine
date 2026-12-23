@@ -1396,15 +1396,11 @@ fn line_box_height(used: &UsedStyle, fonts: &FontSet) -> f64 {
     if let Some(height) = used.line_height {
         return height.max(0.0);
     }
-    let index = fonts.match_family(&used.font).unwrap_or(0);
-    let Some(face) = fonts.get(index) else {
-        return used.font_size;
-    };
-    let (ascent, descent, gap) = face.line_box();
-    let ascent = face.scale_px(ascent, used.font_size);
-    let descent = face.scale_px(descent.abs(), used.font_size);
-    let gap = face.scale_px(gap, used.font_size);
-    (ascent + descent + gap).max(0.0)
+    fonts
+        .first_available_line(&used.font, used.font_size)
+        .map_or(used.font_size, |(ascent, descent, gap)| {
+            (ascent + descent + gap).max(0.0)
+        })
 }
 
 /// A specified length outcome with no percentage basis, for the intrinsic.

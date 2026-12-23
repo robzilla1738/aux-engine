@@ -273,6 +273,13 @@ impl LengthUnit {
         )
     }
 
+    /// Returns `true` for the units whose size comes from glyph metrics
+    /// (CSS Values 4 §6.1.1).
+    #[must_use]
+    pub const fn is_font_metric(self) -> bool {
+        matches!(self, Self::Ex | Self::Cap | Self::Ch | Self::Ic)
+    }
+
     /// Returns `true` if this is a viewport-percentage length unit (CSS Values 4 §5.1.2).
     #[must_use]
     pub const fn is_viewport_relative(self) -> bool {
@@ -2289,25 +2296,30 @@ impl LengthPercentage {
         }
     }
 
-    /// Returns `true` when this value contains a `ch` font-relative length.
+    /// Returns `true` when this value holds an `ex`, `cap`, `ch` or `ic`
+    /// length, whose size only the element's font can give.
     #[must_use]
-    pub fn contains_ch(&self) -> bool {
+    pub fn contains_font_metric_unit(&self) -> bool {
         match self {
-            Self::Length(_, LengthUnit::Ch) => true,
-            Self::Calc(expr) => expr.contains_ch(),
-            _ => false,
+            Self::Length(_, unit) => unit.is_font_metric(),
+            Self::Calc(expr) => expr.contains_font_metric_unit(),
+            Self::Percentage(_) => false,
         }
     }
 
-    /// Rewrites every `ch` leaf into CSS `px` using the resolved `'0'` glyph
-    /// advance `ch_px` (CSS Values 4 §6.1.1).
+    /// Rewrites every font-metric leaf into CSS `px`, taking the size of one
+    /// unit from `px_per` (CSS Values 4 §6.1.1). A unit `px_per` cannot size
+    /// stays as written.
     #[must_use]
-    pub fn absolutize_ch(&self, ch_px: f64) -> Self {
+    pub fn absolutize_font_metrics(&self, px_per: &dyn Fn(LengthUnit) -> Option<f64>) -> Self {
         match self {
-            Self::Length(v, LengthUnit::Ch) => Self::Length(*v * ch_px, LengthUnit::Px),
+            Self::Length(value, unit) if unit.is_font_metric() => match px_per(*unit) {
+                Some(px) => Self::Length(*value * px, LengthUnit::Px),
+                None => self.clone(),
+            },
             Self::Calc(expr) => {
                 let mut cloned = expr.clone();
-                cloned.absolutize_ch(ch_px);
+                cloned.absolutize_font_metrics(px_per);
                 Self::Calc(cloned)
             }
             other => other.clone(),
@@ -2379,11 +2391,11 @@ impl CalcExpr {
         }
     }
 
-    /// Returns `true` if any leaf in this expression uses `LengthUnit::Ch`.
+    /// Returns `true` if any leaf in this expression is a font-metric unit.
     #[must_use]
-    pub fn contains_ch(&self) -> bool {
+    pub fn contains_font_metric_unit(&self) -> bool {
         match self {
-            Self::Length(_, LengthUnit::Ch) => true,
+            Self::Length(_, unit) => unit.is_font_metric(),
             Self::Add(a, b)
             | Self::Sub(a, b)
             | Self::Mul(a, b)
@@ -2391,12 +2403,14 @@ impl CalcExpr {
             | Self::Atan2(a, b)
             | Self::Pow(a, b)
             | Self::Mod(a, b)
-            | Self::Rem(a, b) => a.contains_ch() || b.contains_ch(),
+            | Self::Rem(a, b) => a.contains_font_metric_unit() || b.contains_font_metric_unit(),
             Self::Min(items) | Self::Max(items) | Self::Hypot(items) => {
-                items.iter().any(Self::contains_ch)
+                items.iter().any(Self::contains_font_metric_unit)
             }
             Self::Clamp { min, val, max } => {
-                min.contains_ch() || val.contains_ch() || max.contains_ch()
+                min.contains_font_metric_unit()
+                    || val.contains_font_metric_unit()
+                    || max.contains_font_metric_unit()
             }
             Self::Sin(x)
             | Self::Cos(x)
@@ -2407,12 +2421,17 @@ impl CalcExpr {
             | Self::Sqrt(x)
             | Self::Exp(x)
             | Self::Abs(x)
-            | Self::Sign(x) => x.contains_ch(),
-            Self::Log(x, base) => x.contains_ch() || base.as_deref().is_some_and(Self::contains_ch),
-            Self::Round(_, a, b) => a.contains_ch() || b.as_deref().is_some_and(Self::contains_ch),
+            | Self::Sign(x) => x.contains_font_metric_unit(),
+            Self::Log(x, base) => {
+                x.contains_font_metric_unit()
+                    || base.as_deref().is_some_and(Self::contains_font_metric_unit)
+            }
+            Self::Round(_, a, b) => {
+                a.contains_font_metric_unit()
+                    || b.as_deref().is_some_and(Self::contains_font_metric_unit)
+            }
             Self::Number(_)
             | Self::Percentage(_)
-            | Self::Length(_, _)
             | Self::Angle(_)
             | Self::Time(_)
             | Self::Resolution(_)
@@ -2421,14 +2440,19 @@ impl CalcExpr {
         }
     }
 
-    /// Rewrites every `ch` length leaf in place into CSS `px` using `ch_px`.
+    /// Rewrites every font-metric leaf in place into CSS `px`, taking the size
+    /// of one unit from `px_per`.
     ///
-    /// Spec: W3C CSS Values and Units Module Level 4 §6.1.1.
-    pub fn absolutize_ch(&mut self, ch_px: f64) {
+    /// Spec: CSS Values 4 §6.1.1.
+    pub fn absolutize_font_metrics(&mut self, px_per: &dyn Fn(LengthUnit) -> Option<f64>) {
         match self {
-            Self::Length(value, LengthUnit::Ch) => {
-                *value *= ch_px;
-                *self = Self::Length(*value, LengthUnit::Px);
+            Self::Length(value, unit) => {
+                if unit.is_font_metric()
+                    && let Some(px) = px_per(*unit)
+                {
+                    *value *= px;
+                    *unit = LengthUnit::Px;
+                }
             }
             Self::Add(a, b)
             | Self::Sub(a, b)
@@ -2438,18 +2462,18 @@ impl CalcExpr {
             | Self::Pow(a, b)
             | Self::Mod(a, b)
             | Self::Rem(a, b) => {
-                a.absolutize_ch(ch_px);
-                b.absolutize_ch(ch_px);
+                a.absolutize_font_metrics(px_per);
+                b.absolutize_font_metrics(px_per);
             }
             Self::Min(items) | Self::Max(items) | Self::Hypot(items) => {
                 for item in items {
-                    item.absolutize_ch(ch_px);
+                    item.absolutize_font_metrics(px_per);
                 }
             }
             Self::Clamp { min, val, max } => {
-                min.absolutize_ch(ch_px);
-                val.absolutize_ch(ch_px);
-                max.absolutize_ch(ch_px);
+                min.absolutize_font_metrics(px_per);
+                val.absolutize_font_metrics(px_per);
+                max.absolutize_font_metrics(px_per);
             }
             Self::Sin(x)
             | Self::Cos(x)
@@ -2460,22 +2484,21 @@ impl CalcExpr {
             | Self::Sqrt(x)
             | Self::Exp(x)
             | Self::Abs(x)
-            | Self::Sign(x) => x.absolutize_ch(ch_px),
+            | Self::Sign(x) => x.absolutize_font_metrics(px_per),
             Self::Log(x, base) => {
-                x.absolutize_ch(ch_px);
+                x.absolutize_font_metrics(px_per);
                 if let Some(base) = base {
-                    base.absolutize_ch(ch_px);
+                    base.absolutize_font_metrics(px_per);
                 }
             }
             Self::Round(_, a, b) => {
-                a.absolutize_ch(ch_px);
+                a.absolutize_font_metrics(px_per);
                 if let Some(b) = b {
-                    b.absolutize_ch(ch_px);
+                    b.absolutize_font_metrics(px_per);
                 }
             }
             Self::Number(_)
             | Self::Percentage(_)
-            | Self::Length(_, _)
             | Self::Angle(_)
             | Self::Time(_)
             | Self::Resolution(_)

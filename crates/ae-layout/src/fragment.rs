@@ -49,6 +49,10 @@ pub struct PositionedGlyph {
     pub missing: bool,
     /// Index into the [`ae_text::FontSet`] that shaped this glyph (`None` if synthetic).
     pub face_index: Option<usize>,
+    /// Size the glyph was shaped at over the element's computed `font-size`:
+    /// `1.0` unless `font-size-adjust`, `size-adjust`, or a synthesized small
+    /// capital, subscript, or superscript changed it.
+    pub size_scale: f64,
 }
 
 /// What a fragment generated.

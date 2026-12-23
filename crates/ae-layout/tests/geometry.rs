@@ -17549,6 +17549,51 @@ fn flex_justify_content_right_and_safe_alignment() -> Result<(), String> {
 }
 
 #[test]
+fn ex_and_cap_units_use_the_font_metrics() -> Result<(), String> {
+    // Spec: CSS Values and Units Level 4 §6.1.1 — `ex` is the used x-height and
+    // `cap` the cap height of the first available font, both of which
+    // `font-size-adjust` rescales.
+    let font_set = fonts()?;
+    let base = ae_text::FontQuery {
+        families: vec!["sans-serif".to_owned()],
+        size_px: 100.0,
+        ..ae_text::FontQuery::default()
+    };
+    let measure = |metric| {
+        font_set
+            .font_unit_px(&base, 100.0, metric)
+            .ok_or_else(|| "builtin sans-serif has no metric".to_owned())
+    };
+    let ex = measure(ae_text::AdjustMetric::ExHeight)?;
+    let cap = measure(ae_text::AdjustMetric::CapHeight)?;
+    let size = |adjust: &str| -> Result<(f64, f64), String> {
+        let box_style = styles(&[
+            ("display", "block"),
+            ("font-family", "sans-serif"),
+            ("font-size", "100px"),
+            ("font-size-adjust", adjust),
+            ("width", "2ex"),
+            ("height", "2cap"),
+        ]);
+        let laid = layout(
+            &element(&box_style, Vec::new()),
+            &font_set,
+            &ConstraintSpace::horizontal(500.0),
+        )
+        .map_err(|err| err.to_string())?;
+        let rect = laid.fragment_tree.root.rect;
+        Ok((rect.width, rect.height))
+    };
+    let (width, height) = size("none")?;
+    near("2ex width", width, 2.0 * ex)?;
+    near("2cap height", height, 2.0 * cap)?;
+    // An adjusted x-height of 0.8 em makes `1ex` 80px whatever the font's own.
+    let (adjusted, _) = size("0.8")?;
+    near("adjusted 2ex width", adjusted, 160.0)?;
+    Ok(())
+}
+
+#[test]
 fn ch_unit_uses_font_zero_glyph_advance() -> Result<(), String> {
     // Spec: CSS Values and Units Level 4 §6.1.1 — `ch` equals the advance
     // measure of the `"0"` (U+0030) glyph in the element's used font rather

@@ -7,6 +7,7 @@
 
 mod color_glyph;
 pub mod frames;
+pub mod glyph_text;
 pub mod layout;
 pub mod load;
 pub mod net_fetch;

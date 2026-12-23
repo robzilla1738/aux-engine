@@ -16,7 +16,8 @@ use ae_base::NodeSlot;
 use ae_base::fast_hash::{FastHashMap, FastHashState};
 use ae_style::computed::ComputedStyle;
 use ae_text::{
-    BaseDirection, FontQuery, FontSet, ShapedText, UnicodeBidi, shape_text_with_settings,
+    BaseDirection, FontQuery, FontSet, FontTuning, ShapedText, UnicodeBidi,
+    shape_text_with_settings,
 };
 
 use crate::block::LaidBox;
@@ -85,6 +86,7 @@ struct ShapeEntry {
     direction: u8,
     unicode_bidi: u8,
     lang: Option<String>,
+    tuning: FontTuning,
     variations: Vec<(String, u32)>,
     features: Vec<([u8; 4], u32)>,
     shaped: Arc<ShapedText>,
@@ -110,6 +112,7 @@ impl ShapeEntry {
             direction: direction_tag(query.direction),
             unicode_bidi: bidi_tag(query.unicode_bidi),
             lang: query.lang.clone(),
+            tuning: query.tuning.clone(),
             variations: query
                 .variations
                 .iter()
@@ -156,6 +159,7 @@ fn shape_hash(text: &str, query: &FontQuery, features: &BTreeMap<[u8; 4], u32>) 
     direction_tag(query.direction).hash(&mut hasher);
     bidi_tag(query.unicode_bidi).hash(&mut hasher);
     query.lang.hash(&mut hasher);
+    query.tuning.hash(&mut hasher);
     query.variations.len().hash(&mut hasher);
     for (axis, val) in &query.variations {
         axis.hash(&mut hasher);
@@ -186,6 +190,7 @@ fn entry_matches(
         && entry.direction == direction_tag(query.direction)
         && entry.unicode_bidi == bidi_tag(query.unicode_bidi)
         && entry.lang == query.lang
+        && entry.tuning == query.tuning
         && entry.families == query.families
         && entry.variations.len() == query.variations.len()
         && entry

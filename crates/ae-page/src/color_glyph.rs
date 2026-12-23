@@ -20,27 +20,37 @@ const MAX_BITMAP_BYTES: usize = 16 * 1024 * 1024;
 
 /// One parsed `@font-palette-values` rule (CSS Fonts 4 §9.2).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PaletteValuesRule {
+struct PaletteValuesRule {
     /// Case-sensitive `<dashed-ident>` name including the `--`.
-    pub(crate) name: String,
+    name: String,
     /// Parsed descriptors.
-    pub(crate) values: ae_css::font_face::FontPaletteValues,
+    values: ae_css::font_face::FontPaletteValues,
 }
 
-/// Collects every `@font-palette-values` rule of `sheets` in source order.
-pub(crate) fn collect_palette_rules(
-    sheets: &[Arc<ae_css::stylesheet::Stylesheet>],
-) -> Vec<PaletteValuesRule> {
-    let mut rules = Vec::new();
-    for sheet in sheets {
-        for rule in &sheet.font_palette_values {
-            rules.push(PaletteValuesRule {
-                name: rule.name.clone(),
-                values: ae_css::font_face::parse_font_palette_values(&rule.descriptors),
-            });
-        }
+/// Every `@font-palette-values` rule of a document in source order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaletteRules(Vec<PaletteValuesRule>);
+
+impl PaletteRules {
+    /// Collects the rules `sheets` declare.
+    #[must_use]
+    pub fn collect(sheets: &[Arc<ae_css::stylesheet::Stylesheet>]) -> Self {
+        Self(
+            sheets
+                .iter()
+                .flat_map(|sheet| &sheet.font_palette_values)
+                .map(|rule| PaletteValuesRule {
+                    name: rule.name.clone(),
+                    values: ae_css::font_face::parse_font_palette_values(&rule.descriptors),
+                })
+                .collect(),
+        )
     }
-    rules
+
+    /// The `CPAL` selection `mode` means for `face`.
+    pub(crate) fn resolve(&self, mode: &FontPaletteMode, face: &Face) -> FontPaletteSelection {
+        resolve_palette_mode(mode, face, &self.0)
+    }
 }
 
 /// Resolves a computed `font-palette` value to `ae-text`'s `CPAL` selector
@@ -50,7 +60,7 @@ pub(crate) fn collect_palette_rules(
 /// Spec: CSS Fonts 4 §9.1–§9.2. A `<dashed-ident>` that names no rule for
 /// the face's family, and a `palette-mix()` whose face has no palettes,
 /// behave as `normal`.
-pub(crate) fn resolve_palette_mode(
+fn resolve_palette_mode(
     mode: &FontPaletteMode,
     face: &Face,
     rules: &[PaletteValuesRule],

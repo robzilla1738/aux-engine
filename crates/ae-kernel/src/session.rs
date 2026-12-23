@@ -448,6 +448,11 @@ struct SiteProcesses {
     browser_kernel: Option<(Arc<Mutex<BrowserKernel>>, TabId)>,
     assignments: HashMap<AgentClusterKey, ProcessId>,
     handles: HashMap<ProcessId, ProcHandle>,
+    /// Host-brokered `AEFB` font bundle, attached to every renderer before
+    /// its first document — late site assignments, warm spares and crash
+    /// restarts included (`R03`). Fonts must not change across a cross-site
+    /// navigation.
+    font_bundle: Option<Arc<[u8]>>,
 }
 
 impl SiteProcesses {
@@ -455,6 +460,7 @@ impl SiteProcesses {
         Self {
             pool,
             browser_kernel: None,
+            font_bundle: None,
             assignments: HashMap::new(),
             handles: HashMap::new(),
         }
@@ -474,6 +480,7 @@ impl SiteProcesses {
         Self {
             pool: RendererPool::in_process_ipc(),
             browser_kernel: Some((kernel, tab_id)),
+            font_bundle: None,
             assignments,
             handles,
         }
@@ -484,6 +491,26 @@ impl SiteProcesses {
             return Ok(());
         }
         self.pool.warm_spare()
+    }
+
+    /// Stores the host font bundle and attaches it to every live renderer;
+    /// renderers assigned or restarted later receive it before their first
+    /// document (`R03`).
+    fn set_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
+        self.font_bundle = Some(Arc::from(bundle));
+        let ids: Vec<ProcessId> = self.handles.keys().copied().collect();
+        for id in ids {
+            self.attach_fonts_to(id)?;
+        }
+        Ok(())
+    }
+
+    /// Attaches the stored font bundle (when any) to one renderer.
+    fn attach_fonts_to(&mut self, process_id: ProcessId) -> Result<(), KernelError> {
+        let Some(bundle) = self.font_bundle.clone() else {
+            return Ok(());
+        };
+        self.handle(process_id)?.attach_font_bundle(&bundle)
     }
 
     fn assign(
@@ -522,6 +549,7 @@ impl SiteProcesses {
             }
             self.handles.insert(process_id, ProcHandle::Shared(shared));
             self.assignments.insert(destination, process_id);
+            self.attach_fonts_to(process_id)?;
             return Ok(process_id);
         }
 
@@ -540,6 +568,7 @@ impl SiteProcesses {
         self.handles
             .insert(process_id, ProcHandle::Owned(Box::new(handle)));
         self.assignments.insert(destination, process_id);
+        self.attach_fonts_to(process_id)?;
         Ok(process_id)
     }
 
@@ -585,6 +614,7 @@ impl SiteProcesses {
                 self.assignments.insert(key, new_pid);
             }
             self.handles.insert(new_pid, ProcHandle::Shared(shared));
+            self.attach_fonts_to(new_pid)?;
             return Ok(new_pid);
         }
 
@@ -602,6 +632,7 @@ impl SiteProcesses {
         }
         self.handles
             .insert(new_pid, ProcHandle::Owned(Box::new(replacement)));
+        self.attach_fonts_to(new_pid)?;
         Ok(new_pid)
     }
 
@@ -1227,16 +1258,17 @@ impl IsolatedSession {
         self.submit_load_at(frame, url, html, view, nav, first_frame, trace, now)
     }
 
-    /// Sends a host-brokered `AEFB` font bundle over read-only sealed SHM to `process`.
+    /// Delivers a host-brokered `AEFB` font bundle over read-only sealed SHM
+    /// to every renderer of this session, present and future.
     ///
     /// # Errors
-    /// Returns [`KernelError`] if `process` is unknown or SHM transfer fails.
-    pub fn attach_font_bundle(
-        &mut self,
-        process: ProcessId,
-        bundle: &[u8],
-    ) -> Result<(), KernelError> {
-        self.processes.handle(process)?.attach_font_bundle(bundle)
+    /// Returns [`KernelError`] when the SHM transfer fails.
+    pub fn attach_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
+        // The session keeps the bundle so every renderer assigned later —
+        // cross-site navigations, warm spares and crash restarts included —
+        // receives it before its first document (`R03`); a page's fonts must
+        // not change when its site changes.
+        self.processes.set_font_bundle(bundle)
     }
 
     /// Submits a load for an explicit `(view, nav)`.

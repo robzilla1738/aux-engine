@@ -13,6 +13,7 @@
 //! `         [--shell-bin <ae-shell>] [--renderer-bin <ae-renderer>]`
 //! `         [--chrome-bin <chrome>] [--chromedriver-bin <chromedriver>]`
 //! `         [--chrome-headless] [--skip-browser-labs] [--negative-control]`
+//! `         [--launches N]`
 //!
 //! The memory lab launches `ae-shell perf-lab` with 1, 10 and 50 real tabs,
 //! settles by event, and sums PSS over the whole process tree. When the
@@ -21,7 +22,9 @@
 //! record or print any claim against Chrome from such a host.
 //!
 //! `--negative-control` runs the memory lab with one leaked document per tab
-//! and exits zero only when that deliberate break turns the gate red.
+//! and the startup lab against a page whose first paint is synchronously
+//! delayed, exiting zero only when both deliberate breaks turn their gates
+//! red.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -47,9 +50,10 @@ use ae_testing::receipt::{
     write_receipt_for_report,
 };
 use ae_testing::startup::{
-    COLD_START_BUDGET_NS, ColdStartSample, SPARE_ASSIGN_BUDGET_NS, SpareAssignSample,
-    check_cold_start, check_spare_assign, locate_renderer_binary, sample_cold_start,
-    sample_spare_assign,
+    COLD_START_BUDGET_NS, CONTROL_DELAY_MS, PageCacheMode, SPARE_ASSIGN_BUDGET_NS,
+    STARTUP_MIN_LAUNCHES, SpareAssignSample, StartupError, StartupRun, check_spare_assign,
+    check_startup_budget, control_page_html, locate_renderer_binary, run_startup_series,
+    sample_spare_assign, startup_page_html,
 };
 
 /// Stable schema identifier of the lab evidence document.
@@ -57,6 +61,12 @@ const LAB_SCHEMA: &str = "aux-engine-perf-lab/2";
 
 /// Path the memory fixture page is served at.
 const MEMORY_PAGE_PATH: &str = "/memlab/article.html";
+
+/// Path the startup page is served at.
+const STARTUP_PAGE_PATH: &str = "/startlab/page.html";
+
+/// Path the delayed negative-control startup page is served at.
+const STARTUP_CONTROL_PATH: &str = "/startlab/control.html";
 
 /// How the run exits: report only, enforce gates, or prove the deliberate
 /// break turns the gates red.
@@ -77,6 +87,7 @@ struct LabArgs {
     chromedriver_bin: Option<PathBuf>,
     chrome_headless: bool,
     skip_browser_labs: bool,
+    launches: usize,
 }
 
 impl LabArgs {
@@ -104,6 +115,7 @@ fn parse_args(args: &[String]) -> Result<LabArgs, String> {
     let mut chromedriver_bin = None;
     let mut chrome_headless = false;
     let mut skip_browser_labs = false;
+    let mut launches = STARTUP_MIN_LAUNCHES;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -154,6 +166,13 @@ fn parse_args(args: &[String]) -> Result<LabArgs, String> {
             "--chrome-headless" => chrome_headless = true,
             "--skip-browser-labs" => skip_browser_labs = true,
             "--negative-control" => exit_policy = ExitPolicy::NegativeControl,
+            "--launches" => {
+                index += 1;
+                launches = parse_positive(
+                    args.get(index).ok_or("missing --launches value")?,
+                    "--launches",
+                )?;
+            }
             other => return Err(format!("unknown argument '{other}'")),
         }
         index += 1;
@@ -168,6 +187,7 @@ fn parse_args(args: &[String]) -> Result<LabArgs, String> {
         chromedriver_bin,
         chrome_headless,
         skip_browser_labs,
+        launches,
     })
 }
 
@@ -231,8 +251,23 @@ struct MemoryLabOutcome {
     leaked: bool,
 }
 
+/// Everything the startup lab measured.
+struct StartupLabOutcome {
+    /// Cold-cache launches, when the host could drop the page cache.
+    cold: Option<StartupRun>,
+    /// Why cold launches could not run, when they could not.
+    cold_unavailable: Option<String>,
+    /// Warm-cache launches.
+    warm: StartupRun,
+    /// Delayed-page control launches (negative-control mode only).
+    control: Option<StartupRun>,
+    /// Launches per series.
+    launches: usize,
+}
+
 struct LabInputs {
-    cold: ColdStartSample,
+    startup: Option<StartupLabOutcome>,
+    startup_unavailable: Option<String>,
     spare: Option<SpareAssignSample>,
     memory: Option<MemoryLabOutcome>,
     memory_unavailable: Option<String>,
@@ -251,11 +286,11 @@ fn execute() -> Result<(), String> {
 
     let workload = local_workload();
     let report = run_workload(&workload, parsed.options).map_err(|error| error.to_string())?;
-    let cold = sample_cold_start().map_err(|error| error.to_string())?;
     let spare = match locate_renderer_binary() {
         Ok(binary) => Some(sample_spare_assign(&binary).map_err(|error| error.to_string())?),
         Err(_) => None,
     };
+    let (startup, startup_unavailable) = run_startup_lab(&parsed)?;
     let (memory, memory_unavailable) = run_memory_lab(&parsed)?;
     let mut frames = Vec::with_capacity(FRAME_TRACE_RATES_HZ.len());
     for hz in FRAME_TRACE_RATES_HZ {
@@ -267,7 +302,8 @@ fn execute() -> Result<(), String> {
         energy.push(audit_tab_mix(active, occluded).map_err(|error| error.to_string())?);
     }
     let inputs = LabInputs {
-        cold,
+        startup,
+        startup_unavailable,
         spare,
         memory,
         memory_unavailable,
@@ -295,7 +331,7 @@ fn finish(parsed: &LabArgs, inputs: &LabInputs, gates: &[Gate]) -> Result<(), St
         let mut out = std::io::stdout().lock();
         let _ = writeln!(
             out,
-            "perf-lab: the negative control turned the memory gate red (as it must)"
+            "perf-lab: both negative controls turned their gates red (as they must)"
         );
         return Ok(());
     }
@@ -309,7 +345,7 @@ fn finish(parsed: &LabArgs, inputs: &LabInputs, gates: &[Gate]) -> Result<(), St
     Ok(())
 }
 
-/// Verifies the deliberate break turned the memory gate red.
+/// Verifies both deliberate breaks turned their gates red.
 fn check_negative_controls(inputs: &LabInputs) -> Result<(), String> {
     let Some(memory) = &inputs.memory else {
         return Err("negative control needs the memory lab to run".to_owned());
@@ -320,7 +356,85 @@ fn check_negative_controls(inputs: &LabInputs) -> Result<(), String> {
                 .to_owned(),
         );
     }
+    let Some(startup) = &inputs.startup else {
+        return Err("negative control needs the startup lab to run".to_owned());
+    };
+    let Some(control) = &startup.control else {
+        return Err("negative control needs the delayed-page startup series".to_owned());
+    };
+    if check_startup_budget(control) {
+        return Err(format!(
+            "negative control failed: the {CONTROL_DELAY_MS}ms-delayed page stayed inside \
+             the startup budget"
+        ));
+    }
+    // Sensitivity over raw attempts: the injected delay dwarfs host noise,
+    // and a stolen-CPU host may never produce undisturbed launches.
+    let control_p50 = control.percentile_wall_ns_raw(50);
+    let warm_p50 = startup.warm.percentile_wall_ns_raw(50);
+    let injected_ns = CONTROL_DELAY_MS.saturating_mul(1_000_000);
+    if control_p50 < warm_p50.saturating_add(injected_ns / 2) {
+        return Err(format!(
+            "negative control failed: delayed-page raw p50 {control_p50}ns grew less than \
+             half the injected {injected_ns}ns over the warm raw p50 {warm_p50}ns"
+        ));
+    }
     Ok(())
+}
+
+/// Runs the real startup lab (process launch to first presented frame).
+fn run_startup_lab(
+    parsed: &LabArgs,
+) -> Result<(Option<StartupLabOutcome>, Option<String>), String> {
+    if parsed.skip_browser_labs {
+        return Ok((None, Some("--skip-browser-labs".to_owned())));
+    }
+    let aux = match resolve_aux_config(parsed) {
+        Ok(config) => config,
+        Err(error) => {
+            if parsed.negative_control() {
+                return Err(error.to_string());
+            }
+            return Ok((None, Some(error.to_string())));
+        }
+    };
+    let server = FixtureServer::start(vec![
+        (STARTUP_PAGE_PATH.to_owned(), startup_page_html()),
+        (
+            STARTUP_CONTROL_PATH.to_owned(),
+            control_page_html(CONTROL_DELAY_MS),
+        ),
+    ])
+    .map_err(|error| error.to_string())?;
+    let url = server.url(STARTUP_PAGE_PATH);
+    let launches = parsed.launches;
+    let warm = run_startup_series(&aux, &url, launches, PageCacheMode::Warm)
+        .map_err(|error| error.to_string())?;
+    let (cold, cold_unavailable) =
+        match run_startup_series(&aux, &url, launches, PageCacheMode::Cold) {
+            Ok(run) => (Some(run), None),
+            Err(StartupError::ColdCacheUnavailable(reason)) => (None, Some(reason)),
+            Err(error) => return Err(error.to_string()),
+        };
+    let control = if parsed.negative_control() {
+        let control_url = server.url(STARTUP_CONTROL_PATH);
+        Some(
+            run_startup_series(&aux, &control_url, launches, PageCacheMode::Warm)
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
+    Ok((
+        Some(StartupLabOutcome {
+            cold,
+            cold_unavailable,
+            warm,
+            control,
+            launches,
+        }),
+        None,
+    ))
 }
 
 /// Runs the real multi-tab memory lab; `Ok((None, Some(reason)))` records an
@@ -448,14 +562,7 @@ fn is_virtualized(host: &HostInfo) -> bool {
 
 fn evaluate_gates(inputs: &LabInputs) -> Vec<Gate> {
     let mut gates = Vec::new();
-    gates.push(Gate {
-        name: "cold_start_lt_150ms",
-        state: if check_cold_start(&inputs.cold) {
-            GateState::Pass
-        } else {
-            GateState::Fail(format!("{}ns exceeds 150ms", inputs.cold.total_ns))
-        },
-    });
+    push_startup_gates(&mut gates, inputs);
     gates.push(match &inputs.spare {
         Some(sample) => Gate {
             name: "spare_assign_lt_5ms",
@@ -489,6 +596,71 @@ fn evaluate_gates(inputs: &LabInputs) -> Vec<Gate> {
         },
     });
     gates
+}
+
+fn push_startup_gates(gates: &mut Vec<Gate>, inputs: &LabInputs) {
+    let Some(startup) = &inputs.startup else {
+        let reason = inputs
+            .startup_unavailable
+            .clone()
+            .unwrap_or_else(|| "startup lab did not run".to_owned());
+        gates.push(Gate {
+            name: "startup_cold_p50_lt_150ms",
+            state: GateState::Skipped(reason.clone()),
+        });
+        gates.push(Gate {
+            name: "startup_warm_p50_lt_150ms",
+            state: GateState::Skipped(reason),
+        });
+        return;
+    };
+    gates.push(Gate {
+        name: "startup_cold_p50_lt_150ms",
+        state: startup_gate_state(
+            startup,
+            startup.cold.as_ref(),
+            startup.cold_unavailable.as_deref(),
+        ),
+    });
+    gates.push(Gate {
+        name: "startup_warm_p50_lt_150ms",
+        state: startup_gate_state(startup, Some(&startup.warm), None),
+    });
+}
+
+fn startup_gate_state(
+    outcome: &StartupLabOutcome,
+    run: Option<&StartupRun>,
+    unavailable: Option<&str>,
+) -> GateState {
+    let Some(run) = run else {
+        return GateState::Skipped(unavailable.unwrap_or("series did not run").to_owned());
+    };
+    if outcome.launches < STARTUP_MIN_LAUNCHES {
+        return GateState::Skipped(format!(
+            "only {} launches; the gate needs at least {STARTUP_MIN_LAUNCHES}",
+            outcome.launches
+        ));
+    }
+    if !run.host_fit() {
+        return GateState::Skipped(format!(
+            "host unfit: only {} of {} undisturbed launches in {} attempts \
+             (hypervisor steal or scheduler run delay); disturbed times back no verdict",
+            run.fit_samples().len(),
+            run.requested,
+            run.samples.len()
+        ));
+    }
+    if check_startup_budget(run) {
+        GateState::Pass
+    } else {
+        GateState::Fail(format!(
+            "{} undisturbed p50 {}ns exceeds the {COLD_START_BUDGET_NS}ns budget over {} launches",
+            run.mode.label(),
+            run.percentile_wall_ns(50),
+            run.fit_samples().len()
+        ))
+    }
 }
 
 fn push_memory_gates(gates: &mut Vec<Gate>, inputs: &LabInputs) {
@@ -633,26 +805,7 @@ fn lab_json(parsed: &LabArgs, report: &PerfReport, inputs: &LabInputs, gates: &[
         ])),
     );
     root.insert("workload".to_owned(), workload_json(report));
-    root.insert(
-        "cold_start".to_owned(),
-        JsonValue::Object(BTreeMap::from([
-            ("boot_ns".to_owned(), number_u64(inputs.cold.boot_ns)),
-            (
-                "first_eval_ns".to_owned(),
-                number_u64(inputs.cold.first_eval_ns),
-            ),
-            (
-                "first_paint_ns".to_owned(),
-                number_u64(inputs.cold.first_paint_ns),
-            ),
-            ("total_ns".to_owned(), number_u64(inputs.cold.total_ns)),
-            ("budget_ns".to_owned(), number_u64(COLD_START_BUDGET_NS)),
-            (
-                "pass".to_owned(),
-                JsonValue::Bool(check_cold_start(&inputs.cold)),
-            ),
-        ])),
-    );
+    root.insert("startup_lab".to_owned(), startup_lab_json(inputs));
     root.insert(
         "spare".to_owned(),
         inputs.spare.as_ref().map_or(
@@ -697,6 +850,131 @@ fn lab_json(parsed: &LabArgs, report: &PerfReport, inputs: &LabInputs, gates: &[
         JsonValue::Bool(parsed.exit_policy == ExitPolicy::Enforce),
     );
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
+}
+
+fn startup_lab_json(inputs: &LabInputs) -> JsonValue {
+    let Some(startup) = &inputs.startup else {
+        return JsonValue::Object(BTreeMap::from([
+            ("measured".to_owned(), JsonValue::Bool(false)),
+            (
+                "reason".to_owned(),
+                JsonValue::String(
+                    inputs
+                        .startup_unavailable
+                        .clone()
+                        .unwrap_or_else(|| "startup lab did not run".to_owned()),
+                ),
+            ),
+        ]));
+    };
+    let mut object = BTreeMap::from([
+        ("measured".to_owned(), JsonValue::Bool(true)),
+        ("launches".to_owned(), usize_number(startup.launches)),
+        ("budget_ns".to_owned(), number_u64(COLD_START_BUDGET_NS)),
+        ("warm".to_owned(), startup_run_json(&startup.warm)),
+    ]);
+    match (&startup.cold, &startup.cold_unavailable) {
+        (Some(run), _) => {
+            object.insert("cold".to_owned(), startup_run_json(run));
+        }
+        (None, reason) => {
+            object.insert(
+                "cold_unavailable".to_owned(),
+                JsonValue::String(
+                    reason
+                        .clone()
+                        .unwrap_or_else(|| "cold series did not run".to_owned()),
+                ),
+            );
+        }
+    }
+    if let Some(control) = &startup.control {
+        object.insert("negative_control".to_owned(), startup_run_json(control));
+        object.insert(
+            "negative_control_delay_ms".to_owned(),
+            number_u64(CONTROL_DELAY_MS),
+        );
+    }
+    JsonValue::Object(object)
+}
+
+fn startup_run_json(run: &StartupRun) -> JsonValue {
+    JsonValue::Object(BTreeMap::from([
+        (
+            "mode".to_owned(),
+            JsonValue::String(run.mode.label().to_owned()),
+        ),
+        ("requested".to_owned(), usize_number(run.requested)),
+        ("host_fit".to_owned(), JsonValue::Bool(run.host_fit())),
+        (
+            "unfit_discarded".to_owned(),
+            usize_number(run.unfit_discarded()),
+        ),
+        (
+            "fit".to_owned(),
+            JsonValue::Array(
+                run.samples
+                    .iter()
+                    .map(|sample| JsonValue::Bool(sample.is_fit()))
+                    .collect(),
+            ),
+        ),
+        (
+            "steal_cpu_fraction".to_owned(),
+            JsonValue::Array(
+                run.samples
+                    .iter()
+                    .map(|sample| {
+                        sample
+                            .steal_fraction
+                            .map_or(JsonValue::Null, JsonValue::Number)
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "host_steal_ticks".to_owned(),
+            JsonValue::Array(
+                run.samples
+                    .iter()
+                    .map(|sample| sample.steal_ticks.map_or(JsonValue::Null, number_u64))
+                    .collect(),
+            ),
+        ),
+        (
+            "run_delay_ns".to_owned(),
+            JsonValue::Array(
+                run.samples
+                    .iter()
+                    .map(|sample| sample.run_delay_ns.map_or(JsonValue::Null, number_u64))
+                    .collect(),
+            ),
+        ),
+        (
+            "wall_ns".to_owned(),
+            JsonValue::Array(
+                run.samples
+                    .iter()
+                    .map(|sample| number_u64(sample.wall_ns))
+                    .collect(),
+            ),
+        ),
+        (
+            "internal_ns".to_owned(),
+            JsonValue::Array(
+                run.samples
+                    .iter()
+                    .map(|sample| sample.internal_ns.map_or(JsonValue::Null, number_u64))
+                    .collect(),
+            ),
+        ),
+        ("p50_ns".to_owned(), number_u64(run.percentile_wall_ns(50))),
+        ("p95_ns".to_owned(), number_u64(run.percentile_wall_ns(95))),
+        (
+            "pass".to_owned(),
+            JsonValue::Bool(check_startup_budget(run)),
+        ),
+    ]))
 }
 
 fn memory_lab_json(inputs: &LabInputs) -> JsonValue {
@@ -928,11 +1206,31 @@ fn print_summary(report: &PerfReport, inputs: &LabInputs, gates: &[Gate]) {
         micros(report.totals.p50_ns),
         micros(report.totals.p99_ns)
     );
-    let _ = writeln!(
-        stdout,
-        "perf-lab: cold start {} (budget 150ms)",
-        micros(u64_to_f64(inputs.cold.total_ns))
-    );
+    match &inputs.startup {
+        Some(startup) => {
+            print_startup_run(&mut stdout, &startup.warm);
+            match (&startup.cold, &startup.cold_unavailable) {
+                (Some(run), _) => print_startup_run(&mut stdout, run),
+                (None, reason) => {
+                    let _ = writeln!(
+                        stdout,
+                        "perf-lab: startup cold unavailable ({})",
+                        reason.as_deref().unwrap_or("did not run")
+                    );
+                }
+            }
+        }
+        None => {
+            let _ = writeln!(
+                stdout,
+                "perf-lab: startup lab unmeasured ({})",
+                inputs
+                    .startup_unavailable
+                    .as_deref()
+                    .unwrap_or("did not run")
+            );
+        }
+    }
     match &inputs.spare {
         Some(sample) => {
             let _ = writeln!(
@@ -969,6 +1267,29 @@ fn print_summary(report: &PerfReport, inputs: &LabInputs, gates: &[Gate]) {
             GateState::Smoke(detail) => format!("smoke, no claim ({detail})"),
         };
         let _ = writeln!(stdout, "perf-lab: gate {}: {state}", gate.name);
+    }
+}
+
+fn print_startup_run(stdout: &mut impl std::io::Write, run: &StartupRun) {
+    if run.host_fit() {
+        let _ = writeln!(
+            stdout,
+            "perf-lab: startup {} undisturbed p50 {} over {} launches (budget 150ms, {} disturbed discarded)",
+            run.mode.label(),
+            micros(u64_to_f64(run.percentile_wall_ns(50))),
+            run.fit_samples().len(),
+            run.unfit_discarded()
+        );
+    } else {
+        let _ = writeln!(
+            stdout,
+            "perf-lab: startup {} host unfit: {} of {} undisturbed in {} attempts; raw p50 {} recorded, backs no verdict",
+            run.mode.label(),
+            run.fit_samples().len(),
+            run.requested,
+            run.samples.len(),
+            micros(u64_to_f64(run.percentile_wall_ns_raw(50)))
+        );
     }
 }
 

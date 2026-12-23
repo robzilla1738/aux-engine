@@ -65,7 +65,7 @@ compared with a Speedometer score.
 | Corpus | Shape | Gate |
 | --- | --- | --- |
 | `speedometer-local` | dom-create / dom-update / dom-query / dom-events over the real DOM bridge | Throughput ratchet (median+MAD) + p99 tail gate |
-| Startup | `Embed::empty` boot + first `eval_js` + `render_html` first paint | Cold start to first paint **< 150 ms** |
+| Startup | `ae-shell perf-lab` process launch to the first presented frame, >= 30 undisturbed launches per series (a launch with hypervisor steal or heavy scheduler run delay is discarded and repeated, never timed), cold and warm page cache, delayed-page negative control | Cold and warm p50 **< 150 ms** |
 | Spare pool | Pre-warmed `RendererPool` `assign_site` IPC (spawn excluded) | Site-locked assign **< 5 ms** |
 | Memory 1/10/50 tabs | Real kernel tabs in the shipping multi-process browser, whole-tree PSS (`smaps_rollup`; `footprint` on macOS) settled by event; pinned Chrome measured by the same sampler through WebDriver; leak-one-document-per-tab negative control | Marginal PSS/tab inside the committed budget, and **<= 70% of Chromium** on the same host (claims from bare metal only) |
 | Power | Idle / video / scroll capture model + timer-coalescing audit | Energy draw **<= Safari** on Apple Silicon (lab meter; local proxy is informational) |
@@ -132,7 +132,7 @@ renderer in its release build. Check the report for skipped and pending gates.
   (build `ae-shell` and `ae-renderer` release binaries first so the browser
   labs run; add `--chrome-bin`/`--chromedriver-bin` from the pinned oracles
   for the Chrome comparison, and `--negative-control` to prove the deliberate
-  break turns the memory gate red; a virtualized host is
+  breaks turn the memory and startup gates red; a virtualized host is
   recorded as such and never backs a claim against Chrome)
 - `cargo xtask perf [--enforce] [--out <path>]`
 - `tools/perf/lab.sh --out target/lab.json` writes the report and host metadata locally

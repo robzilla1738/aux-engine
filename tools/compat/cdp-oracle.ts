@@ -89,6 +89,108 @@ export interface ChromeBinaryLocation {
   binaryPath: string;
 }
 
+// The page-side halves of a journey, shared by every runner that judges one, so
+// that all of them judge it the same way.
+
+/** Reads the value of the field a text journey typed into. */
+export const TYPED_VALUE_EXPRESSION = `(() => {
+  const el = document.querySelector("[data-aux-journey-target='1']") || document.activeElement;
+  const val = el && "value" in el ? String(el.value ?? "") : (el ? el.textContent || "" : "");
+  return {
+    value: val,
+    activeMatches: el === document.activeElement,
+    finalUrl: location.href
+  };
+})()`;
+
+/** Finds, scrolls to and focuses the first usable text field; answers where it is. */
+export function locateInputExpression(selector: string, textLength: number): string {
+  return `(() => {
+  const sel = ${JSON.stringify(selector)};
+  const minLen = ${textLength};
+  const nodes = Array.from(document.querySelectorAll(sel));
+  const target = nodes.find((el) => {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    const ml = typeof el.maxLength === "number" ? el.maxLength : -1;
+    const lenOk = ml < 0 || ml >= minLen;
+    return r.width > 8 && r.height > 8 && st.visibility !== "hidden" && st.display !== "none" && st.opacity !== "0" && !el.disabled && !el.readOnly && lenOk;
+  });
+  if (!target) return { found: false };
+  target.scrollIntoView({ block: "center", inline: "center" });
+  target.focus();
+  const rect = target.getBoundingClientRect();
+  target.setAttribute("data-aux-journey-target", "1");
+  return {
+    found: true,
+    x: Math.max(1, Math.min(window.innerWidth - 1, Math.round(rect.x + rect.width / 2))),
+    y: Math.max(1, Math.min(window.innerHeight - 1, Math.round(rect.y + rect.height / 2))),
+    tag: target.tagName.toLowerCase(),
+    initialValue: String(target.value ?? "")
+  };
+})()`;
+}
+
+/** Picks the first visible, safe same-origin link; answers where to click it. */
+export function pickLinkExpression(selector: string, allowedOrigins: readonly string[]): string {
+  return `(() => {
+  const allowed = new Set(${JSON.stringify(allowedOrigins)});
+  const current = new URL(location.href);
+  const blockedPattern = /(login|signin|sign-in|signup|sign-up|logout|signout|auth|oauth|cart|checkout|delete|account|createaccount|special:|returnto=)/i;
+  const binaryExt = /\\.(pdf|zip|dmg|tar|gz|png|jpg|jpeg|svg|mp4|xml|rss)$/i;
+  const links = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
+  for (const a of links) {
+    const rawHref = a.getAttribute("href") || "";
+    if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:") || rawHref.startsWith("mailto:") || rawHref.startsWith("tel:")) continue;
+    if ((a.getAttribute("target") || "").toLowerCase() === "_blank") continue;
+    let resolved;
+    try { resolved = new URL(rawHref, location.href); } catch { continue; }
+    if (!allowed.has(resolved.origin)) continue;
+    if (resolved.pathname === current.pathname && resolved.search === current.search) continue;
+    if (binaryExt.test(resolved.pathname)) continue;
+    if (blockedPattern.test(resolved.pathname + resolved.search)) continue;
+    const r = a.getBoundingClientRect();
+    const st = getComputedStyle(a);
+    if (r.width < 12 || r.height < 10 || st.visibility === "hidden" || st.display === "none" || st.opacity === "0") continue;
+    a.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+    const rect = a.getBoundingClientRect();
+    if (rect.width < 12 || rect.height < 10) continue;
+    const cx = Math.max(1, Math.min(window.innerWidth - 1, Math.round(rect.x + rect.width / 2)));
+    const cy = Math.max(1, Math.min(window.innerHeight - 1, Math.round(rect.y + rect.height / 2)));
+    const hit = document.elementFromPoint(cx, cy);
+    if (!hit || (hit !== a && !a.contains(hit))) continue;
+    return {
+      found: true,
+      href: resolved.href,
+      text: (a.innerText || a.textContent || "").trim().slice(0, 60),
+      x: cx,
+      y: cy
+    };
+  }
+  return { found: false };
+})()`;
+}
+
+/** Focuses the first usable control after a scroll; answers the scroll position. */
+export function focusAfterScrollExpression(selector: string): string {
+  return `(() => {
+  const nodes = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
+  const target = nodes.find((el) => {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 4 && r.height > 4 && st.visibility !== "hidden" && st.display !== "none" && !el.disabled;
+  });
+  let focused = false;
+  let tag = "";
+  if (target && "focus" in target) {
+    target.focus();
+    focused = document.activeElement === target;
+    tag = target.tagName.toLowerCase();
+  }
+  return { scrollY: window.scrollY, focused, tag, finalUrl: location.href };
+})()`;
+}
+
 export type JourneyInputKind = "text-input" | "navigate-same-origin-link" | "scroll-and-focus";
 export type JourneyPostconditionKind =
   | "input-value-updated"
@@ -349,7 +451,7 @@ class CdpSession {
   }
 }
 
-const DOM_INSPECT_SCRIPT = `(() => {
+export const DOM_INSPECT_SCRIPT = `(() => {
   const doc = document;
   const body = doc.body;
   const root = doc.documentElement;
@@ -1300,30 +1402,7 @@ export class ChromeOracle {
 
       if (req.input.kind === "text-input") {
         const textToType = req.input.textValue ?? "aux engine";
-        const locateExpr = `(() => {
-          const sel = ${JSON.stringify(req.input.selector)};
-          const minLen = ${textToType.length};
-          const nodes = Array.from(document.querySelectorAll(sel));
-          const target = nodes.find((el) => {
-            const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            const ml = typeof el.maxLength === "number" ? el.maxLength : -1;
-            const lenOk = ml < 0 || ml >= minLen;
-            return r.width > 8 && r.height > 8 && st.visibility !== "hidden" && st.display !== "none" && st.opacity !== "0" && !el.disabled && !el.readOnly && lenOk;
-          });
-          if (!target) return { found: false };
-          target.scrollIntoView({ block: "center", inline: "center" });
-          target.focus();
-          const rect = target.getBoundingClientRect();
-          target.setAttribute("data-aux-journey-target", "1");
-          return {
-            found: true,
-            x: Math.max(1, Math.min(window.innerWidth - 1, Math.round(rect.x + rect.width / 2))),
-            y: Math.max(1, Math.min(window.innerHeight - 1, Math.round(rect.y + rect.height / 2))),
-            tag: target.tagName.toLowerCase(),
-            initialValue: String(target.value ?? "")
-          };
-        })()`;
+        const locateExpr = locateInputExpression(req.input.selector, textToType.length);
         const locEval = await pageSession.call(
           "Runtime.evaluate",
           { expression: locateExpr, returnByValue: true, awaitPromise: false },
@@ -1359,15 +1438,7 @@ export class ChromeOracle {
         out.inputApplied = true;
         out.inputDetail = `typed "${textToType}" into <${optionalString(loc, "tag", "input")}> at (${cx},${cy})`;
 
-        const verifyExpr = `(() => {
-          const el = document.querySelector("[data-aux-journey-target='1']") || document.activeElement;
-          const val = el && "value" in el ? String(el.value ?? "") : (el ? el.textContent || "" : "");
-          return {
-            value: val,
-            activeMatches: el === document.activeElement,
-            finalUrl: location.href
-          };
-        })()`;
+        const verifyExpr = TYPED_VALUE_EXPRESSION;
         const verEval = await pageSession.call(
           "Runtime.evaluate",
           { expression: verifyExpr, returnByValue: true, awaitPromise: false },
@@ -1384,42 +1455,7 @@ export class ChromeOracle {
           (!req.postcondition.mustStayInAllowedOrigins || out.originAllowed);
         out.postconditionDetail = `value="${actualVal.slice(0, 60)}", originAllowed=${out.originAllowed}`;
       } else if (req.input.kind === "navigate-same-origin-link") {
-        const pickLinkExpr = `(() => {
-          const allowed = new Set(${JSON.stringify(req.allowedOrigins)});
-          const current = new URL(location.href);
-          const blockedPattern = /(login|signin|sign-in|signup|sign-up|logout|signout|auth|oauth|cart|checkout|delete|account|createaccount|special:|returnto=)/i;
-          const binaryExt = /\\.(pdf|zip|dmg|tar|gz|png|jpg|jpeg|svg|mp4|xml|rss)$/i;
-          const links = Array.from(document.querySelectorAll(${JSON.stringify(req.input.selector)}));
-          for (const a of links) {
-            const rawHref = a.getAttribute("href") || "";
-            if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:") || rawHref.startsWith("mailto:") || rawHref.startsWith("tel:")) continue;
-            if ((a.getAttribute("target") || "").toLowerCase() === "_blank") continue;
-            let resolved;
-            try { resolved = new URL(rawHref, location.href); } catch { continue; }
-            if (!allowed.has(resolved.origin)) continue;
-            if (resolved.pathname === current.pathname && resolved.search === current.search) continue;
-            if (binaryExt.test(resolved.pathname)) continue;
-            if (blockedPattern.test(resolved.pathname + resolved.search)) continue;
-            const r = a.getBoundingClientRect();
-            const st = getComputedStyle(a);
-            if (r.width < 12 || r.height < 10 || st.visibility === "hidden" || st.display === "none" || st.opacity === "0") continue;
-            a.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
-            const rect = a.getBoundingClientRect();
-            if (rect.width < 12 || rect.height < 10) continue;
-            const cx = Math.max(1, Math.min(window.innerWidth - 1, Math.round(rect.x + rect.width / 2)));
-            const cy = Math.max(1, Math.min(window.innerHeight - 1, Math.round(rect.y + rect.height / 2)));
-            const hit = document.elementFromPoint(cx, cy);
-            if (!hit || (hit !== a && !a.contains(hit))) continue;
-            return {
-              found: true,
-              href: resolved.href,
-              text: (a.innerText || a.textContent || "").trim().slice(0, 60),
-              x: cx,
-              y: cy
-            };
-          }
-          return { found: false };
-        })()`;
+        const pickLinkExpr = pickLinkExpression(req.input.selector, req.allowedOrigins);
         const pickEval = await pageSession.call(
           "Runtime.evaluate",
           { expression: pickLinkExpr, returnByValue: true, awaitPromise: false },
@@ -1542,22 +1578,7 @@ export class ChromeOracle {
           await sleep(350);
         }
 
-        const focusExpr = `(() => {
-          const nodes = Array.from(document.querySelectorAll(${JSON.stringify(req.input.selector)}));
-          const target = nodes.find((el) => {
-            const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            return r.width > 4 && r.height > 4 && st.visibility !== "hidden" && st.display !== "none" && !el.disabled;
-          });
-          let focused = false;
-          let tag = "";
-          if (target && "focus" in target) {
-            target.focus();
-            focused = document.activeElement === target;
-            tag = target.tagName.toLowerCase();
-          }
-          return { scrollY: window.scrollY, focused, tag, finalUrl: location.href };
-        })()`;
+        const focusExpr = focusAfterScrollExpression(req.input.selector);
         const afterEval = await pageSession.call(
           "Runtime.evaluate",
           { expression: focusExpr, returnByValue: true, awaitPromise: false },

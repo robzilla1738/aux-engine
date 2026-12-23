@@ -28,6 +28,7 @@ dependencies = [
  "ae-devtools",
  "ae-dom",
  "ae-encoding",
+ "ae-fetch",
  "ae-ipc",
  "ae-ipc-schema",
  "ae-kernel",
@@ -115,6 +116,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-fetch"
+version = "0.1.0"
+dependencies = [
+ "ae-url",
+]
+
+[[package]]
 name = "ae-gc"
 version = "0.1.0"
 dependencies = [
@@ -188,6 +196,7 @@ dependencies = [
  "ae-base",
  "ae-css",
  "ae-encoding",
+ "ae-fetch",
  "ae-gc",
  "ae-jit-masm",
  "ae-js-bytecode",
@@ -250,6 +259,8 @@ dependencies = [
  "ae-base",
  "ae-codec",
  "ae-encoding",
+ "ae-fetch",
+ "ae-js-syntax",
  "ae-url",
  "aws-lc-rs",
  "bytes",

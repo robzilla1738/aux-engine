@@ -43,11 +43,12 @@ reduced = [
     "rune/retained-paint",
     "rune/headless",
     "rune/json",
+    # Pages are CPU frames pushed into a surface the window draws.
+    "rune/native-surface",
 ]
 
 [dependencies]
-# Contract 2 / ABI 3 is not on main yet (main is contract 1 / ABI 2); it lives on the
-# crate in this repository; contract 2 landed on main.
+# The engine's only entry point: its asynchronous SDK, in this repository.
 ae-embed = { path = "../../crates/ae-embed" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "37bce000e1c9ca28d52e9135a4959ca07cf39a2c", default-features = false }
 

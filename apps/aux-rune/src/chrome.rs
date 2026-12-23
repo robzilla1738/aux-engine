@@ -1,108 +1,160 @@
-//! The window's chrome: tab strip, toolbar, address field, recovery banner and status.
-//!
-//! Every value here comes from [`App`]'s shell, and the shell only changes from host events. The
-//! field is the one exception by design: it holds the user's pending text until a terminal event
-//! replaces it with the committed origin.
+//! The window's chrome: tab strip, toolbar, address field, banner and status.
+//! Everything shown comes from the model, which only changes from what the
+//! engine says; the address field alone holds what the user is still typing.
 
 #![forbid(unsafe_code)]
 
 use rune::tok::{self, type_};
-use rune::{Cx, El, TextStyle, col, el, row, text};
+use rune::{AppSpec, Cx, El, TextStyle, Tx, col, el, row, text};
 
-use crate::app::App;
-use crate::shell::Phase;
+use crate::app::{FIELD_KEY, Window};
+use crate::input::Command;
+use crate::shell::{Phase, Tab};
 
-/// Key of the address field. Focus on this key means the page must not take keys.
-pub const FIELD_KEY: &str = "omnibox";
-
-/// A toolbar button that greys out when the command has no target.
-fn command(label: &'static str, key: &'static str, help: &'static str, enabled: bool) -> El {
+/// A toolbar button; greyed out, it does nothing.
+fn button(
+    label: &'static str,
+    key: &'static str,
+    help: &'static str,
+    enabled: bool,
+    command: Command,
+) -> El {
     let theme = tok::theme(true);
-    let el = button(label, key, help);
-    if enabled {
-        el
-    } else {
-        el.fill(theme.bg)
-            .child(text(label).font(type_::LABEL).color(theme.text_secondary))
-    }
-}
-
-fn button(label: &'static str, key: &'static str, help: &'static str) -> El {
-    let theme = tok::theme(true);
-    el().key(key)
+    let button = el()
+        .key(key)
         .role("button")
         .label(label)
         .help(help)
-        .focusable(true)
-        .size(58.0, 24.0)
+        .focusable(enabled)
+        .size(60.0, 24.0)
         .radius(6.0)
-        .fill(theme.control_off)
         .center()
-        .child(text(label).font(type_::LABEL).color(theme.text))
+        .child(text(label).font(type_::LABEL).color(if enabled {
+            theme.text
+        } else {
+            theme.text_secondary
+        }));
+    if enabled {
+        button
+            .fill(theme.control_off)
+            .on_press(move |window: &mut Window, tx: &mut Tx| window.run(command, tx))
+    } else {
+        button.fill(theme.bg)
+    }
 }
 
-/// The whole window.
-pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    if std::env::var_os("AUX_RUNE_TRACE").is_some() {
-        eprintln!("  view build");
-    }
-    // The view context is the only place the window's full-screen state is readable.
-    app.set_full_screen(cx.is_full_screen());
-    let size = cx.window_size();
-    app.set_view_size(size.0, size.1);
-    let (window_w, window_h) = app.view_size();
+fn tab_chip(tab: &Tab, active: bool) -> El {
     let theme = tok::theme(true);
-    let shell = app.shell();
-
-    let mut strip = row().w_full().h(32.0).gap(6.0).px(8.0).fill(theme.bg);
-    for pane in shell.tabs() {
-        let id = pane.id();
-        let label = if pane.committed_origin().is_empty() {
-            "untitled".to_owned()
+    let id = tab.id;
+    row()
+        .key(format!("tab-{}", id.0))
+        .role("tab")
+        .label(tab.label().to_owned())
+        .help(tab.url.clone())
+        .focusable(true)
+        .size(180.0, 22.0)
+        .radius(5.0)
+        .gap(6.0)
+        .px(8.0)
+        .clip_x()
+        .fill(if active {
+            theme.card
         } else {
-            pane.committed_origin().to_owned()
-        };
-        let active = shell.active() == Some(id);
-        let mut chip = row()
-            .key(format!("tab-{}", id.raw()))
-            .role("button")
-            .label(label.clone())
-            .help(label)
-            .focusable(true)
-            .size(180.0, 22.0)
-            .radius(5.0)
-            .gap(6.0)
-            .px(8.0)
-            .fill(if active {
-                theme.card
-            } else {
-                theme.control_off
-            })
-            .on_press(move |app: &mut App, _tx: &mut rune::Tx| app.shell_mut().select(id));
-        chip = chip.child(
-            text(format!(
-                "{} {}",
-                id.raw(),
-                tab_title(pane.committed_origin())
-            ))
-            .font(type_::LABEL)
-            .color(theme.text),
-        );
-        chip = chip.child(
-            el().key(format!("close-{}", id.raw()))
+            theme.control_off
+        })
+        .on_press(move |window: &mut Window, _: &mut Tx| window.select(id))
+        .child(
+            text(tab.label().to_owned())
+                .font(type_::LABEL)
+                .color(theme.text)
+                .grow(1.0),
+        )
+        .child(
+            el().key(format!("close-{}", id.0))
                 .role("button")
                 .label("Close tab")
                 .size(16.0, 16.0)
                 .radius(8.0)
                 .center()
                 .fill(theme.bg)
-                .on_press(move |app: &mut App, _tx: &mut rune::Tx| app.shell_mut().close(id))
+                .on_press(move |window: &mut Window, _: &mut Tx| window.close(id))
                 .child(text("x").font(type_::LABEL).color(theme.text_secondary)),
-        );
-        strip = strip.child(chip);
+        )
+}
+
+/// What went wrong with the page, and the way back.
+fn banner(tab: &Tab) -> Option<El> {
+    let theme = tok::theme(true);
+    let (message, label, command) = match &tab.phase {
+        Phase::Failed(reason) => (
+            format!("Could not load {}: {reason}", tab.requested),
+            "Retry",
+            Command::Reload,
+        ),
+        Phase::Crashed(detail) => (
+            format!("This page's process ended: {detail}"),
+            "Reload",
+            Command::Reload,
+        ),
+        _ if !tab.responsive => (
+            "The page is not responding".to_owned(),
+            "Stop",
+            Command::Stop,
+        ),
+        _ => return None,
+    };
+    Some(
+        row()
+            .key("banner")
+            .role("alert")
+            .label(message.clone())
+            .w_full()
+            .h(30.0)
+            .gap(10.0)
+            .px(8.0)
+            .fill(theme.card)
+            .child(
+                text(message)
+                    .font(type_::LABEL)
+                    .color(theme.text_secondary)
+                    .grow(1.0),
+            )
+            .child(button(label, "banner-action", label, true, command)),
+    )
+}
+
+/// The whole window.
+pub fn view(window: &Window, _: &mut Cx<Window>) -> El {
+    let theme = tok::theme(true);
+    let core = window.core.borrow();
+    let shell = &core.shell;
+    let active = shell.active(window.index);
+
+    let mut strip = row().w_full().h(32.0).gap(6.0).px(8.0).fill(theme.bg);
+    for tab in shell.tabs_in(window.index) {
+        strip = strip.child(tab_chip(
+            tab,
+            active.is_some_and(|shown| shown.id == tab.id),
+        ));
+    }
+    strip = strip.child(button(
+        "New",
+        "new-tab",
+        "New tab (⌘T)",
+        true,
+        Command::NewTab,
+    ));
+    if active.is_some() && (window.index == 1 || shell.tabs_in(0).nth(1).is_some()) {
+        strip = strip.child(button(
+            "Move",
+            "move-tab",
+            "Move tab to the other window (⇧⌘M)",
+            true,
+            Command::MoveTab,
+        ));
     }
 
-    let field = rune::text_input(app.field(), TextStyle::new(13.0, 400.0))
+    let field = rune::text_input(&window.field, TextStyle::new(13.0, 400.0))
         .key(FIELD_KEY)
         .label("Address")
         .single_line()
@@ -110,190 +162,128 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .radius(6.0)
         .px(8.0)
         .fill(theme.card)
-        .on_edit(|app: &mut App| app.field_mut())
-        .on_submit(|app: &mut App, _tx: &mut rune::Tx| {
-            let typed = app.field().text.clone();
-            app.shell_mut().submit_field(&typed);
-        });
+        .on_edit(|window: &mut Window| &mut window.field)
+        .on_submit(|window: &mut Window, tx: &mut Tx| window.submit(tx));
 
+    let history = active.map(|tab| tab.history).unwrap_or_default();
+    let loading = active.is_some_and(|tab| tab.phase == Phase::Loading);
+    let loaded = active.is_some_and(|tab| !tab.url.is_empty() || !tab.requested.is_empty());
     let toolbar = row()
         .w_full()
         .h(40.0)
         .gap(6.0)
         .padding(8.0)
         .fill(theme.bg)
-        .child(
-            command("Back", "back", "Back", shell.can_back())
-                .on_press(|app: &mut App, _tx: &mut rune::Tx| app.shell_mut().back()),
-        )
-        .child(
-            command("Forward", "forward", "Forward", shell.can_forward())
-                .on_press(|app: &mut App, _tx: &mut rune::Tx| app.shell_mut().forward()),
-        )
-        .child(
-            command("Reload", "reload", "Reload", shell.can_reload())
-                .on_press(|app: &mut App, _tx: &mut rune::Tx| app.shell_mut().reload()),
-        )
-        .child(
-            command("Stop", "stop", "Stop loading", !shell.can_reload())
-                .on_press(|app: &mut App, _tx: &mut rune::Tx| app.shell_mut().stop()),
-        )
-        .child(el().grow(1.0).h(24.0).child(field))
-        .child(button("New", "new-tab", "New tab").on_press(
-            |app: &mut App, _tx: &mut rune::Tx| {
-                let _ = app.shell_mut().open(crate::pages::BUSY_URL);
-            },
-        ));
+        .child(button(
+            "Back",
+            "back",
+            "Back (⌘[)",
+            history.can_go_back,
+            Command::Back,
+        ))
+        .child(button(
+            "Forward",
+            "forward",
+            "Forward (⌘])",
+            history.can_go_forward,
+            Command::Forward,
+        ))
+        .child(button(
+            "Reload",
+            "reload",
+            "Reload (⌘R)",
+            loaded && !loading,
+            Command::Reload,
+        ))
+        .child(button("Stop", "stop", "Stop (⌘.)", loading, Command::Stop))
+        .child(el().grow(1.0).h(24.0).child(field));
 
     let mut root = col()
-        .size((window_w - 20.0).max(320.0), (window_h - 120.0).max(200.0))
+        .w_full()
+        .h_full()
         .fill(theme.bg)
         .child(strip)
         .child(toolbar);
-    root = root.child(banner(app));
-    root = root.child(stage(app, window_w, window_h));
-    // Status and the read-only operator strip share one row, so the page keeps its height.
-    root.child(
-        row()
-            .w_full()
-            .h(22.0)
-            .gap(12.0)
-            .px(8.0)
-            .fill(theme.bg)
-            .child(
-                text(app.status())
-                    .font(type_::LABEL)
-                    .color(theme.text_secondary),
-            ),
-    )
-}
-
-/// Operator strip contents: what the host knows about each pane, from its own events.
-fn operator_inline(app: &App) -> El {
-    let theme = tok::theme(true);
-    let shell = app.shell();
-    let mut row = row().gap(10.0).grow(1.0);
-    for pane in shell.tabs() {
-        let identity = pane.view().map_or_else(
-            || format!("t{} —", pane.id().raw()),
-            |view| {
-                format!(
-                    "t{} v{}/{} pid {} f{} dmg {}",
-                    pane.id().raw(),
-                    view.view_id().raw(),
-                    pane.generation(),
-                    pane.owner_pid()
-                        .map_or_else(|| "-".to_owned(), |pid| pid.to_string()),
-                    pane.presented(),
-                    pane.last_damage().map_or_else(
-                        || "-".to_owned(),
-                        |d| format!("{}x{}", d.width(), d.height())
-                    )
-                )
-            },
-        );
-        row = row.child(
-            text(identity)
+    if let Some(banner) = active.and_then(banner) {
+        root = root.child(banner);
+    }
+    let stage = match active.and_then(|tab| Some((tab, core.engine.output(tab.view)?))) {
+        Some((tab, output)) => {
+            crate::page_view::page(tab, &output.surface, core.trees.get(&tab.view))
+        }
+        None => el().key("no-page").grow(1.0).w_full().center().child(
+            text("No tab")
                 .font(type_::LABEL)
                 .color(theme.text_secondary),
-        );
-    }
-    row.child(
-        text(format!(
-            "req {} stale {} rej {} host-err {}",
-            shell.frame_requests(),
-            shell.stale_paints(),
-            shell.rejected_frames(),
-            shell.host_errors()
-        ))
-        .font(type_::LABEL)
-        .color(theme.text_secondary),
-    )
+        ),
+    };
+    root.child(stage).child(status(window, active))
 }
 
-fn banner(app: &App) -> El {
+fn status(window: &Window, active: Option<&Tab>) -> El {
     let theme = tok::theme(true);
-    let shell = app.shell();
-    let Some(pane) = shell.active_pane() else {
-        return row().w_full().h(0.0);
-    };
-    let Phase::Recovering(cause) = pane.phase() else {
-        return row().w_full().h(0.0);
-    };
-    let id = pane.id();
-    row()
-        .w_full()
-        .h(30.0)
-        .gap(10.0)
-        .px(8.0)
-        .fill(theme.card)
-        .child(
-            text(format!("{} — retry to recover", cause.detail()))
-                .font(type_::LABEL)
-                .color(theme.text_secondary),
-        )
-        .child(
-            button("Retry", "retry", "Recover this tab")
-                .on_press(move |app: &mut App, _tx: &mut rune::Tx| app.shell_mut().retry(id)),
-        )
-}
-
-fn stage(app: &App, window_w: f32, window_h: f32) -> El {
-    let theme = tok::theme(true);
-    let shell = app.shell();
-    let stage = el()
-        .key("stage")
-        .size(10.0, 10.0)
-        .grow(1.0)
-        .padding(10.0)
-        .fill(theme.bg);
-    let Some(pane) = shell.active_pane() else {
-        return stage.child(text("no tab").font(type_::LABEL).color(theme.text));
-    };
-    // One stable element key: only the active pane is mounted, so the slot changes, not the row.
-    let mut host = el()
-        .key("host")
-        // The pane fills the window under the chrome, so fullscreen changes its extent.
-        .size((window_w - 20.0).max(320.0), (window_h - 120.0).max(200.0))
-        .radius(8.0)
-        .fill(theme.card)
-        .native_view(pane.native());
-    if pane.phase().is_recovering() {
-        host = host.inert();
-    }
-    if std::env::var_os("AUX_RUNE_TRACE").is_some() {
-        eprintln!(
-            "  stage: tab={} slot={:?} in_window={} binding={} phase={}",
-            pane.id().raw(),
-            pane.slot(),
-            pane.native().in_window(),
-            pane.binding().is_some(),
-            pane.phase().label()
-        );
-    }
-    // Operator strip: an overlay in the stage, so it costs the page no height.
-    let shown = stage.child(host).child(
-        el().key("operator")
-            .size((window_w - 40.0).max(200.0), 20.0)
-            .absolute(10.0, 10.0)
-            .child(operator_inline(app)),
+    let core = window.core.borrow();
+    let line = active.map_or_else(
+        || core.shell.error().unwrap_or("ready").to_owned(),
+        |tab| {
+            let pid = core
+                .engine
+                .renderer_pid(tab.view)
+                .map_or_else(|| "-".to_owned(), |pid| pid.to_string());
+            let problem = core
+                .engine
+                .output(tab.view)
+                .and_then(|output| output.problem())
+                .or_else(|| core.shell.error().map(str::to_owned))
+                .map_or_else(String::new, |problem| format!("  ·  {problem}"));
+            format!("{}  ·  renderer {pid}{problem}", tab.phase.label())
+        },
     );
-    if pane.binding().is_some() {
-        shown
-    } else {
-        // The container is mounted but nothing is attached yet: say so instead of showing a void.
-        shown.child(
-            text("attaching page surface")
-                .font(type_::LABEL)
-                .color(theme.text_secondary),
-        )
+    row()
+        .key("status")
+        .w_full()
+        .h(22.0)
+        .px(8.0)
+        .fill(theme.bg)
+        .child(text(line).font(type_::LABEL).color(theme.text_secondary))
+}
+
+/// The window a tab is moved to.
+#[must_use]
+pub fn second_window(state: Window) -> rune::WindowSpec<Window> {
+    rune::WindowSpec::new(
+        "aux-rune-second",
+        AppSpec {
+            scenes: &[],
+            poll: Some(poll),
+            on_key: Some(on_key),
+            setup: Some(setup),
+            ..AppSpec::without_init("Aux (moved tab)", (900.0, 640.0), view)
+        },
+    )
+    .on_ime(|window, event, _| window.ime(event))
+    .on_close(|window, _| window.closed())
+    .on_visibility(|window, visible, _| window.visibility(visible))
+    .state(state)
+}
+
+/// Each frame reads what the engine said.
+pub fn poll(window: &mut Window, _dt: f64, tx: &mut Tx) -> bool {
+    window.pump(tx)
+}
+
+/// Shortcuts typed while the page does not have the keyboard.
+pub fn on_key(window: &mut Window, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    match crate::input::shortcut(event) {
+        Some(command) => {
+            window.run(command, tx);
+            true
+        }
+        None => false,
     }
 }
 
-/// A short human label for a tab: the host part of the origin.
-fn tab_title(origin: &str) -> &str {
-    let Some((_, rest)) = origin.split_once("://") else {
-        return if origin.is_empty() { "" } else { origin };
-    };
-    rest.split('/').next().unwrap_or(rest)
+/// Lets the engine wake this window.
+pub fn setup(window: &mut Window, waker: rune::Waker) {
+    window.core.borrow().mail.add_waker(waker);
 }

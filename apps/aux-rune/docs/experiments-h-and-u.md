@@ -1,3 +1,6 @@
+> Records of the experiments on the earlier design, which drew into an AppKit view through
+> `ae_embed::host`. That code is gone; see `../README.md` for the app as it is.
+
 # apps/aux-rune — Rune host, experiments H and U
 
 Two tranches live here.
@@ -5,7 +8,7 @@ Two tranches live here.
 * **H (done)** proved the native hosting contract: a Rune-owned `NativeView` container, an
   Aux-owned child `NSView`, one AppKit loop, and the overlay / modal / hit-test / responder
   hazards measured 100 / 100 at backing scales 1.0, 1.5 and 2.0. H's report is kept in
-  [`docs/experiment-h.md`](docs/experiment-h.md) and is unchanged.
+  [`docs/experiment-h.md`](experiment-h.md) and is unchanged.
 * **U (first tranche)** replaced H's diagnostic geometry with the real engine binding through
   `ae_embed::host` and built the browser controls: tabs, back/forward/reload/stop, an address field
   whose committed origin comes from the view's own events, focus ownership, surface detachment and
@@ -241,7 +244,7 @@ cargo build --release && AUX_RUNE_EVIDENCE=evidence/run.csv ./target/release/aux
 ```
 
 H's 100-cycle harness, feature-set sizes, licence notes and host decision are unchanged in
-[`docs/experiment-h.md`](docs/experiment-h.md); its three live CSVs stay in `evidence/`. The
+[`docs/experiment-h.md`](experiment-h.md); its three live CSVs stay in `evidence/`. The
 100-cycle run is not reproduced by the U binary: U runs 20 cycles of the same hazards on the real
 binding so the two tranches stay comparable, and H's evidence keeps standing on its own.
 

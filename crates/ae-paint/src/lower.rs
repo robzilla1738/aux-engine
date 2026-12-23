@@ -470,7 +470,7 @@ fn lower_single_3d_item(
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     let world = trees.transforms.to_root_3d(item.transform)?;
-    if crate::lower_3d::is_culled_backface(item, world, trees) {
+    if crate::lower_3d::is_culled_backface(item, trees) {
         return Ok(());
     }
     let transfers = direct_transfers(trees, item.effect, layers)?;
@@ -522,7 +522,7 @@ fn lower_preserve_3d_run(
             continue;
         }
         let world = trees.transforms.to_root_3d(entry.transform)?;
-        if crate::lower_3d::is_culled_backface(entry, world, trees) {
+        if crate::lower_3d::is_culled_backface(entry, trees) {
             continue;
         }
         let resolved_clip = caches.resolved_clip(entry, trees, has_scale, scale_tx)?;

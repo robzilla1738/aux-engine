@@ -450,3 +450,273 @@ fn flat_flattens_child_while_preserve_3d_composes_full_matrix() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn projected_image_above_the_warp_budget_still_draws() -> TestResult {
+    // A full-screen image at 2x device scale projects to more pixels than one
+    // warp buffer may hold; it must be drawn in bounded strips, never dropped.
+    let (w, h) = (2200_u32, 2000_u32);
+    let mut red = Vec::with_capacity(16 * 16 * 4);
+    for _ in 0..(16 * 16) {
+        red.extend_from_slice(&[255, 0, 0, 255]);
+    }
+    let image = Arc::new(Image::new(16, 16, red)?);
+    let mut store = ae_paint::ImagePaintStore {
+        resolve_url: Some(Arc::new(|url: &str| Some(url.to_owned()))),
+        ..ae_paint::ImagePaintStore::default()
+    };
+    store.by_url.insert("big.png".to_owned(), image);
+    let root = styles(&[("display", "block")]);
+    let card = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "0px"),
+        ("top", "0px"),
+        ("width", "2200px"),
+        ("height", "2000px"),
+        ("background-image", "url(big.png)"),
+        ("background-size", "100% 100%"),
+        ("transform", "perspective(8000px) rotateX(2deg)"),
+    ]);
+    let r = render_doc(
+        w,
+        h,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(&card, vec![]))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(card.clone()),
+            _ => None,
+        },
+        Some(&store),
+    )?;
+    assert_eq!(r.unsupported_transforms, 0);
+    // The projected quad covers the scene center; nothing may be dropped.
+    assert_eq!(r.image.pixel(1100, 1000), Some([255, 0, 0, 255]));
+    assert_eq!(r.image.pixel(300, 1700), Some([255, 0, 0, 255]));
+    Ok(())
+}
+
+#[test]
+fn grouping_opacity_forces_used_transform_style_flat() -> TestResult {
+    // Spec: CSS Transforms 2 — grouping property values (opacity below 1)
+    // force the used transform-style to flat, so children paint in order
+    // instead of joining a 3D rendering context.
+    let root = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("perspective", "400px"),
+        ("transform-style", "preserve-3d"),
+        ("opacity", "0.5"),
+    ]);
+    let front = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "10px"),
+        ("top", "10px"),
+        ("width", "50px"),
+        ("height", "50px"),
+        ("background-color", "rgb(255, 0, 0)"),
+        ("transform", "translateZ(40px)"),
+    ]);
+    let back = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "10px"),
+        ("top", "10px"),
+        ("width", "50px"),
+        ("height", "50px"),
+        ("background-color", "rgb(0, 180, 0)"),
+        ("transform", "translateZ(-40px)"),
+    ]);
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![
+            Node::Element(element(&front, vec![])),
+            Node::Element(element(&back, vec![])),
+        ],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(front.clone()),
+            2 => Some(back.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    // Flattened: the later DOM sibling paints on top despite its negative z.
+    let Some([red, green, _, _]) = r.image.pixel(35, 35) else {
+        return Err("missing pixel".into());
+    };
+    assert!(
+        green > red,
+        "opacity on the container must flatten the 3D context: got rgb({red}, {green}, ..)"
+    );
+    Ok(())
+}
+
+#[test]
+fn plane_behind_the_viewer_is_neither_drawn_nor_hit() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+    let card = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "10px"),
+        ("top", "10px"),
+        ("width", "50px"),
+        ("height", "50px"),
+        ("background-color", "rgb(255, 0, 0)"),
+        ("transform", "perspective(100px) translateZ(150px)"),
+    ]);
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(&card, vec![]))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(card.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    // Entirely behind the eye: near-plane clipping draws nothing...
+    assert_eq!(r.image.pixel(35, 35), Some([255, 255, 255, 255]));
+    // ...and what is not drawn must not be clickable (the homography's
+    // mirror image has negative homogeneous w).
+    assert!(hit_test(Point { x: 35.0, y: 35.0 }, &r.list, &r.trees)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn backdrop_filter_under_a_3d_transform_still_filters() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+    let base = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "0px"),
+        ("top", "0px"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("background-color", "rgb(255, 0, 0)"),
+    ]);
+    let glass = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "20px"),
+        ("top", "20px"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("backdrop-filter", "invert(1)"),
+        ("transform", "perspective(600px) rotateY(20deg)"),
+    ]);
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![
+            Node::Element(element(&base, vec![])),
+            Node::Element(element(&glass, vec![])),
+        ],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(base.clone()),
+            2 => Some(glass.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    // The backdrop under the rotated glass inverts: red becomes cyan.
+    let Some([red, green, blue, _]) = r.image.pixel(40, 40) else {
+        return Err("missing pixel".into());
+    };
+    assert!(
+        green > 128 && blue > 128 && red < 128,
+        "backdrop under a 3D transform must filter: got rgb({red}, {green}, {blue})"
+    );
+    Ok(())
+}
+
+#[test]
+fn alpha_masked_group_under_a_3d_transform_still_draws() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+    let masked = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "10px"),
+        ("top", "10px"),
+        ("width", "50px"),
+        ("height", "50px"),
+        ("background-color", "rgb(0, 0, 255)"),
+        ("mask-image", "linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))"),
+        ("transform", "perspective(600px) rotateY(25deg)"),
+    ]);
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(&masked, vec![]))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(masked.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    // A fully opaque mask keeps the box visible under the 3D transform.
+    let Some([red, _, blue, _]) = r.image.pixel(35, 35) else {
+        return Err("missing pixel".into());
+    };
+    assert!(
+        blue > 200 && red < 64,
+        "masked group under a 3D transform must draw: got rgb({red}, .., {blue})"
+    );
+    Ok(())
+}
+
+#[test]
+fn animated_3d_transform_resolves_for_compositor_retargeting() -> TestResult {
+    // Spec: CSS Transforms 2 §3 — an animated 3D transform must resolve to a
+    // retargetable value instead of punting the whole animation tick.
+    let style = styles(&[("transform", "perspective(500px) rotateY(40deg)")]);
+    let border_box = ae_layout::PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+    };
+    let Some((local, opacity, _filter)) =
+        ae_paint::resolve_animated_property_values(&style, border_box)
+    else {
+        return Err("animated 3D transform did not resolve".into());
+    };
+    assert!((opacity - 1.0).abs() < 1.0e-6);
+    let ae_paint::AnimatedLocalTransform::ThreeD {
+        matrix,
+        perspective,
+        preserve_3d,
+        backface_hidden,
+    } = local
+    else {
+        return Err("a rotateY transform must resolve as 3D".into());
+    };
+    assert!(!matrix.is_affine_2d());
+    assert!(perspective.is_none());
+    assert!(!preserve_3d);
+    assert!(!backface_hidden);
+
+    // Retargeting replaces the node's 3D matrix in place.
+    let mut trees = PaintPropertyTrees::default();
+    let root = ae_paint::TransformNodeId::ROOT;
+    let id = trees.transforms.insert_3d(root, Matrix4::IDENTITY)?;
+    trees.transforms.set_local_3d(id, matrix, perspective)?;
+    assert_eq!(trees.transforms.local_3d(id)?, matrix);
+    Ok(())
+}

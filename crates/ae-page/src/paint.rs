@@ -289,6 +289,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
     let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles, document);
     let mut builder =
         DisplayListBuilder::with_images(&laid.fragment_tree, &paint_styles, &image_store.paint);
+    builder.set_dom_parents(dom_parent_map(document, &laid.fragment_tree));
     if let Some(root) = laid.fragment_tree.root.node
         && let Some(style) = styles.style(root)
     {
@@ -1104,6 +1105,42 @@ const TEXT_NODE: u16 = 3;
 
 /// Spec: CSS 2.2 Appendix E and CSS Scoping §4. Positioned paint follows
 /// flattened preorder, including assigned nodes at their slot position.
+/// DOM parent of every fragment node and its element ancestors, so paint can
+/// follow the DOM tree for 3D rendering-context membership even where the
+/// fragment tree hoists positioned boxes (CSS Transforms 2 §4).
+fn dom_parent_map(
+    document: &Document,
+    tree: &ae_layout::FragmentTree,
+) -> HashMap<NodeSlot, NodeSlot> {
+    fn collect(fragment: &ae_layout::Fragment, out: &mut Vec<NodeSlot>) {
+        if let Some(node) = fragment.node {
+            out.push(node);
+        }
+        for child in &fragment.children {
+            collect(child, out);
+        }
+    }
+    let mut nodes = Vec::new();
+    collect(&tree.root, &mut nodes);
+    let mut parents = HashMap::new();
+    for node in nodes {
+        let mut cursor = node;
+        loop {
+            if parents.contains_key(&cursor) {
+                break;
+            }
+            match document.parent(cursor) {
+                Ok(Some(parent)) => {
+                    parents.insert(cursor, parent);
+                    cursor = parent;
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    parents
+}
+
 fn document_tree_order(
     document: &Document,
     styles: &ae_render_tree::StyleMap,

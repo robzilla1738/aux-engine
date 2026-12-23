@@ -309,18 +309,30 @@ pub struct AnimatedPropertyHandles {
 /// `style` on `border_box`, returning `None` if the style requires multiple
 /// chained filters or unsupported values.
 ///
-/// Spec: CSS Transforms 1 §5; CSS Color 4 §3.2; CSS Filter Effects 1 §9.
+/// Spec: CSS Transforms 1 §5; CSS Transforms 2 §3; CSS Color 4 §3.2;
+/// CSS Filter Effects 1 §9.
 #[must_use]
 pub fn resolve_animated_property_values(
     style: &ComputedStyle,
     border_box: PhysicalRect,
-) -> Option<(AffineTransform, f32, FilterEffect)> {
+) -> Option<(AnimatedLocalTransform, f32, FilterEffect)> {
     let mut diag = PropertyDiagnostics::default();
     let ctx = style_value_context(style, None);
     let local = match transform_plan(style, border_box, &ctx, &mut diag) {
-        TransformPlan::Identity => AffineTransform::IDENTITY,
-        TransformPlan::Local(m) => m,
-        TransformPlan::Local3d { .. } | TransformPlan::Unsupported => return None,
+        TransformPlan::Identity => AnimatedLocalTransform::Flat(AffineTransform::IDENTITY),
+        TransformPlan::Local(m) => AnimatedLocalTransform::Flat(m),
+        TransformPlan::Local3d {
+            matrix,
+            perspective,
+            preserve_3d,
+            backface_hidden,
+        } => AnimatedLocalTransform::ThreeD {
+            matrix,
+            perspective,
+            preserve_3d,
+            backface_hidden,
+        },
+        TransformPlan::Unsupported => return None,
     };
     let (opacity, filter) = match effect_plan(style, &ctx, &mut diag) {
         EffectPlan::Identity => (1.0, FilterEffect::None),
@@ -340,6 +352,25 @@ pub fn resolve_animated_property_values(
         }
     };
     Some((local, opacity, filter))
+}
+
+/// One animation tick's resolved local transform (CSS Transforms 2 §3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnimatedLocalTransform {
+    /// A 2D affine local matrix.
+    Flat(AffineTransform),
+    /// A full 3D local matrix with its container perspective and context
+    /// flags; retargeting requires the flags to match the installed node.
+    ThreeD {
+        /// Local 4x4 matrix (origin applied).
+        matrix: Matrix4,
+        /// Container `perspective` matrix for direct children.
+        perspective: Option<Matrix4>,
+        /// `transform-style: preserve-3d` after grouping-property flattening.
+        preserve_3d: bool,
+        /// `backface-visibility: hidden`.
+        backface_hidden: bool,
+    },
 }
 
 /// Property contexts after installing one box's nodes.

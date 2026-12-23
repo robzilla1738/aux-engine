@@ -18,7 +18,9 @@ pub mod lower;
 mod lower_3d;
 pub mod properties;
 
-pub use builder::effects::{AnimatedPropertyHandles, resolve_animated_property_values};
+pub use builder::effects::{
+    AnimatedLocalTransform, AnimatedPropertyHandles, resolve_animated_property_values,
+};
 pub use builder::text::{
     DecorationMetric, FontFaceId, FontPaletteMode, FontSynthesisFlags, GlyphRun, ShapedGlyph,
     TextDecoration, TextDecorationLine, TextDecorationStyle, TextDiagnostics, TextEmphasis,

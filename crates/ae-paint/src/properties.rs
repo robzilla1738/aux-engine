@@ -402,10 +402,16 @@ impl Matrix4 {
     }
 
     /// Maps a screen-space point back onto the local `z = 0` plane.
+    ///
+    /// Returns `None` for the plane's mirror image behind the viewer: the
+    /// recovered local point must re-project with positive homogeneous `w`,
+    /// or it was never drawn (CSS Transforms 2 §10) and must not be hit.
     #[must_use]
     pub fn unproject_point(&self, point: Point) -> Option<Point> {
         let inv = self.inverse_planar_homography()?;
-        Self::apply_homography(inv, point)
+        let local = Self::apply_homography(inv, point)?;
+        let w = self.transform_point4(local.x, local.y, 0.0)[3];
+        (w.is_finite() && w > 0.0).then_some(local)
     }
 }
 
@@ -475,6 +481,51 @@ impl TransformTree {
         self.perspective.insert(id, matrix);
     }
 
+    /// The container `perspective` matrix recorded at `id`, when any.
+    #[must_use]
+    pub fn perspective_of(&self, id: TransformNodeId) -> Option<Matrix4> {
+        self.perspective.get(&id).copied()
+    }
+
+    /// Whether `id` establishes a 3D rendering context (`preserve-3d`).
+    #[must_use]
+    pub fn is_preserve_3d(&self, id: TransformNodeId) -> bool {
+        self.preserve_3d.contains(&id)
+    }
+
+    /// Updates an existing node's full 4x4 local matrix and container
+    /// `perspective` in place (compositor-only animation retargeting of 3D
+    /// transforms, CSS Transforms 2 §3).
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] if `id` is out of range or `matrix`
+    /// has non-finite entries.
+    pub fn set_local_3d(
+        &mut self,
+        id: TransformNodeId,
+        matrix: Matrix4,
+        perspective: Option<Matrix4>,
+    ) -> Result<(), PaintError> {
+        let _ = Matrix4::from_cols(matrix.m)?;
+        let affine = matrix.to_affine_2d().unwrap_or(AffineTransform::IDENTITY);
+        self.set_local(id, affine)?;
+        if matrix.is_affine_2d() {
+            self.local_3d.remove(&id);
+        } else {
+            self.local_3d.insert(id, matrix);
+        }
+        match perspective {
+            Some(p) => {
+                let _ = Matrix4::from_cols(p.m)?;
+                self.perspective.insert(id, p);
+            }
+            None => {
+                self.perspective.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
     /// Marks `id` as establishing a 3D rendering context (`transform-style: preserve-3d`).
     pub fn set_preserve_3d(&mut self, id: TransformNodeId) {
         self.preserve_3d.insert(id);
@@ -488,7 +539,10 @@ impl TransformTree {
     /// Fast O(1) check whether the entire tree contains only 2D affine transforms.
     #[must_use]
     pub fn is_all_2d(&self) -> bool {
-        self.local_3d.is_empty() && self.perspective.is_empty() && self.backface_hidden.is_empty()
+        // `backface-visibility: hidden` without any 3D matrix or perspective
+        // can never face away (CSS Transforms 2 §4), so it stays on the 2D
+        // paths and renders pixel-identically to untransformed content.
+        self.local_3d.is_empty() && self.perspective.is_empty()
     }
 
     /// Returns whether `id` or any of its ancestors carries a 3D matrix,
@@ -502,7 +556,7 @@ impl TransformTree {
         }
         let mut hops = 0usize;
         while hops <= self.nodes.len() {
-            if self.local_3d.contains_key(&id) || self.backface_hidden.contains(&id) {
+            if self.local_3d.contains_key(&id) {
                 return Ok(true);
             }
             let node = self.node(id)?;
@@ -523,10 +577,118 @@ impl TransformTree {
         Ok(false)
     }
 
+    /// Composes `id`'s matrix within its own 3D rendering context: its local
+    /// matrix, the direct parent's `perspective`, and the locals of
+    /// `preserve-3d` ancestors up to the context boundary. Transforms above a
+    /// flattening ancestor never flip an element's facing, because flattened
+    /// content is repainted in that ancestor's plane (CSS Transforms 2 §4:
+    /// only transforms that affect the element within its rendering context
+    /// are relevant to `backface-visibility`).
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] on invalid ids or cycles.
+    pub fn context_matrix(&self, id: TransformNodeId) -> Result<Matrix4, PaintError> {
+        let mut acc = self.local_3d(id)?;
+        let mut cur = id;
+        let mut hops = 0usize;
+        loop {
+            if hops > self.nodes.len() {
+                return Err(PaintError::Validation(
+                    "transform tree contains a cycle".into(),
+                ));
+            }
+            let node = self.node(cur)?;
+            let Some(parent) = node.parent else {
+                return Ok(acc);
+            };
+            if parent == cur {
+                return Err(PaintError::Validation(
+                    "transform tree contains a self-cycle".into(),
+                ));
+            }
+            if let Some(&persp) = self.perspective.get(&parent) {
+                acc = persp.multiply(acc);
+            }
+            if !self.preserve_3d.contains(&parent) {
+                return Ok(acc);
+            }
+            acc = self.local_3d(parent)?.multiply(acc);
+            cur = parent;
+            hops += 1;
+        }
+    }
+
     /// Returns whether `id` hides its back face when facing away from the viewer.
     #[must_use]
     pub fn is_backface_hidden(&self, id: TransformNodeId) -> bool {
         self.backface_hidden.contains(&id)
+    }
+
+    /// Whether content at `(x, y)` in `id`'s local space is hidden because
+    /// `id` or an ancestor with `backface-visibility: hidden` shows its back
+    /// face there.
+    ///
+    /// Spec: CSS Transforms 2 §4 — a flat child flattens into its parent's
+    /// plane, so it shares that plane's facing; the sample point is carried
+    /// into each ancestor's local space the same way [`Self::to_root_3d`]
+    /// composes matrices (perspective applied when crossing to the parent).
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] on invalid ids or cycles.
+    pub fn is_hidden_backface_at(
+        &self,
+        id: TransformNodeId,
+        x: f32,
+        y: f32,
+    ) -> Result<bool, PaintError> {
+        if self.backface_hidden.is_empty() {
+            return Ok(false);
+        }
+        let mut cur = id;
+        let (mut px, mut py) = (x, y);
+        let mut hops = 0usize;
+        let mut own_plane = true;
+        loop {
+            if hops > self.nodes.len() {
+                return Err(PaintError::Validation(
+                    "transform tree contains a cycle".into(),
+                ));
+            }
+            // A `preserve-3d` ancestor keeps its children as separate planes,
+            // so its own `backface-visibility: hidden` never hides them; the
+            // node's own flag (first iteration) always applies.
+            let flag_applies = own_plane || !self.preserve_3d.contains(&cur);
+            own_plane = false;
+            if flag_applies
+                && self.backface_hidden.contains(&cur)
+                && self.context_matrix(cur)?.is_backface_at(px, py)
+            {
+                return Ok(true);
+            }
+            let node = self.node(cur)?;
+            let Some(parent) = node.parent else {
+                return Ok(false);
+            };
+            if parent == cur {
+                return Err(PaintError::Validation(
+                    "transform tree contains a self-cycle".into(),
+                ));
+            }
+            // Carry the sample point into the parent's local input space.
+            let mut carried = self.local_3d(cur)?.transform_point4(px, py, 0.0);
+            if let Some(persp) = self.perspective.get(&parent) {
+                let [cx, cy, cz, cw] = carried;
+                carried = persp.transform_point4(cx / cw.max(1.0e-6), cy / cw.max(1.0e-6), cz);
+            }
+            let w = carried[3];
+            if !w.is_finite() || w.abs() <= 1.0e-6 {
+                return Ok(false);
+            }
+            px = carried[0] / w;
+            py = carried[1] / w;
+            cur = parent;
+            hops += 1;
+        }
     }
 
     /// Returns the outermost `preserve-3d` rendering context root containing `id`,

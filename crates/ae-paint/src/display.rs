@@ -618,8 +618,9 @@ pub fn hit_test(
                 continue;
             };
             let pt = scroll_inv.transform_point(unproj);
-            let skip = trees.transforms.is_backface_hidden(item.transform)
-                && world.is_backface_at(pt.x, pt.y);
+            let skip = trees
+                .transforms
+                .is_hidden_backface_at(item.transform, pt.x, pt.y)?;
             (pt, !skip)
         } else {
             let transform = trees.item_transform(item)?;

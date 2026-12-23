@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use ae_raster::{DisplayCommand, FillRule, GradientKind, Image, LinearColor, Path, Point, Rect};
+use ae_raster::{
+    DisplayCommand, FillRule, GradientKind, Image, LayerFilter, LinearColor, Path, Point, Rect,
+};
 
 use crate::PaintError;
 use crate::display::{DisplayItem, DisplayItemKind, PaintPropertyTrees};
@@ -20,7 +22,10 @@ const PLANE_EPS: f32 = 1.0e-3;
 const MAX_BSP_DEPTH: usize = 32;
 /// Maximum total polygon fragments produced by BSP plane splitting.
 const MAX_BSP_FRAGMENTS: usize = 1024;
-/// Maximum pixel area for one perspective-warped image surface.
+/// Pixel budget for one perspective-warp working buffer. A projection whose
+/// screen bounds exceed it is drawn in horizontal strips of at most this many
+/// pixels each, so no image is ever dropped and peak extra memory stays
+/// bounded by one strip (the strips together cover at most the scene).
 const MAX_WARP_PIXELS: usize = 4_194_304;
 
 /// A single item participating in a `preserve-3d` rendering context.
@@ -105,18 +110,14 @@ pub(crate) fn item_local_rect(item: &DisplayItem) -> Option<Rect> {
 }
 
 /// Returns whether an item should be culled due to `backface-visibility: hidden`.
-pub(crate) fn is_culled_backface(
-    item: &DisplayItem,
-    world: Matrix4,
-    trees: &PaintPropertyTrees,
-) -> bool {
-    if !trees.transforms.is_backface_hidden(item.transform) {
-        return false;
-    }
+pub(crate) fn is_culled_backface(item: &DisplayItem, trees: &PaintPropertyTrees) -> bool {
     let (cx, cy) = item_local_rect(item).map_or((0.0, 0.0), |r| {
         (r.x0 + r.width() * 0.5, r.y0 + r.height() * 0.5)
     });
-    world.is_backface_at(cx, cy)
+    trees
+        .transforms
+        .is_hidden_backface_at(item.transform, cx, cy)
+        .unwrap_or(false)
 }
 
 /// Computes the unit plane `(nx, ny, nz, d)` oriented toward the viewer (`nz >= 0`).
@@ -475,7 +476,7 @@ pub(crate) fn lower_item_3d(
     };
     if let Some(ref cp) = clip_path {
         commands.push(DisplayCommand::BeginClipLayer);
-        emit_kind_3d(scene, scene_w, scene_h, text, commands)?;
+        emit_kind_3d(scene, &scene.item.kind, scene_w, scene_h, text, commands)?;
         commands.push(DisplayCommand::EndClipLayer {
             path: cp.clone(),
             fill_rule: FillRule::NonZero,
@@ -483,12 +484,13 @@ pub(crate) fn lower_item_3d(
         });
         return Ok(());
     }
-    emit_kind_3d(scene, scene_w, scene_h, text, commands)
+    emit_kind_3d(scene, &scene.item.kind, scene_w, scene_h, text, commands)
 }
 
 #[allow(clippy::too_many_lines)]
 fn emit_kind_3d(
     scene: &SceneItem3d<'_>,
+    kind: &DisplayItemKind,
     scene_w: u32,
     scene_h: u32,
     text: &mut dyn TextProvider,
@@ -498,7 +500,7 @@ fn emit_kind_3d(
         opacity: scene.opacity,
         transfers: &scene.transfers,
     };
-    match &scene.item.kind {
+    match kind {
         DisplayItemKind::SolidRect { rect, color } => {
             let poly = rect_poly_3d(*rect, scene.world);
             if let Some(path) = poly_to_path_scaled(&poly, scene.scale_f32) {
@@ -616,7 +618,7 @@ fn emit_kind_3d(
             }
         }
         DisplayItemKind::Image(tile) => {
-            if let Some(cmd) = warp_image_3d(
+            warp_image_3d(
                 tile.rect,
                 &tile.image,
                 scene.world,
@@ -627,12 +629,11 @@ fn emit_kind_3d(
                 scene.clip,
                 false,
                 tile.rect,
-            ) {
-                commands.push(cmd);
-            }
+                commands,
+            );
         }
         DisplayItemKind::RepeatedImage { rect, tile } => {
-            if let Some(cmd) = warp_image_3d(
+            warp_image_3d(
                 *rect,
                 &tile.image,
                 scene.world,
@@ -643,9 +644,8 @@ fn emit_kind_3d(
                 scene.clip,
                 true,
                 tile.rect,
-            ) {
-                commands.push(cmd);
-            }
+                commands,
+            );
         }
         DisplayItemKind::GlyphRun(run) => {
             if !run.face.size_px.is_finite() || run.face.size_px <= 0.0 {
@@ -706,11 +706,74 @@ fn emit_kind_3d(
                 }
             }
         }
-        DisplayItemKind::BackdropFilter { .. }
-        | DisplayItemKind::ClippedTextBackground { .. }
-        | DisplayItemKind::AlphaMaskedGroup { .. } => {
-            // Fallback to projective quad clipping isn't required when nested
-            // effects carry their own layer; leave untouched cleanly.
+        DisplayItemKind::BackdropFilter {
+            rect,
+            mask,
+            filters,
+        } => {
+            // Spec: CSS Filter Effects 2 §2 — the backdrop region is the
+            // element's projected footprint, near-plane clipped.
+            let region = match mask {
+                Some(path) => project_local_path(path, scene.world, scene.scale_f32),
+                None => poly_to_path_scaled(&rect_poly_3d(*rect, scene.world), scene.scale_f32),
+            };
+            let Some(region) = region else {
+                return Ok(());
+            };
+            let bounds = region.control_bounds().unwrap_or(*rect);
+            commands.push(DisplayCommand::BackdropFilter {
+                rect: bounds,
+                mask: Some(region),
+                filters: filters.clone(),
+                clip: scene.clip,
+            });
+        }
+        DisplayItemKind::ClippedTextBackground { layers, mask } => {
+            // Mirror the 2D structure: paint the layers in a group, then
+            // alpha-mask them by the projected glyph run (CSS Backgrounds 3
+            // `background-clip: text`).
+            commands.push(DisplayCommand::BeginLayer);
+            for layer in layers {
+                emit_kind_3d(scene, layer, scene_w, scene_h, text, commands)?;
+            }
+            commands.push(DisplayCommand::BeginAlphaMask);
+            let mut alpha_mask = mask.clone();
+            alpha_mask.color = LinearColor::WHITE;
+            alpha_mask.decorations.clear();
+            emit_kind_3d(
+                scene,
+                &DisplayItemKind::GlyphRun(alpha_mask),
+                scene_w,
+                scene_h,
+                text,
+                commands,
+            )?;
+            commands.push(DisplayCommand::EndAlphaMask);
+            commands.push(DisplayCommand::EndLayer {
+                opacity: 1.0,
+                filter: LayerFilter::None,
+            });
+        }
+        DisplayItemKind::AlphaMaskedGroup {
+            layers,
+            mask_layers,
+            ..
+        } => {
+            // Spec: CSS Masking 1 §7 — the group and its mask both project
+            // through the same world matrix before the mask multiplies alpha.
+            commands.push(DisplayCommand::BeginLayer);
+            for layer in layers {
+                emit_kind_3d(scene, layer, scene_w, scene_h, text, commands)?;
+            }
+            commands.push(DisplayCommand::BeginAlphaMask);
+            for mask_layer in mask_layers {
+                emit_kind_3d(scene, mask_layer, scene_w, scene_h, text, commands)?;
+            }
+            commands.push(DisplayCommand::EndAlphaMask);
+            commands.push(DisplayCommand::EndLayer {
+                opacity: 1.0,
+                filter: LayerFilter::None,
+            });
         }
     }
     Ok(())
@@ -733,12 +796,15 @@ fn warp_image_3d(
     clip: Option<Rect>,
     repeating: bool,
     tile_rect: Rect,
-) -> Option<DisplayCommand> {
+    commands: &mut Vec<DisplayCommand>,
+) {
     if dest_rect.is_empty() || tile_rect.is_empty() || opacity <= 0.0 {
-        return None;
+        return;
     }
     let poly = rect_poly_3d(dest_rect, world);
-    let (x0, y0, x1, y1) = poly_aabb_2d(&poly)?;
+    let Some((x0, y0, x1, y1)) = poly_aabb_2d(&poly) else {
+        return;
+    };
     let mut bbox = Rect {
         x0: (x0 * scale_f32).floor().max(0.0),
         y0: (y0 * scale_f32).floor().max(0.0),
@@ -746,13 +812,57 @@ fn warp_image_3d(
         y1: (y1 * scale_f32).ceil().min(scene_h as f32),
     };
     if let Some(c) = clip {
-        bbox = bbox.intersection(c)?;
+        let Some(clipped) = bbox.intersection(c) else {
+            return;
+        };
+        bbox = clipped;
     }
     let bw = (bbox.x1 - bbox.x0).ceil() as u32;
     let bh = (bbox.y1 - bbox.y0).ceil() as u32;
-    if bw == 0 || bh == 0 || (bw as usize).saturating_mul(bh as usize) > MAX_WARP_PIXELS {
-        return None;
+    if bw == 0 || bh == 0 {
+        return;
     }
+    // Never drop a projection: a screen area past the working budget renders
+    // as horizontal strips of at most MAX_WARP_PIXELS pixels each.
+    let strip_rows = u32::try_from((MAX_WARP_PIXELS / bw.max(1) as usize).max(1)).unwrap_or(1);
+    let mut strip_y = 0_u32;
+    while strip_y < bh {
+        let rows = strip_rows.min(bh - strip_y);
+        let strip = Rect {
+            x0: bbox.x0,
+            y0: bbox.y0 + strip_y as f32,
+            x1: bbox.x1,
+            y1: bbox.y0 + (strip_y + rows) as f32,
+        };
+        if let Some(cmd) = warp_image_strip(
+            dest_rect, image, world, scale_f32, opacity, clip, repeating, tile_rect, strip, bw,
+            rows,
+        ) {
+            commands.push(cmd);
+        }
+        strip_y += rows;
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn warp_image_strip(
+    dest_rect: Rect,
+    image: &Image,
+    world: Matrix4,
+    scale_f32: f32,
+    opacity: f32,
+    clip: Option<Rect>,
+    repeating: bool,
+    tile_rect: Rect,
+    bbox: Rect,
+    bw: u32,
+    bh: u32,
+) -> Option<DisplayCommand> {
     let inv = world.inverse_planar_homography()?;
     let iw = image.width as f32;
     let ih = image.height as f32;
@@ -769,6 +879,11 @@ fn warp_image_3d(
                 continue;
             };
             if !dest_rect.contains(local) {
+                continue;
+            }
+            // The plane's mirror image from behind the viewer has negative
+            // homogeneous w: it is never visible, so never sampled.
+            if world.transform_point4(local.x, local.y, 0.0)[3] <= 0.0 {
                 continue;
             }
             let (u, v) = if repeating {

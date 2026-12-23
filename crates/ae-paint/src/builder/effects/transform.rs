@@ -32,10 +32,13 @@ pub(super) fn transform_plan(
     let has_scale = style.get("scale").is_some();
     let has_transform = style.get("transform").is_some();
     let perspective = parse_perspective(style, fragment_rect, ctx);
+    // Spec: CSS Transforms 2, "Grouping property values" — a grouping
+    // property forces the used transform-style to flat, so the element's
+    // children never extend an outer 3D rendering context through it.
     let preserve_3d = matches!(
         style.get("transform-style"),
         Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("preserve-3d")
-    );
+    ) && !has_grouping_property(style);
     let backface_hidden = matches!(
         style.get("backface-visibility"),
         Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("hidden")
@@ -684,4 +687,97 @@ fn set_once(slot: &mut Option<f32>, value: f32) -> Option<()> {
     }
     *slot = Some(value);
     Some(())
+}
+
+/// Whether a grouping property value forces `transform-style: flat`.
+///
+/// Spec: CSS Transforms 2, "Grouping property values": `opacity` below 1,
+/// `filter` and `backdrop-filter` other than `none`, `clip-path` and `mask` /
+/// `mask-image` / `mask-border` other than `none`, `clip` other than `auto`,
+/// `overflow` other than `visible` or `clip`, `isolation: isolate`,
+/// `mix-blend-mode` other than `normal`, `contain: paint` (and the shorthands
+/// implying it), and `will-change` naming any such property.
+fn has_grouping_property(style: &ComputedStyle) -> bool {
+    if let Some(PropertyValue::Number(opacity)) = style.get("opacity")
+        && *opacity < 1.0
+    {
+        return true;
+    }
+    if let Some(PropertyValue::Percentage(opacity)) = style.get("opacity")
+        && *opacity < 100.0
+    {
+        return true;
+    }
+    let not_keyword = |name: &str, initial: &str| {
+        style.get(name).is_some_and(|value| {
+            !matches!(value, PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case(initial))
+        })
+    };
+    if not_keyword("filter", "none")
+        || not_keyword("backdrop-filter", "none")
+        || not_keyword("clip-path", "none")
+        || not_keyword("mask", "none")
+        || not_keyword("mask-image", "none")
+        || not_keyword("mask-border", "none")
+        || not_keyword("mask-border-source", "none")
+        || not_keyword("clip", "auto")
+    {
+        return true;
+    }
+    for overflow in ["overflow-x", "overflow-y"] {
+        if let Some(PropertyValue::Keyword(kw)) = style.get(overflow)
+            && !kw.eq_ignore_ascii_case("visible")
+            && !kw.eq_ignore_ascii_case("clip")
+        {
+            return true;
+        }
+    }
+    if matches!(
+        style.get("isolation"),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("isolate")
+    ) {
+        return true;
+    }
+    if style.get("mix-blend-mode").is_some_and(
+        |value| !matches!(value, PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("normal")),
+    ) {
+        return true;
+    }
+    if let Some(contain) = style.get("contain") {
+        let serialized = contain.serialize().to_ascii_lowercase();
+        if ["paint", "strict", "content", "layout"]
+            .iter()
+            .any(|token| {
+                serialized
+                    .split_ascii_whitespace()
+                    .any(|word| word == *token)
+            })
+        {
+            return true;
+        }
+    }
+    if let Some(will_change) = style.get("will-change") {
+        let serialized = will_change.serialize().to_ascii_lowercase();
+        if [
+            "opacity",
+            "filter",
+            "backdrop-filter",
+            "clip-path",
+            "mask",
+            "mask-image",
+            "mask-border",
+            "isolation",
+            "mix-blend-mode",
+            "contain",
+        ]
+        .iter()
+        .any(|name| {
+            serialized
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .any(|word| word == *name)
+        }) {
+            return true;
+        }
+    }
+    false
 }

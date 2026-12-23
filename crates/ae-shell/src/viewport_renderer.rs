@@ -2009,6 +2009,60 @@ fn rect_intersects_viewport_css(
 /// Applies a wall-clock `@keyframes` tick directly to `retained.properties`,
 /// culling offscreen paint-only animations and retargeting visible compositor-
 /// only nodes in place. Returns `Ok(None)` when full cascade/layout is needed.
+/// Retargets one animated transform node in place. `Ok(None)` means the 3D
+/// context flags changed structurally and the caller must rebuild.
+fn retarget_animated_transform(
+    transforms: &mut ae_paint::TransformTree,
+    handle: &AnimatedPropertyHandles,
+    prev_local: AffineTransform,
+    new_local: ae_paint::AnimatedLocalTransform,
+) -> Result<Option<bool>, String> {
+    match new_local {
+        ae_paint::AnimatedLocalTransform::Flat(new_local) => {
+            // A node that was 3D last tick must drop its 3D matrix too.
+            let prev_3d = transforms
+                .local_3d(handle.transform)
+                .map_err(|err| err.to_string())?;
+            if prev_local == new_local && prev_3d.is_affine_2d() {
+                return Ok(Some(false));
+            }
+            let perspective = transforms.perspective_of(handle.transform);
+            transforms
+                .set_local_3d(
+                    handle.transform,
+                    ae_paint::Matrix4::from_affine(new_local),
+                    perspective,
+                )
+                .map_err(|err| err.to_string())?;
+            Ok(Some(true))
+        }
+        ae_paint::AnimatedLocalTransform::ThreeD {
+            matrix,
+            perspective,
+            preserve_3d,
+            backface_hidden,
+        } => {
+            // Context flags are structural: a change needs a rebuild.
+            if preserve_3d != transforms.is_preserve_3d(handle.transform)
+                || backface_hidden != transforms.is_backface_hidden(handle.transform)
+            {
+                return Ok(None);
+            }
+            let prev_3d = transforms
+                .local_3d(handle.transform)
+                .map_err(|err| err.to_string())?;
+            let prev_persp = transforms.perspective_of(handle.transform);
+            if prev_3d == matrix && prev_persp == perspective {
+                return Ok(Some(false));
+            }
+            transforms
+                .set_local_3d(handle.transform, matrix, perspective)
+                .map_err(|err| err.to_string())?;
+            Ok(Some(true))
+        }
+    }
+}
+
 fn apply_fast_animation_tick(
     retained: &mut RetainedPaintScene,
     time_ms: f64,
@@ -2061,13 +2115,15 @@ fn apply_fast_animation_tick(
                 .effects
                 .node(handle.effect)
                 .map_err(|err| err.to_string())?;
-            if prev_tx.local != new_local {
-                retained
-                    .properties
-                    .transforms
-                    .set_local(handle.transform, new_local)
-                    .map_err(|err| err.to_string())?;
-                node_changed = true;
+            match retarget_animated_transform(
+                &mut retained.properties.transforms,
+                handle,
+                prev_tx.local,
+                new_local,
+            )? {
+                Some(changed) => node_changed |= changed,
+                // Structural context flags changed: full rebuild.
+                None => return Ok(None),
             }
             if prev_eff.opacity.to_bits() != new_opacity.to_bits() || prev_eff.filter != new_filter
             {

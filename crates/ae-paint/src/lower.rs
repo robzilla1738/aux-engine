@@ -521,7 +521,7 @@ fn lower_preserve_3d_run(
         if caches.root_opacity(trees, entry.effect)? == 0.0 {
             continue;
         }
-        let world = trees.transforms.to_root_3d(entry.transform)?;
+        let world = trees.transforms.context_depth_matrix(entry.transform)?;
         if crate::lower_3d::is_culled_backface(entry, trees) {
             continue;
         }

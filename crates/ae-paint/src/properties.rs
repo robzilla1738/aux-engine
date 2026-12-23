@@ -748,13 +748,46 @@ impl TransformTree {
     ///
     /// # Errors
     /// Returns an error if any id in the parent chain is invalid.
-    pub fn to_root_3d(&self, mut id: TransformNodeId) -> Result<Matrix4, PaintError> {
+    pub fn to_root_3d(&self, id: TransformNodeId) -> Result<Matrix4, PaintError> {
+        self.compose_3d(&self.chain_to(id, TransformNodeId::ROOT)?)
+    }
+
+    /// [`Self::to_root_3d`] for ordering planes within `id`'s 3D rendering
+    /// context. Screen `x`, `y` and `w` match `to_root_3d`, while `z` keeps the
+    /// depth within the context, which the flat element containing the context
+    /// root would otherwise discard before the planes are compared.
+    ///
+    /// Spec: CSS Transforms 2 §4.1 (planes are sorted inside the context, and
+    /// the result is then flattened into the containing element's plane).
+    ///
+    /// # Errors
+    /// Returns an error if any id in the parent chain is invalid.
+    pub fn context_depth_matrix(&self, id: TransformNodeId) -> Result<Matrix4, PaintError> {
+        let Some(root) = self.preserve_3d_context_root(id)? else {
+            return self.to_root_3d(id);
+        };
+        let Some(parent) = self.node(root)?.parent else {
+            return self.to_root_3d(id);
+        };
+        let mut inner = self.compose_3d(&self.chain_to(id, root)?)?;
+        if let Some(&persp) = self.perspective.get(&parent) {
+            inner = persp.multiply(inner);
+        }
+        Ok(self.to_root_3d(parent)?.flatten_to_2d().multiply(inner))
+    }
+
+    /// `id` and its ancestors, ending at `last` (or the root).
+    fn chain_to(
+        &self,
+        mut id: TransformNodeId,
+        last: TransformNodeId,
+    ) -> Result<Vec<TransformNodeId>, PaintError> {
         let mut chain = Vec::new();
         loop {
             let node = self.node(id)?;
             chain.push(id);
-            let Some(parent) = node.parent else {
-                break;
+            let Some(parent) = node.parent.filter(|_| id != last) else {
+                return Ok(chain);
             };
             if parent == id {
                 return Err(PaintError::Validation(
@@ -763,8 +796,12 @@ impl TransformTree {
             }
             id = parent;
         }
-        // Compose bottom-up from the leaf to root so each `flat` ancestor flattens
-        // its accumulated descendant matrix before applying its own transform.
+    }
+
+    /// Composes `chain` (leaf first) into the space above its last node.
+    fn compose_3d(&self, chain: &[TransformNodeId]) -> Result<Matrix4, PaintError> {
+        // Compose bottom-up from the leaf so each `flat` ancestor flattens its
+        // accumulated descendant matrix before applying its own transform.
         let mut acc = Matrix4::IDENTITY;
         for (idx, &node_id) in chain.iter().enumerate() {
             let local = self.local_3d(node_id)?;

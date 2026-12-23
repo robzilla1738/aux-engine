@@ -720,3 +720,115 @@ fn animated_3d_transform_resolves_for_compositor_retargeting() -> TestResult {
     assert_eq!(trees.transforms.local_3d(id)?, matrix);
     Ok(())
 }
+
+#[test]
+fn a_context_inside_a_transformed_flat_parent_is_still_depth_sorted() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+    let wrapper = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("perspective", "500px"),
+    ]);
+    let scene = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("position", "relative"),
+        ("transform-style", "preserve-3d"),
+    ]);
+    let face = |color: &str, depth: &str| {
+        styles(&[
+            ("display", "block"),
+            ("position", "absolute"),
+            ("left", "20px"),
+            ("top", "20px"),
+            ("width", "40px"),
+            ("height", "40px"),
+            ("background-color", color),
+            ("transform", depth),
+        ])
+    };
+    // The nearer plane comes first, so paint order alone would hide it.
+    let near = face("rgb(255, 0, 0)", "translateZ(30px)");
+    let far = face("rgb(0, 0, 255)", "translateZ(-30px)");
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(
+            &wrapper,
+            vec![Node::Element(element(
+                &scene,
+                vec![
+                    Node::Element(element(&near, vec![])),
+                    Node::Element(element(&far, vec![])),
+                ],
+            ))],
+        ))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(wrapper.clone()),
+            2 => Some(scene.clone()),
+            3 => Some(near.clone()),
+            4 => Some(far.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    assert_eq!(r.image.pixel(40, 40), Some([255, 0, 0, 255]));
+    Ok(())
+}
+
+#[test]
+fn layout_containment_alone_does_not_flatten_preserve_3d() -> TestResult {
+    for (value, expected) in [("layout", [255, 0, 0, 255]), ("paint", [0, 0, 255, 255])] {
+        let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+        let scene = styles(&[
+            ("display", "block"),
+            ("width", "80px"),
+            ("height", "80px"),
+            ("position", "relative"),
+            ("transform-style", "preserve-3d"),
+            ("contain", value),
+        ]);
+        let face = |color: &str, depth: &str| {
+            styles(&[
+                ("display", "block"),
+                ("position", "absolute"),
+                ("left", "20px"),
+                ("top", "20px"),
+                ("width", "40px"),
+                ("height", "40px"),
+                ("background-color", color),
+                ("transform", depth),
+            ])
+        };
+        let near = face("rgb(255, 0, 0)", "translateZ(30px)");
+        let far = face("rgb(0, 0, 255)", "translateZ(-30px)");
+        let r = render_doc(
+            80,
+            80,
+            LinearColor::WHITE,
+            &root,
+            vec![Node::Element(element(
+                &scene,
+                vec![
+                    Node::Element(element(&near, vec![])),
+                    Node::Element(element(&far, vec![])),
+                ],
+            ))],
+            |idx| match idx {
+                0 => Some(root.clone()),
+                1 => Some(scene.clone()),
+                2 => Some(near.clone()),
+                3 => Some(far.clone()),
+                _ => None,
+            },
+            None,
+        )?;
+        assert_eq!(r.image.pixel(40, 40), Some(expected), "contain: {value}");
+    }
+    Ok(())
+}

@@ -12,6 +12,7 @@ use ae_dom::DomError;
 use ae_layout::{
     ConstraintSpace, SvgDraw, SvgDrawStats, SvgSizing, ViewBox, collect_svg_node_draws_with_stats,
 };
+use ae_layout::{SVG_CSS_PREFIX, SVG_TRANSFORM_PROPERTIES};
 use ae_style::computed::PropertyValue;
 use ae_style::properties::validate_declaration_value;
 use ae_style::{Element as StyleElement, ElementState, MatchingContext, matches_complex};
@@ -979,10 +980,19 @@ fn push_xml_subtree(
         };
         collect_matched_svg_style_decls(&xml_el, stylesheets)
     };
-    attrs.extend(inline_important);
-    attrs.extend(sheet_important);
-    attrs.extend(inline_normal);
-    attrs.extend(sheet_normal);
+    let declarations = [
+        inline_important,
+        sheet_important,
+        inline_normal,
+        sheet_normal,
+    ];
+    attrs.extend(declarations.into_iter().flatten().map(|(name, value)| {
+        if SVG_TRANSFORM_PROPERTIES.contains(&name.as_str()) {
+            (format!("{SVG_CSS_PREFIX}{name}"), value)
+        } else {
+            (name, value)
+        }
+    }));
     for attr in &el.attributes {
         let key = if attr.name.local == "href"
             && (attr.name.namespace.as_deref() == Some("http://www.w3.org/1999/xlink")
@@ -1075,7 +1085,7 @@ impl VectorContext {
         // The outermost `transform` attribute maps onto the CSS `transform`
         // property of the replaced box (SVG 2, The transform property), so the
         // geometry pass must not apply it a second time inside the viewport.
-        root_attrs.retain(|(key, _)| key != "transform");
+        root_attrs.retain(|(key, _)| key != "transform" && !key.starts_with(SVG_CSS_PREFIX));
         let root_idx = arena.push("svg", root_attrs);
         arena.nodes[root_idx].source = Some(root);
         let defs_idx = arena.push("defs", Vec::new());
@@ -1336,8 +1346,29 @@ impl Viewport<'_> {
             .or(self.document.attribute(node, "xlink:href")?))
     }
 
+    /// The transform properties CSS declares on `node`, which the walk reads
+    /// apart from the presentation attributes of the same names.
+    fn css_transform_attributes(&self, node: NodeSlot) -> Vec<(String, String)> {
+        let Some(style) = self.styles.style(node) else {
+            return Vec::new();
+        };
+        SVG_TRANSFORM_PROPERTIES
+            .into_iter()
+            .filter(|&name| style.specified.contains(name))
+            .filter_map(|name| {
+                let value = match style.get(name)? {
+                    PropertyValue::Tokens(tokens) => serialize_component_values(
+                        &ae_style::substitute_var(tokens, &style.custom_properties).ok()?,
+                    ),
+                    value => value.serialize(),
+                };
+                Some((format!("{SVG_CSS_PREFIX}{name}"), value))
+            })
+            .collect()
+    }
+
     pub(super) fn svg_node_attrs(&self, node: NodeSlot) -> Result<Vec<(String, String)>, DomError> {
-        let mut attrs = Vec::new();
+        let mut attrs = self.css_transform_attributes(node);
         let filter = self.used_filter(node)?;
         attrs.push((
             "filter".to_owned(),

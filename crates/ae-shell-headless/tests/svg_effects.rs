@@ -545,3 +545,74 @@ fn a_long_chain_of_references_is_drawn_to_its_end() -> TestResult {
     ))?;
     sample(&image, 5, 5, [0, 128, 0])
 }
+
+#[test]
+fn css_transforms_place_svg_content_about_their_origin() -> TestResult {
+    let image = render(
+        r#"<style>
+        .a{transform:translate(10px, 0)}
+        .b{transform:rotate(180deg); transform-origin:25px 5px}
+        .c{translate:10px; transform:translate(20px)}
+        .d{transform:rotate(90deg); transform-box:fill-box; transform-origin:center}
+        </style>
+        <svg width="80" height="20">
+          <rect class="a" width="10" height="10" fill="green" transform="translate(0 100)"/>
+          <rect class="b" x="30" y="0" width="10" height="10" fill="green"/>
+          <rect class="c" y="10" width="10" height="10" fill="green"/>
+          <g class="d"><rect x="50" y="8" width="20" height="4" fill="green"/></g>
+          <rect x="30" y="10" width="10" height="10" fill="green"
+            transform="translate(10 0)" transform-origin="5 5"/>
+        </svg>"#,
+    )?;
+    // The declaration overrides the attribute.
+    sample(&image, 15, 5, [0, 128, 0])?;
+    sample(&image, 5, 5, [255, 255, 255])?;
+    // Rotated about (25, 5): [30, 40] lands on [10, 20].
+    sample(&image, 12, 2, [0, 128, 0])?;
+    sample(&image, 35, 5, [255, 255, 255])?;
+    // `translate` composes before `transform`.
+    sample(&image, 35, 15, [0, 128, 0])?;
+    // The 20x4 bar stands upright about its own centre (60, 10).
+    sample(&image, 60, 2, [0, 128, 0])?;
+    sample(&image, 60, 18, [0, 128, 0])?;
+    sample(&image, 52, 10, [255, 255, 255])?;
+    sample(&image, 45, 15, [0, 128, 0])
+}
+
+#[test]
+fn css_transforms_apply_inside_clip_paths_and_use_content() -> TestResult {
+    let image = render(
+        r##"<style>
+        #r{transform:translate(10px)}
+        #u{transform:scale(2); transform-origin:40px 0}
+        #s{transform:translate(0, 10px)}
+        </style>
+        <svg width="80" height="20">
+          <defs><rect id="q" width="10" height="10"/><rect id="s" width="10" height="10"/></defs>
+          <clipPath id="c"><rect id="r" width="10" height="10"/></clipPath>
+          <clipPath id="d"><use id="u" href="#q" x="40"/></clipPath>
+          <rect width="30" height="10" fill="green" clip-path="url(#c)"/>
+          <rect x="30" width="50" height="20" fill="green" clip-path="url(#d)"/>
+          <use href="#s" x="20" fill="green"/>
+        </svg>"##,
+    )?;
+    sample(&image, 15, 5, [0, 128, 0])?;
+    sample(&image, 5, 5, [255, 255, 255])?;
+    // The use is scaled about (40, 0) and then offset by its `x`: [40, 60].
+    sample(&image, 58, 18, [0, 128, 0])?;
+    sample(&image, 38, 5, [255, 255, 255])?;
+    sample(&image, 65, 5, [255, 255, 255])?;
+    sample(&image, 25, 15, [0, 128, 0])
+}
+
+#[test]
+fn css_transforms_apply_in_standalone_svg_images() -> TestResult {
+    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='10'%3E\
+%3Cstyle%3Erect{transform:translate(10px)}%3C/style%3E\
+%3Crect width='10' height='10' fill='green'/%3E\
+%3Crect x='20' width='10' height='10' fill='green' style='transform:none' transform='translate(10)'/%3E\
+%3C/svg%3E";
+    let image = render(&format!(r#"<img src="{svg}" style="display:block">"#))?;
+    sample(&image, 15, 5, [0, 128, 0])?;
+    sample(&image, 5, 5, [255, 255, 255])
+}

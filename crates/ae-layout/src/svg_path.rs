@@ -17,8 +17,10 @@ use crate::svg::{
 };
 use crate::svg_filter::SvgFilterGraph;
 
+mod transform;
 mod walk;
 
+pub use transform::{SVG_CSS_PREFIX, SVG_TRANSFORM_PROPERTIES};
 pub use walk::{SvgDrawStats, collect_svg_node_draws, collect_svg_node_draws_with_stats};
 
 const KAPPA: f64 = 0.552_284_749_830_793_6;
@@ -839,9 +841,12 @@ fn parse_dash_length(token: &str, basis: f64) -> Option<f64> {
 /// the cascaded winner onto attributes are never overwritten by raw `style="..."`),
 /// falling back to inline `style="..."` when the presentation attribute is absent.
 pub(crate) fn svg_prop<'a>(node: &'a SvgNode<'a>, name: &str) -> Option<&'a str> {
-    if let Some(attr) = node.attribute(name) {
-        return Some(attr);
-    }
+    node.attribute(name)
+        .or_else(|| style_declaration(node, name))
+}
+
+/// The value the `style` attribute declares for `name`.
+fn style_declaration<'a>(node: &'a SvgNode<'a>, name: &str) -> Option<&'a str> {
     let style_attr = node.attribute("style")?;
     let mut found = None;
     for decl in style_attr.split(';') {

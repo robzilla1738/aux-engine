@@ -68,12 +68,8 @@ mod filter;
 mod tests;
 mod transform;
 
-use ae_css::parser::ComponentValue;
-use ae_css::tokenizer::Token;
-use ae_css::values::{
-    LengthPercentage, ValueContext, parse_angle, resolve_math_number_or_percentage,
-};
-use ae_layout::PhysicalRect;
+use ae_css::values::ValueContext;
+use ae_layout::{PhysicalRect, finite, length, length_percentage_px};
 use ae_raster::{AffineTransform, BlendMode, FillRule, Path, Rect};
 use ae_style::ComputedStyle;
 
@@ -552,78 +548,6 @@ fn clip_shape_of(
 }
 /// Narrows a computed number to `f32`, rejecting overflow to infinity.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-fn finite(value: f64) -> Option<f32> {
-    let narrowed = value as f32;
-    narrowed.is_finite().then_some(narrowed)
-}
-
-/// Resolves a length, percentage, or unitless zero against `reference`.
-fn length(value: &ComponentValue, reference: f32, ctx: &ValueContext) -> Option<f32> {
-    let parsed = LengthPercentage::parse(std::slice::from_ref(value)).ok()?;
-    length_percentage_px(&parsed, reference, ctx)
-}
-
-/// Resolves a parsed `<length-percentage>` against `reference`.
-fn length_percentage_px(
-    value: &LengthPercentage,
-    reference: f32,
-    ctx: &ValueContext,
-) -> Option<f32> {
-    let mut local_ctx = *ctx;
-    local_ctx.percentage_basis = Some(f64::from(reference));
-    finite(value.resolve(&local_ctx)?)
-}
-
-/// Whether a component value is an exactly-zero `<length>`.
-fn is_zero_length(value: &ComponentValue) -> bool {
-    matches!(
-        LengthPercentage::parse(std::slice::from_ref(value)),
-        Ok(LengthPercentage::Length(amount, _)) if amount == 0.0
-    )
-}
-
-/// Resolves a unitless `<number>`, including math functions (`calc()`, `min()`, `max()`, `clamp()`).
-fn number(value: &ComponentValue) -> Option<f32> {
-    match value {
-        ComponentValue::PreservedToken(Token::Number { value, .. }) => finite(*value),
-        ComponentValue::Function { .. } => {
-            let (resolved, is_pct) =
-                resolve_math_number_or_percentage(std::slice::from_ref(value))?;
-            (!is_pct).then(|| finite(resolved)).flatten()
-        }
-        _ => None,
-    }
-}
-
-/// Resolves a `<number>` or `<percentage>` scale factor (`50%` is `0.5`),
-/// including math functions (`calc()`, `min()`, `max()`, `clamp()`).
-fn scale_factor(value: &ComponentValue) -> Option<f32> {
-    match value {
-        ComponentValue::PreservedToken(Token::Number { value, .. }) => finite(*value),
-        ComponentValue::PreservedToken(Token::Percentage { value, .. }) => finite(*value / 100.0),
-        ComponentValue::Function { .. } => {
-            let (resolved, is_pct) =
-                resolve_math_number_or_percentage(std::slice::from_ref(value))?;
-            finite(if is_pct { resolved / 100.0 } else { resolved })
-        }
-        _ => None,
-    }
-}
-
-/// Resolves an `<angle>` to radians.
-/// Parses a CSS transform `<angle> | <zero>` into radians.
-///
-/// Spec: CSS Transforms 1 §15 — `rotate()`, `skew()`, `skewX()`, `skewY()`,
-/// and `rotate3d()` explicitly accept unitless `0` alongside `<angle>`.
-fn angle_radians(value: &ComponentValue) -> Option<f32> {
-    if let ComponentValue::PreservedToken(Token::Number { value: n, .. }) = value
-        && *n == 0.0
-    {
-        return Some(0.0);
-    }
-    finite(parse_angle(std::slice::from_ref(value)).ok()?.to_radians())
-}
-
 /// Whether a matrix is the exact identity.
 #[allow(clippy::float_cmp)]
 fn is_identity(matrix: AffineTransform) -> bool {

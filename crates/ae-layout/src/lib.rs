@@ -38,6 +38,7 @@ mod svg_filter;
 mod svg_path;
 mod table;
 mod token;
+mod transform;
 mod tree;
 mod used;
 
@@ -63,13 +64,17 @@ pub use svg_filter::{
     SvgFilterPrimitive, SvgLightSource, SvgTransferFn,
 };
 pub use svg_path::{
-    SampledSvgPath, SvgDrawStats, SvgFillRule, SvgGroupDraw, SvgImageDraw, SvgLineCap, SvgLineJoin,
-    SvgPathDraw, SvgPathOp, SvgRadialGradient, SvgStroke, circle_to_svg_ops,
-    collect_svg_node_draws, collect_svg_node_draws_with_stats, ellipse_to_svg_ops, line_to_svg_ops,
-    mul_svg_affine, parse_svg_path_data, parse_svg_transform, poly_to_svg_ops, rect_to_svg_ops,
-    svg_viewport_affine,
+    SVG_CSS_PREFIX, SVG_TRANSFORM_PROPERTIES, SampledSvgPath, SvgDrawStats, SvgFillRule,
+    SvgGroupDraw, SvgImageDraw, SvgLineCap, SvgLineJoin, SvgPathDraw, SvgPathOp, SvgRadialGradient,
+    SvgStroke, circle_to_svg_ops, collect_svg_node_draws, collect_svg_node_draws_with_stats,
+    ellipse_to_svg_ops, line_to_svg_ops, mul_svg_affine, parse_svg_path_data, parse_svg_transform,
+    poly_to_svg_ops, rect_to_svg_ops, svg_viewport_affine,
 };
 pub use token::BreakToken;
+pub use transform::{
+    IDENTITY_TRANSFORM, TransformMatrix, TransformProperties, compose_transform, finite, length,
+    length_percentage_px, multiply, transform_origin_offset,
+};
 pub use tree::{
     ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_reusing,
     layout_tolerant_reusing, layout_with_break, layout_with_shape_images,

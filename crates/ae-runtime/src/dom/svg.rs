@@ -368,7 +368,7 @@ impl Viewport<'_> {
     /// Whether the element references a filter, mask, or clip path that makes
     /// its subtree one paint unit.
     fn isolates(&self, node: NodeSlot) -> Result<bool, DomError> {
-        if self.used_filter(node)?.is_some() {
+        if self.used_filter(node)?.is_some() || self.measures_box(node)? {
             return Ok(true);
         }
         for key in ["mask", "clip-path"] {
@@ -451,17 +451,13 @@ impl Viewport<'_> {
     }
 
     fn check_transform(&self, node: NodeSlot, viewport: bool) -> Result<TransformCheck, DomError> {
-        if let Some(style) = self.styles.style(node)
-            && style.specified.contains("transform")
-            && let Some(transform) = style.get("transform")
-        {
-            if is_identity_css_transform(transform, &style.custom_properties) {
-                return Ok(TransformCheck::None);
-            }
-            return Ok(if viewport {
-                TransformCheck::None
+        // The walk applies CSS transforms; the text path cannot, so it only
+        // needs to know that the branch is transformed.
+        if let Some(css) = self.css_transform(node) {
+            return Ok(if css && !viewport {
+                TransformCheck::ValidSvg
             } else {
-                TransformCheck::Unsupported
+                TransformCheck::None
             });
         }
         if let Some(raw) = self.document.attribute(node, "transform")? {
@@ -477,16 +473,25 @@ impl Viewport<'_> {
         Ok(TransformCheck::None)
     }
 
+    /// Whether CSS transforms `node`: `None` when it declares no transform and
+    /// the attribute applies.
+    fn css_transform(&self, node: NodeSlot) -> Option<bool> {
+        let style = self.styles.style(node)?;
+        let declared = |name| style.get(name).filter(|_| style.specified.contains(name));
+        let individual = ["translate", "rotate", "scale"].into_iter().any(|name| {
+            declared(name)
+                .is_some_and(|value| !matches!(value, PropertyValue::Keyword(key) if key == "none"))
+        });
+        let listed = declared("transform")
+            .map(|value| !is_identity_css_transform(value, &style.custom_properties));
+        if individual { Some(true) } else { listed }
+    }
+
     /// Spec: SVG 2 §8.5. A transform changes the coordinate system of the
     /// whole subtree. Never draw unsupported geometry in the parent space.
     fn has_transform(&self, node: NodeSlot, viewport: bool) -> Result<bool, DomError> {
-        if let Some(style) = self.styles.style(node)
-            && style.specified.contains("transform")
-            && let Some(transform) = style.get("transform")
-        {
-            return Ok(
-                !viewport && !matches!(transform, PropertyValue::Keyword(key) if key == "none")
-            );
+        if let Some(css) = self.css_transform(node) {
+            return Ok(css && !viewport);
         }
         Ok(self
             .document
@@ -495,6 +500,16 @@ impl Viewport<'_> {
                 let value = value.trim();
                 !value.is_empty() && !value.eq_ignore_ascii_case("none")
             }))
+    }
+
+    /// Whether `transform-box` measures the element, which needs its whole
+    /// subtree.
+    fn measures_box(&self, node: NodeSlot) -> Result<bool, DomError> {
+        let boxed = self.styles.style(node).is_some_and(|style| {
+            style.specified.contains("transform-box")
+                && !matches!(style.get("transform-box"), Some(PropertyValue::Keyword(key)) if key == "view-box")
+        });
+        Ok(boxed && self.has_transform(node, false)?)
     }
 
     fn hidden(&self, node: NodeSlot) -> bool {

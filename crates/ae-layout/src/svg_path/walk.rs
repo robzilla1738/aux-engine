@@ -16,13 +16,14 @@ use ae_css::filter::{FilterFunction, ResolvedFilter, parse_filter_value_list};
 use ae_css::parse_component_values_str;
 use ae_css::values::{LengthPercentage, ValueContext};
 
+use super::transform::{TransformContext, local_transform};
 use super::{
     GradientDef, ResolvedPathPaint, SvgFillRule, SvgGroupDraw, SvgImageDraw, SvgLineCap,
     SvgLineJoin, SvgPathDraw, SvgPathOp, SvgStroke, apply_affine, attr_len,
     extract_url_fragment_id, mul_svg_affine, ops_transformed_bounds, parse_dash_array,
     parse_dash_length, parse_linear_grad_def, parse_radial_grad_def, parse_svg_color,
-    parse_svg_transform, percent_decode_fragment, rect_to_svg_ops, resolve_paint, shape_ops,
-    svg_prop, svg_viewport_affine,
+    percent_decode_fragment, rect_to_svg_ops, resolve_paint, shape_ops, svg_prop,
+    svg_viewport_affine,
 };
 use crate::svg::{SvgDraw, SvgNode, SvgPaint, SvgPreserveAspectRatio, ViewBox, ViewportTransform};
 use crate::svg_filter::{SvgFilterGraph, filter_function_graph, parse_filter_graph};
@@ -38,6 +39,8 @@ const MAX_OPEN_ELEMENTS: usize = 4096;
 const MAX_OPEN_GROUPS: usize = 32;
 /// Masks whose content is itself masked.
 const MAX_OPEN_MASKS: usize = 8;
+/// `fill-box` transforms measured inside the measurement of another.
+const MAX_OPEN_MEASURES: usize = 32;
 
 /// Counters and the shared budget of one document's draw collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +80,12 @@ struct WalkCtx<'a> {
     /// Open groups whose effects measure their content's geometry.
     open_effects: Cell<usize>,
     open_masks: Cell<usize>,
+    /// Measured bounding boxes, by node, viewport, and [`Extent`].
+    boxes: RefCell<HashMap<BoxKey, Option<[f64; 4]>>>,
+    open_measures: Cell<usize>,
 }
+
+type BoxKey = (usize, [u64; 2], bool);
 
 impl<'a> WalkCtx<'a> {
     fn refuse(&self) {
@@ -324,10 +332,16 @@ pub fn collect_svg_node_draws_with_stats(
         ),
         _ => ViewportTransform::IDENTITY,
     };
-    let mut base_tx = svg_viewport_affine(vt);
-    if let Some(t) = root.attribute("transform").and_then(parse_svg_transform) {
-        base_tx = mul_svg_affine(base_tx, t);
-    }
+    let root_box = TransformContext {
+        viewport: (width.max(0.0), height.max(0.0)),
+        font_size: 16.0,
+        bounding_box: &|_| None,
+    };
+    let Some(root_transform) = local_transform(root, &root_box) else {
+        stats.unsupported += 1;
+        return Vec::new();
+    };
+    let base_tx = mul_svg_affine(svg_viewport_affine(vt), root_transform);
     let root_state = DrawState::root(current_color).child(root);
     let coord_viewport = match view_box {
         Some(vb) if vb.width > 0.0 && vb.height > 0.0 => (vb.width, vb.height),
@@ -364,6 +378,8 @@ pub fn collect_svg_node_draws_with_stats(
         open_groups: Cell::new(0),
         open_effects: Cell::new(0),
         open_masks: Cell::new(0),
+        boxes: RefCell::new(HashMap::new()),
+        open_measures: Cell::new(0),
     };
     let draws = Walker::collect(
         &ctx,
@@ -472,6 +488,9 @@ struct Walker<'c, 'a> {
     steps: Vec<Step<'a>>,
     /// Draws of each open group, innermost last. The first is the result.
     layers: Vec<Vec<SvgDraw>>,
+    /// The element whose bounding box this walk measures: it is collected
+    /// without its own transform and effects.
+    measuring: Option<&'a SvgNode<'a>>,
 }
 
 impl<'a> Walker<'_, 'a> {
@@ -481,19 +500,24 @@ impl<'a> Walker<'_, 'a> {
             ctx,
             steps: Vec::new(),
             layers: vec![Vec::new()],
+            measuring: None,
         };
         walker.push_children(parent, site);
-        while let Some(step) = walker.steps.pop() {
+        walker.run()
+    }
+
+    fn run(mut self) -> Vec<SvgDraw> {
+        while let Some(step) = self.steps.pop() {
             match step {
-                Step::Visit(node, site) => walker.visit(node, &site),
-                Step::Marker(instance) => walker.open_marker(*instance),
+                Step::Visit(node, site) => self.visit(node, &site),
+                Step::Marker(instance) => self.open_marker(*instance),
                 Step::CloseElement => {
-                    ctx.open.borrow_mut().pop();
+                    self.ctx.open.borrow_mut().pop();
                 }
-                Step::CloseGroup(effects) => walker.close_group(*effects),
+                Step::CloseGroup(effects) => self.close_group(*effects),
             }
         }
-        walker.layers.pop().unwrap_or_default()
+        self.layers.pop().unwrap_or_default()
     }
 
     fn push_children(&mut self, parent: &SvgNode<'a>, site: &Site) {
@@ -611,8 +635,13 @@ impl<'a> Walker<'_, 'a> {
             return;
         }
         let state = Rc::new(parent.state.child(node));
+        let measured = self.measuring.is_some_and(|root| std::ptr::eq(root, node));
         let mut tx = parent.tx;
-        if let Some(local) = node.attribute("transform").and_then(parse_svg_transform) {
+        if !measured {
+            let Some(local) = place_element(self.ctx, node, parent, state.font_size) else {
+                self.ctx.refuse();
+                return;
+            };
             tx = mul_svg_affine(tx, local);
         }
         let site = Site {
@@ -627,7 +656,7 @@ impl<'a> Walker<'_, 'a> {
         let Some(graphic) = graphic(node, &site) else {
             return;
         };
-        if !self.open_element(node) || !self.open_effects(node, &site) {
+        if !self.open_element(node) || !measured && !self.open_effects(node, &site) {
             return;
         }
         match graphic {
@@ -850,6 +879,69 @@ impl<'a> Walker<'_, 'a> {
             })
             .collect()
     }
+}
+
+/// The matrix `node` applies under `parent`, or `None` when it cannot be
+/// reproduced.
+fn place_element<'a>(
+    ctx: &WalkCtx<'a>,
+    node: &'a SvgNode<'a>,
+    parent: &Site,
+    font_size: f64,
+) -> Option<[f64; 6]> {
+    let bounding_box = |extent| measure(ctx, node, parent, extent);
+    local_transform(
+        node,
+        &TransformContext {
+            viewport: parent.viewport,
+            font_size,
+            bounding_box: &bounding_box,
+        },
+    )
+}
+
+/// The bounding box of `node` in its own coordinate system, for
+/// `transform-box`. Boxes are measured once; every element the measurement
+/// visits is charged to the document's budget.
+fn measure<'a>(
+    ctx: &WalkCtx<'a>,
+    node: &'a SvgNode<'a>,
+    parent: &Site,
+    extent: Extent,
+) -> Option<[f64; 4]> {
+    let key = (
+        std::ptr::from_ref(node).addr(),
+        [parent.viewport.0.to_bits(), parent.viewport.1.to_bits()],
+        extent == Extent::Paint,
+    );
+    if let Some(&known) = ctx.boxes.borrow().get(&key) {
+        return known;
+    }
+    if ctx.open_measures.get() >= MAX_OPEN_MEASURES {
+        return None;
+    }
+    let refused = ctx.unsupported.get();
+    ctx.open_measures.set(ctx.open_measures.get() + 1);
+    // Hidden geometry counts, as it does for an effect's bounding box.
+    ctx.open_effects.set(ctx.open_effects.get() + 1);
+    let site = Site {
+        tx: IDENTITY,
+        referenced: true,
+        ..parent.clone()
+    };
+    let draws = Walker {
+        ctx,
+        steps: vec![Step::Visit(node, site)],
+        layers: vec![Vec::new()],
+        measuring: Some(node),
+    }
+    .run();
+    ctx.open_effects.set(ctx.open_effects.get() - 1);
+    ctx.open_measures.set(ctx.open_measures.get() - 1);
+    ctx.unsupported.set(refused);
+    let measured = bounds(&draws, extent, IDENTITY).ok().flatten();
+    ctx.boxes.borrow_mut().insert(key, measured);
+    measured
 }
 
 /// What an element draws itself.
@@ -1154,7 +1246,7 @@ fn resolve_filter(
 
 /// Which box [`bounds`] measures.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Extent {
+pub(super) enum Extent {
     /// The object bounding box: fill geometry only.
     Geometry,
     /// Everything that can be painted, strokes and filter output included.
@@ -1487,12 +1579,18 @@ fn resolve_svg_clip_path<'a>(
     ctx: &WalkCtx<'a>,
 ) -> Option<Arc<[SvgDraw]>> {
     let viewport = site.viewport;
-    let place = |node: &SvgNode<'_>, tx: [f64; 6]| match node
-        .attribute("transform")
-        .and_then(parse_svg_transform)
-    {
-        Some(local) => mul_svg_affine(tx, local),
-        None => tx,
+    let place = |node: &SvgNode<'_>, tx: [f64; 6]| {
+        let bounding_box = |_| {
+            shape_ops(node, viewport)
+                .and_then(|ops| ops_transformed_bounds(&ops, IDENTITY))
+                .map(|(x, y, width, height)| [x, y, width, height])
+        };
+        let context = TransformContext {
+            viewport,
+            font_size: site.state.font_size,
+            bounding_box: &bounding_box,
+        };
+        local_transform(node, &context).map(|local| mul_svg_affine(tx, local))
     };
     let units = if clip.attribute("clipPathUnits").map(str::trim) == Some("objectBoundingBox") {
         let Some(bbox) = object_bounding_box(draws, site).ok()? else {
@@ -1502,7 +1600,7 @@ fn resolve_svg_clip_path<'a>(
     } else {
         site.tx
     };
-    let clip_tx = place(clip, units);
+    let clip_tx = place(clip, units)?;
     let clip_rule = parse_clip_rule(clip, SvgFillRule::NonZero);
     let mut shapes = Vec::new();
     for child in clip.children {
@@ -1510,7 +1608,7 @@ fn resolve_svg_clip_path<'a>(
             return None;
         }
         let mut shape = child;
-        let mut tx = place(child, clip_tx);
+        let mut tx = place(child, clip_tx)?;
         let mut rule = parse_clip_rule(child, clip_rule);
         if is_clip_shape_hidden(child) {
             continue;
@@ -1529,7 +1627,7 @@ fn resolve_svg_clip_path<'a>(
             }
             let dx = attr_len(child, "x", viewport.0).unwrap_or(0.0);
             let dy = attr_len(child, "y", viewport.1).unwrap_or(0.0);
-            tx = place(target, mul_svg_affine(tx, [1.0, 0.0, 0.0, 1.0, dx, dy]));
+            tx = place(target, mul_svg_affine(tx, [1.0, 0.0, 0.0, 1.0, dx, dy]))?;
             rule = parse_clip_rule(target, rule);
             shape = target;
         }

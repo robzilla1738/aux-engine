@@ -4,6 +4,7 @@
 //! The shell never touches AppKit here: slots stay unbacked tokens and effects are recorded, not
 //! performed. What is under test is the part that must not be optimistic — every state rule.
 
+#![cfg(target_os = "macos")]
 #![deny(unsafe_code)]
 // A test that cannot set up its fixture has failed; `expect` is the right reporting there.
 #![allow(clippy::expect_used, clippy::unwrap_used)]

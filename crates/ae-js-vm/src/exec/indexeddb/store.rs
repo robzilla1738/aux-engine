@@ -779,7 +779,7 @@ fn index<'gc>(
         .idb
         .transactions
         .get(&handle.txn)
-        .is_none_or(|found| found.aborted);
+        .is_none_or(Transaction::is_finished);
     if finished {
         return Err(vm.dom_exception("InvalidStateError", "The transaction has finished."));
     }

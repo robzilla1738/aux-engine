@@ -314,6 +314,8 @@ struct Transaction {
     /// Whether requests may be placed now.
     active: bool,
     aborted: bool,
+    /// `complete` is being delivered; aborted transactions are finished too.
+    completed: bool,
     /// `Commit` has been sent, or `commit()` called.
     committing: bool,
     commit_sent: bool,
@@ -322,6 +324,12 @@ struct Transaction {
     /// `DOMException` name and message of the abort.
     error: Option<(&'static str, String)>,
     upgrade: Option<Upgrade>,
+}
+
+impl Transaction {
+    const fn is_finished(&self) -> bool {
+        self.aborted || self.completed
+    }
 }
 
 /// A cursor's place; the server keeps none.

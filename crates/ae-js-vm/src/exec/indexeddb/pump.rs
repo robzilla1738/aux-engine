@@ -232,8 +232,20 @@ fn finish_abort<'gc>(vm: &mut Interp<'gc>, txn: u64) -> Result<(), Fail<'gc>> {
         fire(vm, "error", ERROR, &path)?;
         release(vm, &request.key)?;
     }
+    // Listeners of `abort` see a database with no upgrade running.
+    dissociate_upgrade(vm, txn);
     fire(vm, "abort", BUBBLING, &[key, database])?;
     retire(vm, txn)
+}
+
+/// The connection stops reporting `txn` as its upgrade transaction.
+fn dissociate_upgrade(vm: &mut Interp<'_>, txn: u64) {
+    if let Some(found) = vm.idb.transactions.get(&txn)
+        && found.upgrade.is_some()
+        && let Some(connection) = vm.idb.connections.get_mut(&found.connection)
+    {
+        connection.upgrade = None;
+    }
 }
 
 /// Forgets a finished transaction.
@@ -491,12 +503,10 @@ fn complete<'gc>(vm: &mut Interp<'gc>, txn: u64) -> Result<(), Fail<'gc>> {
     let Some((key, database)) = transaction_path(vm, txn) else {
         return Ok(());
     };
-    if let Some(found) = vm.idb.transactions.get(&txn)
-        && found.upgrade.is_some()
-        && let Some(connection) = vm.idb.connections.get_mut(&found.connection)
-    {
-        connection.upgrade = None;
+    if let Some(found) = vm.idb.transactions.get_mut(&txn) {
+        found.completed = true;
     }
+    dissociate_upgrade(vm, txn);
     fire(vm, "complete", PLAIN, &[key, database])?;
     retire(vm, txn)
 }

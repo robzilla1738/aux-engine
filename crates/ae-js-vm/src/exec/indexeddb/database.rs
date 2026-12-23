@@ -418,6 +418,7 @@ pub(super) fn new_transaction<'gc>(
             scope,
             active: true,
             aborted: false,
+            completed: false,
             committing: false,
             commit_sent: false,
             requests: VecDeque::new(),
@@ -509,7 +510,12 @@ fn object_store<'gc>(
         return Err(vm.type_error("1 argument required, but only 0 present"));
     };
     let name = vm.string_units(name)?;
-    let Some(found) = vm.idb.transactions.get(&txn).filter(|found| !found.aborted) else {
+    let Some(found) = vm
+        .idb
+        .transactions
+        .get(&txn)
+        .filter(|found| !found.is_finished())
+    else {
         return Err(vm.dom_exception("InvalidStateError", "The transaction has finished."));
     };
     let upgrade = found.mode == Mode::VersionChange;

@@ -14,6 +14,7 @@ use ae_raster::{
     GradientStop, LinearColor, Path, PathBuilder,
 };
 
+use super::svg_dash::{DashStroke, Dashing, for_each_dash};
 use super::{
     BoxRect, BuildDiagnostics, DisplayItem, DisplayItemKind, EffectNodeId, ScrollNodeId,
     TransformNodeId, linear_color,
@@ -326,8 +327,14 @@ fn collect_path_draw_kinds(
     }
     if let Some(stroke) = &draw.stroke
         && stroke.width > 0.0
-        && let Some(path) =
-            stroke_ops_to_path(&draw.ops, draw.transform, viewport.x0, viewport.y0, stroke)
+        && let Some(path) = stroke_ops_to_path(
+            &draw.ops,
+            draw.transform,
+            viewport.x0,
+            viewport.y0,
+            stroke,
+            viewport,
+        )
     {
         if let Some(bounds) = path.control_bounds() {
             overflows |= f64::from(bounds.x0) < viewport.x0
@@ -748,8 +755,14 @@ fn push_path_draw_commands(
     }
     if let Some(stroke) = &path_draw.stroke
         && stroke.width > 0.0
-        && let Some(path) =
-            stroke_ops_to_path(&path_draw.ops, path_draw.transform, 0.0, 0.0, stroke)
+        && let Some(path) = stroke_ops_to_path(
+            &path_draw.ops,
+            path_draw.transform,
+            0.0,
+            0.0,
+            stroke,
+            viewport,
+        )
         && let Some(kind) = paint_to_display_kind(
             path,
             FillRule::NonZero,
@@ -842,6 +855,7 @@ fn stroke_ops_to_path(
     offset_x: f64,
     offset_y: f64,
     stroke: &SvgStroke,
+    visible: BoxRect,
 ) -> Option<Path> {
     // Spec: SVG 2 §13.6 — `non-scaling-stroke` keeps the stroke width (and
     // its dash pattern) in device pixels.
@@ -872,26 +886,41 @@ fn stroke_ops_to_path(
         }
         None => scale,
     };
-    let pattern: Vec<f64> = stroke.dash_array.iter().map(|d| d * dash_scale).collect();
-    for (pts, closed) in subpaths {
-        if pattern.is_empty() {
-            append_stroked_subpath(&pts, closed, half_w, stroke, &mut builder)?;
-            continue;
-        }
-        // Spec: SVG 2 §13.5.6 — a closed subpath dashes along its ring; each
+    if !stroke.dash_array.is_empty() {
+        let lengths: Vec<f64> = stroke.dash_array.iter().map(|d| d * dash_scale).collect();
+        // Spec: SVG 2 §13.5.7 — a closed subpath dashes along its ring; each
         // dash is an open segment with the stroke's caps.
-        let mut ring = pts.clone();
-        let needs_close = closed
-            && match (ring.first(), ring.last()) {
-                (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]) > 0.0,
-                _ => false,
-            };
-        if needs_close {
-            ring.extend(ring.first().copied());
+        let rings: Vec<Vec<[f64; 2]>> = subpaths
+            .iter()
+            .map(|(pts, closed)| {
+                let mut ring = pts.clone();
+                if *closed && ring.first() != ring.last() {
+                    ring.extend(ring.first().copied());
+                }
+                ring
+            })
+            .collect();
+        let params = DashStroke {
+            lengths: &lengths,
+            offset: stroke.dash_offset * dash_scale,
+            half_width: half_w,
+            miter_limit: stroke.miter_limit,
+            cap: stroke.line_cap,
+            viewport: [visible.x0, visible.y0, visible.x1, visible.y1],
+        };
+        match for_each_dash(&rings, &params, &mut |dash, cap| {
+            append_stroked_subpath(dash, false, half_w, stroke, cap, &mut builder)
+        }) {
+            Dashing::Solid => {}
+            Dashing::Stopped => return None,
+            Dashing::Done => {
+                let path = builder.finish();
+                return (!path.is_empty()).then_some(path);
+            }
         }
-        for dash in dash_polyline(&ring, &pattern, stroke.dash_offset * dash_scale) {
-            append_stroked_subpath(&dash, false, half_w, stroke, &mut builder)?;
-        }
+    }
+    for (pts, closed) in subpaths {
+        append_stroked_subpath(&pts, closed, half_w, stroke, stroke.line_cap, &mut builder)?;
     }
     let path = builder.finish();
     (!path.is_empty()).then_some(path)
@@ -907,67 +936,6 @@ fn polyline_length(pts: &[[f64; 2]], closed: bool) -> f64 {
         total += (first[0] - last[0]).hypot(first[1] - last[1]);
     }
     total
-}
-
-/// Splits one flattened polyline into the "on" runs of a dash pattern.
-///
-/// Spec: SVG 2 §13.5.6 — the pattern alternates dash and gap lengths starting
-/// at `offset` into the pattern (negative offsets wrap).
-fn dash_polyline(pts: &[[f64; 2]], pattern: &[f64], offset: f64) -> Vec<Vec<[f64; 2]>> {
-    let total: f64 = pattern.iter().sum();
-    if pts.len() < 2 || total <= 0.0 || !total.is_finite() {
-        return vec![pts.to_vec()];
-    }
-    let mut phase = offset.rem_euclid(total);
-    let mut index = 0;
-    while phase >= pattern[index] {
-        phase -= pattern[index];
-        index = (index + 1) % pattern.len();
-    }
-    let mut on = index % 2 == 0;
-    let mut remaining = pattern[index] - phase;
-    let mut dashes: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut current: Vec<[f64; 2]> = if on { vec![pts[0]] } else { Vec::new() };
-    for pair in pts.windows(2) {
-        let [a, b] = [pair[0], pair[1]];
-        let seg_len = (b[0] - a[0]).hypot(b[1] - a[1]);
-        if seg_len <= 0.0 {
-            continue;
-        }
-        let mut consumed = 0.0;
-        while seg_len - consumed > remaining {
-            consumed += remaining;
-            let t = consumed / seg_len;
-            let point = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-            if on {
-                current.push(point);
-                if current.len() > 1 {
-                    dashes.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
-            } else {
-                current = vec![point];
-            }
-            on = !on;
-            index = (index + 1) % pattern.len();
-            remaining = pattern[index];
-            if remaining <= 0.0 {
-                // Zero-length entries flip state without advancing.
-                on = !on;
-                index = (index + 1) % pattern.len();
-                remaining = pattern[index].max(1e-9);
-            }
-        }
-        remaining -= seg_len - consumed;
-        if on {
-            current.push(b);
-        }
-    }
-    if on && current.len() > 1 {
-        dashes.push(current);
-    }
-    dashes
 }
 
 fn flatten_ops_to_subpaths(
@@ -1087,6 +1055,7 @@ fn append_stroked_subpath(
     closed: bool,
     half_w: f64,
     stroke: &SvgStroke,
+    cap: SvgLineCap,
     builder: &mut PathBuilder,
 ) -> Option<()> {
     if pts.len() < 2 {
@@ -1147,7 +1116,7 @@ fn append_stroked_subpath(
         [-dirs[0][0], -dirs[0][1]],
         normals[0],
         half_w,
-        stroke.line_cap,
+        cap,
         &mut ring,
     );
     for i in 1..clean.len() - 1 {
@@ -1167,7 +1136,7 @@ fn append_stroked_subpath(
         dirs[last_seg],
         [-normals[last_seg][0], -normals[last_seg][1]],
         half_w,
-        stroke.line_cap,
+        cap,
         &mut ring,
     );
     for i in (1..clean.len() - 1).rev() {

@@ -85,7 +85,8 @@ mod marker;
 mod mask;
 mod shadow;
 mod svg;
-pub(super) mod svg_filter;
+pub(super) mod svg_dash;
+mod svg_filter;
 #[cfg(test)]
 mod tests;
 

@@ -156,7 +156,15 @@ pub(crate) fn call<'gc>(
         N_NAV_GLOBAL_GET => vm.window_cached_object(this, KEY_NAV_OBJECT),
         N_UA_HAS_BEEN_ACTIVE | N_UA_IS_ACTIVE => {
             vm.require_brand(this, BRAND_USER_ACTIVATION)?;
-            Ok(Val::bool(false))
+            let (sticky, transient) = vm
+                .dom_host
+                .as_ref()
+                .map_or((false, false), |dom| dom.user_activation());
+            Ok(Val::bool(if id == N_UA_IS_ACTIVE {
+                transient
+            } else {
+                sticky
+            }))
         }
         N_PLUGIN_ARRAY_REFRESH => {
             vm.require_brand(this, BRAND_PLUGIN_ARRAY)?;
@@ -464,8 +472,7 @@ pub(crate) fn install<'gc>(
         false,
     )?;
 
-    // UserActivation (WHATWG HTML §7.4.4): no activation has happened in a
-    // script-execution context with no input event.
+    // UserActivation (WHATWG HTML §6.4.2): the host's input events set it.
     let ua_proto = ordinary(scope)?;
     set_proto(scope, ua_proto, object_proto)?;
     def_brand(scope, ua_proto, string_proto, "UserActivation")?;

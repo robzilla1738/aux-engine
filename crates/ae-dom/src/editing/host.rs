@@ -27,16 +27,29 @@ pub enum ContentEditableState {
     Inherit,
 }
 
+/// How long one activating input lets a page use a gated API, as Chrome does.
+const TRANSIENT_ACTIVATION: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Document {
-    /// Records whether the embedder currently has transient user activation.
+    /// Records an activating input, or (`false`) consumes the activation.
+    ///
+    /// Spec: WHATWG HTML §6.4.2, "activation notification".
     pub fn set_user_activation(&mut self, active: bool) {
-        self.user_activation = active;
+        self.user_activation = active.then(std::time::Instant::now);
+        self.has_been_activated |= active;
     }
 
     /// Whether transient user activation is currently set.
     #[must_use]
-    pub const fn has_user_activation(&self) -> bool {
+    pub fn has_user_activation(&self) -> bool {
         self.user_activation
+            .is_some_and(|at| at.elapsed() < TRANSIENT_ACTIVATION)
+    }
+
+    /// Whether an activating input has ever arrived (sticky activation).
+    #[must_use]
+    pub const fn has_been_activated(&self) -> bool {
+        self.has_been_activated
     }
 
     /// `contenteditable` state of an HTML element.
@@ -174,10 +187,10 @@ impl Document {
     }
 
     pub(crate) fn consume_activation(&mut self) -> Result<(), DomError> {
-        if !self.user_activation {
+        if !self.has_user_activation() {
             return Err(DomError::InvalidState);
         }
-        self.user_activation = false;
+        self.user_activation = None;
         Ok(())
     }
 

@@ -291,7 +291,7 @@ fn pointer_dispatch_orders_capture_hover_mouse_click_and_samples() -> Result<(),
 
 #[test]
 fn wheel_and_touch_dispatch_without_eval() -> Result<(), String> {
-    let (_doc, link, _input, _btn) = sample_doc()?;
+    let (doc, link, _input, _btn) = sample_doc()?;
     let mut disp = InputDispatcher::new();
     let mut sink = RecordingSink::default();
 
@@ -324,6 +324,7 @@ fn wheel_and_touch_dispatch_without_eval() -> Result<(), String> {
     };
     let _ = disp.dispatch_touch(
         &mut sink,
+        &doc,
         link,
         &NativeTouchEvent {
             action: NativePointerAction::Down,
@@ -335,6 +336,7 @@ fn wheel_and_touch_dispatch_without_eval() -> Result<(), String> {
     assert_eq!(sink.last_touches, 1);
     let _ = disp.dispatch_touch(
         &mut sink,
+        &doc,
         link,
         &NativeTouchEvent {
             action: NativePointerAction::Up,

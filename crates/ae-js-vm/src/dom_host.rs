@@ -2631,6 +2631,12 @@ pub trait DomHost {
         0
     }
 
+    /// The window's activation state, `(sticky, transient)`: whether a person
+    /// has ever interacted with it and whether they just did (HTML §6.4.2).
+    fn user_activation(&self) -> (bool, bool) {
+        (false, false)
+    }
+
     /// Version of the tree that holds `scope`, for live-collection snapshots.
     ///
     /// Two equal versions mean that no node was linked or unlinked and no

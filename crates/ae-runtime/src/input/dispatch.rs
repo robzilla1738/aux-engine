@@ -17,8 +17,8 @@ use super::capture::PointerCaptureTable;
 use super::edit::{self, TextEdit};
 use super::{
     InputEventSink, NativeCompositionAction, NativeCompositionEvent, NativeKeyAction,
-    NativeKeyEvent, NativePointerAction, NativePointerEvent, NativeTouchEvent, NativeTouchPoint,
-    NativeWheelDeltaMode, NativeWheelEvent,
+    NativeKeyEvent, NativePointerAction, NativePointerEvent, NativePointerType, NativeTouchEvent,
+    NativeTouchPoint, NativeWheelDeltaMode, NativeWheelEvent,
 };
 
 const LINE_HEIGHT_PX: f64 = 16.0;
@@ -244,6 +244,13 @@ impl InputDispatcher {
             return Ok(outcome);
         };
         let (x, y) = (event.sample.x, event.sample.y);
+        // HTML §6.4.2: a mouse activates on press, touch and pen on release.
+        let mouse = event.pointer_type == NativePointerType::Mouse;
+        if (mouse && event.action == NativePointerAction::Down)
+            || (!mouse && event.action == NativePointerAction::Up)
+        {
+            notify_activation(doc);
+        }
         match event.action {
             NativePointerAction::Down => {
                 // Recorded before any listener can move or remove the target,
@@ -450,6 +457,7 @@ impl InputDispatcher {
     pub fn dispatch_touch(
         &mut self,
         sink: &mut dyn InputEventSink,
+        doc: &RefCell<Document>,
         hit_target: NodeSlot,
         event: &NativeTouchEvent,
     ) -> Result<DispatchOutcome, String> {
@@ -470,7 +478,10 @@ impl InputDispatcher {
                 }
                 ("touchmove", true, false)
             }
-            NativePointerAction::Up => ("touchend", true, true),
+            NativePointerAction::Up => {
+                notify_activation(doc);
+                ("touchend", true, true)
+            }
             NativePointerAction::Cancel
             | NativePointerAction::Leave
             | NativePointerAction::Enter => ("touchcancel", false, true),
@@ -533,6 +544,9 @@ impl InputDispatcher {
             "keyup"
         };
         let mut outcome = DispatchOutcome::default();
+        if event.action == NativeKeyAction::Down && event.key != "Escape" {
+            notify_activation(doc);
+        }
         let key_ok = sink.key_event(target, type_name, event)?;
         outcome.allowed = key_ok;
         if event.action != NativeKeyAction::Down || !key_ok {
@@ -637,6 +651,16 @@ impl InputDispatcher {
             }
         }
         Ok(outcome)
+    }
+}
+
+/// Records the activation a person's input gives the window, before the page
+/// sees the event.
+///
+/// Spec: WHATWG HTML §6.4.2, "activation notification".
+fn notify_activation(doc: &RefCell<Document>) {
+    if let Ok(mut document) = doc.try_borrow_mut() {
+        document.set_user_activation(true);
     }
 }
 

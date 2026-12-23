@@ -452,3 +452,26 @@ fn the_topmost_painted_element_takes_the_pointer() -> TestResult {
     browser.shutdown()?;
     Ok(())
 }
+
+/// Spec: WHATWG HTML §6.4.2. A trusted press or key activates the window; a
+/// script-made event and the Escape key do not.
+#[test]
+fn a_persons_input_activates_the_window() -> TestResult {
+    let state = "navigator.userActivation.hasBeenActive+'/'+navigator.userActivation.isActive";
+    let mut browser = open("<button id=a>a</button>")?;
+    assert_eq!(eval(&mut browser, state)?, "false/false");
+    let _ = eval(&mut browser, "document.getElementById('a').click();1")?;
+    press_key(&mut browser, "Escape", "")?;
+    assert_eq!(eval(&mut browser, state)?, "false/false");
+    let _ = gesture(&mut browser, 0, 0)?;
+    assert_eq!(eval(&mut browser, state)?, "true/true");
+    browser.shutdown()?;
+
+    let mut browser = open("<input id=t>")?;
+    let _ = eval(&mut browser, "document.getElementById('t').focus();1")?;
+    assert_eq!(eval(&mut browser, state)?, "false/false");
+    press_key(&mut browser, "a", "a")?;
+    assert_eq!(eval(&mut browser, state)?, "true/true");
+    browser.shutdown()?;
+    Ok(())
+}

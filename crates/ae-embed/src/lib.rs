@@ -3155,6 +3155,7 @@ mod tests {
         };
         let _ = disp.dispatch_touch(
             sink,
+            doc_ref,
             input_slot,
             &NativeTouchEvent {
                 action: NativePointerAction::Down,
@@ -3165,6 +3166,7 @@ mod tests {
         )?;
         let _ = disp.dispatch_touch(
             sink,
+            doc_ref,
             input_slot,
             &NativeTouchEvent {
                 action: NativePointerAction::Up,

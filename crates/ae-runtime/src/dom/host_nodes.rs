@@ -1174,6 +1174,15 @@ impl DomHost for RuntimeDomHost {
         self.read_at(index, |document| document.parent(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
+    fn user_activation(&self) -> (bool, bool) {
+        self.read_at(0, |document| {
+            Ok((
+                document.has_been_activated(),
+                document.has_user_activation(),
+            ))
+        })
+        .unwrap_or_default()
+    }
     fn dom_tree_version(&self, scope: u64) -> u64 {
         let (index, _) = unpack(scope);
         self.read_at(index, |document| Ok(document.tree_version()))

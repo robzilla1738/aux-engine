@@ -73,6 +73,91 @@ fn is_single_ident_in(values: &[ComponentValue], keywords: &[&str]) -> bool {
     )
 }
 
+/// The identifiers of a value made only of identifiers, in lower case.
+pub(crate) fn ident_words(values: &[ComponentValue]) -> Option<Vec<String>> {
+    values
+        .iter()
+        .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+        .map(|value| match value {
+            ComponentValue::PreservedToken(Token::Ident(ident)) => Some(ident.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `words` is one of `alone`, or takes each word from a group of its
+/// own (CSS Values 4 §2.1, the `||` combinator).
+fn is_combination(words: &[String], alone: &[&str], groups: &[&[&str]]) -> bool {
+    if let [word] = words
+        && alone.contains(&word.as_str())
+    {
+        return true;
+    }
+    let mut taken = vec![false; groups.len()];
+    !words.is_empty()
+        && words.iter().all(|word| {
+            let free = (0..groups.len())
+                .find(|&index| !taken[index] && groups[index].contains(&word.as_str()));
+            free.map(|index| taken[index] = true).is_some()
+        })
+}
+
+/// The one keyword that a `display` value computes to, or `None` when the
+/// value is not one this engine lays out.
+///
+/// Spec: CSS Display 3 §2 — the two-value `<display-outside> ||
+/// <display-inside>` syntax and `list-item` compute to the short forms where
+/// one exists (§2.8, "legacy precomposed" and canonical short forms).
+pub(crate) fn canonical_display(words: &[String]) -> Option<&'static str> {
+    if let [word] = words {
+        if word == "flow" {
+            return Some("block");
+        }
+        return DISPLAY_KEYWORDS
+            .iter()
+            .find(|keyword| *keyword == word)
+            .copied();
+    }
+    let (mut inline, mut inside, mut list_item) = (None, None, false);
+    for word in words {
+        let fresh = match word.as_str() {
+            "block" | "inline" => inline.replace(word == "inline").is_none(),
+            "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" | "math" => {
+                inside.replace(word.as_str()).is_none()
+            }
+            "list-item" => !std::mem::replace(&mut list_item, true),
+            _ => false,
+        };
+        if !fresh {
+            return None;
+        }
+    }
+    let inline = inline.unwrap_or(inside == Some("ruby"));
+    if list_item {
+        return match (inline, inside.unwrap_or("flow")) {
+            (false, "flow") => Some("list-item"),
+            (false, "flow-root") => Some("flow-root list-item"),
+            _ => None,
+        };
+    }
+    Some(match (inline, inside.unwrap_or("flow")) {
+        (false, "flow") => "block",
+        (true, "flow") => "inline",
+        (false, "flow-root") => "flow-root",
+        (true, "flow-root") => "inline-block",
+        (false, "table") => "table",
+        (true, "table") => "inline-table",
+        (false, "flex") => "flex",
+        (true, "flex") => "inline-flex",
+        (false, "grid") => "grid",
+        (true, "grid") => "inline-grid",
+        (true, "ruby") => "ruby",
+        (false, "math") => "block math",
+        (true, "math") => "inline math",
+        _ => return None,
+    })
+}
+
 fn is_length_percentage(values: &[ComponentValue]) -> bool {
     LengthPercentage::parse(trim_whitespace_slice(values)).is_ok()
 }
@@ -226,6 +311,14 @@ enum Grammar {
     /// `<length>{1,2}` (`border-spacing`: one axis or horizontal + vertical).
     BorderSpacing,
     Keywords(&'static [&'static str]),
+    /// Keywords joined by `||`: one or more, at most one from each group, in
+    /// any order; or one of `alone` by itself.
+    Combination {
+        alone: &'static [&'static str],
+        groups: &'static [&'static [&'static str]],
+    },
+    /// The `display` grammar (CSS Display 3 §2).
+    Display,
     /// One of the keywords, or a `<length-percentage>`.
     KeywordOrLengthPercentage(&'static [&'static str]),
     /// `normal | italic | oblique <angle [-90deg,90deg]>?` (CSS Fonts 4 §2.4).
@@ -409,7 +502,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             (Time, full)
         }
         // Keywords
-        "display" => (Keywords(DISPLAY_KEYWORDS), full),
+        "display" => (Grammar::Display, full),
         "position" => (
             Keywords(&["static", "relative", "absolute", "fixed", "sticky"]),
             full,
@@ -471,8 +564,11 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         ),
         "font-kerning" => (Keywords(&["auto", "normal", "none"]), full),
         "font-synthesis" => (
-            Keywords(&["none", "weight", "style", "small-caps"]),
-            structural,
+            Grammar::Combination {
+                alone: &["none"],
+                groups: &[&["weight"], &["style"], &["small-caps"], &["position"]],
+            },
+            full,
         ),
         "text-align" => (
             Keywords(&["left", "right", "center", "justify", "start", "end"]),
@@ -487,7 +583,10 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             full,
         ),
         "text-decoration-line" => (
-            Keywords(&["none", "underline", "overline", "line-through", "blink"]),
+            Grammar::Combination {
+                alone: &["none"],
+                groups: &[&["underline"], &["overline"], &["line-through"], &["blink"]],
+            },
             full,
         ),
         "text-decoration-style" => (
@@ -500,7 +599,13 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             Keywords(&["auto", "none", "inter-word", "inter-character"]),
             full,
         ),
-        "text-overflow" => (Keywords(&["clip", "ellipsis"]), full),
+        "text-overflow" => (
+            Grammar::Combination {
+                alone: &[],
+                groups: &[&["clip", "ellipsis"], &["clip", "ellipsis"]],
+            },
+            full,
+        ),
         "text-rendering" => (
             Keywords(&[
                 "auto",
@@ -555,7 +660,13 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         ),
         "text-orientation" => (Keywords(&["mixed", "upright", "sideways"]), full),
         "text-wrap" => (
-            Keywords(&["wrap", "nowrap", "balance", "pretty", "stable"]),
+            Grammar::Combination {
+                alone: &[],
+                groups: &[
+                    &["wrap", "nowrap"],
+                    &["auto", "balance", "pretty", "stable"],
+                ],
+            },
             full,
         ),
         "text-wrap-mode" => (Keywords(&["wrap", "nowrap"]), full),
@@ -669,7 +780,10 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         "contain" => (Structural, full),
         "container" => (Structural, full),
         "container-type" => (
-            Keywords(&["normal", "size", "inline-size", "scroll-state"]),
+            Grammar::Combination {
+                alone: &["normal"],
+                groups: &[&["size", "inline-size"], &["scroll-state"]],
+            },
             full,
         ),
         "container-name" => (Structural, full),
@@ -1179,26 +1293,12 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
         // SVG 2 §§13.2, 14.2 and Filter Effects 1 §9.13.
         Grammar::Color if matches!(lname.as_str(), "fill" | "stroke") => is_svg_fill(trimmed),
         Grammar::Color => is_color(trimmed),
-        Grammar::Keywords(keywords) => {
-            // Multi-keyword grammars (display-outside/inside pairs etc.) validate as: every
-            // whitespace-separated ident must be in the keyword set, at least one present.
-            let mut idents = Vec::new();
-            for value in trimmed {
-                match value {
-                    ComponentValue::PreservedToken(Token::Ident(ident)) => {
-                        idents.push(ident.clone());
-                    }
-                    ComponentValue::PreservedToken(Token::Whitespace) => {}
-                    _ => return false,
-                }
-            }
-            !idents.is_empty()
-                && idents
-                    .iter()
-                    .any(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
-                && idents
-                    .iter()
-                    .all(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
+        Grammar::Keywords(keywords) => is_single_ident_in(trimmed, keywords),
+        Grammar::Combination { alone, groups } => {
+            ident_words(trimmed).is_some_and(|words| is_combination(&words, alone, groups))
+        }
+        Grammar::Display => {
+            ident_words(trimmed).is_some_and(|words| canonical_display(&words).is_some())
         }
         Grammar::FontStyle => validate_font_style(trimmed),
         Grammar::FontStretch => match trimmed {
@@ -1922,11 +2022,68 @@ mod tests {
     /// a percentage, negative ones lowering the box.
     #[test]
     fn vertical_align_accepts_lengths_and_percentages() {
-        for value in ["middle", "text-top", "10px", "-10px", "0", "-50%", "calc(1em - 2px)"] {
+        for value in [
+            "middle",
+            "text-top",
+            "10px",
+            "-10px",
+            "0",
+            "-50%",
+            "calc(1em - 2px)",
+        ] {
             assert!(valid("vertical-align", value), "{value}");
         }
         for value in ["10", "auto", "middle top", "10px 10px"] {
             assert!(!valid("vertical-align", value), "{value}");
+        }
+    }
+
+    /// A keyword property takes one keyword unless its grammar combines them,
+    /// and then only the combinations it names (CSS Values 4 §2.1).
+    #[test]
+    fn keyword_properties_take_only_the_combinations_their_grammar_names() {
+        for (name, value) in [
+            ("position", "absolute relative"),
+            ("float", "left left"),
+            ("float", "left right"),
+            ("visibility", "visible hidden"),
+            ("overflow-x", "hidden auto"),
+            ("white-space", "nowrap pre"),
+            ("box-sizing", "border-box content-box"),
+            ("text-align", "left center"),
+            ("font-synthesis", "none weight"),
+            ("font-synthesis", "style style"),
+            ("text-decoration-line", "underline underline"),
+            ("text-decoration-line", "none underline"),
+            ("text-wrap", "wrap nowrap"),
+            ("container-type", "size inline-size"),
+            ("container-type", "normal size"),
+            ("display", "block none"),
+            ("display", "inline block"),
+            ("display", "flex grid"),
+            ("display", "block inline"),
+            ("display", "flex list-item"),
+        ] {
+            assert!(!valid(name, value), "{name}: {value}");
+        }
+        for (name, value) in [
+            ("position", "absolute"),
+            ("font-synthesis", "none"),
+            ("font-synthesis", "style position weight small-caps"),
+            ("text-decoration-line", "overline underline line-through"),
+            ("text-wrap", "balance nowrap"),
+            ("text-wrap", "pretty"),
+            ("container-type", "scroll-state inline-size"),
+            ("text-overflow", "clip ellipsis"),
+            ("text-overflow", "ellipsis ellipsis"),
+            ("display", "inline flex"),
+            ("display", "flow-root inline"),
+            ("display", "block flow"),
+            ("display", "flow-root list-item"),
+            ("display", "list-item block flow"),
+            ("display", "block math"),
+        ] {
+            assert!(valid(name, value), "{name}: {value}");
         }
     }
 

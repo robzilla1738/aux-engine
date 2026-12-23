@@ -28,6 +28,7 @@ use ae_css::values::{LengthPercentage, resolve_math_number_or_percentage};
 use crate::generated_properties::{
     InvalidationClass, PROPERTY_SPECS, PropertyId, lookup_property_spec, property_spec_by_id,
 };
+use crate::properties::{canonical_display, ident_words};
 
 /// Number of `u64` words required to hold one bit per generated [`PropertyId`].
 const PROPERTY_BITSET_WORDS: usize = PROPERTY_SPECS.len().div_ceil(64);
@@ -2273,6 +2274,12 @@ fn compute_font_size_adjust(trimmed: &[ComponentValue]) -> Option<PropertyValue>
 #[must_use]
 pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     let trimmed = trim_whitespace_slice(values);
+    // Spec: CSS Display 3 §2 — the two-value syntax computes to one keyword.
+    if name == "display"
+        && let Some(keyword) = ident_words(trimmed).and_then(|words| canonical_display(&words))
+    {
+        return PropertyValue::Keyword(keyword.to_owned());
+    }
     // CSS Animations 1 §3 and CSS Counter Styles 3 §2.1.
     // A name is a custom identifier, preserving case except for predefined styles.
     if matches!(name, "animation" | "animation-name") {

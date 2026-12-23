@@ -266,12 +266,19 @@ fn pointer_dispatch_orders_capture_hover_mouse_click_and_samples() -> Result<(),
     assert_eq!(sink.events[0].0, "gotpointercapture");
     assert_eq!(sink.events[0].1, btn);
 
-    // `pointerup` fires `click`, reports activation target, and releases capture implicitly.
+    // `pointerup` fires `click`, reports activation target, and releases capture
+    // implicitly. A captured pointer clicks its capture target (Pointer Events 3
+    // §11; WPT `pointerevent_click_during_capture`), not where it was pressed.
     sink.events.clear();
     let up = pointer_ev(NativePointerAction::Up, 50.0, 60.0, 0, 1);
     let out_up = disp.dispatch_pointer(&mut sink, &doc, Some(link), &up)?;
     assert!(out_up.allowed);
-    assert_eq!(out_up.activation_target, Some(link));
+    assert_eq!(out_up.activation_target, Some(btn));
+    assert!(
+        sink.events.iter().any(|e| e.0 == "click" && e.1 == btn),
+        "{:?}",
+        sink.events
+    );
     assert_eq!(out_up.capture_transitions, 1);
     assert_eq!(disp.capture.active_target(7), None);
     let up_names: Vec<&str> = sink.events.iter().map(|e| e.0.as_str()).collect();

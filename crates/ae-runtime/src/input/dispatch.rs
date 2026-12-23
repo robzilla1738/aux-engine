@@ -325,7 +325,8 @@ impl InputDispatcher {
     /// the activation target.
     ///
     /// Spec: UI Events §5.3 and Pointer Events 3 §11: the click target is the
-    /// nearest common inclusive ancestor of the press and release targets.
+    /// nearest common inclusive ancestor of the press and release targets,
+    /// except that a captured pointer clicks its capture target.
     fn pointer_up(
         &mut self,
         sink: &mut dyn InputEventSink,
@@ -336,6 +337,7 @@ impl InputDispatcher {
     ) -> Result<(), String> {
         let (x, y) = (event.sample.x, event.sample.y);
         let released = ancestors(doc, target);
+        let captured = self.capture.active_target(event.pointer_id);
         let pressed = self.pressed.remove(&(event.pointer_id, event.button));
         let ptr_ok = sink.pointer_event(target, "pointerup", event, None, true, true)?;
         let mouse_ok = if event.is_primary {
@@ -360,9 +362,13 @@ impl InputDispatcher {
         // tree, has no common ancestor and therefore no click.
         let click_target = pressed.and_then(|chain| {
             let document = doc.try_borrow().ok()?;
-            chain.into_iter().find(|node| {
-                released.contains(node) && document.is_connected(*node).unwrap_or(false)
-            })
+            let connected = |node: &NodeSlot| document.is_connected(*node).unwrap_or(false);
+            match captured {
+                Some(node) => Some(node).filter(connected),
+                None => chain
+                    .into_iter()
+                    .find(|node| released.contains(node) && connected(node)),
+            }
         });
         if let Some(click_target) = click_target
             && event.is_primary

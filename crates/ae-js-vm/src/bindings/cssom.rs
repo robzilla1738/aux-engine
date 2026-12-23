@@ -53,27 +53,6 @@ pub(crate) const CSS_GROUPING_RULE_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `CSSGroupingRule`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CSSGroupingRuleWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &CSS_GROUPING_RULE_SPEC;
-    /// `CSSGroupingRule.deleteRule` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_deleteRule<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CSSGroupingRule.insertRule` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_insertRule<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `cssom.idl` interface `CSSImportRule`.
 pub(crate) const CSS_IMPORT_RULE_SPEC: InterfaceSpec = InterfaceSpec {
     name: "CSSImportRule",
@@ -143,13 +122,6 @@ pub(crate) const CSS_IMPORT_RULE_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `CSSImportRule`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CSSImportRuleWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &CSS_IMPORT_RULE_SPEC;
-}
-
 /// Spec: `cssom.idl` interface `CSSNamespaceRule`.
 pub(crate) const CSS_NAMESPACE_RULE_SPEC: InterfaceSpec = InterfaceSpec {
     name: "CSSNamespaceRule",
@@ -188,13 +160,6 @@ pub(crate) const CSS_NAMESPACE_RULE_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `CSSNamespaceRule`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CSSNamespaceRuleWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &CSS_NAMESPACE_RULE_SPEC;
-}
 
 /// Spec: `cssom.idl` interface `CSSRule`.
 pub(crate) const CSS_RULE_SPEC: InterfaceSpec = InterfaceSpec {
@@ -308,13 +273,6 @@ pub(crate) const CSS_RULE_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `CSSRule`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CSSRuleWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &CSS_RULE_SPEC;
-}
-
 /// Spec: `cssom.idl` interface `CSSRuleList`.
 pub(crate) const CSS_RULE_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     name: "CSSRuleList",
@@ -341,13 +299,6 @@ pub(crate) const CSS_RULE_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `CSSRuleList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CSSRuleListWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &CSS_RULE_LIST_SPEC;
-}
 
 /// Spec: `cssom.idl` interface `CSSStyleDeclaration`.
 pub(crate) const CSS_STYLE_DECLARATION_SPEC: InterfaceSpec = InterfaceSpec {
@@ -439,41 +390,6 @@ pub(crate) const CSS_STYLE_DECLARATION_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `CSSStyleDeclaration`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CSSStyleDeclarationWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &CSS_STYLE_DECLARATION_SPEC;
-    /// `CSSStyleDeclaration.getPropertyPriority` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getPropertyPriority<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CSSStyleDeclaration.getPropertyValue` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getPropertyValue<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CSSStyleDeclaration.removeProperty` (min_args=1, overloads=1, ce_reactions=true).
-    fn op_removeProperty<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CSSStyleDeclaration.setProperty` (min_args=2, overloads=1, ce_reactions=true).
-    fn op_setProperty<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `cssom.idl` interface `CSSStyleRule`.
 pub(crate) const CSS_STYLE_RULE_SPEC: InterfaceSpec = InterfaceSpec {
     name: "CSSStyleRule",
@@ -522,13 +438,6 @@ pub(crate) const CSS_STYLE_RULE_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `CSSStyleRule`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CSSStyleRuleWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &CSS_STYLE_RULE_SPEC;
-}
 
 /// Spec: `cssom.idl` interface `CSSStyleSheet`.
 pub(crate) const CSS_STYLE_SHEET_SPEC: InterfaceSpec = InterfaceSpec {
@@ -640,55 +549,6 @@ pub(crate) const CSS_STYLE_SHEET_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `CSSStyleSheet`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CSSStyleSheetWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &CSS_STYLE_SHEET_SPEC;
-    /// `CSSStyleSheet.addRule` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_addRule<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CSSStyleSheet.deleteRule` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_deleteRule<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CSSStyleSheet.insertRule` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_insertRule<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CSSStyleSheet.removeRule` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_removeRule<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CSSStyleSheet.replace` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_replace<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CSSStyleSheet.replaceSync` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_replaceSync<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `cssom.idl` interface `MediaList`.
 pub(crate) const MEDIA_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     name: "MediaList",
@@ -748,27 +608,6 @@ pub(crate) const MEDIA_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `MediaList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait MediaListWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &MEDIA_LIST_SPEC;
-    /// `MediaList.appendMedium` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_appendMedium<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `MediaList.deleteMedium` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_deleteMedium<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `cssom-view.idl` interface `MediaQueryList`.
 pub(crate) const MEDIA_QUERY_LIST_SPEC: InterfaceSpec = InterfaceSpec {
@@ -839,27 +678,6 @@ pub(crate) const MEDIA_QUERY_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `MediaQueryList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait MediaQueryListWebIdlBindings {
-    /// Descriptor specification emitted from `cssom-view.idl`.
-    const SPEC: &'static InterfaceSpec = &MEDIA_QUERY_LIST_SPEC;
-    /// `MediaQueryList.addListener` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_addListener<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `MediaQueryList.removeListener` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_removeListener<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `cssom-view.idl` interface `Screen`.
 pub(crate) const SCREEN_SPEC: InterfaceSpec = InterfaceSpec {
@@ -970,13 +788,6 @@ pub(crate) const SCREEN_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `Screen`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait ScreenWebIdlBindings {
-    /// Descriptor specification emitted from `cssom-view.idl`.
-    const SPEC: &'static InterfaceSpec = &SCREEN_SPEC;
-}
-
 /// Spec: `cssom.idl` interface `StyleSheet`.
 pub(crate) const STYLE_SHEET_SPEC: InterfaceSpec = InterfaceSpec {
     name: "StyleSheet",
@@ -1066,13 +877,6 @@ pub(crate) const STYLE_SHEET_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `StyleSheet`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait StyleSheetWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &STYLE_SHEET_SPEC;
-}
-
 /// Spec: `cssom.idl` interface `StyleSheetList`.
 pub(crate) const STYLE_SHEET_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     name: "StyleSheetList",
@@ -1099,10 +903,3 @@ pub(crate) const STYLE_SHEET_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `StyleSheetList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait StyleSheetListWebIdlBindings {
-    /// Descriptor specification emitted from `cssom.idl`.
-    const SPEC: &'static InterfaceSpec = &STYLE_SHEET_LIST_SPEC;
-}

@@ -395,97 +395,6 @@ pub(crate) const DOM_MATRIX_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `DOMMatrix`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DOMMatrixWebIdlBindings {
-    /// Descriptor specification emitted from `geometry.idl`.
-    const SPEC: &'static InterfaceSpec = &DOM_MATRIX_SPEC;
-    /// `DOMMatrix.invertSelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_invertSelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.multiplySelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_multiplySelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.preMultiplySelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_preMultiplySelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.rotateAxisAngleSelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_rotateAxisAngleSelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.rotateFromVectorSelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_rotateFromVectorSelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.rotateSelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_rotateSelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.scale3dSelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_scale3dSelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.scaleSelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_scaleSelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.setMatrixValue` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setMatrixValue<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.skewXSelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_skewXSelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.skewYSelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_skewYSelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrix.translateSelf` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_translateSelf<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `geometry.idl` interface `DOMMatrixReadOnly`.
 pub(crate) const DOM_MATRIX_READ_ONLY_SPEC: InterfaceSpec = InterfaceSpec {
     name: "DOMMatrixReadOnly",
@@ -946,132 +855,6 @@ pub(crate) const DOM_MATRIX_READ_ONLY_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `DOMMatrixReadOnly`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DOMMatrixReadOnlyWebIdlBindings {
-    /// Descriptor specification emitted from `geometry.idl`.
-    const SPEC: &'static InterfaceSpec = &DOM_MATRIX_READ_ONLY_SPEC;
-    /// `DOMMatrixReadOnly.flipX` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_flipX<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.flipY` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_flipY<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.inverse` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_inverse<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.multiply` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_multiply<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.rotate` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_rotate<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.rotateAxisAngle` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_rotateAxisAngle<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.rotateFromVector` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_rotateFromVector<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.scale` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_scale<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.scale3d` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_scale3d<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.scaleNonUniform` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_scaleNonUniform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.skewX` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_skewX<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.skewY` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_skewY<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.toFloat32Array` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_toFloat32Array<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.toFloat64Array` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_toFloat64Array<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.toJSON` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_toJSON<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.transformPoint` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_transformPoint<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DOMMatrixReadOnly.translate` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_translate<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `geometry.idl` interface `DOMRect`.
 pub(crate) const DOM_RECT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "DOMRect",
@@ -1140,13 +923,6 @@ pub(crate) const DOM_RECT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `DOMRect`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DOMRectWebIdlBindings {
-    /// Descriptor specification emitted from `geometry.idl`.
-    const SPEC: &'static InterfaceSpec = &DOM_RECT_SPEC;
-}
-
 /// Spec: `geometry.idl` interface `DOMRectList`.
 pub(crate) const DOM_RECT_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     name: "DOMRectList",
@@ -1173,13 +949,6 @@ pub(crate) const DOM_RECT_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `DOMRectList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DOMRectListWebIdlBindings {
-    /// Descriptor specification emitted from `geometry.idl`.
-    const SPEC: &'static InterfaceSpec = &DOM_RECT_LIST_SPEC;
-}
 
 /// Spec: `geometry.idl` interface `DOMRectReadOnly`.
 pub(crate) const DOM_RECT_READ_ONLY_SPEC: InterfaceSpec = InterfaceSpec {
@@ -1300,17 +1069,3 @@ pub(crate) const DOM_RECT_READ_ONLY_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `DOMRectReadOnly`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DOMRectReadOnlyWebIdlBindings {
-    /// Descriptor specification emitted from `geometry.idl`.
-    const SPEC: &'static InterfaceSpec = &DOM_RECT_READ_ONLY_SPEC;
-    /// `DOMRectReadOnly.toJSON` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_toJSON<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}

@@ -13,11 +13,6 @@ pub(crate) mod uievents;
 
 pub(crate) use self::required_args::webidl_required_args;
 
-/// SHA-256 digest over the sorted pinned `webref/ed/idl/*.idl` inputs.
-#[allow(dead_code)]
-pub(crate) const WEBREF_CORPUS_SHA256: &str =
-    "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46";
-
 /// WebIDL argument/attribute coercion category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -102,8 +97,8 @@ pub(crate) struct InterfaceSpec {
     pub(crate) unscopables: &'static [&'static str],
     pub(crate) iterable: Option<IterableKind>,
 }
+
 /// Sorted table of every generated WebIDL interface descriptor.
-#[allow(dead_code)]
 pub(crate) const ALL_INTERFACES: &[&InterfaceSpec] = &[
     &dom::ABORT_CONTROLLER_SPEC,
     &dom::ABORT_SIGNAL_SPEC,

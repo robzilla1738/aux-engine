@@ -1052,6 +1052,31 @@ fn emit_bindings_mod(corpus: &WebRefCorpus, all_const_refs: &[(String, String)])
     );
     let _ = writeln!(out);
     out.push_str(BINDINGS_MOD_TYPE_DEFS);
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/// Sorted table of every generated WebIDL interface descriptor."
+    );
+    let _ = writeln!(
+        out,
+        "pub(crate) const ALL_INTERFACES: &[&InterfaceSpec] = &["
+    );
+    for (_name, path) in all_const_refs {
+        let _ = writeln!(out, "    &{path},");
+    }
+    let _ = writeln!(out, "];");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/// Binary-searches [`ALL_INTERFACES`] by interface name.\n\
+         #[allow(dead_code)]\n\
+         pub(crate) fn lookup_interface(name: &str) -> Option<&'static InterfaceSpec> {{\n\
+             ALL_INTERFACES\n\
+                 .binary_search_by_key(&name, |spec| spec.name)\n\
+                 .ok()\n\
+                 .map(|idx| ALL_INTERFACES[idx])\n\
+         }}"
+    );
 
     let output_sha256 = sha256_hex(out.as_bytes());
     GeneratedFile {

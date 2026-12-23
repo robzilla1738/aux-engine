@@ -84,13 +84,6 @@ pub(crate) const AUDIO_TRACK_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `AudioTrack`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait AudioTrackWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &AUDIO_TRACK_SPEC;
-}
-
 /// Spec: `html.idl` interface `AudioTrackList`.
 pub(crate) const AUDIO_TRACK_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     name: "AudioTrackList",
@@ -159,20 +152,6 @@ pub(crate) const AUDIO_TRACK_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `AudioTrackList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait AudioTrackListWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &AUDIO_TRACK_LIST_SPEC;
-    /// `AudioTrackList.getTrackById` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getTrackById<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `BarProp`.
 pub(crate) const BAR_PROP_SPEC: InterfaceSpec = InterfaceSpec {
     name: "BarProp",
@@ -199,13 +178,6 @@ pub(crate) const BAR_PROP_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `BarProp`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait BarPropWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &BAR_PROP_SPEC;
-}
 
 /// Spec: `html.idl` interface `BeforeUnloadEvent`.
 pub(crate) const BEFORE_UNLOAD_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -234,13 +206,6 @@ pub(crate) const BEFORE_UNLOAD_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `BeforeUnloadEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait BeforeUnloadEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &BEFORE_UNLOAD_EVENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `CanvasGradient`.
 pub(crate) const CANVAS_GRADIENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "CanvasGradient",
@@ -268,20 +233,6 @@ pub(crate) const CANVAS_GRADIENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `CanvasGradient`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CanvasGradientWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &CANVAS_GRADIENT_SPEC;
-    /// `CanvasGradient.addColorStop` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_addColorStop<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `CanvasPattern`.
 pub(crate) const CANVAS_PATTERN_SPEC: InterfaceSpec = InterfaceSpec {
     name: "CanvasPattern",
@@ -308,20 +259,6 @@ pub(crate) const CANVAS_PATTERN_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `CanvasPattern`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CanvasPatternWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &CANVAS_PATTERN_SPEC;
-    /// `CanvasPattern.setTransform` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_setTransform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `CanvasRenderingContext2D`.
 pub(crate) const CANVAS_RENDERING_CONTEXT2_D_SPEC: InterfaceSpec = InterfaceSpec {
@@ -1073,328 +1010,6 @@ pub(crate) const CANVAS_RENDERING_CONTEXT2_D_SPEC: InterfaceSpec = InterfaceSpec
     iterable: None,
 };
 
-/// Per-interface binding contract for `CanvasRenderingContext2D`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CanvasRenderingContext2DWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &CANVAS_RENDERING_CONTEXT2_D_SPEC;
-    /// `CanvasRenderingContext2D.arc` (min_args=5, overloads=1, ce_reactions=false).
-    fn op_arc<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.arcTo` (min_args=5, overloads=1, ce_reactions=false).
-    fn op_arcTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.beginPath` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_beginPath<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.bezierCurveTo` (min_args=6, overloads=1, ce_reactions=false).
-    fn op_bezierCurveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.clearRect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_clearRect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.clip` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_clip<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.closePath` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_closePath<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.createConicGradient` (min_args=3, overloads=1, ce_reactions=false).
-    fn op_createConicGradient<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.createImageData` (min_args=1, overloads=2, ce_reactions=false).
-    fn op_createImageData<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.createLinearGradient` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_createLinearGradient<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.createPattern` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_createPattern<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.createRadialGradient` (min_args=6, overloads=1, ce_reactions=false).
-    fn op_createRadialGradient<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.drawFocusIfNeeded` (min_args=1, overloads=2, ce_reactions=false).
-    fn op_drawFocusIfNeeded<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.drawImage` (min_args=3, overloads=3, ce_reactions=false).
-    fn op_drawImage<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.ellipse` (min_args=7, overloads=1, ce_reactions=false).
-    fn op_ellipse<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.fill` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_fill<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.fillRect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_fillRect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.fillText` (min_args=3, overloads=1, ce_reactions=false).
-    fn op_fillText<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.getContextAttributes` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getContextAttributes<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.getImageData` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_getImageData<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.getLineDash` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getLineDash<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.getTransform` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getTransform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.isContextLost` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_isContextLost<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.isPointInPath` (min_args=2, overloads=2, ce_reactions=false).
-    fn op_isPointInPath<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.isPointInStroke` (min_args=2, overloads=2, ce_reactions=false).
-    fn op_isPointInStroke<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.lineTo` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_lineTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.measureText` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_measureText<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.moveTo` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_moveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.putImageData` (min_args=3, overloads=2, ce_reactions=false).
-    fn op_putImageData<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.quadraticCurveTo` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_quadraticCurveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.rect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_rect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.reset` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reset<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.resetTransform` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_resetTransform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.restore` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_restore<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.rotate` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_rotate<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.roundRect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_roundRect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.save` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_save<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.scale` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_scale<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.setLineDash` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setLineDash<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.setTransform` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_setTransform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.stroke` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_stroke<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.strokeRect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_strokeRect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.strokeText` (min_args=3, overloads=1, ce_reactions=false).
-    fn op_strokeText<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.transform` (min_args=6, overloads=1, ce_reactions=false).
-    fn op_transform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CanvasRenderingContext2D.translate` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_translate<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `CommandEvent`.
 pub(crate) const COMMAND_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "CommandEvent",
@@ -1433,13 +1048,6 @@ pub(crate) const COMMAND_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `CommandEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CommandEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &COMMAND_EVENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `CustomElementRegistry`.
 pub(crate) const CUSTOM_ELEMENT_REGISTRY_SPEC: InterfaceSpec = InterfaceSpec {
@@ -1520,55 +1128,6 @@ pub(crate) const CUSTOM_ELEMENT_REGISTRY_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `CustomElementRegistry`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CustomElementRegistryWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &CUSTOM_ELEMENT_REGISTRY_SPEC;
-    /// `CustomElementRegistry.define` (min_args=2, overloads=1, ce_reactions=true).
-    fn op_define<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CustomElementRegistry.get` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_get<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CustomElementRegistry.getName` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getName<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CustomElementRegistry.initialize` (min_args=1, overloads=1, ce_reactions=true).
-    fn op_initialize<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CustomElementRegistry.upgrade` (min_args=1, overloads=1, ce_reactions=true).
-    fn op_upgrade<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `CustomElementRegistry.whenDefined` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_whenDefined<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `DOMParser`.
 pub(crate) const DOM_PARSER_SPEC: InterfaceSpec = InterfaceSpec {
     name: "DOMParser",
@@ -1595,20 +1154,6 @@ pub(crate) const DOM_PARSER_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `DOMParser`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DOMParserWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &DOM_PARSER_SPEC;
-    /// `DOMParser.parseFromString` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_parseFromString<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `DOMStringList`.
 pub(crate) const DOM_STRING_LIST_SPEC: InterfaceSpec = InterfaceSpec {
@@ -1646,20 +1191,6 @@ pub(crate) const DOM_STRING_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `DOMStringList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DOMStringListWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &DOM_STRING_LIST_SPEC;
-    /// `DOMStringList.contains` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_contains<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `DOMStringMap`.
 pub(crate) const DOM_STRING_MAP_SPEC: InterfaceSpec = InterfaceSpec {
     name: "DOMStringMap",
@@ -1677,13 +1208,6 @@ pub(crate) const DOM_STRING_MAP_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `DOMStringMap`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DOMStringMapWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &DOM_STRING_MAP_SPEC;
-}
 
 /// Spec: `html.idl` interface `DataTransfer`.
 pub(crate) const DATA_TRANSFER_SPEC: InterfaceSpec = InterfaceSpec {
@@ -1795,41 +1319,6 @@ pub(crate) const DATA_TRANSFER_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `DataTransfer`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DataTransferWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &DATA_TRANSFER_SPEC;
-    /// `DataTransfer.clearData` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_clearData<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DataTransfer.getData` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getData<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DataTransfer.setData` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_setData<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DataTransfer.setDragImage` (min_args=3, overloads=1, ce_reactions=false).
-    fn op_setDragImage<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `DataTransferItem`.
 pub(crate) const DATA_TRANSFER_ITEM_SPEC: InterfaceSpec = InterfaceSpec {
     name: "DataTransferItem",
@@ -1910,41 +1399,6 @@ pub(crate) const DATA_TRANSFER_ITEM_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `DataTransferItem`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DataTransferItemWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &DATA_TRANSFER_ITEM_SPEC;
-    /// `DataTransferItem.getAsFile` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getAsFile<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DataTransferItem.getAsFileSystemHandle` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getAsFileSystemHandle<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DataTransferItem.getAsString` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getAsString<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DataTransferItem.webkitGetAsEntry` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_webkitGetAsEntry<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `DataTransferItemList`.
 pub(crate) const DATA_TRANSFER_ITEM_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     name: "DataTransferItemList",
@@ -2003,34 +1457,6 @@ pub(crate) const DATA_TRANSFER_ITEM_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `DataTransferItemList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DataTransferItemListWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &DATA_TRANSFER_ITEM_LIST_SPEC;
-    /// `DataTransferItemList.add` (min_args=1, overloads=2, ce_reactions=false).
-    fn op_add<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DataTransferItemList.clear` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_clear<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `DataTransferItemList.remove` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_remove<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `DragEvent`.
 pub(crate) const DRAG_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "DragEvent",
@@ -2057,13 +1483,6 @@ pub(crate) const DRAG_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `DragEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait DragEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &DRAG_EVENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `ErrorEvent`.
 pub(crate) const ERROR_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -2134,13 +1553,6 @@ pub(crate) const ERROR_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `ErrorEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait ErrorEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &ERROR_EVENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `External`.
 pub(crate) const EXTERNAL_SPEC: InterfaceSpec = InterfaceSpec {
     name: "External",
@@ -2180,27 +1592,6 @@ pub(crate) const EXTERNAL_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `External`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait ExternalWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &EXTERNAL_SPEC;
-    /// `External.AddSearchProvider` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_AddSearchProvider<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `External.IsSearchProviderInstalled` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_IsSearchProviderInstalled<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `FormDataEvent`.
 pub(crate) const FORM_DATA_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "FormDataEvent",
@@ -2227,13 +1618,6 @@ pub(crate) const FORM_DATA_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `FormDataEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait FormDataEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &FORM_DATA_EVENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLAllCollection`.
 pub(crate) const HTML_ALL_COLLECTION_SPEC: InterfaceSpec = InterfaceSpec {
@@ -2271,20 +1655,6 @@ pub(crate) const HTML_ALL_COLLECTION_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLAllCollection`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLAllCollectionWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_ALL_COLLECTION_SPEC;
-    /// `HTMLAllCollection.item` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_item<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLFormControlsCollection`.
 pub(crate) const HTML_FORM_CONTROLS_COLLECTION_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLFormControlsCollection",
@@ -2302,13 +1672,6 @@ pub(crate) const HTML_FORM_CONTROLS_COLLECTION_SPEC: InterfaceSpec = InterfaceSp
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLFormControlsCollection`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLFormControlsCollectionWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_FORM_CONTROLS_COLLECTION_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLOptionsCollection`.
 pub(crate) const HTML_OPTIONS_COLLECTION_SPEC: InterfaceSpec = InterfaceSpec {
@@ -2370,27 +1733,6 @@ pub(crate) const HTML_OPTIONS_COLLECTION_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLOptionsCollection`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLOptionsCollectionWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_OPTIONS_COLLECTION_SPEC;
-    /// `HTMLOptionsCollection.add` (min_args=1, overloads=1, ce_reactions=true).
-    fn op_add<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLOptionsCollection.remove` (min_args=1, overloads=1, ce_reactions=true).
-    fn op_remove<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HashChangeEvent`.
 pub(crate) const HASH_CHANGE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HashChangeEvent",
@@ -2429,13 +1771,6 @@ pub(crate) const HASH_CHANGE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HashChangeEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HashChangeEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HASH_CHANGE_EVENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `History`.
 pub(crate) const HISTORY_SPEC: InterfaceSpec = InterfaceSpec {
@@ -2537,48 +1872,6 @@ pub(crate) const HISTORY_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `History`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HistoryWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HISTORY_SPEC;
-    /// `History.back` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_back<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `History.forward` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_forward<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `History.go` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_go<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `History.pushState` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_pushState<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `History.replaceState` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_replaceState<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `ImageBitmap`.
 pub(crate) const IMAGE_BITMAP_SPEC: InterfaceSpec = InterfaceSpec {
     name: "ImageBitmap",
@@ -2627,20 +1920,6 @@ pub(crate) const IMAGE_BITMAP_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `ImageBitmap`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait ImageBitmapWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &IMAGE_BITMAP_SPEC;
-    /// `ImageBitmap.close` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_close<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `ImageBitmapRenderingContext`.
 pub(crate) const IMAGE_BITMAP_RENDERING_CONTEXT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "ImageBitmapRenderingContext",
@@ -2676,20 +1955,6 @@ pub(crate) const IMAGE_BITMAP_RENDERING_CONTEXT_SPEC: InterfaceSpec = InterfaceS
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `ImageBitmapRenderingContext`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait ImageBitmapRenderingContextWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &IMAGE_BITMAP_RENDERING_CONTEXT_SPEC;
-    /// `ImageBitmapRenderingContext.transferFromImageBitmap` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_transferFromImageBitmap<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `ImageData`.
 pub(crate) const IMAGE_DATA_SPEC: InterfaceSpec = InterfaceSpec {
@@ -2759,13 +2024,6 @@ pub(crate) const IMAGE_DATA_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `ImageData`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait ImageDataWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &IMAGE_DATA_SPEC;
-}
 
 /// Spec: `html.idl` interface `Location`.
 pub(crate) const LOCATION_SPEC: InterfaceSpec = InterfaceSpec {
@@ -2917,34 +2175,6 @@ pub(crate) const LOCATION_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `Location`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait LocationWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &LOCATION_SPEC;
-    /// `Location.assign` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_assign<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Location.reload` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reload<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Location.replace` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_replace<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `MediaError`.
 pub(crate) const MEDIA_ERROR_SPEC: InterfaceSpec = InterfaceSpec {
     name: "MediaError",
@@ -3001,13 +2231,6 @@ pub(crate) const MEDIA_ERROR_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `MediaError`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait MediaErrorWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &MEDIA_ERROR_SPEC;
-}
-
 /// Spec: `html.idl` interface `MessageChannel`.
 pub(crate) const MESSAGE_CHANNEL_SPEC: InterfaceSpec = InterfaceSpec {
     name: "MessageChannel",
@@ -3046,13 +2269,6 @@ pub(crate) const MESSAGE_CHANNEL_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `MessageChannel`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait MessageChannelWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &MESSAGE_CHANNEL_SPEC;
-}
 
 /// Spec: `html.idl` interface `MessageEvent`.
 pub(crate) const MESSAGE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -3132,20 +2348,6 @@ pub(crate) const MESSAGE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `MessageEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait MessageEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &MESSAGE_EVENT_SPEC;
-    /// `MessageEvent.initMessageEvent` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_initMessageEvent<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `MessagePort`.
 pub(crate) const MESSAGE_PORT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "MessagePort",
@@ -3216,34 +2418,6 @@ pub(crate) const MESSAGE_PORT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `MessagePort`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait MessagePortWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &MESSAGE_PORT_SPEC;
-    /// `MessagePort.close` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_close<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `MessagePort.postMessage` (min_args=1, overloads=2, ce_reactions=false).
-    fn op_postMessage<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `MessagePort.start` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_start<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `MimeType`.
 pub(crate) const MIME_TYPE_SPEC: InterfaceSpec = InterfaceSpec {
     name: "MimeType",
@@ -3303,13 +2477,6 @@ pub(crate) const MIME_TYPE_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `MimeType`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait MimeTypeWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &MIME_TYPE_SPEC;
-}
-
 /// Spec: `html.idl` interface `MimeTypeArray`.
 pub(crate) const MIME_TYPE_ARRAY_SPEC: InterfaceSpec = InterfaceSpec {
     name: "MimeTypeArray",
@@ -3336,13 +2503,6 @@ pub(crate) const MIME_TYPE_ARRAY_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `MimeTypeArray`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait MimeTypeArrayWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &MIME_TYPE_ARRAY_SPEC;
-}
 
 /// Spec: `html.idl` interface `NavigationActivation`.
 pub(crate) const NAVIGATION_ACTIVATION_SPEC: InterfaceSpec = InterfaceSpec {
@@ -3392,13 +2552,6 @@ pub(crate) const NAVIGATION_ACTIVATION_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `NavigationActivation`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait NavigationActivationWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &NAVIGATION_ACTIVATION_SPEC;
-}
 
 /// Spec: `html.idl` interface `Navigator`.
 pub(crate) const NAVIGATOR_SPEC: InterfaceSpec = InterfaceSpec {
@@ -4250,167 +3403,6 @@ pub(crate) const NAVIGATOR_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `Navigator`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait NavigatorWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &NAVIGATOR_SPEC;
-    /// `Navigator.adAuctionComponents` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_adAuctionComponents<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.canShare` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_canShare<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.clearAppBadge` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_clearAppBadge<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.createHandwritingRecognizer` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_createHandwritingRecognizer<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.deprecatedReplaceInURN` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_deprecatedReplaceInURN<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.deprecatedURNtoURL` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_deprecatedURNtoURL<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.getAutoplayPolicy` (min_args=1, overloads=3, ce_reactions=false).
-    fn op_getAutoplayPolicy<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.getBattery` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getBattery<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.getGamepads` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getGamepads<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.getInstalledRelatedApps` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getInstalledRelatedApps<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.install` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_install<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.javaEnabled` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_javaEnabled<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.queryHandwritingRecognizer` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_queryHandwritingRecognizer<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.registerProtocolHandler` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_registerProtocolHandler<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.requestMIDIAccess` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_requestMIDIAccess<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.requestMediaKeySystemAccess` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_requestMediaKeySystemAccess<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.sendBeacon` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_sendBeacon<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.setAppBadge` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_setAppBadge<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.share` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_share<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.taintEnabled` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_taintEnabled<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.unregisterProtocolHandler` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_unregisterProtocolHandler<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Navigator.vibrate` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_vibrate<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `OffscreenCanvas`.
 pub(crate) const OFFSCREEN_CANVAS_SPEC: InterfaceSpec = InterfaceSpec {
     name: "OffscreenCanvas",
@@ -4500,34 +3492,6 @@ pub(crate) const OFFSCREEN_CANVAS_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `OffscreenCanvas`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait OffscreenCanvasWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &OFFSCREEN_CANVAS_SPEC;
-    /// `OffscreenCanvas.convertToBlob` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_convertToBlob<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvas.getContext` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getContext<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvas.transferToImageBitmap` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_transferToImageBitmap<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `OffscreenCanvasRenderingContext2D`.
 pub(crate) const OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D_SPEC: InterfaceSpec = InterfaceSpec {
@@ -5269,321 +4233,6 @@ pub(crate) const OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D_SPEC: InterfaceSpec = Int
     iterable: None,
 };
 
-/// Per-interface binding contract for `OffscreenCanvasRenderingContext2D`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait OffscreenCanvasRenderingContext2DWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D_SPEC;
-    /// `OffscreenCanvasRenderingContext2D.arc` (min_args=5, overloads=1, ce_reactions=false).
-    fn op_arc<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.arcTo` (min_args=5, overloads=1, ce_reactions=false).
-    fn op_arcTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.beginPath` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_beginPath<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.bezierCurveTo` (min_args=6, overloads=1, ce_reactions=false).
-    fn op_bezierCurveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.clearRect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_clearRect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.clip` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_clip<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.closePath` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_closePath<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.createConicGradient` (min_args=3, overloads=1, ce_reactions=false).
-    fn op_createConicGradient<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.createImageData` (min_args=1, overloads=2, ce_reactions=false).
-    fn op_createImageData<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.createLinearGradient` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_createLinearGradient<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.createPattern` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_createPattern<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.createRadialGradient` (min_args=6, overloads=1, ce_reactions=false).
-    fn op_createRadialGradient<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.drawImage` (min_args=3, overloads=3, ce_reactions=false).
-    fn op_drawImage<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.ellipse` (min_args=7, overloads=1, ce_reactions=false).
-    fn op_ellipse<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.fill` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_fill<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.fillRect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_fillRect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.fillText` (min_args=3, overloads=1, ce_reactions=false).
-    fn op_fillText<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.getContextAttributes` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getContextAttributes<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.getImageData` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_getImageData<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.getLineDash` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getLineDash<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.getTransform` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getTransform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.isContextLost` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_isContextLost<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.isPointInPath` (min_args=2, overloads=2, ce_reactions=false).
-    fn op_isPointInPath<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.isPointInStroke` (min_args=2, overloads=2, ce_reactions=false).
-    fn op_isPointInStroke<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.lineTo` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_lineTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.measureText` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_measureText<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.moveTo` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_moveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.putImageData` (min_args=3, overloads=2, ce_reactions=false).
-    fn op_putImageData<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.quadraticCurveTo` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_quadraticCurveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.rect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_rect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.reset` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reset<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.resetTransform` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_resetTransform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.restore` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_restore<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.rotate` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_rotate<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.roundRect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_roundRect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.save` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_save<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.scale` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_scale<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.setLineDash` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setLineDash<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.setTransform` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_setTransform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.stroke` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_stroke<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.strokeRect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_strokeRect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.strokeText` (min_args=3, overloads=1, ce_reactions=false).
-    fn op_strokeText<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.transform` (min_args=6, overloads=1, ce_reactions=false).
-    fn op_transform<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `OffscreenCanvasRenderingContext2D.translate` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_translate<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `Origin`.
 pub(crate) const ORIGIN_SPEC: InterfaceSpec = InterfaceSpec {
     name: "Origin",
@@ -5642,27 +4291,6 @@ pub(crate) const ORIGIN_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `Origin`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait OriginWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &ORIGIN_SPEC;
-    /// `Origin.isSameOrigin` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_isSameOrigin<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Origin.isSameSite` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_isSameSite<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `PageRevealEvent`.
 pub(crate) const PAGE_REVEAL_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "PageRevealEvent",
@@ -5689,13 +4317,6 @@ pub(crate) const PAGE_REVEAL_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `PageRevealEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait PageRevealEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &PAGE_REVEAL_EVENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `PageSwapEvent`.
 pub(crate) const PAGE_SWAP_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -5736,13 +4357,6 @@ pub(crate) const PAGE_SWAP_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `PageSwapEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait PageSwapEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &PAGE_SWAP_EVENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `PageTransitionEvent`.
 pub(crate) const PAGE_TRANSITION_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "PageTransitionEvent",
@@ -5769,13 +4383,6 @@ pub(crate) const PAGE_TRANSITION_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `PageTransitionEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait PageTransitionEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &PAGE_TRANSITION_EVENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `Path2D`.
 pub(crate) const PATH2_D_SPEC: InterfaceSpec = InterfaceSpec {
@@ -5906,90 +4513,6 @@ pub(crate) const PATH2_D_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `Path2D`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait Path2DWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &PATH2_D_SPEC;
-    /// `Path2D.addPath` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_addPath<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.arc` (min_args=5, overloads=1, ce_reactions=false).
-    fn op_arc<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.arcTo` (min_args=5, overloads=1, ce_reactions=false).
-    fn op_arcTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.bezierCurveTo` (min_args=6, overloads=1, ce_reactions=false).
-    fn op_bezierCurveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.closePath` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_closePath<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.ellipse` (min_args=7, overloads=1, ce_reactions=false).
-    fn op_ellipse<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.lineTo` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_lineTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.moveTo` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_moveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.quadraticCurveTo` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_quadraticCurveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.rect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_rect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Path2D.roundRect` (min_args=4, overloads=1, ce_reactions=false).
-    fn op_roundRect<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `Plugin`.
 pub(crate) const PLUGIN_SPEC: InterfaceSpec = InterfaceSpec {
     name: "Plugin",
@@ -6049,13 +4572,6 @@ pub(crate) const PLUGIN_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `Plugin`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait PluginWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &PLUGIN_SPEC;
-}
-
 /// Spec: `html.idl` interface `PluginArray`.
 pub(crate) const PLUGIN_ARRAY_SPEC: InterfaceSpec = InterfaceSpec {
     name: "PluginArray",
@@ -6091,20 +4607,6 @@ pub(crate) const PLUGIN_ARRAY_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `PluginArray`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait PluginArrayWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &PLUGIN_ARRAY_SPEC;
-    /// `PluginArray.refresh` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_refresh<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `PopStateEvent`.
 pub(crate) const POP_STATE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -6145,13 +4647,6 @@ pub(crate) const POP_STATE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `PopStateEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait PopStateEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &POP_STATE_EVENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `PromiseRejectionEvent`.
 pub(crate) const PROMISE_REJECTION_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "PromiseRejectionEvent",
@@ -6191,13 +4686,6 @@ pub(crate) const PROMISE_REJECTION_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `PromiseRejectionEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait PromiseRejectionEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &PROMISE_REJECTION_EVENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `RadioNodeList`.
 pub(crate) const RADIO_NODE_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     name: "RadioNodeList",
@@ -6224,13 +4712,6 @@ pub(crate) const RADIO_NODE_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `RadioNodeList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait RadioNodeListWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &RADIO_NODE_LIST_SPEC;
-}
 
 /// Spec: `html.idl` interface `Storage`.
 pub(crate) const STORAGE_SPEC: InterfaceSpec = InterfaceSpec {
@@ -6279,27 +4760,6 @@ pub(crate) const STORAGE_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `Storage`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait StorageWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &STORAGE_SPEC;
-    /// `Storage.clear` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_clear<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Storage.key` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_key<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `StorageEvent`.
 pub(crate) const STORAGE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -6379,20 +4839,6 @@ pub(crate) const STORAGE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `StorageEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait StorageEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &STORAGE_EVENT_SPEC;
-    /// `StorageEvent.initStorageEvent` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_initStorageEvent<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `SubmitEvent`.
 pub(crate) const SUBMIT_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "SubmitEvent",
@@ -6419,13 +4865,6 @@ pub(crate) const SUBMIT_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `SubmitEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait SubmitEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &SUBMIT_EVENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `TextMetrics`.
 pub(crate) const TEXT_METRICS_SPEC: InterfaceSpec = InterfaceSpec {
@@ -6565,13 +5004,6 @@ pub(crate) const TEXT_METRICS_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `TextMetrics`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait TextMetricsWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &TEXT_METRICS_SPEC;
-}
 
 /// Spec: `html.idl` interface `TextTrack`.
 pub(crate) const TEXT_TRACK_SPEC: InterfaceSpec = InterfaceSpec {
@@ -6713,27 +5145,6 @@ pub(crate) const TEXT_TRACK_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `TextTrack`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait TextTrackWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &TEXT_TRACK_SPEC;
-    /// `TextTrack.addCue` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_addCue<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `TextTrack.removeCue` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_removeCue<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `TextTrackCue`.
 pub(crate) const TEXT_TRACK_CUE_SPEC: InterfaceSpec = InterfaceSpec {
     name: "TextTrackCue",
@@ -6823,13 +5234,6 @@ pub(crate) const TEXT_TRACK_CUE_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `TextTrackCue`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait TextTrackCueWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &TEXT_TRACK_CUE_SPEC;
-}
-
 /// Spec: `html.idl` interface `TextTrackCueList`.
 pub(crate) const TEXT_TRACK_CUE_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     name: "TextTrackCueList",
@@ -6865,20 +5269,6 @@ pub(crate) const TEXT_TRACK_CUE_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `TextTrackCueList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait TextTrackCueListWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &TEXT_TRACK_CUE_LIST_SPEC;
-    /// `TextTrackCueList.getCueById` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getCueById<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `TextTrackList`.
 pub(crate) const TEXT_TRACK_LIST_SPEC: InterfaceSpec = InterfaceSpec {
@@ -6948,20 +5338,6 @@ pub(crate) const TEXT_TRACK_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `TextTrackList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait TextTrackListWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &TEXT_TRACK_LIST_SPEC;
-    /// `TextTrackList.getTrackById` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getTrackById<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `TimeRanges`.
 pub(crate) const TIME_RANGES_SPEC: InterfaceSpec = InterfaceSpec {
     name: "TimeRanges",
@@ -7009,27 +5385,6 @@ pub(crate) const TIME_RANGES_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `TimeRanges`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait TimeRangesWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &TIME_RANGES_SPEC;
-    /// `TimeRanges.end` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_end<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `TimeRanges.start` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_start<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `ToggleEvent`.
 pub(crate) const TOGGLE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -7080,13 +5435,6 @@ pub(crate) const TOGGLE_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `ToggleEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait ToggleEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &TOGGLE_EVENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `TrackEvent`.
 pub(crate) const TRACK_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "TrackEvent",
@@ -7113,13 +5461,6 @@ pub(crate) const TRACK_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `TrackEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait TrackEventWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &TRACK_EVENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `UserActivation`.
 pub(crate) const USER_ACTIVATION_SPEC: InterfaceSpec = InterfaceSpec {
@@ -7159,13 +5500,6 @@ pub(crate) const USER_ACTIVATION_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `UserActivation`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait UserActivationWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &USER_ACTIVATION_SPEC;
-}
 
 /// Spec: `html.idl` interface `ValidityState`.
 pub(crate) const VALIDITY_STATE_SPEC: InterfaceSpec = InterfaceSpec {
@@ -7296,13 +5630,6 @@ pub(crate) const VALIDITY_STATE_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `ValidityState`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait ValidityStateWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &VALIDITY_STATE_SPEC;
-}
-
 /// Spec: `html.idl` interface `VideoTrack`.
 pub(crate) const VIDEO_TRACK_SPEC: InterfaceSpec = InterfaceSpec {
     name: "VideoTrack",
@@ -7382,13 +5709,6 @@ pub(crate) const VIDEO_TRACK_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `VideoTrack`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait VideoTrackWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &VIDEO_TRACK_SPEC;
-}
-
 /// Spec: `html.idl` interface `VideoTrackList`.
 pub(crate) const VIDEO_TRACK_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     name: "VideoTrackList",
@@ -7466,20 +5786,6 @@ pub(crate) const VIDEO_TRACK_LIST_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `VideoTrackList`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait VideoTrackListWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &VIDEO_TRACK_LIST_SPEC;
-    /// `VideoTrackList.getTrackById` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getTrackById<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `Window`.
 pub(crate) const WINDOW_SPEC: InterfaceSpec = InterfaceSpec {
@@ -10021,363 +8327,6 @@ pub(crate) const WINDOW_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `Window`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait WindowWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &WINDOW_SPEC;
-    /// `Window.alert` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_alert<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.atob` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_atob<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.blur` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_blur<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.btoa` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_btoa<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.cancelAnimationFrame` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_cancelAnimationFrame<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.cancelIdleCallback` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_cancelIdleCallback<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.captureEvents` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_captureEvents<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.clearInterval` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_clearInterval<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.clearTimeout` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_clearTimeout<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.close` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_close<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.confirm` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_confirm<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.createImageBitmap` (min_args=1, overloads=2, ce_reactions=false).
-    fn op_createImageBitmap<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.fetch` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_fetch<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.fetchLater` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_fetchLater<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.focus` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_focus<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.getComputedStyle` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getComputedStyle<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.getDigitalGoodsService` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getDigitalGoodsService<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.getScreenDetails` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getScreenDetails<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.getSelection` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getSelection<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.matchMedia` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_matchMedia<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.maximize` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_maximize<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.minimize` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_minimize<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.moveBy` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_moveBy<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.moveTo` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_moveTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.navigate` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_navigate<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.open` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_open<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.postMessage` (min_args=1, overloads=2, ce_reactions=false).
-    fn op_postMessage<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.print` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_print<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.prompt` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_prompt<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.queryLocalFonts` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_queryLocalFonts<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.queueMicrotask` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_queueMicrotask<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.releaseEvents` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_releaseEvents<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.reportError` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_reportError<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.requestAnimationFrame` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_requestAnimationFrame<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.requestIdleCallback` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_requestIdleCallback<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.requestResize` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_requestResize<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.resizeBy` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_resizeBy<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.resizeTo` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_resizeTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.restore` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_restore<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.scroll` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_scroll<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.scrollBy` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_scrollBy<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.scrollTo` (min_args=0, overloads=2, ce_reactions=false).
-    fn op_scrollTo<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.setInterval` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setInterval<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.setResizable` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setResizable<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.setTimeout` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setTimeout<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.showDirectoryPicker` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_showDirectoryPicker<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.showOpenFilePicker` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_showOpenFilePicker<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.showSaveFilePicker` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_showSaveFilePicker<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.stop` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_stop<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `Window.structuredClone` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_structuredClone<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `XMLSerializer`.
 pub(crate) const XML_SERIALIZER_SPEC: InterfaceSpec = InterfaceSpec {
     name: "XMLSerializer",
@@ -10404,17 +8353,3 @@ pub(crate) const XML_SERIALIZER_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `XMLSerializer`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait XMLSerializerWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &XML_SERIALIZER_SPEC;
-    /// `XMLSerializer.serializeToString` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_serializeToString<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}

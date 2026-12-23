@@ -294,13 +294,6 @@ pub(crate) const HTML_ANCHOR_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLAnchorElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLAnchorElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_ANCHOR_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLAreaElement`.
 pub(crate) const HTML_AREA_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLAreaElement",
@@ -550,13 +543,6 @@ pub(crate) const HTML_AREA_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLAreaElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLAreaElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_AREA_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLAudioElement`.
 pub(crate) const HTML_AUDIO_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLAudioElement",
@@ -574,13 +560,6 @@ pub(crate) const HTML_AUDIO_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLAudioElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLAudioElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_AUDIO_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLBRElement`.
 pub(crate) const HTMLBR_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -608,13 +587,6 @@ pub(crate) const HTMLBR_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLBRElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLBRElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTMLBR_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLBaseElement`.
 pub(crate) const HTML_BASE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -654,13 +626,6 @@ pub(crate) const HTML_BASE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLBaseElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLBaseElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_BASE_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLBodyElement`.
 pub(crate) const HTML_BODY_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -961,13 +926,6 @@ pub(crate) const HTML_BODY_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLBodyElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLBodyElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_BODY_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLButtonElement`.
 pub(crate) const HTML_BUTTON_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLButtonElement",
@@ -1198,34 +1156,6 @@ pub(crate) const HTML_BUTTON_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLButtonElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLButtonElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_BUTTON_ELEMENT_SPEC;
-    /// `HTMLButtonElement.checkValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_checkValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLButtonElement.reportValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reportValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLButtonElement.setCustomValidity` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setCustomValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLCanvasElement`.
 pub(crate) const HTML_CANVAS_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLCanvasElement",
@@ -1316,48 +1246,6 @@ pub(crate) const HTML_CANVAS_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLCanvasElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLCanvasElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_CANVAS_ELEMENT_SPEC;
-    /// `HTMLCanvasElement.captureStream` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_captureStream<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLCanvasElement.getContext` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getContext<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLCanvasElement.toBlob` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_toBlob<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLCanvasElement.toDataURL` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_toDataURL<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLCanvasElement.transferControlToOffscreen` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_transferControlToOffscreen<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLDListElement`.
 pub(crate) const HTMLD_LIST_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLDListElement",
@@ -1384,13 +1272,6 @@ pub(crate) const HTMLD_LIST_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLDListElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLDListElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTMLD_LIST_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLDataElement`.
 pub(crate) const HTML_DATA_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -1419,13 +1300,6 @@ pub(crate) const HTML_DATA_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLDataElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLDataElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_DATA_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLDataListElement`.
 pub(crate) const HTML_DATA_LIST_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLDataListElement",
@@ -1452,13 +1326,6 @@ pub(crate) const HTML_DATA_LIST_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLDataListElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLDataListElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_DATA_LIST_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLDetailsElement`.
 pub(crate) const HTML_DETAILS_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -1498,13 +1365,6 @@ pub(crate) const HTML_DETAILS_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLDetailsElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLDetailsElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_DETAILS_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLDialogElement`.
 pub(crate) const HTML_DIALOG_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -1596,41 +1456,6 @@ pub(crate) const HTML_DIALOG_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLDialogElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLDialogElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_DIALOG_ELEMENT_SPEC;
-    /// `HTMLDialogElement.close` (min_args=0, overloads=1, ce_reactions=true).
-    fn op_close<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLDialogElement.requestClose` (min_args=0, overloads=1, ce_reactions=true).
-    fn op_requestClose<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLDialogElement.show` (min_args=0, overloads=1, ce_reactions=true).
-    fn op_show<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLDialogElement.showModal` (min_args=0, overloads=1, ce_reactions=true).
-    fn op_showModal<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLDirectoryElement`.
 pub(crate) const HTML_DIRECTORY_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLDirectoryElement",
@@ -1658,13 +1483,6 @@ pub(crate) const HTML_DIRECTORY_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLDirectoryElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLDirectoryElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_DIRECTORY_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLDivElement`.
 pub(crate) const HTML_DIV_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLDivElement",
@@ -1691,13 +1509,6 @@ pub(crate) const HTML_DIV_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLDivElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLDivElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_DIV_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLElement`.
 pub(crate) const HTML_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -3299,62 +3110,6 @@ pub(crate) const HTML_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_ELEMENT_SPEC;
-    /// `HTMLElement.attachInternals` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_attachInternals<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLElement.blur` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_blur<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLElement.click` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_click<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLElement.focus` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_focus<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLElement.hidePopover` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_hidePopover<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLElement.showPopover` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_showPopover<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLElement.togglePopover` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_togglePopover<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLEmbedElement`.
 pub(crate) const HTML_EMBED_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLEmbedElement",
@@ -3462,20 +3217,6 @@ pub(crate) const HTML_EMBED_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLEmbedElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLEmbedElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_EMBED_ELEMENT_SPEC;
-    /// `HTMLEmbedElement.getSVGDocument` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getSVGDocument<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `HTMLFieldSetElement`.
 pub(crate) const HTML_FIELD_SET_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -3607,34 +3348,6 @@ pub(crate) const HTML_FIELD_SET_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLFieldSetElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLFieldSetElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_FIELD_SET_ELEMENT_SPEC;
-    /// `HTMLFieldSetElement.checkValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_checkValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLFieldSetElement.reportValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reportValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLFieldSetElement.setCustomValidity` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setCustomValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLFontElement`.
 pub(crate) const HTML_FONT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLFontElement",
@@ -3683,13 +3396,6 @@ pub(crate) const HTML_FONT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLFontElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLFontElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_FONT_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLFormElement`.
 pub(crate) const HTML_FORM_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -3891,48 +3597,6 @@ pub(crate) const HTML_FORM_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLFormElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLFormElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_FORM_ELEMENT_SPEC;
-    /// `HTMLFormElement.checkValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_checkValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLFormElement.reportValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reportValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLFormElement.requestSubmit` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_requestSubmit<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLFormElement.reset` (min_args=0, overloads=1, ce_reactions=true).
-    fn op_reset<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLFormElement.submit` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_submit<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLFrameElement`.
 pub(crate) const HTML_FRAME_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLFrameElement",
@@ -4051,13 +3715,6 @@ pub(crate) const HTML_FRAME_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLFrameElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLFrameElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_FRAME_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLFrameSetElement`.
 pub(crate) const HTML_FRAME_SET_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -4308,13 +3965,6 @@ pub(crate) const HTML_FRAME_SET_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLFrameSetElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLFrameSetElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_FRAME_SET_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLHRElement`.
 pub(crate) const HTMLHR_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLHRElement",
@@ -4384,13 +4034,6 @@ pub(crate) const HTMLHR_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLHRElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLHRElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTMLHR_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLHeadElement`.
 pub(crate) const HTML_HEAD_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLHeadElement",
@@ -4408,13 +4051,6 @@ pub(crate) const HTML_HEAD_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLHeadElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLHeadElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_HEAD_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLHeadingElement`.
 pub(crate) const HTML_HEADING_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -4443,13 +4079,6 @@ pub(crate) const HTML_HEADING_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLHeadingElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLHeadingElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_HEADING_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLHtmlElement`.
 pub(crate) const HTML_HTML_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLHtmlElement",
@@ -4476,13 +4105,6 @@ pub(crate) const HTML_HTML_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLHtmlElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLHtmlElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_HTML_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLIFrameElement`.
 pub(crate) const HTMLI_FRAME_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -4741,20 +4363,6 @@ pub(crate) const HTMLI_FRAME_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLIFrameElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLIFrameElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTMLI_FRAME_ELEMENT_SPEC;
-    /// `HTMLIFrameElement.getSVGDocument` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getSVGDocument<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `HTMLImageElement`.
 pub(crate) const HTML_IMAGE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -5053,20 +4661,6 @@ pub(crate) const HTML_IMAGE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLImageElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLImageElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_IMAGE_ELEMENT_SPEC;
-    /// `HTMLImageElement.decode` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_decode<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `HTMLInputElement`.
 pub(crate) const HTML_INPUT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -5728,76 +5322,6 @@ pub(crate) const HTML_INPUT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLInputElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLInputElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_INPUT_ELEMENT_SPEC;
-    /// `HTMLInputElement.checkValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_checkValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLInputElement.reportValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reportValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLInputElement.select` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_select<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLInputElement.setCustomValidity` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setCustomValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLInputElement.setRangeText` (min_args=1, overloads=2, ce_reactions=false).
-    fn op_setRangeText<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLInputElement.setSelectionRange` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_setSelectionRange<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLInputElement.showPicker` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_showPicker<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLInputElement.stepDown` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_stepDown<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLInputElement.stepUp` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_stepUp<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLLIElement`.
 pub(crate) const HTMLLI_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLLIElement",
@@ -5836,13 +5360,6 @@ pub(crate) const HTMLLI_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLLIElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLLIElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTMLLI_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLLabelElement`.
 pub(crate) const HTML_LABEL_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -5893,13 +5410,6 @@ pub(crate) const HTML_LABEL_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLLabelElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLLabelElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_LABEL_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLLegendElement`.
 pub(crate) const HTML_LEGEND_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLLegendElement",
@@ -5938,13 +5448,6 @@ pub(crate) const HTML_LEGEND_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLLegendElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLLegendElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_LEGEND_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLLinkElement`.
 pub(crate) const HTML_LINK_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -6165,13 +5668,6 @@ pub(crate) const HTML_LINK_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLLinkElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLLinkElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_LINK_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLMapElement`.
 pub(crate) const HTML_MAP_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLMapElement",
@@ -6210,13 +5706,6 @@ pub(crate) const HTML_MAP_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLMapElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLMapElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_MAP_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLMarqueeElement`.
 pub(crate) const HTML_MARQUEE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -6367,27 +5856,6 @@ pub(crate) const HTML_MARQUEE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLMarqueeElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLMarqueeElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_MARQUEE_ELEMENT_SPEC;
-    /// `HTMLMarqueeElement.start` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_start<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMarqueeElement.stop` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_stop<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `HTMLMediaElement`.
 pub(crate) const HTML_MEDIA_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -6896,83 +6364,6 @@ pub(crate) const HTML_MEDIA_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLMediaElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLMediaElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_MEDIA_ELEMENT_SPEC;
-    /// `HTMLMediaElement.addTextTrack` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_addTextTrack<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMediaElement.canPlayType` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_canPlayType<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMediaElement.captureStream` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_captureStream<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMediaElement.fastSeek` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_fastSeek<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMediaElement.getStartDate` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getStartDate<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMediaElement.load` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_load<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMediaElement.pause` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_pause<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMediaElement.play` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_play<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMediaElement.setMediaKeys` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setMediaKeys<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLMediaElement.setSinkId` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setSinkId<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLMenuElement`.
 pub(crate) const HTML_MENU_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLMenuElement",
@@ -6999,13 +6390,6 @@ pub(crate) const HTML_MENU_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLMenuElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLMenuElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_MENU_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLMetaElement`.
 pub(crate) const HTML_META_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -7075,13 +6459,6 @@ pub(crate) const HTML_META_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLMetaElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLMetaElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_META_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLMeterElement`.
 pub(crate) const HTML_METER_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -7172,13 +6549,6 @@ pub(crate) const HTML_METER_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLMeterElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLMeterElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_METER_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLModElement`.
 pub(crate) const HTML_MOD_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLModElement",
@@ -7217,13 +6587,6 @@ pub(crate) const HTML_MOD_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLModElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLModElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_MOD_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLOListElement`.
 pub(crate) const HTMLO_LIST_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -7283,13 +6646,6 @@ pub(crate) const HTMLO_LIST_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLOListElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLOListElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTMLO_LIST_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLObjectElement`.
 pub(crate) const HTML_OBJECT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -7571,41 +6927,6 @@ pub(crate) const HTML_OBJECT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLObjectElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLObjectElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_OBJECT_ELEMENT_SPEC;
-    /// `HTMLObjectElement.checkValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_checkValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLObjectElement.getSVGDocument` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getSVGDocument<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLObjectElement.reportValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reportValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLObjectElement.setCustomValidity` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setCustomValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLOptGroupElement`.
 pub(crate) const HTML_OPT_GROUP_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLOptGroupElement",
@@ -7644,13 +6965,6 @@ pub(crate) const HTML_OPT_GROUP_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLOptGroupElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLOptGroupElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_OPT_GROUP_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLOptionElement`.
 pub(crate) const HTML_OPTION_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -7750,13 +7064,6 @@ pub(crate) const HTML_OPTION_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLOptionElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLOptionElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_OPTION_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLOutputElement`.
 pub(crate) const HTML_OUTPUT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -7908,34 +7215,6 @@ pub(crate) const HTML_OUTPUT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLOutputElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLOutputElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_OUTPUT_ELEMENT_SPEC;
-    /// `HTMLOutputElement.checkValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_checkValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLOutputElement.reportValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reportValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLOutputElement.setCustomValidity` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setCustomValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLParagraphElement`.
 pub(crate) const HTML_PARAGRAPH_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLParagraphElement",
@@ -7962,13 +7241,6 @@ pub(crate) const HTML_PARAGRAPH_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLParagraphElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLParagraphElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_PARAGRAPH_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLParamElement`.
 pub(crate) const HTML_PARAM_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -8029,13 +7301,6 @@ pub(crate) const HTML_PARAM_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLParamElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLParamElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_PARAM_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLPictureElement`.
 pub(crate) const HTML_PICTURE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLPictureElement",
@@ -8053,13 +7318,6 @@ pub(crate) const HTML_PICTURE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLPictureElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLPictureElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_PICTURE_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLPreElement`.
 pub(crate) const HTML_PRE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -8087,13 +7345,6 @@ pub(crate) const HTML_PRE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLPreElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLPreElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_PRE_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLProgressElement`.
 pub(crate) const HTML_PROGRESS_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -8154,13 +7405,6 @@ pub(crate) const HTML_PROGRESS_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLProgressElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLProgressElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_PROGRESS_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLQuoteElement`.
 pub(crate) const HTML_QUOTE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLQuoteElement",
@@ -8187,13 +7431,6 @@ pub(crate) const HTML_QUOTE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLQuoteElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLQuoteElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_QUOTE_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLScriptElement`.
 pub(crate) const HTML_SCRIPT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -8382,13 +7619,6 @@ pub(crate) const HTML_SCRIPT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLScriptElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLScriptElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_SCRIPT_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLSelectElement`.
 pub(crate) const HTML_SELECT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -8650,62 +7880,6 @@ pub(crate) const HTML_SELECT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLSelectElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLSelectElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_SELECT_ELEMENT_SPEC;
-    /// `HTMLSelectElement.add` (min_args=1, overloads=1, ce_reactions=true).
-    fn op_add<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLSelectElement.checkValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_checkValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLSelectElement.namedItem` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_namedItem<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLSelectElement.remove` (min_args=0, overloads=2, ce_reactions=true).
-    fn op_remove<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLSelectElement.reportValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reportValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLSelectElement.setCustomValidity` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setCustomValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLSelectElement.showPicker` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_showPicker<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLSelectedContentElement`.
 pub(crate) const HTML_SELECTED_CONTENT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLSelectedContentElement",
@@ -8723,13 +7897,6 @@ pub(crate) const HTML_SELECTED_CONTENT_ELEMENT_SPEC: InterfaceSpec = InterfaceSp
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLSelectedContentElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLSelectedContentElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_SELECTED_CONTENT_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLSlotElement`.
 pub(crate) const HTML_SLOT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -8788,34 +7955,6 @@ pub(crate) const HTML_SLOT_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLSlotElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLSlotElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_SLOT_ELEMENT_SPEC;
-    /// `HTMLSlotElement.assign` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_assign<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLSlotElement.assignedElements` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_assignedElements<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLSlotElement.assignedNodes` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_assignedNodes<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `HTMLSourceElement`.
 pub(crate) const HTML_SOURCE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -8906,13 +8045,6 @@ pub(crate) const HTML_SOURCE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLSourceElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLSourceElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_SOURCE_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLSpanElement`.
 pub(crate) const HTML_SPAN_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLSpanElement",
@@ -8930,13 +8062,6 @@ pub(crate) const HTML_SPAN_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLSpanElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLSpanElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_SPAN_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLStyleElement`.
 pub(crate) const HTML_STYLE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -9007,13 +8132,6 @@ pub(crate) const HTML_STYLE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLStyleElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLStyleElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_STYLE_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLTableCaptionElement`.
 pub(crate) const HTML_TABLE_CAPTION_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLTableCaptionElement",
@@ -9040,13 +8158,6 @@ pub(crate) const HTML_TABLE_CAPTION_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec 
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLTableCaptionElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTableCaptionElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TABLE_CAPTION_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLTableCellElement`.
 pub(crate) const HTML_TABLE_CELL_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -9217,13 +8328,6 @@ pub(crate) const HTML_TABLE_CELL_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLTableCellElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTableCellElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TABLE_CELL_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLTableColElement`.
 pub(crate) const HTML_TABLE_COL_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLTableColElement",
@@ -9302,13 +8406,6 @@ pub(crate) const HTML_TABLE_COL_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLTableColElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTableColElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TABLE_COL_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLTableElement`.
 pub(crate) const HTML_TABLE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -9560,76 +8657,6 @@ pub(crate) const HTML_TABLE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLTableElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTableElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TABLE_ELEMENT_SPEC;
-    /// `HTMLTableElement.createCaption` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_createCaption<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableElement.createTBody` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_createTBody<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableElement.createTFoot` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_createTFoot<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableElement.createTHead` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_createTHead<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableElement.deleteCaption` (min_args=0, overloads=1, ce_reactions=true).
-    fn op_deleteCaption<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableElement.deleteRow` (min_args=1, overloads=1, ce_reactions=true).
-    fn op_deleteRow<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableElement.deleteTFoot` (min_args=0, overloads=1, ce_reactions=true).
-    fn op_deleteTFoot<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableElement.deleteTHead` (min_args=0, overloads=1, ce_reactions=true).
-    fn op_deleteTHead<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableElement.insertRow` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_insertRow<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLTableRowElement`.
 pub(crate) const HTML_TABLE_ROW_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLTableRowElement",
@@ -9750,27 +8777,6 @@ pub(crate) const HTML_TABLE_ROW_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLTableRowElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTableRowElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TABLE_ROW_ELEMENT_SPEC;
-    /// `HTMLTableRowElement.deleteCell` (min_args=1, overloads=1, ce_reactions=true).
-    fn op_deleteCell<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableRowElement.insertCell` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_insertCell<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLTableSectionElement`.
 pub(crate) const HTML_TABLE_SECTION_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLTableSectionElement",
@@ -9860,27 +8866,6 @@ pub(crate) const HTML_TABLE_SECTION_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec 
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLTableSectionElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTableSectionElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TABLE_SECTION_ELEMENT_SPEC;
-    /// `HTMLTableSectionElement.deleteRow` (min_args=1, overloads=1, ce_reactions=true).
-    fn op_deleteRow<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTableSectionElement.insertRow` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_insertRow<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `html.idl` interface `HTMLTemplateElement`.
 pub(crate) const HTML_TEMPLATE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -9980,13 +8965,6 @@ pub(crate) const HTML_TEMPLATE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLTemplateElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTemplateElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TEMPLATE_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLTextAreaElement`.
 pub(crate) const HTML_TEXT_AREA_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -10308,55 +9286,6 @@ pub(crate) const HTML_TEXT_AREA_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLTextAreaElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTextAreaElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TEXT_AREA_ELEMENT_SPEC;
-    /// `HTMLTextAreaElement.checkValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_checkValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTextAreaElement.reportValidity` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_reportValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTextAreaElement.select` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_select<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTextAreaElement.setCustomValidity` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_setCustomValidity<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTextAreaElement.setRangeText` (min_args=1, overloads=2, ce_reactions=false).
-    fn op_setRangeText<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLTextAreaElement.setSelectionRange` (min_args=2, overloads=1, ce_reactions=false).
-    fn op_setSelectionRange<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `html.idl` interface `HTMLTimeElement`.
 pub(crate) const HTML_TIME_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLTimeElement",
@@ -10384,13 +9313,6 @@ pub(crate) const HTML_TIME_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLTimeElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTimeElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TIME_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLTitleElement`.
 pub(crate) const HTML_TITLE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLTitleElement",
@@ -10417,13 +9339,6 @@ pub(crate) const HTML_TITLE_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLTitleElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTitleElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TITLE_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLTrackElement`.
 pub(crate) const HTML_TRACK_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -10531,13 +9446,6 @@ pub(crate) const HTML_TRACK_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLTrackElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLTrackElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_TRACK_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLUListElement`.
 pub(crate) const HTMLU_LIST_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLUListElement",
@@ -10577,13 +9485,6 @@ pub(crate) const HTMLU_LIST_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `HTMLUListElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLUListElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTMLU_LIST_ELEMENT_SPEC;
-}
-
 /// Spec: `html.idl` interface `HTMLUnknownElement`.
 pub(crate) const HTML_UNKNOWN_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "HTMLUnknownElement",
@@ -10601,13 +9502,6 @@ pub(crate) const HTML_UNKNOWN_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLUnknownElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLUnknownElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_UNKNOWN_ELEMENT_SPEC;
-}
 
 /// Spec: `html.idl` interface `HTMLVideoElement`.
 pub(crate) const HTML_VIDEO_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -10758,38 +9652,3 @@ pub(crate) const HTML_VIDEO_ELEMENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `HTMLVideoElement`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait HTMLVideoElementWebIdlBindings {
-    /// Descriptor specification emitted from `html.idl`.
-    const SPEC: &'static InterfaceSpec = &HTML_VIDEO_ELEMENT_SPEC;
-    /// `HTMLVideoElement.cancelVideoFrameCallback` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_cancelVideoFrameCallback<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLVideoElement.getVideoPlaybackQuality` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getVideoPlaybackQuality<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLVideoElement.requestPictureInPicture` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_requestPictureInPicture<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `HTMLVideoElement.requestVideoFrameCallback` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_requestVideoFrameCallback<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}

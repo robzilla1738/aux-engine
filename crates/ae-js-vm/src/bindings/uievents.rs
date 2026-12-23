@@ -41,20 +41,6 @@ pub(crate) const COMPOSITION_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `CompositionEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait CompositionEventWebIdlBindings {
-    /// Descriptor specification emitted from `uievents.idl`.
-    const SPEC: &'static InterfaceSpec = &COMPOSITION_EVENT_SPEC;
-    /// `CompositionEvent.initCompositionEvent` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_initCompositionEvent<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `uievents.idl` interface `FocusEvent`.
 pub(crate) const FOCUS_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "FocusEvent",
@@ -81,13 +67,6 @@ pub(crate) const FOCUS_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `FocusEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait FocusEventWebIdlBindings {
-    /// Descriptor specification emitted from `uievents.idl`.
-    const SPEC: &'static InterfaceSpec = &FOCUS_EVENT_SPEC;
-}
 
 /// Spec: `uievents.idl` interface `InputEvent`.
 pub(crate) const INPUT_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -156,20 +135,6 @@ pub(crate) const INPUT_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `InputEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait InputEventWebIdlBindings {
-    /// Descriptor specification emitted from `uievents.idl`.
-    const SPEC: &'static InterfaceSpec = &INPUT_EVENT_SPEC;
-    /// `InputEvent.getTargetRanges` (min_args=0, overloads=1, ce_reactions=false).
-    fn op_getTargetRanges<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `uievents.idl` interface `KeyboardEvent`.
 pub(crate) const KEYBOARD_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -338,27 +303,6 @@ pub(crate) const KEYBOARD_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     iterable: None,
 };
 
-/// Per-interface binding contract for `KeyboardEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait KeyboardEventWebIdlBindings {
-    /// Descriptor specification emitted from `uievents.idl`.
-    const SPEC: &'static InterfaceSpec = &KEYBOARD_EVENT_SPEC;
-    /// `KeyboardEvent.getModifierState` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_getModifierState<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-    /// `KeyboardEvent.initKeyboardEvent` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_initKeyboardEvent<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
-
 /// Spec: `uievents.idl` interface `TextEvent`.
 pub(crate) const TEXT_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     name: "TextEvent",
@@ -394,20 +338,6 @@ pub(crate) const TEXT_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `TextEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait TextEventWebIdlBindings {
-    /// Descriptor specification emitted from `uievents.idl`.
-    const SPEC: &'static InterfaceSpec = &TEXT_EVENT_SPEC;
-    /// `TextEvent.initTextEvent` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_initTextEvent<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}
 
 /// Spec: `uievents.idl` interface `UIEvent`.
 pub(crate) const UI_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
@@ -476,17 +406,3 @@ pub(crate) const UI_EVENT_SPEC: InterfaceSpec = InterfaceSpec {
     unscopables: &[],
     iterable: None,
 };
-
-/// Per-interface binding contract for `UIEvent`.
-#[allow(dead_code, non_snake_case)]
-pub(crate) trait UIEventWebIdlBindings {
-    /// Descriptor specification emitted from `uievents.idl`.
-    const SPEC: &'static InterfaceSpec = &UI_EVENT_SPEC;
-    /// `UIEvent.initUIEvent` (min_args=1, overloads=1, ce_reactions=false).
-    fn op_initUIEvent<'gc>(
-        &mut self,
-        vm: &mut crate::exec::Interp<'gc>,
-        this: crate::exec::Val<'gc>,
-        args: &[crate::exec::Val<'gc>],
-    ) -> Result<crate::exec::Val<'gc>, crate::exec::Fail<'gc>>;
-}

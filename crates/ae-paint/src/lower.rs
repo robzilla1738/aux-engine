@@ -1204,17 +1204,8 @@ fn lower_decoration(
             rect(local);
         }
         TextDecorationStyle::Double => {
-            // Spec: CSS Text Decoration 3 §2.4 — two parallel strokes with a
-            // gap; thirds of the thickness each.
-            let third = thickness / 3.0;
-            rect(Rect {
-                y1: local.y0 + third,
-                ..local
-            });
-            rect(Rect {
-                y0: local.y1 - third,
-                ..local
-            });
+            rect(local);
+            rect(second_stroke(local, decoration.line));
         }
         TextDecorationStyle::Dotted => {
             // UA-defined dot pattern: square dots with a 1:1 dot:gap ratio.
@@ -1237,6 +1228,25 @@ fn lower_decoration(
         }
     }
     Ok(())
+}
+
+/// The second line of a `double` decoration: as thick as the first, one CSS
+/// pixel clear of it, above an overline and below the others.
+///
+/// Spec: CSS Text Decoration 3 §2.2 — `double` draws two lines; the UA chooses
+/// their spacing. A gap narrower than a pixel would fill in and paint one bar.
+fn second_stroke(first: Rect, line: TextDecorationLine) -> Rect {
+    let step = (first.y1 - first.y0).max(1.0) + 1.0;
+    let step = if matches!(line, TextDecorationLine::Overline) {
+        -step
+    } else {
+        step
+    };
+    Rect {
+        y0: first.y0 + step,
+        y1: first.y1 + step,
+        ..first
+    }
 }
 
 /// Fills one decoration rectangle as a transformed quad.

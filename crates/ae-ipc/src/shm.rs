@@ -392,6 +392,28 @@ fn random_shm_name() -> Result<CString, IpcError> {
     CString::new(out).map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))
 }
 
+/// Applies the read-only seals once no writable mapping is left.
+///
+/// A thread that forks while the object is being filled gives the child a copy
+/// of the writable mapping, and the kernel answers `EBUSY` until that child
+/// executes or exits. This process has already unmapped, so no later fork can
+/// take another copy and the wait ends.
+#[cfg(target_os = "linux")]
+fn seal_readonly_memfd(fd: c_int) -> Result<(), IpcError> {
+    let started = std::time::Instant::now();
+    loop {
+        match seal_memfd(fd, true) {
+            Err(IpcError::Io(error))
+                if error.kind() == io::ErrorKind::ResourceBusy
+                    && started.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            sealed => return sealed,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn seal_memfd(fd: c_int, readonly: bool) -> Result<(), IpcError> {
     let seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL | if readonly { F_SEAL_WRITE } else { 0 };
@@ -513,7 +535,7 @@ impl Ring {
         ring.release(false);
         ring.writable = false;
         #[cfg(target_os = "linux")]
-        seal_memfd(ring.fd, true)?;
+        seal_readonly_memfd(ring.fd)?;
         ring.map(slot_bytes)?;
         Ok(ring)
     }

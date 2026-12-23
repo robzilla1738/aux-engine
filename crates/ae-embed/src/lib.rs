@@ -295,6 +295,9 @@ impl Embed {
     /// `Runtime.executionContextCreated`) observe Chrome's ordering.
     #[must_use]
     pub fn take_cdp_events(&mut self) -> Vec<String> {
+        // Deliver page-side binding calls (`Runtime.bindingCalled`) made
+        // since the last drain before handing the queue over.
+        self.session.pump_binding_calls();
         self.session.take_events()
     }
 

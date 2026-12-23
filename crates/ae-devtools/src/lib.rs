@@ -113,6 +113,9 @@ pub struct Session {
     debugger_enabled: bool,
     log_enabled: bool,
     performance_enabled: bool,
+    /// `Audits.enable` state; read when something would feed the issue
+    /// stream (nothing does yet).
+    audits_enabled: bool,
     /// Per-session random marker naming the hidden in-realm handle registry
     /// and prefixing wrapper replies so page strings cannot imitate them.
     cdp_marker: String,
@@ -124,6 +127,11 @@ pub struct Session {
     /// isolated worlds (all sharing this session's one realm today).
     worlds: Vec<remote_objects::WorldContext>,
     next_context_id: u32,
+    /// Registered `Runtime.addBinding` names and the context id each
+    /// reports in `Runtime.bindingCalled`.
+    bindings: std::collections::BTreeMap<String, u32>,
+    /// Virtual clock driven while waiting for in-page promises to settle.
+    virtual_now_ms: i64,
     /// Session creation time; base for the `Performance.getMetrics` `Timestamp` metric.
     started: std::time::Instant,
     next_search_id: u64,
@@ -334,6 +342,7 @@ impl Session {
             runtime_enabled: false,
             log_enabled: false,
             performance_enabled: false,
+            audits_enabled: false,
             cdp_marker: generate_cdp_marker(),
             frame_id: "aux-frame-1".to_owned(),
             worlds: vec![remote_objects::WorldContext {
@@ -342,6 +351,8 @@ impl Session {
                 is_default: true,
             }],
             next_context_id: 2,
+            bindings: std::collections::BTreeMap::new(),
+            virtual_now_ms: 0,
             started: std::time::Instant::now(),
             dom_enabled: false,
             accessibility_enabled: false,
@@ -410,7 +421,16 @@ impl Session {
     }
 
     fn push_event(&self, event: Json) {
-        self.events.borrow_mut().push(event);
+        // Bound the queue so a caller that never drains events cannot grow
+        // it without limit; the oldest notifications go first, which a
+        // protocol client experiences as missed events, not stale ones.
+        const MAX_QUEUED_EVENTS: usize = 4096;
+        let mut queue = self.events.borrow_mut();
+        if queue.len() >= MAX_QUEUED_EVENTS {
+            let overflow = queue.len() - (MAX_QUEUED_EVENTS - 1);
+            queue.drain(..overflow);
+        }
+        queue.push(event);
     }
 
     fn push_bidi_event(&mut self, method: &str, params: Json) {

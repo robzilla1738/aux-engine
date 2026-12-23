@@ -171,8 +171,12 @@ pub struct HttpResponse {
 pub struct CdpDispatchResult {
     /// Serialized JSON-RPC response message.
     pub response: String,
-    /// Serialized JSON-RPC notification events to deliver with the response.
+    /// Serialized JSON-RPC notification events to deliver before the response.
     pub events: Vec<String>,
+    /// Events to deliver after the response. Chrome answers `Page.navigate`
+    /// before the commit events, and protocol clients key their pending
+    /// navigation on the response's loaderId, so order matters.
+    pub late_events: Vec<String>,
     /// True after `Browser.close` succeeded so the transport shuts down cleanly.
     pub should_close_browser: bool,
 }
@@ -184,11 +188,39 @@ struct TargetEntry {
     page_enabled: bool,
     network_enabled: bool,
     lifecycle_events_enabled: bool,
+    /// Browser context this target belongs to; the default context unless
+    /// `Target.createTarget` named one made by `Target.createBrowserContext`.
+    browser_context_id: String,
 }
 
 struct AttachedSession {
     target_id: String,
     flatten: bool,
+    /// Registered client the session was attached for; `None` for the pipe
+    /// transport and embedded callers.
+    owner: Option<u64>,
+}
+
+/// The context every target starts in when none is named.
+const DEFAULT_BROWSER_CONTEXT: &str = "aux-browser-context-1";
+
+/// One registered protocol client and its notification channel.
+struct Subscriber {
+    id: u64,
+    sender: std::sync::mpsc::Sender<String>,
+    discover: bool,
+    auto_attach: bool,
+    flatten: bool,
+}
+
+impl std::fmt::Debug for Subscriber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Subscriber")
+            .field("id", &self.id)
+            .field("discover", &self.discover)
+            .field("auto_attach", &self.auto_attach)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Shared multi-target CDP state serving WebSocket and pipe transports.
@@ -209,6 +241,22 @@ pub struct CdpServerState {
     /// this server can start a download yet, so only "deny"/"default" are
     /// exercised.
     pub(super) download_behavior: String,
+    /// Exact `scheme://host[:port]` origins allowed to open a WebSocket when
+    /// the request carries an Origin header ("*" allows any). Empty by
+    /// default: a connection that names an Origin is refused unless the
+    /// launcher was told to allow it.
+    allowed_origins: Vec<String>,
+    /// Connected protocol clients that receive cross-client notifications
+    /// (target discovery, auto-attach) outside their own command replies.
+    subscribers: Vec<Subscriber>,
+    next_subscriber_id: u64,
+    /// Contexts made by `Target.createBrowserContext`, in creation order.
+    created_browser_contexts: Vec<String>,
+    next_browser_context_id: u64,
+    /// Client on whose behalf the current dispatch runs; `None` for the
+    /// pipe transport and embedded callers, which keep the state-global
+    /// discovery flags.
+    current_client: Option<u64>,
 }
 
 impl fmt::Debug for CdpServerState {
@@ -249,6 +297,12 @@ impl CdpServerState {
             ws_host_label: ws_host_label.into(),
             command_line,
             download_behavior: "default".to_owned(),
+            allowed_origins: Vec::new(),
+            subscribers: Vec::new(),
+            next_subscriber_id: 0,
+            created_browser_contexts: Vec::new(),
+            next_browser_context_id: 1,
+            current_client: None,
         };
         state.targets.insert(
             "aux-target-1".to_owned(),
@@ -259,6 +313,7 @@ impl CdpServerState {
                 page_enabled: false,
                 network_enabled: false,
                 lifecycle_events_enabled: false,
+                browser_context_id: DEFAULT_BROWSER_CONTEXT.to_owned(),
             },
         );
         Ok(state)
@@ -282,6 +337,45 @@ impl CdpServerState {
     #[must_use]
     pub fn has_target(&self, target_id: &str) -> bool {
         self.targets.contains_key(target_id)
+    }
+
+    /// Replaces the exact-origin allowlist for WebSocket upgrades.
+    pub fn set_allowed_origins(&mut self, origins: Vec<String>) {
+        self.allowed_origins = origins
+            .into_iter()
+            .map(|origin| origin.trim().to_ascii_lowercase())
+            .filter(|origin| !origin.is_empty())
+            .collect();
+    }
+
+    /// Whether a WebSocket upgrade carrying `origin` may proceed: only an
+    /// exact (case-insensitive) allowlist entry or a "*" entry admits it.
+    #[must_use]
+    pub fn origin_allowed(&self, origin: &str) -> bool {
+        let normalized = origin.trim().to_ascii_lowercase();
+        self.allowed_origins
+            .iter()
+            .any(|allowed| allowed == "*" || *allowed == normalized)
+    }
+
+    /// Registers a connected client for cross-client notifications and
+    /// returns its id. Pass the id to [`Self::dispatch_message_as`].
+    pub fn register_subscriber(&mut self, sender: std::sync::mpsc::Sender<String>) -> u64 {
+        self.next_subscriber_id = self.next_subscriber_id.saturating_add(1);
+        let id = self.next_subscriber_id;
+        self.subscribers.push(Subscriber {
+            id,
+            sender,
+            discover: false,
+            auto_attach: false,
+            flatten: false,
+        });
+        id
+    }
+
+    /// Drops a disconnected client's registration.
+    pub fn unregister_subscriber(&mut self, id: u64) {
+        self.subscribers.retain(|sub| sub.id != id);
     }
 
     /// Returns the browser debugger identifier path segment.
@@ -442,7 +536,31 @@ impl CdpServerState {
         default_target_id: Option<&str>,
         raw: &str,
     ) -> CdpDispatchResult {
+        self.dispatch_message_as(None, default_target_id, raw)
+    }
+
+    /// [`Self::dispatch_message`] on behalf of a registered client, so
+    /// per-client discovery and auto-attach flags apply to it.
+    pub fn dispatch_message_as(
+        &mut self,
+        client: Option<u64>,
+        default_target_id: Option<&str>,
+        raw: &str,
+    ) -> CdpDispatchResult {
+        let previous = self.current_client;
+        self.current_client = client;
+        let result = self.dispatch_message_inner(default_target_id, raw);
+        self.current_client = previous;
+        result
+    }
+
+    fn dispatch_message_inner(
+        &mut self,
+        default_target_id: Option<&str>,
+        raw: &str,
+    ) -> CdpDispatchResult {
         let mut events = Vec::new();
+        let mut late_events = Vec::new();
         let mut should_close = false;
         let request = match json::parse(raw) {
             Ok(value) => value,
@@ -454,6 +572,7 @@ impl CdpServerState {
                         &error.to_string(),
                     )),
                     events,
+                    late_events: Vec::new(),
                     should_close_browser: false,
                 };
             }
@@ -463,6 +582,7 @@ impl CdpServerState {
             return CdpDispatchResult {
                 response: json::stringify(&rpc_error(id, INVALID_REQUEST, "method is missing")),
                 events,
+                late_events: Vec::new(),
                 should_close_browser: false,
             };
         };
@@ -480,6 +600,7 @@ impl CdpServerState {
                         &format!("Session with given id not found: {sid}"),
                     )),
                     events,
+                    late_events: Vec::new(),
                     should_close_browser: false,
                 };
             };
@@ -497,8 +618,16 @@ impl CdpServerState {
             explicit_session_id.is_some(),
         ) {
             reply
-        } else if let Some(target_id) = target_override {
-            self.dispatch_target_command(&target_id, method, &request, id, &mut events)
+        } else if let Some(target_id) = target_override.as_deref() {
+            let target_id = target_id.to_owned();
+            self.dispatch_target_command(
+                &target_id,
+                method,
+                &request,
+                id,
+                &mut events,
+                &mut late_events,
+            )
         } else {
             rpc_error(
                 id,
@@ -507,8 +636,16 @@ impl CdpServerState {
             )
         };
 
+        if let Some(target_id) = target_override.as_deref() {
+            self.broadcast_target_events(target_id, &events, &late_events);
+        }
+
         let reply = if let Some(sid) = explicit_session_id.as_deref() {
             events = events
+                .into_iter()
+                .map(|ev| attach_session_id_raw(&ev, sid))
+                .collect();
+            late_events = late_events
                 .into_iter()
                 .map(|ev| attach_session_id_raw(&ev, sid))
                 .collect();
@@ -520,7 +657,34 @@ impl CdpServerState {
         CdpDispatchResult {
             response: json::stringify(&reply),
             events,
+            late_events,
             should_close_browser: should_close,
+        }
+    }
+
+    /// A target's events belong to every client holding a session on it,
+    /// not only to the one whose command produced them: copies tagged with
+    /// each client's own session id go out on their channels. Enable state
+    /// is per target here, which the module keeps documented: a second
+    /// session sees the domains the first enabled.
+    fn broadcast_target_events(&mut self, target_id: &str, events: &[String], late: &[String]) {
+        if events.is_empty() && late.is_empty() {
+            return;
+        }
+        let caller = self.current_client;
+        let foreign: Vec<(u64, String)> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session.target_id == target_id && session.owner.is_some() && session.owner != caller
+            })
+            .filter_map(|(sid, session)| session.owner.map(|owner| (owner, sid.clone())))
+            .collect();
+        for (owner, foreign_sid) in foreign {
+            for event in events.iter().chain(late.iter()) {
+                let tagged = attach_session_id_raw(event, &foreign_sid);
+                self.send_to_subscriber(owner, &tagged);
+            }
         }
     }
 
@@ -593,7 +757,7 @@ impl CdpServerState {
                 // `isDownload: false`), so "deny" and "default" describe the
                 // live behaviour exactly, and an "allow" grant has nothing to
                 // permit yet.
-                self.download_behavior = behavior.to_owned();
+                behavior.clone_into(&mut self.download_behavior);
                 rpc_ok(id, Json::object([]))
             }
             "Browser.close" => {
@@ -615,20 +779,81 @@ impl CdpServerState {
                 ]),
             ),
             "Target.getBrowserContexts" => {
-                // Only contexts made by Target.createBrowserContext are listed;
-                // the default context never is (Chrome behaviour). This server
-                // has no API to create one yet, so the list is always empty.
+                // Only contexts made by Target.createBrowserContext are
+                // listed; the default context never is (Chrome behaviour).
                 rpc_ok(
                     id,
-                    Json::object([("browserContextIds", Json::Array(Vec::new()))]),
+                    Json::object([(
+                        "browserContextIds",
+                        Json::Array(
+                            self.created_browser_contexts
+                                .iter()
+                                .map(|context| Json::string(context))
+                                .collect(),
+                        ),
+                    )]),
                 )
+            }
+            "Target.createBrowserContext" => {
+                // Each target runs in its own embed with its own cookie and
+                // script state, so targets in different contexts genuinely
+                // share nothing; the context id groups them for clients.
+                self.next_browser_context_id = self.next_browser_context_id.saturating_add(1);
+                let context = format!("aux-browser-context-{}", self.next_browser_context_id);
+                self.created_browser_contexts.push(context.clone());
+                rpc_ok(
+                    id,
+                    Json::object([("browserContextId", Json::string(&context))]),
+                )
+            }
+            "Target.disposeBrowserContext" => {
+                let Some(context) = request
+                    .params_field("browserContextId")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned)
+                else {
+                    return Some(missing_param(id, method, "browserContextId"));
+                };
+                let Some(position) = self
+                    .created_browser_contexts
+                    .iter()
+                    .position(|existing| *existing == context)
+                else {
+                    return Some(rpc_error(
+                        id,
+                        SERVER_ERROR,
+                        "Failed to find context with id",
+                    ));
+                };
+                self.created_browser_contexts.remove(position);
+                let doomed: Vec<String> = self
+                    .targets
+                    .values()
+                    .filter(|entry| entry.browser_context_id == context)
+                    .map(|entry| entry.id.clone())
+                    .collect();
+                for target_id in doomed {
+                    if let Ok(destroyed) = self.close_target(&target_id) {
+                        events.extend(destroyed);
+                    }
+                }
+                rpc_ok(id, Json::object([]))
             }
             "Target.setDiscoverTargets" => {
                 let Some(discover) = request.params_field("discover").and_then(Json::as_bool)
                 else {
                     return Some(missing_param(id, method, "discover"));
                 };
-                self.discover_targets = discover;
+                let client = self.current_client;
+                if let Some(sub) = self
+                    .subscribers
+                    .iter_mut()
+                    .find(|sub| Some(sub.id) == client)
+                {
+                    sub.discover = discover;
+                } else {
+                    self.discover_targets = discover;
+                }
                 if discover {
                     for entry in self.targets.values() {
                         events.push(json::stringify(&Json::object([
@@ -659,8 +884,18 @@ impl CdpServerState {
                     // re-attached (Chrome never re-announces it either).
                     return Some(rpc_ok(id, Json::object([])));
                 }
-                self.auto_attach = auto_attach;
-                self.auto_attach_flatten = flatten;
+                let client = self.current_client;
+                if let Some(sub) = self
+                    .subscribers
+                    .iter_mut()
+                    .find(|sub| Some(sub.id) == client)
+                {
+                    sub.auto_attach = auto_attach;
+                    sub.flatten = flatten;
+                } else {
+                    self.auto_attach = auto_attach;
+                    self.auto_attach_flatten = flatten;
+                }
                 if auto_attach {
                     let target_ids: Vec<String> = self.targets.keys().cloned().collect();
                     for tid in target_ids {
@@ -705,7 +940,24 @@ impl CdpServerState {
                     .params_field("url")
                     .and_then(Json::as_str)
                     .unwrap_or("about:blank");
-                match self.create_target(url) {
+                let context = request
+                    .params_field("browserContextId")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned);
+                if let Some(requested) = context.as_deref()
+                    && requested != DEFAULT_BROWSER_CONTEXT
+                    && !self
+                        .created_browser_contexts
+                        .iter()
+                        .any(|existing| existing == requested)
+                {
+                    return Some(rpc_error(
+                        id,
+                        SERVER_ERROR,
+                        "Failed to find browser context with id",
+                    ));
+                }
+                match self.create_target_in(url, context.as_deref()) {
                     Ok((target_id, created_events)) => {
                         events.extend(created_events);
                         rpc_ok(id, Json::object([("targetId", Json::string(&target_id))]))
@@ -827,6 +1079,11 @@ impl CdpServerState {
                     &target_id,
                     &inner_res.response,
                 )));
+                for ev in inner_res.late_events {
+                    events.push(json::stringify(&received_message_event(
+                        session_id, &target_id, &ev,
+                    )));
+                }
                 if inner_res.should_close_browser {
                     *should_close = true;
                 }
@@ -838,6 +1095,7 @@ impl CdpServerState {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_target_command(
         &mut self,
         target_id: &str,
@@ -845,6 +1103,7 @@ impl CdpServerState {
         request: &Json,
         id: Json,
         events: &mut Vec<String>,
+        late_events: &mut Vec<String>,
     ) -> Json {
         let Some(entry) = self.targets.get_mut(target_id) else {
             return rpc_error(id, SERVER_ERROR, &format!("target not found: {target_id}"));
@@ -881,16 +1140,21 @@ impl CdpServerState {
                 let final_url = entry.backend.current_url();
                 let response_meta = entry.backend.navigation_response_meta();
                 let frame_id = entry.id.clone();
+                // The reply (with its loaderId) goes out first; commit and
+                // lifecycle events follow it, as Chrome orders them.
                 push_navigation_events(
-                    events,
-                    &final_url,
-                    &frame_id,
-                    &loader_id,
-                    entry.network_enabled,
-                    entry.lifecycle_events_enabled,
-                    response_meta.as_ref(),
+                    late_events,
+                    &NavigationAnnouncement {
+                        url: &final_url,
+                        frame_id: &frame_id,
+                        loader_id: &loader_id,
+                        page_enabled: entry.page_enabled,
+                        network_enabled: entry.network_enabled,
+                        lifecycle_events_enabled: entry.lifecycle_events_enabled,
+                        response_meta: response_meta.as_ref(),
+                    },
                 );
-                events.extend(entry.backend.drain_session_events());
+                late_events.extend(entry.backend.drain_session_events());
                 rpc_ok(
                     id,
                     Json::object([
@@ -909,16 +1173,21 @@ impl CdpServerState {
                 let final_url = entry.backend.current_url();
                 let response_meta = entry.backend.navigation_response_meta();
                 let frame_id = entry.id.clone();
+                // The reply (with its loaderId) goes out first; commit and
+                // lifecycle events follow it, as Chrome orders them.
                 push_navigation_events(
-                    events,
-                    &final_url,
-                    &frame_id,
-                    &loader_id,
-                    entry.network_enabled,
-                    entry.lifecycle_events_enabled,
-                    response_meta.as_ref(),
+                    late_events,
+                    &NavigationAnnouncement {
+                        url: &final_url,
+                        frame_id: &frame_id,
+                        loader_id: &loader_id,
+                        page_enabled: entry.page_enabled,
+                        network_enabled: entry.network_enabled,
+                        lifecycle_events_enabled: entry.lifecycle_events_enabled,
+                        response_meta: response_meta.as_ref(),
+                    },
                 );
-                events.extend(entry.backend.drain_session_events());
+                late_events.extend(entry.backend.drain_session_events());
                 rpc_ok(
                     id,
                     Json::object([
@@ -1032,8 +1301,77 @@ impl CdpServerState {
                 ),
                 Err(err) => rpc_error(id, SERVER_ERROR, &format!("Page.captureScreenshot: {err}")),
             },
-            "Input.dispatchMouseEvent" => dispatch_mouse(entry.backend.as_mut(), request, id),
-            "Input.dispatchKeyEvent" => dispatch_key(entry.backend.as_mut(), request, id),
+            "Emulation.setDeviceMetricsOverride" => {
+                let width = request
+                    .params_field("width")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(0.0);
+                let height = request
+                    .params_field("height")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(0.0);
+                let scale = request
+                    .params_field("deviceScaleFactor")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(0.0);
+                let mobile = request
+                    .params_field("mobile")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                if mobile {
+                    return rpc_error(
+                        id,
+                        SERVER_ERROR,
+                        "Emulation.setDeviceMetricsOverride: mobile emulation is not supported yet",
+                    );
+                }
+                if scale != 0.0 && (scale - 1.0).abs() > f64::EPSILON {
+                    return rpc_error(
+                        id,
+                        SERVER_ERROR,
+                        "Emulation.setDeviceMetricsOverride: only deviceScaleFactor 1 is real here",
+                    );
+                }
+                if width <= 0.0 && height <= 0.0 {
+                    // Width and height 0 clear the override; this headless
+                    // view applies sizes for real, so there is nothing to
+                    // undo and the current size stays.
+                    return rpc_ok(id, Json::object([]));
+                }
+                if width < 1.0 || height < 1.0 || width > 10_000.0 || height > 10_000.0 {
+                    return rpc_error(id, INVALID_PARAMS, "width and height must be 1..10000");
+                }
+                let mut rect = entry.backend.window_rect();
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    rect.width = width as u32;
+                    rect.height = height as u32;
+                }
+                // The embedded view genuinely resizes: screenshots and
+                // layout metrics follow this size, so the override is real.
+                match entry.backend.set_window_rect(rect) {
+                    Ok(_) => rpc_ok(id, Json::object([])),
+                    Err(err) => rpc_error(id, SERVER_ERROR, &err),
+                }
+            }
+            "Emulation.clearDeviceMetricsOverride" => {
+                // Sizes are applied to the real view rather than kept as an
+                // overlay, so after clearing there is no hidden earlier
+                // size to restore; the view keeps its current size.
+                rpc_ok(id, Json::object([]))
+            }
+            "Input.dispatchMouseEvent" => {
+                let reply = dispatch_mouse(entry.backend.as_mut(), request, id);
+                // Page script may have run (click handlers): deliver any
+                // events it queued, such as Runtime.bindingCalled.
+                events.extend(entry.backend.drain_session_events());
+                reply
+            }
+            "Input.dispatchKeyEvent" => {
+                let reply = dispatch_key(entry.backend.as_mut(), request, id);
+                events.extend(entry.backend.drain_session_events());
+                reply
+            }
             "Input.insertText" => {
                 let Some(text) = request.params_field("text").and_then(Json::as_str) else {
                     return missing_param(id, method, "text");
@@ -1147,6 +1485,14 @@ impl CdpServerState {
     }
 
     fn create_target(&mut self, url: &str) -> Result<(String, Vec<String>), String> {
+        self.create_target_in(url, None)
+    }
+
+    fn create_target_in(
+        &mut self,
+        url: &str,
+        browser_context_id: Option<&str>,
+    ) -> Result<(String, Vec<String>), String> {
         let mut backend = (self.factory)()?;
         if !url.is_empty() && url != "about:blank" {
             backend.navigate(url)?;
@@ -1163,13 +1509,16 @@ impl CdpServerState {
                 page_enabled: false,
                 network_enabled: false,
                 lifecycle_events_enabled: false,
+                browser_context_id: browser_context_id
+                    .unwrap_or(DEFAULT_BROWSER_CONTEXT)
+                    .to_owned(),
             },
         );
         self.active_target_id = Some(id.clone());
+        self.notify_subscribers_of_new_target(&id);
         let mut events = Vec::new();
-        if self.discover_targets
-            && let Some(entry) = self.targets.get(&id)
-        {
+        let (caller_discovers, caller_auto_attaches, caller_flatten) = self.caller_attach_prefs();
+        if caller_discovers && let Some(entry) = self.targets.get(&id) {
             events.push(json::stringify(&Json::object([
                 ("method", Json::string("Target.targetCreated")),
                 (
@@ -1178,8 +1527,8 @@ impl CdpServerState {
                 ),
             ])));
         }
-        if self.auto_attach {
-            let sid = self.allocate_session(&id, self.auto_attach_flatten);
+        if caller_auto_attaches {
+            let sid = self.allocate_session(&id, caller_flatten);
             if let Some(entry) = self.targets.get(&id) {
                 events.push(json::stringify(&attached_event(
                     &sid,
@@ -1215,7 +1564,7 @@ impl CdpServerState {
                 ),
             ])));
         }
-        if self.discover_targets {
+        if self.caller_discovers() {
             events.push(json::stringify(&Json::object([
                 ("method", Json::string("Target.targetDestroyed")),
                 (
@@ -1224,6 +1573,14 @@ impl CdpServerState {
                 ),
             ])));
         }
+        let destroyed = json::stringify(&Json::object([
+            ("method", Json::string("Target.targetDestroyed")),
+            (
+                "params",
+                Json::object([("targetId", Json::string(target_id))]),
+            ),
+        ]));
+        self.notify_discover_subscribers(&destroyed);
         if self.active_target_id.as_deref() == Some(target_id) {
             self.active_target_id = self.targets.keys().next().cloned();
         }
@@ -1244,14 +1601,92 @@ impl CdpServerState {
     fn allocate_session(&mut self, target_id: &str, flatten: bool) -> String {
         self.next_session_id = self.next_session_id.saturating_add(1);
         let sid = format!("aux-session-{}", self.next_session_id);
+        let owner = self.current_client;
         self.sessions.insert(
             sid.clone(),
             AttachedSession {
                 target_id: target_id.to_owned(),
                 flatten,
+                owner,
             },
         );
         sid
+    }
+
+    /// Whether the dispatching caller has target discovery on: its own
+    /// subscriber flag when registered, else the state-global flag used by
+    /// the pipe transport and embedded callers.
+    fn caller_discovers(&self) -> bool {
+        self.caller_attach_prefs().0
+    }
+
+    /// `(discover, auto_attach, flatten)` for the dispatching caller.
+    fn caller_attach_prefs(&self) -> (bool, bool, bool) {
+        self.current_client
+            .and_then(|client| self.subscribers.iter().find(|sub| sub.id == client))
+            .map_or(
+                (
+                    self.discover_targets,
+                    self.auto_attach,
+                    self.auto_attach_flatten,
+                ),
+                |sub| (sub.discover, sub.auto_attach, sub.flatten),
+            )
+    }
+
+    /// Sends `event` to every registered client with discovery enabled,
+    /// except the one the current dispatch runs for (it gets its copy in
+    /// the command result). Dead channels are dropped.
+    fn notify_discover_subscribers(&mut self, event: &str) {
+        let caller = self.current_client;
+        self.subscribers.retain(|sub| {
+            if Some(sub.id) == caller || !sub.discover {
+                return true;
+            }
+            sub.sender.send(event.to_owned()).is_ok()
+        });
+    }
+
+    /// Announces a new target to every other registered client: discovery
+    /// subscribers get `Target.targetCreated`; auto-attach subscribers get
+    /// a fresh session and `Target.attachedToTarget`, as Chrome does.
+    fn notify_subscribers_of_new_target(&mut self, target_id: &str) {
+        let Some(entry) = self.targets.get(target_id) else {
+            return;
+        };
+        let info = self.target_info_json(entry);
+        let created = json::stringify(&Json::object([
+            ("method", Json::string("Target.targetCreated")),
+            ("params", Json::object([("targetInfo", info.clone())])),
+        ]));
+        let caller = self.current_client;
+        let interested: Vec<(u64, bool, bool, bool)> = self
+            .subscribers
+            .iter()
+            .filter(|sub| Some(sub.id) != caller)
+            .map(|sub| (sub.id, sub.discover, sub.auto_attach, sub.flatten))
+            .collect();
+        for (sub_id, discover, auto_attach, flatten) in interested {
+            if discover {
+                self.send_to_subscriber(sub_id, &created);
+            }
+            if auto_attach {
+                let session_id = self.allocate_session(target_id, flatten);
+                let attached = json::stringify(&attached_event(&session_id, info.clone()));
+                self.send_to_subscriber(sub_id, &attached);
+            }
+        }
+    }
+
+    fn send_to_subscriber(&mut self, sub_id: u64, event: &str) {
+        if let Some(position) = self.subscribers.iter().position(|sub| sub.id == sub_id)
+            && self.subscribers[position]
+                .sender
+                .send(event.to_owned())
+                .is_err()
+        {
+            self.subscribers.remove(position);
+        }
     }
 
     fn target_info_json(&self, entry: &TargetEntry) -> Json {
@@ -1263,7 +1698,7 @@ impl CdpServerState {
             ("url", Json::string(&entry.backend.current_url())),
             ("attached", Json::Bool(attached)),
             ("canAccessOpener", Json::Bool(false)),
-            ("browserContextId", Json::string("aux-browser-context-1")),
+            ("browserContextId", Json::string(&entry.browser_context_id)),
         ])
     }
 
@@ -1420,54 +1855,28 @@ fn set_cookie_cmd(backend: &mut dyn CdpTargetBackend, request: &Json, id: Json) 
     }
 }
 
-fn push_navigation_events(
+/// Seconds since this process first asked, as CDP `MonotonicTime` (the base
+/// is arbitrary; only differences are meaningful).
+fn monotonic_now() -> f64 {
+    use std::sync::OnceLock;
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+}
+
+/// The document request and its real response, announced before the commit.
+fn push_navigation_request_events(
     events: &mut Vec<String>,
     url: &str,
     frame_id: &str,
     loader_id: &str,
+    timestamp: &str,
     network_enabled: bool,
-    lifecycle_events_enabled: bool,
     response_meta: Option<&(u16, String, u64)>,
 ) {
-    events.push(json::stringify(&Json::object([
-        ("method", Json::string("Page.frameStartedLoading")),
-        (
-            "params",
-            Json::object([("frameId", Json::string(frame_id))]),
-        ),
-    ])));
-    events.push(json::stringify(&frame_navigated_event(
-        url, frame_id, loader_id,
-    )));
-    for name in ["init", "DOMContentLoaded", "load", "networkIdle"] {
-        if !lifecycle_events_enabled {
-            break;
-        }
-        events.push(json::stringify(&Json::object([
-            ("method", Json::string("Page.lifecycleEvent")),
-            (
-                "params",
-                Json::object([
-                    ("frameId", Json::string(frame_id)),
-                    ("loaderId", Json::string(loader_id)),
-                    ("name", Json::string(name)),
-                    ("timestamp", Json::number(&0)),
-                ]),
-            ),
-        ])));
-    }
-    events.push(json::stringify(&Json::object([
-        ("method", Json::string("Page.domContentEventFired")),
-        ("params", Json::object([("timestamp", Json::number(&0))])),
-    ])));
-    events.push(json::stringify(&Json::object([
-        ("method", Json::string("Page.loadEventFired")),
-        ("params", Json::object([("timestamp", Json::number(&0))])),
-    ])));
-    // A navigation's network trace is emitted only when the backend recorded
-    // the real response, and then completely (request, response, finished):
-    // protocol clients block navigation on the response arriving.
-    if network_enabled && let Some((status, mime_type, body_bytes)) = response_meta {
+    if network_enabled && let Some((status, mime_type, _)) = response_meta {
         events.push(json::stringify(&Json::object([
             ("method", Json::string("Network.requestWillBeSent")),
             (
@@ -1484,7 +1893,7 @@ fn push_navigation_events(
                             ("headers", Json::object([])),
                         ]),
                     ),
-                    ("timestamp", Json::number(&0)),
+                    ("timestamp", Json::Number(timestamp.to_owned())),
                     ("wallTime", Json::number(&0)),
                     ("initiator", Json::object([("type", Json::string("other"))])),
                     ("type", Json::string("Document")),
@@ -1499,7 +1908,7 @@ fn push_navigation_events(
                 Json::object([
                     ("requestId", Json::string(loader_id)),
                     ("loaderId", Json::string(loader_id)),
-                    ("timestamp", Json::number(&0)),
+                    ("timestamp", Json::Number(timestamp.to_owned())),
                     ("type", Json::string("Document")),
                     (
                         "response",
@@ -1507,7 +1916,10 @@ fn push_navigation_events(
                             ("url", Json::string(url)),
                             ("status", Json::number(status)),
                             ("statusText", Json::string("")),
-                            ("headers", Json::object([])),
+                            (
+                                "headers",
+                                Json::object([("content-type", Json::string(mime_type))]),
+                            ),
                             ("mimeType", Json::string(mime_type)),
                             ("charset", Json::string("utf-8")),
                         ]),
@@ -1516,13 +1928,27 @@ fn push_navigation_events(
                 ]),
             ),
         ])));
+    }
+}
+
+/// Closes the request/response pair once the document body is complete.
+fn push_navigation_finish_event(
+    events: &mut Vec<String>,
+    loader_id: &str,
+    timestamp: &str,
+    network_enabled: bool,
+    response_meta: Option<&(u16, String, u64)>,
+) {
+    // The document body is complete once these are queued; the finish event
+    // closes the request/response pair emitted before the commit above.
+    if network_enabled && let Some((_, _, body_bytes)) = response_meta {
         events.push(json::stringify(&Json::object([
             ("method", Json::string("Network.loadingFinished")),
             (
                 "params",
                 Json::object([
                     ("requestId", Json::string(loader_id)),
-                    ("timestamp", Json::number(&0)),
+                    ("timestamp", Json::Number(timestamp.to_owned())),
                     // Decoded document bytes: this backend decodes before it
                     // stores, so the on-wire encoded length is not retained.
                     ("encodedDataLength", Json::number(body_bytes)),
@@ -1530,6 +1956,98 @@ fn push_navigation_events(
             ),
         ])));
     }
+}
+
+/// What one committed navigation needs to announce.
+struct NavigationAnnouncement<'a> {
+    url: &'a str,
+    frame_id: &'a str,
+    loader_id: &'a str,
+    page_enabled: bool,
+    network_enabled: bool,
+    lifecycle_events_enabled: bool,
+    response_meta: Option<&'a (u16, String, u64)>,
+}
+
+fn push_navigation_events(events: &mut Vec<String>, nav: &NavigationAnnouncement<'_>) {
+    let NavigationAnnouncement {
+        url,
+        frame_id,
+        loader_id,
+        page_enabled,
+        network_enabled,
+        lifecycle_events_enabled,
+        response_meta,
+    } = *nav;
+    // The navigation already happened by the time these are queued, so one
+    // real monotonic reading is the honest emission time for all of them.
+    // Order matches Chrome: the document request and its response precede
+    // the commit (frameNavigated); clients re-arm their pending-navigation
+    // state from requestWillBeSent and clear it at the commit.
+    let timestamp = format!("{:.6}", monotonic_now());
+    if page_enabled {
+        events.push(json::stringify(&Json::object([
+            ("method", Json::string("Page.frameStartedLoading")),
+            (
+                "params",
+                Json::object([("frameId", Json::string(frame_id))]),
+            ),
+        ])));
+    }
+    push_navigation_request_events(
+        events,
+        url,
+        frame_id,
+        loader_id,
+        &timestamp,
+        network_enabled,
+        response_meta,
+    );
+    if page_enabled {
+        events.push(json::stringify(&frame_navigated_event(
+            url, frame_id, loader_id,
+        )));
+    }
+    for name in ["init", "commit", "DOMContentLoaded", "load", "networkIdle"] {
+        if !lifecycle_events_enabled {
+            break;
+        }
+        events.push(json::stringify(&Json::object([
+            ("method", Json::string("Page.lifecycleEvent")),
+            (
+                "params",
+                Json::object([
+                    ("frameId", Json::string(frame_id)),
+                    ("loaderId", Json::string(loader_id)),
+                    ("name", Json::string(name)),
+                    ("timestamp", Json::Number(timestamp.clone())),
+                ]),
+            ),
+        ])));
+    }
+    if page_enabled {
+        events.push(json::stringify(&Json::object([
+            ("method", Json::string("Page.domContentEventFired")),
+            (
+                "params",
+                Json::object([("timestamp", Json::Number(timestamp.clone()))]),
+            ),
+        ])));
+        events.push(json::stringify(&Json::object([
+            ("method", Json::string("Page.loadEventFired")),
+            (
+                "params",
+                Json::object([("timestamp", Json::Number(timestamp.clone()))]),
+            ),
+        ])));
+    }
+    push_navigation_finish_event(
+        events,
+        loader_id,
+        &timestamp,
+        network_enabled,
+        response_meta,
+    );
 }
 
 fn attached_event(session_id: &str, target_info: Json) -> Json {

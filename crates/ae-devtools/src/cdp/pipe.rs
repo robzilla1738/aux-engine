@@ -112,6 +112,9 @@ fn process_frame<W: Write>(
         write_pipe_message(writer, &ev)?;
     }
     write_pipe_message(writer, &result.response)?;
+    for ev in result.late_events {
+        write_pipe_message(writer, &ev)?;
+    }
     writer.flush()?;
     Ok(result.should_close_browser)
 }

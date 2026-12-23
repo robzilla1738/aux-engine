@@ -340,6 +340,16 @@ fn websocket_flat_session_fragmentation_and_screenshot() -> TestResult<()> {
         .ok_or("missing sessionId")?
         .to_owned();
 
+    // Page domain events (frameNavigated) only flow after Page.enable,
+    // matching Chrome's enable gating.
+    let enabled = ws_send_recv(
+        &mut ws,
+        &mut decoder,
+        &format!(r#"{{"id":9,"sessionId":"{sid}","method":"Page.enable"}}"#),
+        1,
+    )?;
+    assert!(enabled.iter().any(|m| m.contains("\"id\":9")));
+
     // Send a fragmented client text frame across two RFC 6455 frames.
     let full = format!(
         r#"{{"id":2,"sessionId":"{sid}","method":"Page.navigate","params":{{"url":"https://cdp.test/home"}}}}"#
@@ -362,7 +372,11 @@ fn websocket_flat_session_fragmentation_and_screenshot() -> TestResult<()> {
     ws.flush()?;
     let mut nav_msgs = Vec::new();
     let mut buf = [0u8; 8192];
-    while !nav_msgs.iter().any(|m: &String| m.contains("\"id\":2")) {
+    while !(nav_msgs.iter().any(|m: &String| m.contains("\"id\":2"))
+        && nav_msgs
+            .iter()
+            .any(|m: &String| m.contains("Page.frameNavigated")))
+    {
         let n = ws.read(&mut buf)?;
         for frame in decoder.push(&buf[..n])? {
             if frame.opcode == WsOpcode::Text {
@@ -487,5 +501,195 @@ fn set_download_behavior_validates_and_records() -> Result<(), String> {
     );
     assert!(!ok.response.contains("error"), "{}", ok.response);
     assert_eq!(state.download_behavior, "deny");
+    Ok(())
+}
+
+/// A Host header that does not name this server (DNS rebinding shape) is
+/// refused, as is a request with no Host at all; an IP literal or
+/// `localhost` with the bound port is accepted.
+#[test]
+fn host_header_must_name_the_server() -> TestResult<()> {
+    let server = start("127.0.0.1:0".parse()?, new_state()?)?;
+    let addr = server.local_addr();
+
+    let send_raw = |headers: &str| -> TestResult<u16> {
+        let mut stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let wire = format!("GET /json/version HTTP/1.1\r\n{headers}Connection: close\r\n\r\n");
+        stream.write_all(wire.as_bytes())?;
+        stream.flush()?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw)?;
+        Ok(raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .ok_or("missing status")?)
+    };
+
+    assert_eq!(send_raw("Host: rebinder.example\r\n")?, 400);
+    assert_eq!(send_raw("Host: rebinder.example:1\r\n")?, 400);
+    assert_eq!(send_raw("")?, 400, "a request without Host is refused");
+    assert_eq!(
+        send_raw(&format!("Host: localhost:{}\r\n", addr.port()))?,
+        200
+    );
+    assert_eq!(send_raw(&format!("Host: {addr}\r\n"))?, 200);
+    assert_eq!(
+        send_raw(&format!(
+            "Host: 127.0.0.1:{}\r\n",
+            addr.port().wrapping_add(1)
+        ))?,
+        400,
+        "the port must be this server's"
+    );
+    Ok(())
+}
+
+/// Origins are compared exactly: a host that merely starts with an allowed
+/// host name is refused, and nothing is allowed until the launcher says so.
+#[test]
+fn websocket_origin_allowlist_is_exact_and_off_by_default() -> TestResult<()> {
+    let mut state = new_state()?;
+    state.set_allowed_origins(vec!["http://devhost.test:9333".to_owned()]);
+    let server = start("127.0.0.1:0".parse()?, state)?;
+    let addr = server.local_addr();
+    let key = websocket_key([7; 16]);
+    let upgrade = |origin: &str| -> TestResult<u16> {
+        let (code, _) = http_req(
+            addr,
+            "GET",
+            "/devtools/browser/test-browser-1",
+            &format!(
+                "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nOrigin: {origin}\r\n"
+            ),
+        )?;
+        Ok(code)
+    };
+    // Look-alike hosts share only a prefix with a plausible local origin.
+    assert_eq!(upgrade("http://localhost.evil.example")?, 403);
+    assert_eq!(upgrade("http://127.0.0.1.evil.example")?, 403);
+    // Even genuinely local origins need the explicit flag.
+    assert_eq!(upgrade("http://localhost")?, 403);
+    assert_eq!(
+        upgrade("http://devhost.test:9333/")?,
+        403,
+        "exact match only"
+    );
+    // The explicitly allowed origin, compared case-insensitively, passes
+    // (101 upgrades are not plain HTTP; a non-403/404 read path proves it).
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let wire = format!(
+        "GET /devtools/browser/test-browser-1 HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nOrigin: HTTP://DEVHOST.TEST:9333\r\n\r\n"
+    );
+    stream.write_all(wire.as_bytes())?;
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf)?;
+    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    Ok(())
+}
+
+/// One idle connection must not block other clients: the accept loop serves
+/// connections concurrently.
+#[test]
+fn idle_connection_does_not_block_other_requests() -> TestResult<()> {
+    let server = start("127.0.0.1:0".parse()?, new_state()?)?;
+    let addr = server.local_addr();
+    // Connect and send nothing; with a serial accept loop this would hold
+    // the server until its header deadline.
+    let idle = TcpStream::connect(addr)?;
+    let (code, _) = http_req(addr, "GET", "/json/version", "")?;
+    assert_eq!(code, 200);
+    drop(idle);
+    Ok(())
+}
+
+fn read_close_code(stream: &mut TcpStream) -> TestResult<u16> {
+    let mut decoder = WsDecoder::default();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            return Err("connection closed without a close frame".into());
+        }
+        for frame in decoder.push(&buf[..n]).map_err(|e| e.to_string())? {
+            if frame.opcode == WsOpcode::Close {
+                let code = u16::from_be_bytes([
+                    frame.payload.first().copied().unwrap_or_default(),
+                    frame.payload.get(1).copied().unwrap_or_default(),
+                ]);
+                return Ok(code);
+            }
+        }
+    }
+}
+
+/// RFC 6455 §5.1: an unmasked client frame ends the connection with close
+/// code 1002.
+#[test]
+fn unmasked_client_frame_closes_1002() -> TestResult<()> {
+    let server = start("127.0.0.1:0".parse()?, new_state()?)?;
+    let addr = server.local_addr();
+    let mut ws = ws_handshake(addr, "/devtools/browser/test-browser-1")?;
+    let frame = encode_ws_frame(
+        true,
+        WsOpcode::Text,
+        br#"{"id":1,"method":"Browser.getVersion"}"#,
+        None,
+    );
+    ws.write_all(&frame)?;
+    ws.flush()?;
+    assert_eq!(read_close_code(&mut ws)?, 1002);
+    Ok(())
+}
+
+/// RFC 6455 §8.1: a text frame that is not UTF-8 ends the connection with
+/// close code 1007.
+#[test]
+fn invalid_utf8_text_frame_closes_1007() -> TestResult<()> {
+    let server = start("127.0.0.1:0".parse()?, new_state()?)?;
+    let addr = server.local_addr();
+    let mut ws = ws_handshake(addr, "/devtools/browser/test-browser-1")?;
+    let frame = encode_ws_frame(
+        true,
+        WsOpcode::Text,
+        &[0xFF, 0xFE, 0x80],
+        Some([9, 8, 7, 6]),
+    );
+    ws.write_all(&frame)?;
+    ws.flush()?;
+    assert_eq!(read_close_code(&mut ws)?, 1007);
+    Ok(())
+}
+
+/// A client that turned on target discovery hears about targets other
+/// clients (here: `PUT /json/new`) create and close.
+#[test]
+fn discovery_subscribers_hear_about_foreign_targets() -> TestResult<()> {
+    let mut state = new_state()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let client = state.register_subscriber(tx);
+    let enable = state.dispatch_message_as(
+        Some(client),
+        None,
+        r#"{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true}}"#,
+    );
+    assert!(!enable.response.contains("error"));
+    let created = state.handle_http("PUT", "/json/new?https://example.test/x");
+    assert_eq!(created.status, 200);
+    let event = rx.try_recv().map_err(|e| e.to_string())?;
+    assert!(event.contains("Target.targetCreated"), "{event}");
+    let new_id = json::parse(&created.body)?
+        .field("id")
+        .and_then(Json::as_str)
+        .ok_or("missing id")?
+        .to_owned();
+    let closed = state.handle_http("GET", &format!("/json/close/{new_id}"));
+    assert_eq!(closed.status, 200);
+    let destroyed = rx.try_recv().map_err(|e| e.to_string())?;
+    assert!(destroyed.contains("Target.targetDestroyed"), "{destroyed}");
     Ok(())
 }

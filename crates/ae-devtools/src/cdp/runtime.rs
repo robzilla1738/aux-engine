@@ -22,6 +22,8 @@ impl Session {
             "Runtime.getProperties" => self.cdp_get_properties(request, id),
             "Runtime.releaseObject" => self.cdp_release_object(request, id),
             "Runtime.releaseObjectGroup" => self.cdp_release_object_group(request, id),
+            "Runtime.addBinding" => self.cdp_add_binding(request, id),
+            "Runtime.removeBinding" => self.cdp_remove_binding(request, id),
             "Runtime.compileScript" => {
                 let Some(expression) = request.params_field("expression").and_then(Json::as_str)
                 else {
@@ -78,9 +80,7 @@ impl Session {
             "Runtime.globalLexicalScopeNames"
             | "Runtime.discardConsoleEntries"
             | "Runtime.setCustomObjectFormatterEnabled"
-            | "Runtime.terminateExecution"
-            | "Runtime.addBinding"
-            | "Runtime.removeBinding" => self.unsupported_cdp(id, method),
+            | "Runtime.terminateExecution" => self.unsupported_cdp(id, method),
             _ => return None,
         };
         Some(reply)

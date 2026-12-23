@@ -301,15 +301,12 @@ impl CdpWorker {
                     let _ = r.send(self.sync_cookies());
                 }
                 Cmd::SetCookie(cookie, r) => {
-                    let pair = format!("{}={}; path={}", cookie.name, cookie.value, cookie.path);
-                    let res = self
-                        .embed
-                        .eval_js(&format!("document.cookie = {}", js_str_literal(&pair)))
-                        .map(|_| ())
-                        .map_err(|e| e.to_string());
+                    let res = self.set_cookie_with_attributes(&cookie);
                     if res.is_ok() {
                         self.cookies.retain(|c| c.name != cookie.name);
-                        self.cookies.push(cookie);
+                        if cookie_should_persist(&cookie) {
+                            self.cookies.push(cookie);
+                        }
                     }
                     let _ = r.send(res);
                 }
@@ -490,7 +487,10 @@ impl CdpWorker {
             viewport_height: f64::from(self.rect.height.max(1)),
             ..RenderOptions::default()
         };
-        if !self.url.is_empty() && self.url != "about:blank" {
+        if self.url.starts_with("http://") || self.url.starts_with("https://") {
+            // Only network documents get a base URL; `data:` and `file:`
+            // documents render from their live DOM without one, so taking
+            // their screenshot works instead of failing on URL parsing.
             opts.document_url = Some(self.url.clone());
         }
         let html = self
@@ -500,6 +500,63 @@ impl CdpWorker {
         render_html(&html, &opts)
             .map(|p| p.png)
             .map_err(|e| e.to_string())
+    }
+
+    /// Sets a cookie through `document.cookie` carrying every attribute the
+    /// record names, then verifies the document's live cookie state matches
+    /// what was asked, so success is never reported for a dropped cookie.
+    fn set_cookie_with_attributes(&mut self, cookie: &CookieRecord) -> Result<(), String> {
+        if cookie.http_only {
+            return Err(
+                "HttpOnly cookies cannot be set through this session's document.cookie path"
+                    .to_owned(),
+            );
+        }
+        let mut parts = vec![format!("{}={}", cookie.name, cookie.value)];
+        let path = if cookie.path.is_empty() {
+            "/"
+        } else {
+            cookie.path.as_str()
+        };
+        parts.push(format!("path={path}"));
+        if !cookie.domain.is_empty() {
+            parts.push(format!("domain={}", cookie.domain));
+        }
+        if let Some(expiry) = cookie.expiry {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let max_age =
+                i64::try_from(expiry).unwrap_or(i64::MAX) - i64::try_from(now).unwrap_or(0);
+            parts.push(format!("max-age={max_age}"));
+        }
+        if !cookie.same_site.is_empty() {
+            parts.push(format!("SameSite={}", cookie.same_site));
+        }
+        if cookie.secure {
+            parts.push("Secure".to_owned());
+        }
+        let pair = parts.join("; ");
+        self.embed
+            .eval_js(&format!("document.cookie = {}", js_str_literal(&pair)))
+            .map_err(|e| e.to_string())?;
+        let probe = format!(
+            "document.cookie.split('; ').some(function(c) {{ return c.indexOf({} + '=') === 0; }}) ? 'present' : 'absent'",
+            js_str_literal(&cookie.name)
+        );
+        let state = self.embed.eval_js(&probe).map_err(|e| e.to_string())?;
+        let expected = if cookie_should_persist(cookie) {
+            "present"
+        } else {
+            "absent"
+        };
+        if state == expected {
+            Ok(())
+        } else if expected == "present" {
+            Err("the document rejected this cookie".to_owned())
+        } else {
+            Err("an expired cookie was not removed".to_owned())
+        }
     }
 
     fn sync_cookies(&mut self) -> Vec<CookieRecord> {
@@ -545,25 +602,22 @@ pub fn has_remote_debugging_flag(args: &[OsString]) -> bool {
     })
 }
 
-/// Launches the CDP WebSocket (`--remote-debugging-port[=N]`) or fd 3/4 pipe
-/// (`--remote-debugging-pipe`) server against real headless Aux Engine targets.
-///
-/// Prints `DevTools listening on ws://<addr>/devtools/browser/<id>` to `stderr`
-/// when WebSocket mode is active (matching Chromium/Playwright/Puppeteer).
-///
-/// # Errors
-/// Returns a diagnostic message on invalid flags, bind error, or transport failure.
-pub fn run_cdp_cli(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
-    use std::io::Write as _;
+/// Parsed `--remote-debugging-*` launcher configuration.
+struct CdpCliConfig {
+    host: String,
+    port: Option<u16>,
+    use_pipe: bool,
+    allowed_origins: Vec<String>,
+    width: u32,
+    height: u32,
+    initial_url: Option<String>,
+}
 
-    let collected: Vec<OsString> = args.into_iter().collect();
-    let command_line: Vec<String> = collected
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+fn parse_cdp_cli_flags(collected: Vec<OsString>) -> Result<CdpCliConfig, String> {
     let mut host = "127.0.0.1".to_owned();
     let mut port: Option<u16> = None;
     let mut use_pipe = false;
+    let mut allowed_origins: Vec<String> = Vec::new();
     let mut width = DEFAULT_CDP_WIDTH;
     let mut height = DEFAULT_CDP_HEIGHT;
     let mut initial_url: Option<String> = None;
@@ -587,6 +641,10 @@ pub fn run_cdp_cli(args: impl IntoIterator<Item = OsString>) -> Result<String, S
             }
             "--remote-debugging-host" | "--host" => {
                 host = next_value(flag, inline, &mut iter)?;
+            }
+            "--remote-allow-origins" => {
+                let val = next_value(flag, inline, &mut iter)?;
+                allowed_origins.extend(val.split(',').map(|o| o.trim().to_owned()));
             }
             "--user-data-dir" => {
                 // Chromium launchers (Puppeteer, Playwright) always pass a
@@ -612,7 +670,13 @@ pub fn run_cdp_cli(args: impl IntoIterator<Item = OsString>) -> Result<String, S
                     .ok_or_else(|| format!("invalid --height {val}"))?;
             }
             other if other.starts_with("--") => {
-                return Err(format!("unknown CDP flag {other}"));
+                // Chromium ignores switches it does not know, and launchers
+                // (Playwright, Puppeteer) pass many of them. They are kept
+                // in the recorded command line (`Browser.getBrowserCommandLine`)
+                // rather than refused. A switch that takes an inline value
+                // carries it in `other` already; a separated value, if any,
+                // is consumed as the next positional otherwise.
+                let _ = other;
             }
             url => {
                 if initial_url.is_some() {
@@ -622,6 +686,43 @@ pub fn run_cdp_cli(args: impl IntoIterator<Item = OsString>) -> Result<String, S
             }
         }
     }
+
+    Ok(CdpCliConfig {
+        host,
+        port,
+        use_pipe,
+        allowed_origins,
+        width,
+        height,
+        initial_url,
+    })
+}
+
+/// Launches the CDP WebSocket (`--remote-debugging-port[=N]`) or fd 3/4 pipe
+/// (`--remote-debugging-pipe`) server against real headless Aux Engine targets.
+///
+/// Prints `DevTools listening on ws://<addr>/devtools/browser/<id>` to `stderr`
+/// when WebSocket mode is active (matching Chromium/Playwright/Puppeteer).
+///
+/// # Errors
+/// Returns a diagnostic message on invalid flags, bind error, or transport failure.
+pub fn run_cdp_cli(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
+    use std::io::Write as _;
+
+    let collected: Vec<OsString> = args.into_iter().collect();
+    let command_line: Vec<String> = collected
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let CdpCliConfig {
+        host,
+        port,
+        use_pipe,
+        allowed_origins,
+        width,
+        height,
+        initial_url,
+    } = parse_cdp_cli_flags(collected)?;
 
     if use_pipe && port.is_some() {
         return Err("choose either --remote-debugging-pipe or --remote-debugging-port".to_owned());
@@ -646,6 +747,7 @@ pub fn run_cdp_cli(args: impl IntoIterator<Item = OsString>) -> Result<String, S
         format!("{host}:{}", port.unwrap_or(0)),
         command_line,
     )?;
+    state.set_allowed_origins(allowed_origins);
     if let Some(url) = initial_url {
         state.navigate_initial(&url)?;
     }
@@ -684,4 +786,18 @@ fn next_value(
         .ok_or_else(|| format!("{flag} needs a value"))?
         .into_string()
         .map_err(|_| format!("{flag} value is not utf-8"))
+}
+
+/// Whether a `Network.setCookie` record should still exist after setting:
+/// an expiry in the past asks for deletion.
+fn cookie_should_persist(cookie: &CookieRecord) -> bool {
+    match cookie.expiry {
+        None => true,
+        Some(expiry) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            expiry > now
+        }
+    }
 }

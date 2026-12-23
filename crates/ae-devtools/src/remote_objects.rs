@@ -65,7 +65,8 @@ impl Session {
   "use strict";
   if (globalThis["{key}"]) return "ready";
   var s = {{ reg: new Map(), next: 1, groups: {{}}, pending: null,
-             backendIds: new Map(), backendNodes: new Map(), nextBackend: 1 }};
+             backendIds: new Map(), backendNodes: new Map(), nextBackend: 1,
+             bindingQueue: [] }};
   s.mark = "{mark}";
   s.describe = function(v) {{
     var subtype;
@@ -146,6 +147,7 @@ impl Session {
         await_promise: bool,
         group: Option<&str>,
     ) -> Result<Json, String> {
+        const MAX_EVENT_LOOP_STEPS: u32 = 2048;
         self.ensure_remote_prelude()?;
         let key = self.registry_key();
         let group_literal = group.map_or_else(|| "null".to_owned(), js_string_literal);
@@ -175,17 +177,22 @@ impl Session {
         );
         let marker = self.marker();
         let reply = self.evaluate(&script);
-        let mut outcome = self.parse_remote_reply(&marker, reply)?;
+        let mut outcome = Self::parse_remote_reply(&marker, reply)?;
         if matches!(outcome, RemoteOutcome::Pending) {
             // The settle handlers run when the microtask queue drains at the
-            // end of the script above, so one follow-up script observes any
-            // already-resolved promise.
+            // end of a script, so a follow-up script observes an
+            // already-resolved promise. A promise waiting on timers or
+            // animation frames needs the event loop: between polls the
+            // session's own loop is driven on virtual time (16 ms a step),
+            // bounded below, so `requestAnimationFrame`-polled promises
+            // (protocol clients' actionability checks) settle without a
+            // real-time wait.
             let poll = format!(
                 r#"(function() {{
   var s = globalThis["{key}"];
   var p = s.pending;
-  s.pending = null;
   if (!p || !p.done) return s.mark + JSON.stringify({{ kind: "unsettled" }});
+  s.pending = null;
   if (p.ok) return s.finish(p.v, {by_value_literal}, {group_literal});
   var e = p.v;
   var text; try {{ text = String((e && e.stack) || e); }} catch (x) {{ text = "Error"; }}
@@ -193,15 +200,34 @@ impl Session {
   return s.mark + JSON.stringify({{ kind: "throw", text: text, className: cn }});
 }})()"#
             );
-            let poll_reply = self.evaluate(&poll);
-            outcome = self.parse_remote_reply(&marker, poll_reply)?;
+            let mut steps = 0_u32;
+            loop {
+                let poll_reply = self.evaluate(&poll);
+                outcome = Self::parse_remote_reply(&marker, poll_reply)?;
+                if !matches!(outcome, RemoteOutcome::Pending) {
+                    break;
+                }
+                if steps >= MAX_EVENT_LOOP_STEPS {
+                    outcome = RemoteOutcome::Threw {
+                        text: format!(
+                            "Promise did not settle within {MAX_EVENT_LOOP_STEPS} \
+                             event-loop steps; settlement that depends on later \
+                             protocol commands is not supported by this session yet"
+                        ),
+                        class_name: "Error".to_owned(),
+                    };
+                    break;
+                }
+                steps += 1;
+                let now = self.advance_virtual_time_ms();
+                let _ = self.tick(now);
+            }
         }
         Ok(remote_outcome_payload(outcome))
     }
 
     /// Decodes one wrapper reply string into a [`RemoteOutcome`].
     fn parse_remote_reply(
-        &self,
         marker: &str,
         reply: Result<crate::protocol::ScriptValue, String>,
     ) -> Result<RemoteOutcome, String> {
@@ -275,13 +301,7 @@ impl Session {
                     .unwrap_or("Error")
                     .to_owned(),
             }),
-            "pending" => Ok(RemoteOutcome::Pending),
-            "unsettled" => Ok(RemoteOutcome::Threw {
-                text: "Promise was not settled within this synchronous turn; \
-                       asynchronous settlement is not driven by this session yet"
-                    .to_owned(),
-                class_name: "Error".to_owned(),
-            }),
+            "pending" | "unsettled" => Ok(RemoteOutcome::Pending),
             other => Err(format!("remote wrapper returned unknown kind {other}")),
         }
     }
@@ -311,7 +331,13 @@ impl Session {
             .and_then(Json::as_str)
             .map(str::to_owned);
         let expression_text = expression.to_owned();
-        match self.run_remote(&expression_text, by_value, await_promise, group.as_deref()) {
+        // Protocol clients send whole scripts; an expression followed only by
+        // semicolons or trailing comment lines (sourceURL markers, bundler
+        // tails) still has a usable completion value once those are shed, and
+        // only then can its result become a handle. Scripts that are real
+        // statement lists fall back to plain script evaluation below.
+        let wrappable = strip_trailing_statement_tail(&expression_text);
+        match self.run_remote(wrappable, by_value, await_promise, group.as_deref()) {
             Ok(payload) => rpc_ok(id, payload),
             Err(text)
                 if text.contains("SyntaxError")
@@ -455,10 +481,8 @@ impl Session {
         let mut entries = Vec::new();
         for raw in raw_entries {
             let mut fields = Vec::new();
-            for name in ["name"] {
-                if let Some(text) = raw.field(name).and_then(Json::as_str) {
-                    fields.push((name.to_owned(), Json::string(text)));
-                }
+            if let Some(text) = raw.field("name").and_then(Json::as_str) {
+                fields.push(("name".to_owned(), Json::string(text)));
             }
             for name in ["configurable", "enumerable", "writable", "isOwn"] {
                 if let Some(Json::Bool(flag)) = raw.field(name) {
@@ -466,8 +490,7 @@ impl Session {
                 }
             }
             if let Some(Json::String(encoded)) = raw.field("value") {
-                let decoded = self
-                    .parse_remote_reply(&marker, Ok(string_script_value(encoded)))
+                let decoded = Self::parse_remote_reply(&marker, Ok(string_script_value(encoded)))
                     .map(remote_outcome_payload);
                 if let Ok(payload) = decoded
                     && let Some(result) = payload.field("result")
@@ -743,6 +766,137 @@ impl Session {
             .any(|world| unique_context_id(world.id) == unique)
     }
 
+    /// `Runtime.addBinding`: installs a real page-callable global function
+    /// that queues its string argument; queued calls are delivered as
+    /// `Runtime.bindingCalled` events whenever this session next runs
+    /// (after evaluations, input dispatch, or navigations).
+    pub(crate) fn cdp_add_binding(&mut self, request: &Json, id: Json) -> Json {
+        let Some(name) = request.params_field("name").and_then(Json::as_str) else {
+            return missing_param(id, "Runtime.addBinding", "name");
+        };
+        if !valid_binding_name(name) {
+            return rpc_error(id, INVALID_PARAMS, "binding names are identifiers");
+        }
+        if let Err(text) = self.install_binding_function(name) {
+            return rpc_error(id, SERVER_ERROR, &text);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let context_id = request
+            .params_field("executionContextId")
+            .and_then(Json::as_f64)
+            .map_or_else(|| self.default_context_id(), |raw| raw as u32);
+        self.bindings.insert(name.to_owned(), context_id);
+        rpc_ok(id, Json::object([]))
+    }
+
+    /// `Runtime.removeBinding`: deletes the global function and stops
+    /// reporting its calls.
+    pub(crate) fn cdp_remove_binding(&mut self, request: &Json, id: Json) -> Json {
+        let Some(name) = request.params_field("name").and_then(Json::as_str) else {
+            return missing_param(id, "Runtime.removeBinding", "name");
+        };
+        if !valid_binding_name(name) {
+            return rpc_error(id, INVALID_PARAMS, "binding names are identifiers");
+        }
+        self.bindings.remove(name);
+        let script = format!(
+            "(delete globalThis[{}], 'removed')",
+            js_string_literal(name)
+        );
+        match self.evaluate(&script) {
+            Ok(_) => rpc_ok(id, Json::object([])),
+            Err(text) => rpc_error(id, SERVER_ERROR, &text),
+        }
+    }
+
+    fn install_binding_function(&mut self, name: &str) -> Result<(), String> {
+        self.ensure_remote_prelude()?;
+        let key = self.registry_key();
+        let name_literal = js_string_literal(name);
+        let script = format!(
+            r#"(function() {{
+  var s = globalThis["{key}"];
+  Object.defineProperty(globalThis, {name_literal}, {{
+    value: function(payload) {{
+      s.bindingQueue.push({{ name: {name_literal}, payload: String(payload) }});
+    }},
+    writable: true,
+    configurable: true,
+    enumerable: false
+  }});
+  return "bound";
+}})()"#
+        );
+        self.evaluate(&script).map(|_| ())
+    }
+
+    /// Monotonic virtual time for driving the event loop between promise
+    /// polls: at least real elapsed milliseconds, stepping 16 ms a call so
+    /// timer- and animation-frame-based settlement runs without real waits.
+    fn advance_virtual_time_ms(&mut self) -> i64 {
+        let real = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        self.virtual_now_ms = self.virtual_now_ms.saturating_add(16).max(real);
+        self.virtual_now_ms
+    }
+
+    /// The announced default world's current context id.
+    pub(crate) fn default_context_id(&self) -> u32 {
+        self.worlds
+            .iter()
+            .find(|world| world.is_default)
+            .map_or(1, |world| world.id)
+    }
+
+    /// Reinstalls registered binding functions (used after a navigation
+    /// replaced the global object) and queues `Runtime.bindingCalled` for
+    /// every call pages made since the last pump.
+    pub fn pump_binding_calls(&mut self) {
+        if self.bindings.is_empty() {
+            return;
+        }
+        let names: Vec<String> = self.bindings.keys().cloned().collect();
+        for name in names {
+            let _ = self.install_binding_function(&name);
+        }
+        let key = self.registry_key();
+        let drain = format!(
+            r#"(function() {{
+  var s = globalThis["{key}"];
+  var q = s.bindingQueue;
+  s.bindingQueue = [];
+  return JSON.stringify(q);
+}})()"#
+        );
+        let Ok(parsed) = self.evaluate_json_reply(&drain) else {
+            return;
+        };
+        let Json::Array(calls) = parsed else {
+            return;
+        };
+        for call in calls {
+            let Some(name) = call.field("name").and_then(Json::as_str) else {
+                continue;
+            };
+            let payload = call.field("payload").and_then(Json::as_str).unwrap_or("");
+            let context_id = self
+                .bindings
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| self.default_context_id());
+            self.push_event(Json::object([
+                ("method", Json::string("Runtime.bindingCalled")),
+                (
+                    "params",
+                    Json::object([
+                        ("name", Json::string(name)),
+                        ("payload", Json::string(payload)),
+                        ("executionContextId", Json::number(&context_id)),
+                    ]),
+                ),
+            ]));
+        }
+    }
+
     /// Registers an isolated world for `world_name` (or returns the existing
     /// context), announces its execution context, and answers
     /// `Page.createIsolatedWorld`.
@@ -856,6 +1010,7 @@ impl Session {
 /// [`Session::did_navigate`] right after restoration, matching Chrome's
 /// per-document context lifetime.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // mirrors the session's domain-enable flags
 pub struct CdpNavigationCarry {
     runtime_enabled: bool,
     page_enabled: bool,
@@ -864,12 +1019,14 @@ pub struct CdpNavigationCarry {
     debugger_enabled: bool,
     log_enabled: bool,
     performance_enabled: bool,
+    audits_enabled: bool,
     network_enabled: bool,
     cdp_marker: String,
     world_names: Vec<String>,
     next_context_id: u32,
     cdp_navigation: u64,
     frame_id: String,
+    bindings: Vec<(String, u32)>,
 }
 
 impl Session {
@@ -891,6 +1048,7 @@ impl Session {
             debugger_enabled: self.debugger_enabled,
             log_enabled: self.log_enabled,
             performance_enabled: self.performance_enabled,
+            audits_enabled: self.audits_enabled,
             network_enabled: self.network_enabled.get(),
             cdp_marker: self.cdp_marker.clone(),
             world_names: self
@@ -902,6 +1060,11 @@ impl Session {
             next_context_id: self.next_context_id,
             cdp_navigation: self.cdp_navigation,
             frame_id: self.frame_id.clone(),
+            bindings: self
+                .bindings
+                .iter()
+                .map(|(name, context)| (name.clone(), *context))
+                .collect(),
         }
     }
 
@@ -916,11 +1079,13 @@ impl Session {
         self.debugger_enabled = carry.debugger_enabled;
         self.log_enabled = carry.log_enabled;
         self.performance_enabled = carry.performance_enabled;
+        self.audits_enabled = carry.audits_enabled;
         self.network_enabled.set(carry.network_enabled);
         self.cdp_marker = carry.cdp_marker;
         self.next_context_id = carry.next_context_id;
         self.cdp_navigation = carry.cdp_navigation;
         self.frame_id = carry.frame_id;
+        self.bindings = carry.bindings.into_iter().collect();
         self.worlds = vec![WorldContext {
             id: 1,
             name: String::new(),
@@ -977,6 +1142,37 @@ pub(crate) fn world_context_created_event(
     ])
 }
 
+/// Sheds trailing semicolons, whitespace, and whole trailing line comments
+/// from a script so a pure-expression script can sit inside parentheses.
+/// The script's leading text is never altered.
+fn strip_trailing_statement_tail(script: &str) -> &str {
+    let mut tail = script.trim_end();
+    loop {
+        if let Some(shorter) = tail.strip_suffix(';') {
+            tail = shorter.trim_end();
+            continue;
+        }
+        if let Some(newline) = tail.rfind('\n') {
+            let last_line = tail[newline..].trim_start();
+            if last_line.starts_with("//") {
+                tail = tail[..newline].trim_end();
+                continue;
+            }
+        }
+        break;
+    }
+    tail
+}
+
+/// Binding names become global function identifiers; restrict them so the
+/// installer script cannot be escaped.
+fn valid_binding_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
 /// Accepts only ids this session's registry mints.
 fn valid_object_id(object_id: &str) -> bool {
     object_id
@@ -1002,7 +1198,7 @@ fn remote_outcome_payload(outcome: RemoteOutcome) -> Json {
                 ("value", value),
             ]),
         )]),
-        RemoteOutcome::ByValue(None) => Json::object([(
+        RemoteOutcome::ByValue(None) | RemoteOutcome::Pending => Json::object([(
             "result",
             Json::object([("type", Json::string("undefined"))]),
         )]),
@@ -1035,10 +1231,6 @@ fn remote_outcome_payload(outcome: RemoteOutcome) -> Json {
                 ]),
             ),
         ]),
-        RemoteOutcome::Pending => Json::object([(
-            "result",
-            Json::object([("type", Json::string("undefined"))]),
-        )]),
     }
 }
 

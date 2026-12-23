@@ -5,9 +5,9 @@
 //! Spec: Chrome `DevTools` Protocol 1.3, RFC 6455.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -17,6 +17,14 @@ use super::transport::CdpServerState;
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Most simultaneous connections served; later ones get 503 and close.
+const MAX_CONNECTIONS: usize = 64;
+/// A client must finish sending its request head within this window.
+const HEADER_DEADLINE: Duration = Duration::from_secs(5);
+/// RFC 6455 close codes this server sends.
+const WS_CLOSE_PROTOCOL_ERROR: u16 = 1002;
+const WS_CLOSE_INVALID_UTF8: u16 = 1007;
+const WS_CLOSE_TOO_BIG: u16 = 1009;
 
 /// Handle to a running CDP HTTP + WebSocket loopback server.
 #[derive(Debug)]
@@ -110,12 +118,34 @@ fn accept_loop(
     shared: &Arc<Mutex<CdpServerState>>,
     stop: &Arc<AtomicBool>,
 ) {
+    let local_port = listener.local_addr().map_or(0, |a| a.port());
+    let active = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((mut stream, _peer)) => {
+                if active.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                    let _ = write_http(
+                        &mut stream,
+                        503,
+                        "text/plain; charset=utf-8",
+                        "Too many concurrent DevTools connections",
+                    );
+                    continue;
+                }
+                active.fetch_add(1, Ordering::AcqRel);
                 let shared_conn = Arc::clone(shared);
                 let stop_conn = Arc::clone(stop);
-                let _ = handle_connection(stream, shared_conn, stop_conn);
+                let active_conn = Arc::clone(&active);
+                let spawned =
+                    thread::Builder::new()
+                        .name("ae-cdp-conn".to_owned())
+                        .spawn(move || {
+                            let _ = handle_connection(stream, &shared_conn, &stop_conn, local_port);
+                            active_conn.fetch_sub(1, Ordering::AcqRel);
+                        });
+                if spawned.is_err() {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
@@ -143,25 +173,43 @@ impl ParsedRequest {
 
 fn handle_connection(
     mut stream: TcpStream,
-    state: Arc<Mutex<CdpServerState>>,
-    stop: Arc<AtomicBool>,
+    state: &Arc<Mutex<CdpServerState>>,
+    stop: &Arc<AtomicBool>,
+    local_port: u16,
 ) -> io::Result<()> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(HEADER_DEADLINE));
     let req = read_http_request(&mut stream)?;
+    if !host_header_is_local(req.header("host"), local_port) {
+        // A browser reaching this server through a DNS name would present
+        // that name here; only an IP literal or localhost (with this
+        // server's port) names this server legitimately.
+        return write_http(
+            &mut stream,
+            400,
+            "text/plain; charset=utf-8",
+            "Host header must be an IP literal or localhost with this server's port",
+        );
+    }
     let is_ws = req
         .header("upgrade")
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if is_ws && let Some(ws_key) = req.header("sec-websocket-key").map(str::to_owned) {
-        if let Some(origin) = req.header("origin")
-            && !is_allowed_ws_origin(origin)
-        {
-            return write_http(
-                &mut stream,
-                403,
-                "text/plain; charset=utf-8",
-                "Rejected untrusted WebSocket Origin",
-            );
+        if let Some(origin) = req.header("origin") {
+            let allowed = {
+                let Ok(guard) = state.lock() else {
+                    return Err(io::Error::other("cdp state mutex poisoned"));
+                };
+                guard.origin_allowed(origin)
+            };
+            if !allowed {
+                return write_http(
+                    &mut stream,
+                    403,
+                    "text/plain; charset=utf-8",
+                    "This connection names an Origin that the server was not told to allow",
+                );
+            }
         }
         let target_route = {
             let Ok(guard) = state.lock() else {
@@ -182,19 +230,14 @@ fn handle_connection(
             WsRoute::Page(id) => Some(id),
         };
         let trailing = req.trailing;
-        let _ = thread::Builder::new()
-            .name("ae-cdp-ws".to_owned())
-            .spawn(move || {
-                let _ = handle_websocket(
-                    stream,
-                    &state,
-                    &stop,
-                    default_target_id.as_deref(),
-                    &ws_key,
-                    &trailing,
-                );
-            });
-        return Ok(());
+        return handle_websocket(
+            stream,
+            state,
+            stop,
+            default_target_id.as_deref(),
+            &ws_key,
+            &trailing,
+        );
     }
 
     let response = {
@@ -211,13 +254,36 @@ fn handle_connection(
     )
 }
 
-fn is_allowed_ws_origin(origin: &str) -> bool {
-    let lower = origin.trim().to_ascii_lowercase();
-    lower == "null"
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("devtools://")
+/// Accepts only a Host header naming this server directly: an IP literal or
+/// `localhost`, with either no port or this server's own port.
+fn host_header_is_local(host: Option<&str>, local_port: u16) -> bool {
+    let Some(raw) = host else {
+        return false;
+    };
+    let raw = raw.trim();
+    let (name, port) = if let Some(rest) = raw.strip_prefix('[') {
+        // Bracketed IPv6 literal.
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match tail.strip_prefix(':') {
+            Some(p) => Some(p),
+            None if tail.is_empty() => None,
+            None => return false,
+        };
+        (addr.to_owned(), port)
+    } else if let Some((name, port)) = raw.rsplit_once(':') {
+        (name.to_owned(), Some(port))
+    } else {
+        (raw.to_owned(), None)
+    };
+    if let Some(port) = port {
+        match port.parse::<u16>() {
+            Ok(parsed) if parsed == local_port => {}
+            _ => return false,
+        }
+    }
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok()
 }
 
 enum WsRoute {
@@ -253,6 +319,38 @@ fn handle_websocket(
     stream.write_all(handshake.as_bytes())?;
     stream.flush()?;
 
+    let (event_tx, event_rx) = mpsc::channel::<String>();
+    let client_id = {
+        let Ok(mut guard) = state.lock() else {
+            return Err(io::Error::other("cdp state mutex poisoned"));
+        };
+        guard.register_subscriber(event_tx)
+    };
+    let result = serve_ws_frames(
+        &mut stream,
+        state,
+        stop,
+        default_target_id,
+        initial_bytes,
+        client_id,
+        &event_rx,
+    );
+    if let Ok(mut guard) = state.lock() {
+        guard.unregister_subscriber(client_id);
+    }
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+fn serve_ws_frames(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<CdpServerState>>,
+    stop: &Arc<AtomicBool>,
+    default_target_id: Option<&str>,
+    initial_bytes: &[u8],
+    client_id: u64,
+    event_rx: &mpsc::Receiver<String>,
+) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut decoder = WsDecoder::default();
     let mut buf = [0u8; 8192];
@@ -260,6 +358,11 @@ fn handle_websocket(
     let mut frag_buf: Option<Vec<u8>> = None;
 
     while !stop.load(Ordering::Acquire) {
+        // Deliver notifications other clients' commands produced.
+        while let Ok(event) = event_rx.try_recv() {
+            let bytes = encode_ws_frame(true, WsOpcode::Text, event.as_bytes(), None);
+            stream.write_all(&bytes)?;
+        }
         let frames = if seeded.is_empty() {
             match stream.read(&mut buf) {
                 Ok(0) => break,
@@ -279,50 +382,68 @@ fn handle_websocket(
             decoder.push(&data)
         };
         let Ok(frames) = frames else {
-            let close = encode_ws_frame(true, WsOpcode::Close, &[], None);
-            let _ = stream.write_all(&close);
-            break;
+            close_ws(stream, WS_CLOSE_PROTOCOL_ERROR, "malformed frame");
+            return Ok(());
         };
         for frame in frames {
+            if !frame.masked {
+                // RFC 6455 §5.1: every client-to-server frame must be masked.
+                close_ws(stream, WS_CLOSE_PROTOCOL_ERROR, "unmasked client frame");
+                return Ok(());
+            }
             match frame.opcode {
                 WsOpcode::Text => {
                     if frame.fin {
                         frag_buf = None;
-                        if handle_ws_text(
-                            &mut stream,
+                        match handle_ws_text(
+                            stream,
                             state,
                             stop,
                             default_target_id,
+                            client_id,
                             &frame.payload,
                         )? {
-                            return Ok(());
+                            WsTextOutcome::Continue => {}
+                            WsTextOutcome::CloseServer => return Ok(()),
+                            WsTextOutcome::InvalidUtf8 => {
+                                close_ws(stream, WS_CLOSE_INVALID_UTF8, "text frame is not UTF-8");
+                                return Ok(());
+                            }
                         }
                     } else if frame.payload.len() <= MAX_WS_MESSAGE_BYTES {
                         frag_buf = Some(frame.payload);
                     } else {
-                        let close = encode_ws_frame(true, WsOpcode::Close, &[], None);
-                        let _ = stream.write_all(&close);
+                        close_ws(stream, WS_CLOSE_TOO_BIG, "message too big");
                         return Ok(());
                     }
                 }
                 WsOpcode::Continuation => {
                     if let Some(acc) = frag_buf.as_mut() {
                         if acc.len().saturating_add(frame.payload.len()) > MAX_WS_MESSAGE_BYTES {
-                            let close = encode_ws_frame(true, WsOpcode::Close, &[], None);
-                            let _ = stream.write_all(&close);
+                            close_ws(stream, WS_CLOSE_TOO_BIG, "message too big");
                             return Ok(());
                         }
                         acc.extend_from_slice(&frame.payload);
                         if frame.fin {
                             let payload = frag_buf.take().unwrap_or_default();
-                            if handle_ws_text(
-                                &mut stream,
+                            match handle_ws_text(
+                                stream,
                                 state,
                                 stop,
                                 default_target_id,
+                                client_id,
                                 &payload,
                             )? {
-                                return Ok(());
+                                WsTextOutcome::Continue => {}
+                                WsTextOutcome::CloseServer => return Ok(()),
+                                WsTextOutcome::InvalidUtf8 => {
+                                    close_ws(
+                                        stream,
+                                        WS_CLOSE_INVALID_UTF8,
+                                        "text frame is not UTF-8",
+                                    );
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -345,21 +466,39 @@ fn handle_websocket(
     Ok(())
 }
 
+/// Sends an RFC 6455 close frame with `code` and a short reason, then ends
+/// the connection.
+fn close_ws(stream: &mut TcpStream, code: u16, reason: &str) {
+    let mut payload = code.to_be_bytes().to_vec();
+    payload.extend_from_slice(reason.as_bytes());
+    let close = encode_ws_frame(true, WsOpcode::Close, &payload, None);
+    let _ = stream.write_all(&close);
+    let _ = stream.flush();
+}
+
+enum WsTextOutcome {
+    Continue,
+    CloseServer,
+    InvalidUtf8,
+}
+
 fn handle_ws_text(
     stream: &mut TcpStream,
     state: &Arc<Mutex<CdpServerState>>,
     stop: &Arc<AtomicBool>,
     default_target_id: Option<&str>,
+    client_id: u64,
     payload: &[u8],
-) -> io::Result<bool> {
+) -> io::Result<WsTextOutcome> {
     let Ok(text) = std::str::from_utf8(payload) else {
-        return Ok(false);
+        // RFC 6455 §8.1: text frames carry UTF-8; the caller closes 1007.
+        return Ok(WsTextOutcome::InvalidUtf8);
     };
     let result = {
         let Ok(mut guard) = state.lock() else {
-            return Ok(true);
+            return Ok(WsTextOutcome::CloseServer);
         };
-        guard.dispatch_message(default_target_id, text)
+        guard.dispatch_message_as(Some(client_id), default_target_id, text)
     };
     for ev in result.events {
         let bytes = encode_ws_frame(true, WsOpcode::Text, ev.as_bytes(), None);
@@ -367,15 +506,19 @@ fn handle_ws_text(
     }
     let reply_bytes = encode_ws_frame(true, WsOpcode::Text, result.response.as_bytes(), None);
     stream.write_all(&reply_bytes)?;
+    for ev in result.late_events {
+        let bytes = encode_ws_frame(true, WsOpcode::Text, ev.as_bytes(), None);
+        stream.write_all(&bytes)?;
+    }
     stream.flush()?;
     if result.should_close_browser {
         stop.store(true, Ordering::Release);
         let close = encode_ws_frame(true, WsOpcode::Close, &[], None);
         let _ = stream.write_all(&close);
         let _ = stream.flush();
-        return Ok(true);
+        return Ok(WsTextOutcome::CloseServer);
     }
-    Ok(false)
+    Ok(WsTextOutcome::Continue)
 }
 
 fn write_http(
@@ -390,6 +533,7 @@ fn write_http(
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let wire = format!(

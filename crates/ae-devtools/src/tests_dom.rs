@@ -830,8 +830,6 @@ fn noop_commands_return_explicit_errors() -> Result<(), String> {
         r#"{"id":19,"method":"Runtime.discardConsoleEntries"}"#,
         r#"{"id":20,"method":"Runtime.setCustomObjectFormatterEnabled","params":{"enabled":true}}"#,
         r#"{"id":22,"method":"Runtime.terminateExecution"}"#,
-        r#"{"id":23,"method":"Runtime.addBinding","params":{"name":"b"}}"#,
-        r#"{"id":24,"method":"Runtime.removeBinding","params":{"name":"b"}}"#,
         r#"{"id":25,"method":"DOM.hideHighlight"}"#,
         r#"{"id":26,"method":"DOM.showHighlight"}"#,
         r#"{"id":28,"method":"Network.setBypassServiceWorker","params":{"bypass":true}}"#,

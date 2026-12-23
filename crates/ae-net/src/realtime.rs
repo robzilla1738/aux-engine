@@ -24,6 +24,9 @@ pub struct WsFrame {
     pub opcode: WsOpcode,
     /// Unmasked payload.
     pub payload: Vec<u8>,
+    /// Whether the frame arrived masked. RFC 6455 §5.1 requires every
+    /// client-to-server frame to be masked; servers enforce it (close 1002).
+    pub masked: bool,
 }
 
 /// WebSocket codec errors.
@@ -232,6 +235,7 @@ fn parse_frame(bytes: &[u8]) -> Result<WsFrame, WsError> {
         fin,
         opcode,
         payload,
+        masked: mask.is_some(),
     })
 }
 

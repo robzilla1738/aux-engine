@@ -182,6 +182,47 @@ impl Session {
                 self.debugger_enabled = false;
                 rpc_ok(id, Json::object([]))
             }
+            "Audits.enable"
+            | "Audits.disable"
+            | "Log.enable"
+            | "Log.disable"
+            | "Log.clear"
+            | "Performance.enable"
+            | "Performance.disable"
+            | "Performance.getMetrics" => {
+                return self.dispatch_diagnostics_domains(method, id);
+            }
+
+            "SystemInfo.getInfo" => rpc_ok(
+                id,
+                Json::object([
+                    ("gpu", Json::object([("devices", Json::Array(Vec::new()))])),
+                    ("modelName", Json::string("")),
+                    ("modelVersion", Json::string("")),
+                    ("commandLine", Json::string("")),
+                    ("operatingSystem", Json::string(std::env::consts::OS)),
+                ]),
+            ),
+            _ if is_unsupported_domain_method(method) => self.unsupported_cdp(id, method),
+            _ => return None,
+        };
+        Some(reply)
+    }
+
+    /// `Audits`, `Log`, and `Performance` enables plus their real queries.
+    fn dispatch_diagnostics_domains(&mut self, method: &str, id: Json) -> Option<Json> {
+        let reply = match method {
+            "Audits.enable" => {
+                // Turning issue collection on is real; nothing feeds the
+                // Audits issue stream yet, so no issueAdded event follows
+                // until something is actually recorded.
+                self.audits_enabled = true;
+                rpc_ok(id, Json::object([]))
+            }
+            "Audits.disable" => {
+                self.audits_enabled = false;
+                rpc_ok(id, Json::object([]))
+            }
             "Log.enable" => {
                 // No entry is buffered before enabling (this session records
                 // nothing into the Log domain yet), so there is nothing to
@@ -215,17 +256,6 @@ impl Session {
                 id,
                 Json::object([("metrics", Json::Array(self.performance_metrics()))]),
             ),
-            "SystemInfo.getInfo" => rpc_ok(
-                id,
-                Json::object([
-                    ("gpu", Json::object([("devices", Json::Array(Vec::new()))])),
-                    ("modelName", Json::string("")),
-                    ("modelVersion", Json::string("")),
-                    ("commandLine", Json::string("")),
-                    ("operatingSystem", Json::string(std::env::consts::OS)),
-                ]),
-            ),
-            _ if is_unsupported_domain_method(method) => self.unsupported_cdp(id, method),
             _ => return None,
         };
         Some(reply)

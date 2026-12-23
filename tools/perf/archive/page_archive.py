@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import html.parser
 import json
+import signal
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,15 @@ def load_profiles(path: Path | None = None) -> dict[str, dict[str, float]]:
             if not isinstance(profile.get(key), (int, float)) or profile[key] < 0:
                 raise ArchiveError(f"profile {name!r} needs non-negative {key}")
     return profiles
+
+
+def _refuse_a_repository(directory: Path) -> None:
+    """Archives are private (O6), so none is written where it could be
+    committed."""
+    target = directory.resolve()
+    for parent in (target, *target.parents):
+        if (parent / ".git").exists():
+            raise ArchiveError(f"{target} is inside the repository at {parent}")
 
 
 @dataclass
@@ -175,6 +185,7 @@ class PageArchive:
 
     @staticmethod
     def create(directory: Path, page: str, start_url: str) -> "PageArchive":
+        _refuse_a_repository(directory)
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "bodies").mkdir(exist_ok=True)
         return PageArchive(
@@ -548,12 +559,26 @@ def _differences(archive: PageArchive, answers: list[tuple], replay: str) -> lis
     return problems
 
 
+def _seal_problems(archive: PageArchive, summary: Path) -> list[str]:
+    """The manifest's own digest only finds damage: whoever edits it can seal
+    it again. The summary written at recording time names the digest it had."""
+    try:
+        sealed = json.loads(summary.read_text(encoding="utf-8"))["manifestDigest"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return [f"no summary to hold the manifest to: {error}"]
+    if sealed != archive.manifest()["manifestDigest"]:
+        return ["the manifest is not the one the summary names"]
+    return []
+
+
 def check_archive(
-    archive_dir: Path, profile: dict[str, float]
+    archive_dir: Path, profile: dict[str, float], summary: Path | None = None
 ) -> dict[str, object]:
-    """Verifies bodies, then replays twice: the recorded answers both times."""
+    """Holds the manifest to its summary (`summary`, or the one beside it),
+    verifies bodies, then replays twice: the recorded answers both times."""
     archive = PageArchive.load(archive_dir)
-    problems = archive.verify_bodies()
+    problems = _seal_problems(archive, summary or archive_dir / "summary.json")
+    problems += archive.verify_bodies()
     if not problems:
         with LocalAuthority() as authority:
             first, misses_a, tampered_a = replay_once(archive, profile, authority)
@@ -590,8 +615,9 @@ def tamper_one_body(archive_dir: Path) -> str:
     return entry.body_sha256
 
 
-def _write_check_outputs(report: dict[str, object], out: Path, argv: list[str]) -> None:
-    started_at = receipt_v2.now_rfc3339_utc()
+def _write_check_outputs(
+    report: dict[str, object], out: Path, argv: list[str], started_at: str
+) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(canonical_json_bytes(report))
     ended_at = receipt_v2.now_rfc3339_utc()
@@ -649,6 +675,13 @@ def main(argv: list[str]) -> int:
     check.add_argument("--profile", default="cable")
     check.add_argument("--out", type=Path, default=None)
     check.add_argument(
+        "--summary",
+        type=Path,
+        default=None,
+        help="the committed summary to hold the manifest to; default: the "
+        "archive's own",
+    )
+    check.add_argument(
         "--negative-control",
         action="store_true",
         help="flip one archived byte first; the check must then go red",
@@ -683,6 +716,10 @@ def main(argv: list[str]) -> int:
             for problem in problems:
                 print(f"page-archive: {problem}", file=sys.stderr)
             return 1
+        # A measuring tool reads these lines through a pipe.
+        sys.stdout.reconfigure(line_buffering=True)
+        # Ending it removes what it made, as Ctrl-C does.
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
         with replay_proxy(archive, profile) as proxy:
             authority = proxy.state.authority
             print(f"page-archive: replaying {archive.page} on 127.0.0.1:{proxy.port}")
@@ -698,7 +735,8 @@ def main(argv: list[str]) -> int:
     if args.command == "check":
         if args.negative_control:
             tamper_one_body(args.archive)
-        report = check_archive(args.archive, profile)
+        started_at = receipt_v2.now_rfc3339_utc()
+        report = check_archive(args.archive, profile, args.summary)
         manifest_digest = None
         try:
             manifest_digest = PageArchive.load(args.archive).manifest()["manifestDigest"]
@@ -706,7 +744,7 @@ def main(argv: list[str]) -> int:
             pass
         report["manifestDigest"] = manifest_digest
         if args.out is not None:
-            _write_check_outputs(report, args.out, [sys.argv[0], *argv])
+            _write_check_outputs(report, args.out, [sys.argv[0], *argv], started_at)
         for problem in report["problems"]:
             print(f"page-archive: {problem}", file=sys.stderr)
         if args.negative_control:

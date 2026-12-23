@@ -10,8 +10,14 @@ from __future__ import annotations
 import concurrent.futures
 import http.client
 import http.server
+import json
 import os
+import select
+import shutil
+import signal
 import ssl
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -403,6 +409,120 @@ class HttpsTests(unittest.TestCase):
             self.assertEqual(connection.getresponse().status, 400)
             connection.close()
             self.assertEqual(proxy.state.refused_connects, 1)
+
+
+class HardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name) / "arch"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def small_files(self, count: int) -> tuple[pa.PageArchive, list[str]]:
+        archive = pa.PageArchive.create(self.dir, "self-made", "http://fixture/")
+        urls = [f"http://fixture/{n}" for n in range(count)]
+        for url in urls:
+            archive.add_exchange(
+                "GET", url, None, b"", pa.Response(200, "OK", [], b"x" * 1000)
+            )
+        archive.save()
+        return archive, urls
+
+    def test_many_requests_at_once_are_all_accepted(self) -> None:
+        archive, urls = self.small_files(60)
+        shaped = {"latency_ms": 150, "download_kbps": 1600, "upload_kbps": 768}
+        with pa.replay_proxy(archive, shaped) as proxy:
+            started = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(60) as pool:
+                statuses = list(pool.map(lambda url: ask(proxy.port, url)[0], urls))
+            elapsed = time.monotonic() - started
+        self.assertEqual(statuses, [200] * 60)
+        # A dropped connection is retried a second or more later.
+        self.assertLess(elapsed, 1.0)
+
+    def test_an_edited_and_resealed_manifest_turns_the_check_red(self) -> None:
+        self.small_files(3)
+        manifest_path = self.dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest.pop("manifestDigest")
+        manifest["entries"] = manifest["entries"][:1]
+        manifest["totals"] = {"entries": 1, "bytes": 1000}
+        manifest["manifestDigest"] = pa.sha256_bytes(pa.canonical_json_bytes(manifest))
+        manifest_path.write_bytes(pa.canonical_json_bytes(manifest))
+        report = pa.check_archive(self.dir, OPEN)
+        self.assertTrue(report["red"], report)
+
+    def test_a_copy_of_the_summary_held_elsewhere_is_the_anchor(self) -> None:
+        self.small_files(2)
+        kept = Path(self.tmp.name) / "kept.json"
+        kept.write_bytes((self.dir / "summary.json").read_bytes())
+        self.assertEqual(pa.check_archive(self.dir, OPEN, kept)["problems"], [])
+        self.small_files(1)
+        self.assertTrue(pa.check_archive(self.dir, OPEN, kept)["red"])
+
+    def test_an_archive_inside_the_repository_is_refused(self) -> None:
+        inside = pa.REPO_ROOT / "tools" / "perf" / "archive" / "never-recorded"
+        with self.assertRaises(pa.ArchiveError):
+            pa.PageArchive.create(inside, "self-made", "http://fixture/")
+        self.assertFalse(inside.exists())
+
+    def test_a_killed_replay_leaves_no_private_key(self) -> None:
+        script = (
+            "import time, authority\n"
+            "ca = authority.LocalAuthority(); ca.server_context('example.test')\n"
+            "print(ca.ca_path.parent, flush=True); time.sleep(60)\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c", script],
+            cwd=pa.HERE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        left = Path(child.stdout.readline().strip())
+        child.send_signal(signal.SIGKILL)
+        child.wait(timeout=10)
+        child.stdout.close()
+        self.addCleanup(shutil.rmtree, left, True)
+        keys = [p.name for p in left.glob("*") if b"PRIVATE KEY" in p.read_bytes()]
+        self.assertEqual(keys, [])
+
+    def test_a_piped_replay_says_where_it_listens(self) -> None:
+        self.small_files(1)
+        child = subprocess.Popen(
+            [sys.executable, "-B", str(pa.HERE / "page_archive.py"),
+             "replay", "--archive", str(self.dir)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready, _, _ = select.select([child.stdout], [], [], 20)
+            self.assertTrue(ready, "nothing within 20 seconds")
+            self.assertIn("127.0.0.1", child.stdout.readline() + child.stdout.readline())
+        finally:
+            child.send_signal(signal.SIGTERM)
+            child.wait(timeout=10)
+            child.stdout.close()
+
+    def test_a_check_is_timed_from_before_it_starts(self) -> None:
+        self.small_files(1)
+        events = []
+        real_check, real_now = pa.check_archive, pa.receipt_v2.now_rfc3339_utc
+
+        def check(*args, **kwargs):
+            events.append("check")
+            return real_check(*args, **kwargs)
+
+        def now():
+            events.append("now")
+            return real_now()
+
+        out = Path(self.tmp.name) / "check.json"
+        with mock.patch.object(pa, "check_archive", check):
+            with mock.patch.object(pa.receipt_v2, "now_rfc3339_utc", now):
+                with mock.patch.object(pa.receipt_v2, "write_receipt_for_file"):
+                    pa.main(["check", "--archive", str(self.dir), "--out", str(out)])
+        self.assertEqual(events[0], "now", events)
 
 
 if __name__ == "__main__":

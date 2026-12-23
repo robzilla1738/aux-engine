@@ -14,9 +14,9 @@
 //! same way through the TRUTH-06 `WebDriver` client path (`chromedriver`), and
 //! its tree is measured with the same sampler.
 //!
-//! The gate's negative control leaks one copy of the live document inside
-//! every tab (`leak` on the lab protocol): a measurement that cannot see that
-//! retained document is broken, so the gate must turn red under the leak.
+//! The gate's negative control has the browser keep one more live document for
+//! every tab (`leak` on the lab protocol): a measurement that cannot see those
+//! documents is broken, so the gate must turn red under the leak.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -43,12 +43,11 @@ pub const FIXTURE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Per-tab marginal PSS budget for the absolute gate condition, in bytes.
 ///
-/// Committed before measuring (anti-gaming rule 7), set from the first full
-/// lab run of this tool (clean marginal 52 MiB/tab, one leaked document per
-/// tab 71 MiB/tab on the Linux x86-64 lab VM): the budget's headroom over a
-/// clean run stays below the leak's payload, so the checked-in negative
-/// control must turn the gate red. Rebasing this budget is its own commit
-/// with the measurement attached, never part of an engine change.
+/// The target, not a description of any run. It was set from a first lab run
+/// whose page content sat in a detached element, never laid out or painted,
+/// at 52 MiB a tab; with the content laid out the engine is far above it (see
+/// the committed evidence). Rebasing it is its own commit with the
+/// measurement attached, never part of an engine change.
 pub const AUX_PER_TAB_PSS_BUDGET_BYTES: u64 = 60 * 1024 * 1024;
 
 /// Same-site tabs the lab puts in one storage partition, and so in one
@@ -150,6 +149,16 @@ pub fn fixture_page_html(target_bytes: usize) -> String {
            window.__aePerfLabBuilt += words.length;\
          }}\
          return String(window.__aePerfLabBuilt);\
+         }};\
+         window.__aePerfLabTintLast = function () {{\
+         var last = window.__aePerfLabStore.lastChild;\
+         if (!last) {{ return '0'; }}\
+         last.style.color = '#0180ff';\
+         return String(Math.round(window.scrollY + last.getBoundingClientRect().bottom));\
+         }};\
+         window.__aePerfLabUntint = function () {{\
+         window.__aePerfLabStore.lastChild.style.color = '';\
+         return '1';\
          }};"
     );
     html.push_str("</script></body></html>");
@@ -311,6 +320,24 @@ pub fn process_tree_pids(root: u32) -> Result<Vec<u32>, MemoryError> {
         tree.sort_unstable();
         tree.dedup();
         Ok(tree)
+    }
+}
+
+/// Whether `pid`, still listed in the tree, has ended and only awaits its
+/// parent. Without `/proc` the tree walk is the whole check.
+fn has_exited(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit_once(')').is_some_and(|(_, rest)| {
+                matches!(rest.trim_start().chars().next(), Some('Z' | 'X'))
+            })
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -795,20 +822,69 @@ impl AuxTabsSession {
         Ok(report)
     }
 
-    /// Retains one extra copy of the live document in every tab (the gate's
-    /// checked-in negative control), returning the retained byte total the
-    /// browser reported.
+    /// Has the browser keep one more live document for every tab (the gate's
+    /// checked-in negative control).
     ///
     /// # Errors
-    /// Returns [`MemoryError::Harness`] on protocol failure.
-    pub fn leak_one_document_per_tab(&mut self) -> Result<u64, MemoryError> {
+    /// Returns [`MemoryError::Harness`] on protocol failure, or when the
+    /// browser did not keep one document a tab.
+    pub fn leak_one_document_per_tab(&mut self) -> Result<(), MemoryError> {
         self.send("leak")?;
         let line = self.await_line_with("perf-lab leaked ")?;
-        let retained = line
-            .rsplit_once("retained_bytes=")
-            .and_then(|(_, bytes)| bytes.trim().parse::<u64>().ok())
-            .ok_or_else(|| harness(format!("unparsable leak answer {line:?}")))?;
-        Ok(retained)
+        let documents = line
+            .rsplit_once("documents=")
+            .and_then(|(_, count)| count.trim().parse::<usize>().ok());
+        if documents == Some(self.tabs) {
+            Ok(())
+        } else {
+            Err(harness(format!("not one leaked document a tab: {line:?}")))
+        }
+    }
+
+    /// Confirms that every tab paints the last paragraph it built. It scrolls
+    /// each tab there and back, so it runs after memory has been sampled.
+    ///
+    /// # Errors
+    /// Returns [`MemoryError::Harness`] on protocol failure, or when a tab's
+    /// frame lacks the paragraph.
+    pub fn check_last_painted(&mut self) -> Result<(), MemoryError> {
+        self.send("check-last")?;
+        let line = self.await_line_with("perf-lab checked ")?;
+        let painted = line
+            .rsplit_once("last_painted=")
+            .and_then(|(_, count)| count.trim().parse::<usize>().ok());
+        if painted == Some(self.tabs) {
+            Ok(())
+        } else {
+            Err(harness(format!(
+                "a tab did not paint its last paragraph: {line:?}"
+            )))
+        }
+    }
+
+    /// Confirms that the renderer of every tab is still running. A renderer
+    /// that died takes its memory out of the tree, so a sample without this
+    /// check reads a crash as a saving.
+    ///
+    /// # Errors
+    /// Returns [`MemoryError::Harness`] naming a renderer that is gone.
+    pub fn every_renderer_runs(&self) -> Result<(), MemoryError> {
+        if self.renderer_pids.len() != self.tabs {
+            return Err(harness(format!(
+                "the browser named {} renderers for {} tabs",
+                self.renderer_pids.len(),
+                self.tabs
+            )));
+        }
+        let tree = process_tree_pids(self.shell_pid)?;
+        match self
+            .renderer_pids
+            .iter()
+            .find(|pid| !tree.contains(pid) || has_exited(**pid))
+        {
+            Some(pid) => Err(harness(format!("renderer {pid} died during the run"))),
+            None => Ok(()),
+        }
     }
 
     /// Asks the browser to shut down cleanly and reaps the process.
@@ -838,7 +914,7 @@ impl Drop for AuxTabsSession {
     }
 }
 
-fn spawn_line_reader(
+pub(crate) fn spawn_line_reader(
     stdout: impl std::io::Read + Send + 'static,
 ) -> Receiver<std::io::Result<String>> {
     let (tx, rx) = channel();
@@ -1312,12 +1388,11 @@ pub fn measure_aux_tabs(
     let mut session = AuxTabsSession::launch(config, url, tabs)?;
     session.grow_content()?;
     if leak_one_document_per_tab {
-        let retained = session.leak_one_document_per_tab()?;
-        if retained == 0 {
-            return Err(harness("negative control retained zero bytes"));
-        }
+        session.leak_one_document_per_tab()?;
     }
     let settled = settle_tree_pss(session.shell_pid, settle)?;
+    session.every_renderer_runs()?;
+    session.check_last_painted()?;
     session.shutdown()?;
     Ok(MemoryRow {
         tabs,
@@ -1609,8 +1684,8 @@ mod tests {
             "tree PSS {} is not {built} bytes above the root process's {root_only}",
             grown.bytes
         );
-        let retained = session.leak_one_document_per_tab()?;
-        assert!(retained >= two_tabs_content / 2);
+        session.check_last_painted()?;
+        session.leak_one_document_per_tab()?;
         let leaked = settle_tree_pss(session.shell_pid, &settle)?;
         session.shutdown()?;
         // Content built inside the renderers must move whole-tree PSS by at
@@ -1629,6 +1704,69 @@ mod tests {
             "tree PSS collapsed after the leak: {} -> {}",
             grown.bytes,
             leaked.bytes
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_renderer_that_died_fails_the_measurement() -> Result<(), MemoryError> {
+        let config = AuxBrowserConfig {
+            shell_bin: locate_workspace_binary("ae-shell")?,
+            renderer_bin: locate_workspace_binary("ae-renderer")?,
+        };
+        let server = FixtureServer::start(vec![(
+            "/memlab/article.html".to_owned(),
+            fixture_page_html(64 * 1024),
+        )])?;
+        let session = AuxTabsSession::launch(&config, &server.url("/memlab/article.html"), 1)?;
+        session.every_renderer_runs()?;
+        let killed = Command::new("kill")
+            .args(["-9", &session.renderer_pids[0].to_string()])
+            .status()
+            .map_err(|error| harness(format!("kill the renderer: {error}")))?;
+        assert!(killed.success());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while session.every_renderer_runs().is_ok() {
+            assert!(Instant::now() < deadline, "the dead renderer still counts");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// The negative control has to leak something the measure can see. On a
+    /// page small enough to be inside the budget, one more document per tab
+    /// must raise the marginal figure by half as much again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_leaked_document_per_tab_moves_the_per_tab_figure() -> Result<(), MemoryError> {
+        let config = AuxBrowserConfig {
+            shell_bin: locate_workspace_binary("ae-shell")?,
+            renderer_bin: locate_workspace_binary("ae-renderer")?,
+        };
+        let server = FixtureServer::start(vec![(
+            "/memlab/article.html".to_owned(),
+            fixture_page_html(32 * 1024),
+        )])?;
+        let url = server.url("/memlab/article.html");
+        let settle = SettleConfig {
+            interval: Duration::from_millis(200),
+            required_stable: 2,
+            timeout: Duration::from_secs(120),
+            ..SettleConfig::default()
+        };
+        let marginal = |leak| {
+            let rows = [1, 5]
+                .into_iter()
+                .map(|tabs| measure_aux_tabs(&config, &url, tabs, &settle, leak))
+                .collect::<Result<Vec<_>, _>>()?;
+            marginal_pss_per_tab(&rows)
+        };
+        let clean = marginal(false)?;
+        let leaked = marginal(true)?;
+        assert!(
+            leaked >= clean + clean / 2,
+            "a leaked document per tab moved {clean} bytes a tab only to {leaked}"
         );
         Ok(())
     }

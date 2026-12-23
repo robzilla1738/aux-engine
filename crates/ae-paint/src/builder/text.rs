@@ -382,7 +382,7 @@ pub(super) fn emit_text(
             return;
         };
         glyphs.push(shaped);
-        face_indices.push(glyph.face_index);
+        face_indices.push(glyph.face_index.map(ae_layout::FaceIndex::get));
     }
     if glyphs.is_empty() {
         // Layout never builds an empty text fragment; a caller-constructed one

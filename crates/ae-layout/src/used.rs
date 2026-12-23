@@ -391,7 +391,9 @@ pub(crate) struct UsedStyle {
     pub initial_letter: Option<InitialLetter>,
     pub line_clamp: Option<usize>,
     pub block_ellipsis: BlockEllipsis,
-    pub emphasis_skip: (bool, bool, bool, bool),
+    /// What `text-emphasis-skip` leaves unmarked, when the text has marks at
+    /// all.
+    pub emphasis_skip: Option<(bool, bool, bool, bool)>,
     pub is_vertical: bool,
 }
 
@@ -580,7 +582,9 @@ pub(crate) fn resolve_with_fonts(
         initial_letter: initial_letter_of(style),
         line_clamp: line_clamp_of(style),
         block_ellipsis: block_ellipsis_of(style),
-        emphasis_skip: emphasis_skip_of(style),
+        emphasis_skip: (style.get("text-emphasis-style").is_some()
+            || style.get("text-emphasis").is_some())
+        .then(|| emphasis_skip_of(style)),
         is_vertical: is_vertical_writing_mode(style),
         font,
         features: or_fallback_with(font_features(style), BTreeMap::new)?,

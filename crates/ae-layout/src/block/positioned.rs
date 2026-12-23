@@ -41,10 +41,10 @@ use crate::used::is_atomic_inline;
 use crate::used::is_block_level;
 use crate::used::margin_px;
 use crate::used::padding_px;
-use crate::used::resolve;
 use crate::used::resolve_cached;
 use crate::used::resolve_length;
 use crate::used::resolve_specified;
+use crate::used::resolve_with_fonts;
 use ae_base::NodeSlot;
 use ae_css::ComponentValue;
 use ae_css::Token;
@@ -833,7 +833,11 @@ pub(super) fn note_grouped_static(
     let Node::Element(element) = node else {
         return Ok(());
     };
-    let used = resolve(element.style, &env.ctx.inherited.child(env.style))?;
+    let used = resolve_cached(
+        element.style,
+        &env.ctx.inherited.child(env.style),
+        Some(env.ctx.cache.as_ref()),
+    )?;
     if !used.position.is_out_of_flow() || !static_block(&used) {
         return Ok(());
     }
@@ -1063,7 +1067,7 @@ fn layout_absolute(
     ctx: &BlockContext<'_>,
     static_pos: Option<AbsStatic>,
 ) -> Result<LaidBox, LayoutError> {
-    let used = resolve(element.style, inherited)?;
+    let used = resolve_cached(element.style, inherited, Some(ctx.cache.as_ref()))?;
     let intrinsic = absolute_inline_content(
         element,
         &used,
@@ -1245,7 +1249,7 @@ fn block_content_height(
                 }
             }
             Node::Element(nested) => {
-                let nested_used = resolve(nested.style, &child_inherited)?;
+                let nested_used = resolve_with_fonts(nested.style, &child_inherited, Some(fonts))?;
                 if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
                     continue;
                 }
@@ -1361,7 +1365,7 @@ fn inline_line_height(
                 }
             }
             Node::Element(nested) => {
-                let nested_used = resolve(nested.style, &child_inherited)?;
+                let nested_used = resolve_with_fonts(nested.style, &child_inherited, Some(fonts))?;
                 if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
                     continue;
                 }

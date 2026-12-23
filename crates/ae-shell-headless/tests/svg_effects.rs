@@ -808,3 +808,14 @@ fn deeply_nested_effects_and_masks_are_drawn() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn the_outermost_svg_transforms_its_box_once() -> TestResult {
+    let image = render(
+        r#"<svg width="40" height="20" style="transform:translate(10px)">
+        <rect width="10" height="10" fill="green"/></svg>"#,
+    )?;
+    sample(&image, 15, 5, [0, 128, 0])?;
+    sample(&image, 5, 5, [255, 255, 255])?;
+    sample(&image, 25, 5, [255, 255, 255])
+}

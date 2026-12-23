@@ -7,7 +7,7 @@ use ae_css::values::ValueContext;
 use ae_style::PropertyValue;
 
 use super::walk::Extent;
-use super::{mul_svg_affine, parse_svg_transform, style_declaration};
+use super::{mul_svg_affine, parse_svg_transform};
 use crate::svg::SvgNode;
 use crate::transform::{TransformProperties, compose_transform, finite, transform_origin_offset};
 
@@ -38,13 +38,14 @@ pub(super) struct TransformContext<'a> {
     pub(super) bounding_box: &'a dyn Fn(Extent) -> Option<[f64; 4]>,
 }
 
-/// The CSS declaration of `name`, from the cascade or the `style` attribute.
+/// The CSS declaration of `name` the caller passed. The `style` attribute is
+/// not read again: callers resolve it, and a root `svg` placed by its CSS box
+/// must not transform a second time.
 fn declared<'a>(node: &'a SvgNode<'a>, name: &str) -> Option<&'a str> {
     node.attributes
         .iter()
         .find(|(key, _)| key.strip_prefix(SVG_CSS_PREFIX) == Some(name))
         .map(|&(_, value)| value)
-        .or_else(|| style_declaration(node, name))
 }
 
 fn computed(raw: &str) -> PropertyValue {

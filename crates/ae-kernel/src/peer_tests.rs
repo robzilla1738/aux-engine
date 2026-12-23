@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ae_base::ProcessId;
 use ae_ipc::{RendererChannel, channel_pair};
 use ae_ipc_schema::{
-    DomResult, KernelToRenderer, NavId, PendingNavigation, RendererToKernel, TaskId, ViewId,
+    DomResult, KernelToRenderer, MAX_CHUNK_BYTES, NavId, PendingNavigation, RendererToKernel,
+    TaskId, ViewId, encode_renderer_message,
 };
 
 use crate::browser::SharedRenderer;
@@ -120,5 +121,131 @@ fn a_message_for_a_view_that_does_not_exist_is_not_queued() -> TestResult {
     let renderer = flood(&mut shared, renderer, navigation(2, URL_BYTES)?, 5)?;
     flood(&mut shared, renderer, navigation(999, URL_BYTES)?, 5)?;
     assert_eq!((shared.queued_bytes(), shared.queued_messages()), (0, 0));
+    Ok(())
+}
+
+const ANSWER_BYTES: usize = 3 << 20;
+
+/// Opens the answer to `request` and sends all of it but the last chunk.
+fn stall(
+    handle: &mut RendererHandle,
+    mut renderer: RendererChannel,
+    request: u64,
+) -> Result<(RendererChannel, Vec<u8>), Box<dyn std::error::Error>> {
+    let answer = encode_renderer_message(&RendererToKernel::EvalDone {
+        view: view(1)?,
+        nav: NavId::new(1),
+        task: TaskId::new(request).ok_or("task")?,
+        request,
+        dom_mutations: 0,
+        painted: false,
+        value: "v".repeat(ANSWER_BYTES),
+    })?;
+    let body = answer.clone();
+    let sender = thread::spawn(move || -> Result<RendererChannel, ae_ipc::IpcError> {
+        let bytes = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        renderer.send(&RendererToKernel::BulkBegin { request, bytes })?;
+        let last = (body.len() - 1) / MAX_CHUNK_BYTES;
+        for chunk in body.chunks(MAX_CHUNK_BYTES).take(last) {
+            let bytes = chunk.to_vec();
+            renderer.send(&RendererToKernel::BulkChunk { request, bytes })?;
+        }
+        Ok(renderer)
+    });
+    let arriving = Instant::now();
+    while handle.bulk.held_bytes() < ANSWER_BYTES && arriving.elapsed().as_secs() < 10 {
+        assert!(handle.try_take()?.is_none(), "the answer is not whole yet");
+    }
+    let renderer = sender.join().map_err(|_| "sender")??;
+    assert!(handle.bulk.held_bytes() >= ANSWER_BYTES);
+    Ok((renderer, answer))
+}
+
+/// Sends the chunk that [`stall`] held back and reads what comes of it.
+fn finish(
+    handle: &mut RendererHandle,
+    renderer: &mut RendererChannel,
+    request: u64,
+    answer: &[u8],
+) -> Result<Option<RendererToKernel>, Box<dyn std::error::Error>> {
+    let last = answer.chunks(MAX_CHUNK_BYTES).next_back().ok_or("chunk")?;
+    let bytes = last.to_vec();
+    renderer.send(&RendererToKernel::BulkChunk { request, bytes })?;
+    renderer.send(&RendererToKernel::Pong { nonce: 1 })?;
+    Ok(handle.try_take()?)
+}
+
+fn stalled() -> Result<(RendererHandle, RendererChannel, Vec<u8>), Box<dyn std::error::Error>> {
+    let (mut handle, renderer) = scripted(RendererEndpoint::SocketWorker(None))?;
+    handle.send(&eval(1, 7)?)?;
+    let (renderer, answer) = stall(&mut handle, renderer, 7)?;
+    Ok((handle, renderer, answer))
+}
+
+#[test]
+fn a_stalled_stream_is_freed_on_its_deadline() -> TestResult {
+    let (mut handle, mut renderer, answer) = stalled()?;
+    handle.bulk.set_stall_deadline(Duration::from_millis(100));
+    thread::sleep(Duration::from_millis(150));
+    assert!(handle.try_take()?.is_none());
+    assert_eq!(handle.bulk.held_bytes(), 0);
+    // The rest is drained, and whoever waits is told there is no answer.
+    let told = finish(&mut handle, &mut renderer, 7, &answer)?;
+    assert!(
+        matches!(told, Some(RendererToKernel::Cancelled { request: 7, .. })),
+        "{told:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_stream_is_freed_at_once() -> TestResult {
+    let (mut handle, mut renderer, answer) = stalled()?;
+    handle.cancel(TaskId::new(7).ok_or("task")?)?;
+    assert_eq!(handle.bulk.held_bytes(), 0);
+    let told = finish(&mut handle, &mut renderer, 7, &answer)?;
+    assert!(
+        matches!(told, Some(RendererToKernel::Cancelled { request: 7, .. })),
+        "{told:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_stream_of_a_destroyed_view_is_freed_at_once() -> TestResult {
+    let (mut handle, mut renderer, answer) = stalled()?;
+    handle.destroy_view(view(1)?)?;
+    assert_eq!(handle.bulk.held_bytes(), 0);
+    let told = finish(&mut handle, &mut renderer, 7, &answer)?;
+    assert!(
+        matches!(told, Some(RendererToKernel::Pong { .. })),
+        "{told:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_stream_of_a_renderer_that_left_is_freed() -> TestResult {
+    let (mut handle, renderer, _) = stalled()?;
+    drop(renderer);
+    assert!(handle.try_take().is_err());
+    assert_eq!(handle.bulk.held_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_renderer_that_breaks_the_stream_rules_is_terminated() -> TestResult {
+    let child = std::process::Command::new("sleep").arg("60").spawn()?;
+    let (mut handle, mut renderer) = scripted(RendererEndpoint::Child(child))?;
+    handle.send(&eval(1, 7)?)?;
+    renderer.send(&RendererToKernel::BulkChunk {
+        request: 7,
+        bytes: vec![0],
+    })?;
+    assert!(handle.try_take().is_err());
+    assert!(
+        handle.try_exit_status()?.is_some(),
+        "the renderer still runs"
+    );
     Ok(())
 }

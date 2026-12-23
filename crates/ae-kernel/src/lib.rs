@@ -475,13 +475,33 @@ impl RendererHandle {
         let started = Instant::now();
         let mut remaining = deadline;
         while !remaining.is_zero() {
-            let frame = self.channel.recv_raw_within(remaining)?;
+            let frame = match self.channel.recv_raw_within(remaining) {
+                Ok(frame) => frame,
+                Err(err) => return Err(self.read_failed(err)),
+            };
             if let Some(message) = self.admit_answer(&frame)? {
                 return Ok(message);
             }
             remaining = deadline.saturating_sub(started.elapsed());
         }
+        self.bulk.expire(Instant::now());
         Err(KernelError::Timeout)
+    }
+
+    /// Frees what a read that failed leaves nobody to finish.
+    fn read_failed(&mut self, err: IpcError) -> KernelError {
+        if matches!(err, IpcError::Timeout) {
+            self.bulk.expire(Instant::now());
+        } else {
+            self.release();
+        }
+        KernelError::from(err)
+    }
+
+    /// Releases what the kernel holds for a renderer that is gone.
+    fn release(&mut self) {
+        self.bulk.release();
+        self.rings.clear();
     }
 
     /// Decodes one inbound frame and passes it through the bulk ledger.
@@ -591,8 +611,11 @@ impl RendererHandle {
                         return Ok(Some(message));
                     }
                 }
-                Err(IpcError::Timeout) => return Ok(None),
-                Err(err) => return Err(KernelError::from(err)),
+                Err(err) => {
+                    let timed_out = matches!(err, IpcError::Timeout);
+                    let err = self.read_failed(err);
+                    return if timed_out { Ok(None) } else { Err(err) };
+                }
             }
         }
         Ok(None)
@@ -638,6 +661,7 @@ impl RendererHandle {
     /// # Errors
     /// Returns [`KernelError`] when the command cannot be written.
     pub fn cancel(&mut self, task: TaskId) -> Result<(), KernelError> {
+        self.bulk.cancel(task);
         Ok(self.channel.send(&KernelToRenderer::Cancel { task })?)
     }
 
@@ -1105,6 +1129,7 @@ impl RendererHandle {
     }
 
     fn kill_and_reap(&mut self) {
+        self.release();
         match &mut self.endpoint {
             RendererEndpoint::Child(child) => {
                 let _ = child.kill();

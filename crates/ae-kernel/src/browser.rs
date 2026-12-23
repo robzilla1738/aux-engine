@@ -336,6 +336,8 @@ impl SharedRenderer {
         self.queued_bytes = self.queued_bytes.saturating_add(charge);
         if self.queued_bytes > MAX_QUEUED_ANSWER_BYTES {
             self.handle.kill_and_reap();
+            self.inbox.clear();
+            self.queued_bytes = 0;
             return Err(KernelError::ProtocolViolation(
                 "renderer queued too many unread answers",
             ));

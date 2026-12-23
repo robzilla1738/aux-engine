@@ -11,14 +11,22 @@
 //! What one renderer can make the kernel hold is bounded: it has at most one
 //! stream open, only for a request the kernel is waiting on, and the buffer
 //! grows with the bytes that arrive rather than with the length it announced.
+//! The buffer is given up as soon as nobody will use it: when the request is
+//! cancelled, its view closes, the renderer goes, or the stream stops making
+//! progress for a request's deadline. The rest of such a stream is drained.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use ae_ipc_schema::{
-    KernelToRenderer, MAX_BULK_BYTES, RendererToKernel, ViewId, decode_renderer_message,
+    ErrorCode, KernelToRenderer, MAX_BULK_BYTES, RendererToKernel, TaskId, ViewId,
+    decode_renderer_message,
 };
 
-use crate::KernelError;
+use crate::{DEFAULT_REQUEST_TIMEOUT, KernelError};
+
+/// Bytes a stream must add within each deadline to count as still arriving.
+const STREAM_PROGRESS_BYTES: usize = 1024 * 1024;
 
 /// Bytes of commands in shared memory one renderer may leave unanswered.
 pub(crate) const MAX_UNANSWERED_COMMAND_BYTES: usize = 2 * MAX_BULK_BYTES;
@@ -34,17 +42,23 @@ struct OpenStream {
     received: usize,
     /// `None` when nobody waits for the answer any more: it is counted, not kept.
     bytes: Option<Vec<u8>>,
+    /// `received` past which the deadline starts again.
+    mark: usize,
+    due: Instant,
 }
 
 /// One command the renderer has not answered.
 #[derive(Debug)]
 struct Unanswered {
     view: ViewId,
+    task: Option<TaskId>,
+    /// Cancelled or given up on: a streamed answer is drained, not kept.
+    unwanted: bool,
     shared_bytes: usize,
 }
 
 /// Bulk traffic state of one renderer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct BulkLedger {
     unanswered: HashMap<u64, Unanswered>,
     /// Shared bytes held by commands whose view closed before the answer.
@@ -52,6 +66,20 @@ pub(crate) struct BulkLedger {
     shared_bytes: usize,
     newest_request: u64,
     stream: Option<OpenStream>,
+    stall_deadline: Duration,
+}
+
+impl Default for BulkLedger {
+    fn default() -> Self {
+        Self {
+            unanswered: HashMap::new(),
+            abandoned: HashMap::new(),
+            shared_bytes: 0,
+            newest_request: 0,
+            stream: None,
+            stall_deadline: DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
 }
 
 impl BulkLedger {
@@ -74,16 +102,80 @@ impl BulkLedger {
         };
         self.newest_request = self.newest_request.max(request);
         self.shared_bytes = self.shared_bytes.saturating_add(shared_bytes);
-        self.unanswered
-            .insert(request, Unanswered { view, shared_bytes });
+        let entry = Unanswered {
+            view,
+            task: msg.task(),
+            unwanted: false,
+            shared_bytes,
+        };
+        self.unanswered.insert(request, entry);
+    }
+
+    /// Stops keeping what is streamed back for `task`.
+    pub(crate) fn cancel(&mut self, task: TaskId) {
+        for (request, entry) in &mut self.unanswered {
+            if entry.task == Some(task) {
+                entry.unwanted = true;
+                if let Some(stream) = self.stream.as_mut()
+                    && stream.request == *request
+                {
+                    stream.bytes = None;
+                }
+            }
+        }
+    }
+
+    /// Gives up on a stream that has made no progress for its deadline. Called
+    /// when there is nothing to read from the renderer.
+    pub(crate) fn expire(&mut self, now: Instant) {
+        if let Some(stream) = self.stream.as_mut()
+            && stream.bytes.is_some()
+            && now >= stream.due
+        {
+            stream.bytes = None;
+            if let Some(entry) = self.unanswered.get_mut(&stream.request) {
+                entry.unwanted = true;
+            }
+        }
+    }
+
+    /// Releases everything kept for a renderer that is gone.
+    pub(crate) fn release(&mut self) {
+        self.stream = None;
+        self.unanswered.clear();
+        self.abandoned.clear();
+        self.shared_bytes = 0;
+    }
+
+    /// Bytes of the answer being assembled.
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.stream
+            .as_ref()
+            .and_then(|stream| stream.bytes.as_ref())
+            .map_or(0, Vec::capacity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stall_deadline(&mut self, deadline: Duration) {
+        self.stall_deadline = deadline;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.due = Instant::now() + deadline;
+        }
     }
 
     /// Stops waiting for the answers of a closed view.
     pub(crate) fn forget_view(&mut self, view: ViewId) {
         let abandoned = &mut self.abandoned;
+        let stream = &mut self.stream;
         self.unanswered.retain(|request, entry| {
             if entry.view != view {
                 return true;
+            }
+            if let Some(open) = stream.as_mut()
+                && open.request == *request
+            {
+                open.bytes = None;
             }
             if entry.shared_bytes > 0 {
                 abandoned.insert(*request, entry.shared_bytes);
@@ -131,12 +223,17 @@ impl BulkLedger {
         }
         let total = usize::try_from(bytes)
             .map_err(|_| KernelError::ProtocolViolation("bulk answer length overflow"))?;
-        let awaited = self.unanswered.contains_key(&request);
+        let awaited = self
+            .unanswered
+            .get(&request)
+            .is_some_and(|entry| !entry.unwanted);
         self.stream = Some(OpenStream {
             request,
             total,
             received: 0,
             bytes: awaited.then(Vec::new),
+            mark: STREAM_PROGRESS_BYTES,
+            due: Instant::now() + self.stall_deadline,
         });
         Ok(())
     }
@@ -162,9 +259,9 @@ impl BulkLedger {
                 "bulk answer is longer than announced",
             ));
         }
-        // The view may have closed since the stream opened.
-        if !self.unanswered.contains_key(&request) {
-            stream.bytes = None;
+        if stream.received >= stream.mark {
+            stream.mark = stream.received.saturating_add(STREAM_PROGRESS_BYTES);
+            stream.due = Instant::now() + self.stall_deadline;
         }
         if let Some(buffer) = stream.bytes.as_mut() {
             buffer.extend_from_slice(bytes);
@@ -173,9 +270,10 @@ impl BulkLedger {
             return Ok(None);
         }
         let whole = self.stream.take().and_then(|stream| stream.bytes);
+        let waiting = self.unanswered.get(&request).map(|entry| entry.task);
         self.settle(request);
         let Some(whole) = whole else {
-            return Ok(None);
+            return Ok(waiting.map(|task| (dropped_answer(request, task), 0)));
         };
         let message = decode_renderer_message(&whole).map_err(ae_ipc::IpcError::from)?;
         if message.answered_request() != Some(request) {
@@ -192,6 +290,18 @@ impl BulkLedger {
             None => self.abandoned.remove(&request).unwrap_or(0),
         };
         self.shared_bytes = self.shared_bytes.saturating_sub(released);
+    }
+}
+
+/// Tells whoever waits that the answer to `request` was drained.
+fn dropped_answer(request: u64, task: Option<TaskId>) -> RendererToKernel {
+    match task {
+        Some(task) => RendererToKernel::Cancelled { task, request },
+        None => RendererToKernel::Error {
+            code: ErrorCode::Cancelled,
+            request,
+            detail: "the answer was no longer wanted".to_owned(),
+        },
     }
 }
 

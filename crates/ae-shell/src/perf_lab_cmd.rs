@@ -28,9 +28,10 @@
 //!   answered by `perf-lab checked tabs=<n> last_painted=<l>`, where `l`
 //!   counts the tabs whose frame showed that paragraph's text. The lab sends it
 //!   after sampling memory, which the scrolling would otherwise move.
-//! - `leak` retains one extra copy of the live document inside every tab
-//!   (the lab's checked-in negative control; never on any page-driven path),
-//!   answered by `perf-lab leaked tabs=<n> retained_bytes=<sum>`.
+//! - `leak` opens a second copy of every tab's document, builds its content
+//!   and keeps it, in partitions of its own: a browser that failed to free one
+//!   document a tab. It is the lab's negative control, never on a page-driven
+//!   path, answered by `perf-lab leaked tabs=<n> documents=<m>`.
 //! - `exit` shuts every renderer down cleanly, answered by `perf-lab exit`.
 
 use std::io::{BufRead as _, Write as _};
@@ -47,18 +48,8 @@ use ae_shell_headless::net_loader::{NetworkPolicy, NetworkProfile, fetch_documen
 /// Viewport of every lab tab, device pixels.
 const LAB_VIEWPORT: (u32, u32) = (1024, 768);
 
-/// Retains one extra copy of the live document (its element tree plus its
-/// held content and one fresh serialization of both) inside the tab's
-/// renderer. The copy is pinned on `window` so the GC keeps it for the life
-/// of the tab. Returns the retained text length so the lab can report the
-/// injected payload size.
-const LEAK_ONE_DOCUMENT_JS: &str = "(function () { \
-     var copy = document.documentElement.cloneNode(true); \
-     var retained = document.documentElement.outerHTML; \
-     window.__perfLabRetained = (window.__perfLabRetained || []); \
-     window.__perfLabRetained.push(copy, retained); \
-     return String(retained.length); \
-     })()";
+/// First storage partition of the leaked documents, apart from every tab's.
+const LEAKED_PARTITION_BASE: u64 = 1 << 32;
 
 /// Calls the lab page's own content hook once; a page without one builds
 /// nothing. One call builds at most one slice, so every renderer evaluation
@@ -166,19 +157,16 @@ pub(crate) fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
     let kernel = Arc::new(Mutex::new(BrowserKernel::new(renderer_binary)));
     let profile = NetworkProfile::new().map_err(|err| format!("network profile: {err}"))?;
 
+    let session = LabSession {
+        url: parsed.url,
+        tabs_per_partition: parsed.tabs_per_partition,
+        launcher,
+        kernel,
+        profile,
+    };
     let mut tabs = Vec::with_capacity(parsed.tabs);
     for index in 0..parsed.tabs {
-        // Each tab carries a distinct deterministic seed so a lab page that
-        // builds its content builds distinct bytes per tab.
-        let separator = if parsed.url.contains('?') { '&' } else { '?' };
-        let tab_url = format!("{}{separator}seed={}", parsed.url, 1_000_003 * (index + 1));
-        let group = parsed
-            .tabs_per_partition
-            .map_or(0, |size| index / size.get());
-        let group =
-            u64::try_from(group).map_err(|_| "tab index overflows the partition id".to_owned())?;
-        let partition = StoragePartitionId::new(1 + group);
-        let browser = open_lab_tab(&tab_url, &launcher, &kernel, partition, &profile)?;
+        let browser = session.open_tab(index, 1)?;
         if index == 0 {
             emit(&format!(
                 "perf-lab first-frame elapsed_ns={}",
@@ -201,12 +189,37 @@ pub(crate) fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
     ))?;
 
     if parsed.hold {
-        hold_loop(&mut tabs)?;
+        hold_loop(&session, &mut tabs)?;
     }
     for browser in tabs {
         browser.shutdown().map_err(|err| err.to_string())?;
     }
     Ok("perf-lab exit".to_owned())
+}
+
+/// What every document of the run is opened with.
+struct LabSession {
+    url: String,
+    tabs_per_partition: Option<std::num::NonZeroUsize>,
+    launcher: ProcessLauncher,
+    kernel: Arc<Mutex<BrowserKernel>>,
+    profile: NetworkProfile,
+}
+
+impl LabSession {
+    /// Opens the document of tab `index`, its partition counted from
+    /// `first_partition`.
+    fn open_tab(&self, index: usize, first_partition: u64) -> Result<InteractiveBrowser, String> {
+        // Each tab carries a distinct deterministic seed so a lab page that
+        // builds its content builds distinct bytes per tab.
+        let separator = if self.url.contains('?') { '&' } else { '?' };
+        let url = format!("{}{separator}seed={}", self.url, 1_000_003 * (index + 1));
+        let group = self.tabs_per_partition.map_or(0, |size| index / size.get());
+        let group =
+            u64::try_from(group).map_err(|_| "tab index overflows the partition id".to_owned())?;
+        let partition = StoragePartitionId::new(first_partition + group);
+        open_lab_tab(&url, &self.launcher, &self.kernel, partition, &self.profile)
+    }
 }
 
 /// Fetches `url` through the shared network profile and opens one kernel tab,
@@ -238,26 +251,35 @@ fn open_lab_tab(
 }
 
 /// Serves stdin commands until `exit`; see the module doc for the protocol.
-fn hold_loop(tabs: &mut [InteractiveBrowser]) -> Result<(), String> {
+fn hold_loop(session: &LabSession, tabs: &mut [InteractiveBrowser]) -> Result<(), String> {
+    let mut leaked = Vec::new();
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let line = line.map_err(|err| format!("perf-lab stdin: {err}"))?;
         match line.trim() {
-            "exit" => return Ok(()),
+            "exit" => break,
             "grow" => emit(&grow_tabs(tabs)?)?,
             "check-last" => emit(&check_last_paragraphs(tabs)?)?,
             "leak" => {
-                let retained = eval_sum_in_tabs(tabs, LEAK_ONE_DOCUMENT_JS, "leak")?;
+                for index in 0..tabs.len() {
+                    let mut document = session.open_tab(index, LEAKED_PARTITION_BASE)?;
+                    grow_tab_content(&mut document)?;
+                    leaked.push(document);
+                }
                 emit(&format!(
-                    "perf-lab leaked tabs={} retained_bytes={retained}",
-                    tabs.len()
+                    "perf-lab leaked tabs={} documents={}",
+                    tabs.len(),
+                    leaked.len()
                 ))?;
             }
             "" => {}
             other => return Err(format!("unknown perf-lab command {other:?}")),
         }
     }
-    // Stdin closed without `exit`: the lab died; shut down cleanly anyway.
+    // `exit`, or stdin closed because the lab died: shut down cleanly.
+    for document in leaked {
+        document.shutdown().map_err(|err| err.to_string())?;
+    }
     Ok(())
 }
 
@@ -365,25 +387,6 @@ fn parse_eval_u64(value: &str, what: &str) -> Result<u64, String> {
         .trim_matches('"')
         .parse::<u64>()
         .map_err(|_| format!("{what} eval returned {value:?}, expected a length"))
-}
-
-/// Evaluates `expression` in every tab's root frame and sums the numeric
-/// answers.
-fn eval_sum_in_tabs(
-    tabs: &mut [InteractiveBrowser],
-    expression: &str,
-    what: &str,
-) -> Result<u64, String> {
-    let mut sum: u64 = 0;
-    for browser in tabs.iter_mut() {
-        let root = browser.root_frame();
-        let value = browser
-            .evaluate_in_frame(root, expression)
-            .map_err(|err| format!("{what} eval: {err}"))?;
-        let bytes = parse_eval_u64(&value, what)?;
-        sum = sum.saturating_add(bytes);
-    }
-    Ok(sum)
 }
 
 /// Writes one flushed protocol line so the lab's reader never waits on a

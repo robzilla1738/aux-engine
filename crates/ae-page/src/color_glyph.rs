@@ -8,13 +8,13 @@ use std::sync::Arc;
 use ae_css::Rgba;
 use ae_paint::{FontPaletteMode, PaintError};
 use ae_raster::{
-    AffineTransform, Color, DisplayCommand, FillRule, GradientKind, GradientSpace, GradientStop,
-    Image, LayerFilter, LinearColor, Path, Point, Rect,
+    AffineTransform, BlendMode, Color, DisplayCommand, FillRule, GradientKind, GradientSpace,
+    GradientStop, Image, LayerFilter, LinearColor, Path, Point, Rect,
 };
 use ae_runtime::dom::svg::{SvgGlyphRegion, svg_glyph_draws};
 use ae_text::{
-    BitmapGlyphData, ColorExtend, ColorGlyphCommand, Face, FontPaletteSelection, OutlineCommand,
-    ResolvedColorStop, Variation,
+    BitmapGlyphData, ColorCompositeMode, ColorExtend, ColorGlyphCommand, Face,
+    FontPaletteSelection, OutlineCommand, ResolvedColorStop, Variation,
 };
 
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
@@ -277,8 +277,8 @@ fn svg_glyph(
         height: (bottom - top) / px_per_unit,
         pixels: (raster_edge(right - left), raster_edge(bottom - top)),
     };
-    let [r, g, b, a] = current_color;
-    let color = Rgba::from_u8(r, g, b, a);
+    let [red, green, blue, alpha] = current_color;
+    let color = Rgba::from_u8(red, green, blue, alpha);
     let Some(draws) = svg_glyph_draws(
         document.as_bytes(),
         glyph_id,
@@ -369,13 +369,54 @@ fn lower_colr_commands(
                 }
             }
             ColorGlyphCommand::PushLayer(_) => out.push(DisplayCommand::BeginLayer),
-            ColorGlyphCommand::PopLayer(_) => out.push(DisplayCommand::EndLayer {
-                opacity: 1.0,
-                filter: LayerFilter::None,
-            }),
+            ColorGlyphCommand::PopLayer(mode) => out.push(end_colr_layer(*mode)),
         }
     }
     Ok(())
+}
+
+/// The end of a `PaintComposite` layer, which composites it with `mode`.
+fn end_colr_layer(mode: ColorCompositeMode) -> DisplayCommand {
+    let blend_mode = match mode {
+        ColorCompositeMode::SrcOver | ColorCompositeMode::Other => {
+            return DisplayCommand::EndLayer {
+                opacity: 1.0,
+                filter: LayerFilter::None,
+            };
+        }
+        ColorCompositeMode::Clear => BlendMode::Clear,
+        ColorCompositeMode::Src => BlendMode::Copy,
+        ColorCompositeMode::Dest => BlendMode::Destination,
+        ColorCompositeMode::DestOver => BlendMode::DestinationOver,
+        ColorCompositeMode::SrcIn => BlendMode::SourceIn,
+        ColorCompositeMode::DestIn => BlendMode::DestinationIn,
+        ColorCompositeMode::SrcOut => BlendMode::SourceOut,
+        ColorCompositeMode::DestOut => BlendMode::DestinationOut,
+        ColorCompositeMode::SrcAtop => BlendMode::SourceAtop,
+        ColorCompositeMode::DestAtop => BlendMode::DestinationAtop,
+        ColorCompositeMode::Xor => BlendMode::Xor,
+        ColorCompositeMode::Plus => BlendMode::Lighter,
+        ColorCompositeMode::Screen => BlendMode::Screen,
+        ColorCompositeMode::Overlay => BlendMode::Overlay,
+        ColorCompositeMode::Darken => BlendMode::Darken,
+        ColorCompositeMode::Lighten => BlendMode::Lighten,
+        ColorCompositeMode::ColorDodge => BlendMode::ColorDodge,
+        ColorCompositeMode::ColorBurn => BlendMode::ColorBurn,
+        ColorCompositeMode::HardLight => BlendMode::HardLight,
+        ColorCompositeMode::SoftLight => BlendMode::SoftLight,
+        ColorCompositeMode::Difference => BlendMode::Difference,
+        ColorCompositeMode::Exclusion => BlendMode::Exclusion,
+        ColorCompositeMode::Multiply => BlendMode::Multiply,
+        ColorCompositeMode::Hue => BlendMode::Hue,
+        ColorCompositeMode::Saturation => BlendMode::Saturation,
+        ColorCompositeMode::Color => BlendMode::Color,
+        ColorCompositeMode::Luminosity => BlendMode::Luminosity,
+    };
+    DisplayCommand::EndBlendLayer {
+        opacity: 1.0,
+        filter: LayerFilter::None,
+        blend_mode,
+    }
 }
 
 fn push_colr_fill(
@@ -401,12 +442,13 @@ fn push_colr_fill(
             extend,
         } => push_colr_linear(path, tx, *p0, *p1, stops, *extend, clip, out),
         ColorGlyphCommand::FillRadialGradient {
+            c0,
+            r0,
             c1,
             r1,
             stops,
             extend,
-            ..
-        } => push_colr_radial(path, tx, *c1, *r1, stops, *extend, clip, out),
+        } => push_colr_radial(path, tx, [*c0, *c1], [*r0, *r1], stops, *extend, clip, out),
         ColorGlyphCommand::FillSweepGradient {
             center,
             start_angle_deg,
@@ -481,33 +523,48 @@ fn push_colr_linear(
 fn push_colr_radial(
     path: &Path,
     tx: AffineTransform,
-    c1: [f64; 2],
-    r1: f64,
+    centers: [[f64; 2]; 2],
+    radii: [f64; 2],
     stops: &[ResolvedColorStop],
     extend: ColorExtend,
     clip: Option<Rect>,
     out: &mut Vec<DisplayCommand>,
 ) {
-    let center = tx.transform_point(Point {
-        x: narrow(c1[0]),
-        y: narrow(c1[1]),
-    });
-    let r = (narrow(r1) * tx.a.hypot(tx.b)).max(0.01);
     if let Some(raster_stops) = convert_stops(stops) {
         out.push(DisplayCommand::FillGradient {
             path: path.clone(),
             fill_rule: FillRule::NonZero,
-            kind: GradientKind::Radial {
-                cx: center.x,
-                cy: center.y,
-                rx: r,
-                ry: r,
-            },
+            kind: radial_kind(tx, centers, radii),
             stops: raster_stops,
             repeating: extend == ColorExtend::Repeat,
             space: GradientSpace::Srgb,
             clip,
         });
+    }
+}
+
+/// A gradient between two circles. Concentric circles that start at the center
+/// and stay circles on the device are the plain radial gradient.
+fn radial_kind(tx: AffineTransform, [c0, c1]: [[f64; 2]; 2], [r0, r1]: [f64; 2]) -> GradientKind {
+    let concentric = (c0[0] - c1[0]).abs() < 1.0e-6 && (c0[1] - c1[1]).abs() < 1.0e-6;
+    let similarity = (tx.a - tx.d).abs() < 1.0e-6 && (tx.b + tx.c).abs() < 1.0e-6;
+    if concentric && similarity && r0.abs() < 1.0e-6 {
+        let center = tx.transform_point(Point {
+            x: narrow(c1[0]),
+            y: narrow(c1[1]),
+        });
+        let radius = (narrow(r1) * tx.a.hypot(tx.b)).max(0.01);
+        return GradientKind::Radial {
+            cx: center.x,
+            cy: center.y,
+            rx: radius,
+            ry: radius,
+        };
+    }
+    GradientKind::TwoCircle {
+        transform: tx,
+        start: [narrow(c0[0]), narrow(c0[1]), narrow(r0)],
+        end: [narrow(c1[0]), narrow(c1[1]), narrow(r1)],
     }
 }
 
@@ -928,6 +985,11 @@ mod svg_tests {
     }
 
     /// The pixel of `image` drawn at device point `(x, y)`, transparent outside it.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     fn at(rect: Rect, image: &Image, x: f32, y: f32) -> [u8; 4] {
         let (col, row) = ((x - rect.x0).floor(), (y - rect.y0).floor());
         if col < 0.0 || row < 0.0 || col >= image.width as f32 || row >= image.height as f32 {
@@ -952,7 +1014,7 @@ mod svg_tests {
             upem / 2,
         );
         let face = svg_face(34, 35, &document)?;
-        let em = upem as f32 / 10.0;
+        let em = f32::from(face.units_per_em()) / 10.0;
         let (rect, image) = lowered(&face, 34)?.ok_or("no image")?;
         // Half the user units: x from em/4 to 3em/4, three quarters of an em tall.
         assert_eq!(
@@ -971,6 +1033,177 @@ mod svg_tests {
             "<svg xmlns='http://www.w3.org/2000/svg'><rect width='9' height='9'/></svg>",
         )?;
         assert!(lowered(&unnamed, 34)?.is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod colr_tests {
+    use ae_raster::{CpuRasterizer, DisplayScene, FastCpuRasterizer, FastRasterOptions};
+    use ae_text::{
+        ColorCompositeMode as Mode, ColorExtend, ColorGlyphCommand as Command, ResolvedColorStop,
+    };
+
+    use super::{AffineTransform, LinearColor, Point, lower_colr_commands};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const CLEAR: [u8; 4] = [0; 4];
+
+    /// Rasterizes `commands` into a 40 by 40 transparent surface and reads the
+    /// pixels at `points`.
+    fn paint<const N: usize>(
+        commands: &[Command],
+        points: [(usize, usize); N],
+    ) -> Result<[[u8; 4]; N], Box<dyn std::error::Error>> {
+        let mut out = Vec::new();
+        lower_colr_commands(
+            commands,
+            Point { x: 0.0, y: 0.0 },
+            AffineTransform::IDENTITY,
+            None,
+            &mut out,
+        )?;
+        let scene = DisplayScene::new(40, 40, LinearColor::TRANSPARENT, out)?;
+        let image = CpuRasterizer::new().rasterize(&scene)?;
+        let tiled = FastCpuRasterizer::with_options(FastRasterOptions {
+            tile_size: 16,
+            ..FastRasterOptions::default()
+        })
+        .rasterize(&scene)?;
+        let pixel = |image: &ae_raster::scene::Image, (x, y): (usize, usize)| -> [u8; 4] {
+            let index = (y * 40 + x) * 4;
+            image.pixels[index..index + 4].try_into().unwrap_or(CLEAR)
+        };
+        for point in points {
+            assert_eq!(
+                pixel(&tiled, point),
+                pixel(&image, point),
+                "tiles at {point:?}"
+            );
+        }
+        Ok(points.map(|point| pixel(&image, point)))
+    }
+
+    fn square(x0: f64, x1: f64, color: [u8; 4]) -> [Command; 3] {
+        [
+            Command::PushClipRect {
+                x0,
+                y0: 0.0,
+                x1,
+                y1: 40.0,
+            },
+            Command::FillSolid(color),
+            Command::PopClip,
+        ]
+    }
+
+    /// A backdrop over x 0..24 with a source over x 16..40.
+    fn composite(mode: Mode, backdrop: [u8; 4], source: [u8; 4]) -> Vec<Command> {
+        let mut commands = vec![Command::PushLayer(Mode::SrcOver)];
+        commands.extend(square(0.0, 24.0, backdrop));
+        commands.push(Command::PushLayer(mode));
+        commands.extend(square(16.0, 40.0, source));
+        commands.push(Command::PopLayer(mode));
+        commands.push(Command::PopLayer(Mode::SrcOver));
+        commands
+    }
+
+    /// Spec: OpenType `COLR` `PaintComposite` and Compositing and Blending 1
+    /// §9 — every Porter-Duff operator decides the backdrop-only, shared and
+    /// source-only areas its own way.
+    #[test]
+    fn colr_composite_modes_apply_their_porter_duff_operator() -> TestResult {
+        let areas = [(4, 4), (20, 4), (32, 4)];
+        for (mode, expected) in [
+            (Mode::Clear, [CLEAR, CLEAR, CLEAR]),
+            (Mode::Src, [CLEAR, BLUE, BLUE]),
+            (Mode::Dest, [RED, RED, CLEAR]),
+            (Mode::SrcOver, [RED, BLUE, BLUE]),
+            (Mode::DestOver, [RED, RED, BLUE]),
+            (Mode::SrcIn, [CLEAR, BLUE, CLEAR]),
+            (Mode::DestIn, [CLEAR, RED, CLEAR]),
+            (Mode::SrcOut, [CLEAR, CLEAR, BLUE]),
+            (Mode::DestOut, [RED, CLEAR, CLEAR]),
+            (Mode::SrcAtop, [RED, BLUE, CLEAR]),
+            (Mode::DestAtop, [CLEAR, RED, BLUE]),
+            (Mode::Xor, [RED, CLEAR, BLUE]),
+            (Mode::Plus, [RED, [255, 0, 255, 255], BLUE]),
+        ] {
+            assert_eq!(
+                paint(&composite(mode, RED, BLUE), areas)?,
+                expected,
+                "{mode:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Spec: Compositing and Blending 1 §10 — the blend modes of `COLR` mix the
+    /// shared area and leave the rest as source-over does.
+    #[test]
+    fn colr_composite_modes_apply_their_blend_function() -> TestResult {
+        let (yellow, cyan) = ([255, 255, 0, 255], [0, 255, 255, 255]);
+        let areas = [(4, 4), (20, 4), (32, 4)];
+        for (mode, shared) in [
+            (Mode::Multiply, [0, 255, 0, 255]),
+            (Mode::Screen, [255, 255, 255, 255]),
+            (Mode::Difference, [255, 0, 255, 255]),
+            (Mode::Darken, [0, 255, 0, 255]),
+        ] {
+            assert_eq!(
+                paint(&composite(mode, yellow, cyan), areas)?,
+                [yellow, shared, cyan],
+                "{mode:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Spec: OpenType `COLR` `PaintRadialGradient` — the color line runs
+    /// between two circles that need not share a center.
+    #[test]
+    fn colr_radial_gradient_spans_its_two_circles() -> TestResult {
+        let gradient = Command::FillRadialGradient {
+            c0: [10.0, 20.0],
+            r0: 4.0,
+            c1: [20.0, 20.0],
+            r1: 20.0,
+            stops: vec![
+                ResolvedColorStop {
+                    offset: 0.0,
+                    rgba: RED,
+                },
+                ResolvedColorStop {
+                    offset: 1.0,
+                    rgba: BLUE,
+                },
+            ],
+            extend: ColorExtend::Pad,
+        };
+        let commands = [
+            Command::PushClipRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 40.0,
+                y1: 40.0,
+            },
+            gradient,
+            Command::PopClip,
+        ];
+        // Inside the start circle; then the pixel centers (3.5, 20.5) and
+        // (26.5, 20.5), whose circles solve |p - (10 + 10t, 20)| = 4 + 16t at
+        // t = 0.419 and t = 0.481.
+        let [start, left, right] = paint(&commands, [(10, 20), (3, 20), (26, 20)])?;
+        assert_eq!(start, RED);
+        for (pixel, red) in [(left, 148_u8), (right, 132)] {
+            assert!(
+                pixel[0].abs_diff(red) <= 2 && pixel[2].abs_diff(255 - red) <= 2,
+                "expected red {red}: {pixel:?}"
+            );
+        }
         Ok(())
     }
 }

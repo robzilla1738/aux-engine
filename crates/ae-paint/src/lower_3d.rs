@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use ae_raster::{
-    DisplayCommand, FillRule, GradientKind, Image, LayerFilter, LinearColor, Path, Point, Rect,
+    AffineTransform, DisplayCommand, FillRule, GradientKind, Image, LayerFilter, LinearColor, Path,
+    Point, Rect,
 };
 
 use crate::PaintError;
@@ -460,6 +461,22 @@ fn project_pt_scaled(world: Matrix4, x: f32, y: f32, scale: f32) -> Point {
     }
 }
 
+/// The affine map that agrees with the projection at the origin and along both
+/// axes, for a gradient whose geometry has no exact projected form.
+fn projected_axes(world: Matrix4, scale: f32) -> AffineTransform {
+    let origin = project_pt_scaled(world, 0.0, 0.0, scale);
+    let along_x = project_pt_scaled(world, 1.0, 0.0, scale);
+    let along_y = project_pt_scaled(world, 0.0, 1.0, scale);
+    AffineTransform {
+        a: along_x.x - origin.x,
+        b: along_x.y - origin.y,
+        c: along_y.x - origin.x,
+        d: along_y.y - origin.y,
+        e: origin.x,
+        f: origin.y,
+    }
+}
+
 /// Lowers one 3D-transformed item into projected `ae-raster` commands.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_item_3d(
@@ -590,6 +607,15 @@ fn emit_kind_3d(
                             ry: nr_y.max(0.01),
                         }
                     }
+                    GradientKind::TwoCircle {
+                        transform,
+                        start,
+                        end,
+                    } => GradientKind::TwoCircle {
+                        transform: projected_axes(scene.world, scene.scale_f32).multiply(transform),
+                        start,
+                        end,
+                    },
                     GradientKind::Conic { cx, cy, angle_rad } => {
                         let c = project_pt_scaled(scene.world, cx, cy, scene.scale_f32);
                         GradientKind::Conic {

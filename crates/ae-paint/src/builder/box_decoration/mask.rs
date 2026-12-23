@@ -833,6 +833,23 @@ pub(super) fn local_gradient_command(
             cy: map_y(cy),
             angle_rad,
         },
+        ae_raster::GradientKind::TwoCircle {
+            transform,
+            start,
+            end,
+        } => ae_raster::GradientKind::TwoCircle {
+            transform: ae_raster::AffineTransform {
+                a: sx as f32,
+                b: 0.0,
+                c: 0.0,
+                d: sy as f32,
+                e: map_x(0.0),
+                f: map_y(0.0),
+            }
+            .multiply(transform),
+            start,
+            end,
+        },
     };
     Some(ae_raster::DisplayCommand::FillGradient {
         path,

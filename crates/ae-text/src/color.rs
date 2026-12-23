@@ -360,7 +360,37 @@ pub enum ColorCompositeMode {
     Xor,
     /// `plus` (lighter).
     Plus,
-    /// Non-separable / separable blend modes handled via layer compositing.
+    /// `screen`.
+    Screen,
+    /// `overlay`.
+    Overlay,
+    /// `darken`.
+    Darken,
+    /// `lighten`.
+    Lighten,
+    /// `color-dodge`.
+    ColorDodge,
+    /// `color-burn`.
+    ColorBurn,
+    /// `hard-light`.
+    HardLight,
+    /// `soft-light`.
+    SoftLight,
+    /// `difference`.
+    Difference,
+    /// `exclusion`.
+    Exclusion,
+    /// `multiply`.
+    Multiply,
+    /// `hsl-hue`.
+    Hue,
+    /// `hsl-saturation`.
+    Saturation,
+    /// `hsl-color`.
+    Color,
+    /// `hsl-luminosity`.
+    Luminosity,
+    /// A mode this version of `COLR` does not define, drawn as `src-over`.
     Other,
 }
 
@@ -913,6 +943,21 @@ fn map_composite(mode: CompositeMode) -> ColorCompositeMode {
         CompositeMode::DestAtop => ColorCompositeMode::DestAtop,
         CompositeMode::Xor => ColorCompositeMode::Xor,
         CompositeMode::Plus => ColorCompositeMode::Plus,
+        CompositeMode::Screen => ColorCompositeMode::Screen,
+        CompositeMode::Overlay => ColorCompositeMode::Overlay,
+        CompositeMode::Darken => ColorCompositeMode::Darken,
+        CompositeMode::Lighten => ColorCompositeMode::Lighten,
+        CompositeMode::ColorDodge => ColorCompositeMode::ColorDodge,
+        CompositeMode::ColorBurn => ColorCompositeMode::ColorBurn,
+        CompositeMode::HardLight => ColorCompositeMode::HardLight,
+        CompositeMode::SoftLight => ColorCompositeMode::SoftLight,
+        CompositeMode::Difference => ColorCompositeMode::Difference,
+        CompositeMode::Exclusion => ColorCompositeMode::Exclusion,
+        CompositeMode::Multiply => ColorCompositeMode::Multiply,
+        CompositeMode::HslHue => ColorCompositeMode::Hue,
+        CompositeMode::HslSaturation => ColorCompositeMode::Saturation,
+        CompositeMode::HslColor => ColorCompositeMode::Color,
+        CompositeMode::HslLuminosity => ColorCompositeMode::Luminosity,
         _ => ColorCompositeMode::Other,
     }
 }

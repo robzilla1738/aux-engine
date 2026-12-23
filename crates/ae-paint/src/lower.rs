@@ -2096,6 +2096,15 @@ fn lower_fill_gradient(
                 ry: ry * sy,
             }
         }
+        GradientKind::TwoCircle {
+            transform: local,
+            start,
+            end,
+        } => GradientKind::TwoCircle {
+            transform: transform.multiply(local),
+            start,
+            end,
+        },
         GradientKind::Conic { cx, cy, angle_rad } => {
             let c = transform.transform_point(Point { x: cx, y: cy });
             GradientKind::Conic {

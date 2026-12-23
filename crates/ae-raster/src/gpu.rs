@@ -2099,6 +2099,11 @@ impl HybridRasterizer {
             GradientKind::Linear { x0, y0, x1, y1 } => (0_u32, x0, y0, x1, y1),
             GradientKind::Radial { cx, cy, rx, ry } => (1, cx, cy, rx, ry),
             GradientKind::Conic { cx, cy, angle_rad } => (2, cx, cy, angle_rad, 0.0),
+            GradientKind::TwoCircle { .. } => {
+                return Err(RasterError::Unsupported(
+                    "GPU backend does not yet support two-circle gradients".into(),
+                ));
+            }
         };
         let space_id = match space {
             GradientSpace::Srgb => 0_u32,

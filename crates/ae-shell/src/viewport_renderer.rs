@@ -4075,6 +4075,15 @@ fn translate_gradient_kind(kind: GradientKind, dx: f32, dy: f32) -> GradientKind
             cy: cy + dy,
             angle_rad,
         },
+        GradientKind::TwoCircle {
+            transform,
+            start,
+            end,
+        } => GradientKind::TwoCircle {
+            transform: AffineTransform::translation(dx, dy).multiply(transform),
+            start,
+            end,
+        },
     }
 }
 

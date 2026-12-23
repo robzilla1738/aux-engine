@@ -525,9 +525,10 @@ fn drawn_bounds(
 ) -> Result<(Option<PixelBounds>, Option<FlatPath>), RasterError> {
     let (width, height) = (scene.width, scene.height);
     Ok(match command {
-        DisplayCommand::SolidRect { rect, color, clip } if color.a > 0.0 => {
-            (snapped_rect_bounds(*rect, *clip, width, height), None)
-        }
+        DisplayCommand::SolidRect { rect, color, clip }
+        | DisplayCommand::StackedRect {
+            rect, color, clip, ..
+        } if color.a > 0.0 => (snapped_rect_bounds(*rect, *clip, width, height), None),
         DisplayCommand::LinearGradientRect { rect, clip, .. } => {
             (snapped_rect_bounds(*rect, *clip, width, height), None)
         }
@@ -890,6 +891,26 @@ impl<'a> TileWorker<'a> {
                     self.dec_lut,
                     backend,
                 );
+            }
+            DisplayCommand::StackedRect {
+                rect,
+                color,
+                clip,
+                layers,
+            } => {
+                for _ in 0..*layers {
+                    draw_solid_rect_fast(
+                        fb,
+                        width,
+                        height,
+                        *rect,
+                        *color,
+                        *clip,
+                        self.enc_lut,
+                        self.dec_lut,
+                        backend,
+                    );
+                }
             }
             DisplayCommand::LinearGradientRect {
                 rect,

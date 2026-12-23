@@ -1923,6 +1923,10 @@ mod tests {
             false
         }
 
+        fn same_pixels(&self, other: &Self) -> bool {
+            self.rgba == other.rgba
+        }
+
         /// Contiguous runs of rows with ink in the `x0..x1` column strip.
         fn ink_row_bands(&self, x0: u32, x1: u32) -> Vec<(u32, u32)> {
             let mut bands = Vec::new();
@@ -1951,6 +1955,206 @@ mod tests {
             height: image.height(),
             rgba: image.rgba().to_vec(),
         })
+    }
+
+    /// Renders `body` under `rules` at 200 px with 16/24 text.
+    fn decorated_page(rules: &str, body: &str) -> Result<DecodedImage, Box<dyn Error>> {
+        let html = format!(
+            "<!doctype html><html><head><style>\
+             html, body {{ margin: 0 }}\
+             body {{ font-size: 16px; line-height: 24px; color: black }}\
+             br {{ line-height: 0 }}\
+             {rules}\
+             </style></head><body>{body}</body></html>"
+        );
+        decode(&render_html(&html, &options(200.0))?)
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1 and §5.1.
+    #[test]
+    fn an_ancestors_underline_paints_over_a_descendants_background() -> TestResult {
+        let page = decorated_page(
+            "u { text-decoration-color: rgb(0, 128, 0); text-decoration-thickness: 2px;\
+                 text-underline-offset: 1px }\
+             span { background: red; color: blue }",
+            "<u><span>MMMM</span></u>",
+        )?;
+        // Baseline 16.8 px plus the 1 px offset is rows 18..=19, inside the
+        // span's background.
+        assert_eq!(page.pixel(9, 18), [0, 128, 0, 255]);
+        assert_eq!(page.pixel(9, 5), [255, 0, 0, 255]);
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2: the decorating box keeps the position of
+    /// its line, and each ancestor contributes its own.
+    #[test]
+    fn descendants_do_not_move_or_replace_an_ancestors_lines() -> TestResult {
+        let geometry = "text-decoration-thickness: 2px; text-underline-offset: 3px;";
+        let rules = format!(
+            "p {{ margin: 0; text-decoration: underline; {geometry} }}\
+             s {{ text-decoration-color: rgb(0, 128, 0); text-decoration-thickness: 2px }}\
+             i {{ font-style: normal; vertical-align: super; font-size: 8px }}"
+        );
+        let page = decorated_page(&rules, "<p><s><i>MMMM</i></s></p>")?;
+        assert_eq!(page.pixel(2, 20), [0, 0, 0, 255], "the block's underline");
+        // The `s` box sits on the line's baseline, though its text is raised.
+        assert!(
+            (10..13).any(|y| page.pixel(2, y) == [0, 128, 0, 255]),
+            "the line-through stays half an ascent above the line's baseline"
+        );
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1 and CSS Lists 3 §3.3: an inside marker
+    /// is decorated with its list item's content, an outside one is not.
+    #[test]
+    fn inside_markers_are_decorated_and_outside_markers_are_not() -> TestResult {
+        for (position, decorated) in [("inside", true), ("outside", false)] {
+            let rules = format!(
+                "ul {{ margin: 0; padding-left: 40px; list-style-position: {position} }}\
+                 li {{ list-style-type: \"M \" }}"
+            );
+            let body = "<ul><li></li></ul>";
+            let plain = decorated_page(&rules, body)?;
+            let underlined = decorated_page(
+                &format!("{rules} ul {{ text-decoration: underline }}"),
+                body,
+            )?;
+            assert_ne!(plain.same_pixels(&underlined), decorated, "{position}");
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1: a block's decorations reach text
+    /// through an anonymous inline box, placed with the text's block's font.
+    #[test]
+    fn a_blocks_underline_is_placed_with_the_font_of_the_lines_block() -> TestResult {
+        let body = "<div><p>MMMM</p></div>";
+        let rules = "div { font-size: 64px } p { font-size: 16px; margin: 0 }";
+        let outer = decorated_page(
+            &format!("{rules} div {{ text-decoration: underline }}"),
+            body,
+        )?;
+        let inner = decorated_page(&format!("{rules} p {{ text-decoration: underline }}"), body)?;
+        assert!(outer.same_pixels(&inner));
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1: no propagation into floats,
+    /// out-of-flow boxes, or atomic inlines.
+    #[test]
+    fn decorations_stop_at_floats_out_of_flow_boxes_and_atomic_inlines() -> TestResult {
+        for boundary in ["display: inline-block", "float: left", "position: absolute"] {
+            let body = "<p><span>MMMM</span></p>";
+            let rules = format!("p {{ margin: 0 }} span {{ {boundary} }}");
+            let plain = decorated_page(&rules, body)?;
+            let underlined =
+                decorated_page(&format!("{rules} p {{ text-decoration: underline }}"), body)?;
+            assert!(plain.same_pixels(&underlined), "{boundary}");
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Fragmentation 3 §5.4: every fragment of a cloned inline has
+    /// its own edges, and the line has room for them.
+    #[test]
+    fn cloned_inline_edges_take_room_on_every_line() -> TestResult {
+        let rules = "div { width: 50px }\
+                     span { box-decoration-break: clone; border: 5px solid green }";
+        let apart = "<div><span>MMMM</span></div><div><span>MMMM</span></div>";
+        for broken in [
+            "<div><span>MMMM<br>MMMM</span></div>",
+            "<div><span>MMMM MMMM</span></div>",
+        ] {
+            assert!(
+                decorated_page(rules, broken)?.same_pixels(&decorated_page(rules, apart)?),
+                "{broken}"
+            );
+        }
+        // Without the two borders, "MM MM" (48 px) fits one 50 px line.
+        let wrapped = decorated_page(rules, "<div><span>MM MM</span></div>")?;
+        assert!(
+            wrapped.has_ink_in(0, 50, 30, 45),
+            "the cloned edges force a second line"
+        );
+        Ok(())
+    }
+
+    /// Spec: CSS Fragmentation 3 §5.4: a box sized to its content counts the
+    /// cloned edges of every line, after a forced break and at each soft one.
+    #[test]
+    fn cloned_edges_count_in_shrink_to_fit_widths() -> TestResult {
+        let rules = "span { box-decoration-break: clone; border: 3px solid green; padding: 0 9px }\
+                     .w { border: 1px solid blue } table { border-spacing: 0 } td { padding: 0 }";
+        let apart = "<div><span>MM</span></div><div><span>MMMMMMMM</span></div>";
+        let broken = "<span>MM<br>MMMMMMMM</span>";
+        for (open, close) in [
+            ("<div class=w style=float:left>", "</div>"),
+            ("<div class=w style=display:inline-block>", "</div>"),
+            ("<div style=display:flex><div class=w>", "</div></div>"),
+            ("<table class=w><tr><td>", "</td></tr></table>"),
+        ] {
+            let got = decorated_page(rules, &format!("{open}{broken}{close}"))?;
+            let want = decorated_page(rules, &format!("{open}{apart}{close}"))?;
+            assert!(got.same_pixels(&want), "{open}");
+        }
+        // Min-content: each word is a line of its own, inside both boxes.
+        let open = "<div class=w style=\"float: left; width: min-content\">";
+        let got = decorated_page(
+            rules,
+            &format!("{open}<span><span>MM MMMM</span></span></div>"),
+        )?;
+        let want = decorated_page(
+            rules,
+            &format!(
+                "{open}<div><span><span>MM</span></span></div>\
+                 <div><span><span>MMMM</span></span></div></div>"
+            ),
+        )?;
+        // The wrapped line keeps its trailing space, so compare the box edges.
+        for y in 0..got.height {
+            for x in 0..got.width {
+                let blue = [0, 0, 255, 255];
+                assert_eq!(
+                    got.pixel(x, y) == blue,
+                    want.pixel(x, y) == blue,
+                    "({x}, {y})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Pseudo-Elements 4 §2.1: on the first line an inline box that
+    /// sets no color inherits the first-line color, and so do its lines.
+    #[test]
+    fn inline_decorating_boxes_take_the_first_line_color() -> TestResult {
+        let body = "<u>MM <b>MM</b> MM</u> <u><b>M</b></u> \
+                    <u style=\"color: blue\"><b>M</b></u>";
+        let split = decorated_page(
+            "div { color: red } div::first-line { color: green }",
+            &format!("<div>{body}</div>"),
+        )?;
+        let whole = decorated_page("div { color: green }", &format!("<div>{body}</div>"))?;
+        assert!(split.same_pixels(&whole));
+        Ok(())
+    }
+
+    /// Spec: CSS Pseudo-Elements 4 §2.1: `currentcolor` in an inline box's
+    /// filter is the first-line color on the first line only.
+    #[test]
+    fn filter_currentcolor_follows_the_first_line_color() -> TestResult {
+        let rules = "div { color: red }\
+                     span { filter: drop-shadow(100px 0 0 currentColor) }";
+        let first_line = format!("{rules} div::first-line {{ color: green }}");
+        let split = decorated_page(&first_line, "<div><span>MMMM<br>MMMM</span></div>")?;
+        let apart = decorated_page(
+            rules,
+            "<div style=\"color: green\"><span>MMMM</span></div><div><span>MMMM</span></div>",
+        )?;
+        assert!(split.same_pixels(&apart));
+        Ok(())
     }
 
     #[test]

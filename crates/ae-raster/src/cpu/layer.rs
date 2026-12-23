@@ -262,7 +262,10 @@ pub(super) fn command_pixel_bounds(
     height: u32,
 ) -> Result<(Option<PixelBounds>, bool), RasterError> {
     match command {
-        DisplayCommand::SolidRect { rect, color, clip } => {
+        DisplayCommand::SolidRect { rect, color, clip }
+        | DisplayCommand::StackedRect {
+            rect, color, clip, ..
+        } => {
             let bounds = (color.a > 0.0)
                 .then(|| effective_rect_bounds(*rect, *clip, width, height))
                 .flatten();

@@ -72,6 +72,9 @@ pub const MAX_CHUNK_BYTES: usize = 65536;
 /// Bound constant `MAX_RING_DAMAGE`.
 pub const MAX_RING_DAMAGE: usize = 8;
 
+/// Bound constant `MAX_POLICY_BYTES`.
+pub const MAX_POLICY_BYTES: usize = 65536;
+
 /// Enum `LegacyShutdownReason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyShutdownReason {
@@ -1933,6 +1936,8 @@ pub enum LegacyKernel {
     AttachLoader {
         /// Field `view`.
         view: ViewId,
+        /// Field `policy`.
+        policy: String,
     },
 }
 
@@ -2105,7 +2110,7 @@ pub trait LegacyKernelHandler {
         first_frame: u64,
     ) -> Result<(), Self::Error>;
     /// Handles [`LegacyKernel::AttachLoader`].
-    fn on_attach_loader(&mut self, view: ViewId) -> Result<(), Self::Error>;
+    fn on_attach_loader(&mut self, view: ViewId, policy: String) -> Result<(), Self::Error>;
 }
 
 /// Encodes a [`LegacyKernel`] message into caller-provided buffers.
@@ -2394,9 +2399,10 @@ pub fn encode_legacy_kernel_into(
             w.write_i32(*scroll_y);
             w.write_u64(*first_frame);
         }
-        LegacyKernel::AttachLoader { view } => {
+        LegacyKernel::AttachLoader { view, policy } => {
             w.write_legacy_header(INTERFACE_VERSION, 26);
             view.encode(&mut w);
+            w.write_str(policy, MAX_POLICY_BYTES)?;
         }
     }
     if out.len() > crate::MAX_MESSAGE_BYTES {
@@ -2578,6 +2584,7 @@ pub fn decode_legacy_kernel(
         },
         26 => LegacyKernel::AttachLoader {
             view: ViewId::decode(&mut r)?,
+            policy: r.read_str(MAX_POLICY_BYTES)?.to_owned(),
         },
         other => return Err(WireError::UnknownTag(other)),
     };
@@ -2756,7 +2763,7 @@ pub fn dispatch_legacy_kernel<H: LegacyKernelHandler>(
             scroll_y,
             first_frame,
         ),
-        LegacyKernel::AttachLoader { view } => receiver.on_attach_loader(view),
+        LegacyKernel::AttachLoader { view, policy } => receiver.on_attach_loader(view, policy),
     }
 }
 
@@ -3026,7 +3033,11 @@ pub fn trace_legacy_kernel(bytes: &[u8], handles: &[RawHandle]) -> Result<String
             format!("{}", scroll_y),
             format!("{}", first_frame)
         ),
-        LegacyKernel::AttachLoader { view } => format!("AttachLoader {{ view={} }}", view.trace()),
+        LegacyKernel::AttachLoader { view, policy } => format!(
+            "AttachLoader {{ view={}, policy={} }}",
+            view.trace(),
+            trace_str(policy)
+        ),
     };
     Ok(format!("LegacyV5.v5 LegacyKernel::{body}"))
 }
@@ -4530,6 +4541,7 @@ mod generated_tests {
             },
             LegacyKernel::AttachLoader {
                 view: ViewId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                policy: "sample".to_owned(),
             },
         ])
     }

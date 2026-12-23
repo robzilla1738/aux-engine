@@ -61,7 +61,6 @@ use ae_codec::{CodecError, Image as CodecImage, decode_image as codec_decode_ima
 use ae_css::values::{LengthPercentage, LengthUnit, ValueContext};
 use ae_dom::{Document, DomError, Namespace};
 use ae_style::{ComputedStyle, PropertyValue};
-use ae_url::Url;
 pub use ae_url::data::parse_data_url_bytes;
 
 /// WHATWG DOM §4.4 `ELEMENT_NODE`.

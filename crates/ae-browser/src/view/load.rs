@@ -1,14 +1,20 @@
 //! Navigation, history and the documents that come out of them.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use ae_kernel::DocumentLoader;
+use ae_net::partition::NetworkPartitionKey;
+use ae_page::load::net_loader::NetworkProfile;
+use ae_page::load::policy::document_policy;
+
 use super::{
-    Cancel, EmbedError, FetchedDocument, HANG_THRESHOLD, HistoryEntry, HistoryState, HistoryStep,
-    IsolatedSession, IsolationMode, LOAD_DEADLINE, LoadEvent, Navigation, NavigationDecision,
-    NavigationId, NavigationRequest, NewWindowRequest, Outcome, PageState, PendingNavigation,
-    ReputationCheck, ReputationDecision, ResultSender, Url, View, ViewCommand, Waiter,
+    EmbedError, FetchedDocument, HANG_THRESHOLD, HistoryEntry, HistoryState, HistoryStep,
+    IsolatedSession, IsolationMode, LOAD_DEADLINE, LoadEvent, Navigation, NavigationId,
+    NavigationRequest, NewWindowRequest, Notice, Outcome, PageSnapshotBlob, PageState,
+    PendingNavigation, Rendering, Reply, ResultSender, Url, Verdict, View, ViewCommand, Waiter,
     empty_document_state, endpoint, failed, fetch_document, is_fragment_navigation, site_of,
     system_font_bundle,
 };
@@ -24,50 +30,107 @@ impl View {
             .is_some_and(|navigation| navigation.rendering.is_some())
     }
 
-    /// Starts loading `request`, ending whatever was loading.
-    ///
-    /// Spec: WHATWG HTML §7.4.2.2 (beginning navigation).
-    pub(super) fn navigate(
+    /// Asks the delegate about `request`. The navigation begins when it agrees;
+    /// until then whatever is loading goes on.
+    pub(super) fn propose(
         &mut self,
         id: NavigationId,
         request: NavigationRequest,
         step: HistoryStep,
-        tx: Option<ResultSender<NavigationId>>,
+        reply: Reply,
     ) {
-        if let Err(error) = self.may_navigate(&request) {
-            if let Some(tx) = tx {
-                tx.send(Err(error));
-            }
-            return;
-        }
-        self.end_navigation("a newer navigation replaced this one");
-        self.delegate.on_load(
+        self.ask_about(Navigation {
             id,
-            &LoadEvent::Started {
-                url: request.url.clone(),
-            },
-        );
-        if step == HistoryStep::Push && request.body.is_none() && request.html_override.is_none() {
-            if self.session.is_some() && is_fragment_navigation(&self.page.url, &request.url) {
-                self.navigate_to_fragment(id, request, tx);
-                return;
-            }
-        }
-        let cancel = Arc::new(Cancel::default());
-        self.navigation = Some(Navigation {
-            id,
-            request: request.clone(),
+            request,
+            carried_policy: String::new(),
             step,
-            cancel: Arc::clone(&cancel),
-            tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            reply,
             rendering: None,
         });
-        let host = self.host.clone();
+    }
+
+    fn ask_about(&mut self, navigation: Navigation) {
+        let (id, url) = (navigation.id, navigation.request.url.clone());
+        if let Some(older) = self.proposal.replace(navigation) {
+            older
+                .reply
+                .settle(Err(failed("a newer navigation replaced this one")));
+        }
+        let commands = self.commands.clone();
+        self.callbacks.may_navigate(url, move |verdict| {
+            let _ = commands.send(ViewCommand::Decided { id, verdict });
+        });
+    }
+
+    pub(super) fn decided(&mut self, id: NavigationId, verdict: Verdict) {
+        if self.proposal.as_ref().is_none_or(|at| at.id != id) {
+            return;
+        }
+        let Some(navigation) = self.proposal.take() else {
+            return;
+        };
+        match verdict {
+            Ok(()) => self.begin(navigation),
+            Err(reason) => navigation.reply.settle(Err(failed(reason))),
+        }
+    }
+
+    /// Brings a serialized document back, under the policy it was served with.
+    pub(super) fn restore(&mut self, blob: &PageSnapshotBlob, tx: ResultSender<()>) {
+        let (url, html, policy) = match blob.decode_document() {
+            Ok(parts) => parts,
+            Err(error) => {
+                tx.send(Err(error));
+                return;
+            }
+        };
+        let id = self.next_navigation();
+        self.ask_about(Navigation {
+            id,
+            request: NavigationRequest::html(url, html),
+            carried_policy: policy,
+            step: HistoryStep::Push,
+            cancel: Arc::new(AtomicBool::new(false)),
+            reply: Reply::Restore(tx),
+            rendering: None,
+        });
+    }
+
+    /// Starts loading, ending whatever was loading.
+    ///
+    /// Spec: WHATWG HTML §7.4.2.2 (beginning navigation).
+    fn begin(&mut self, navigation: Navigation) {
+        self.end_navigation("a newer navigation replaced this one");
+        self.last_change = Instant::now();
+        let id = navigation.id;
+        let request = navigation.request.clone();
+        self.callbacks.notify(Notice::Load(
+            id,
+            LoadEvent::Started {
+                url: request.url.clone(),
+            },
+        ));
+        if navigation.step == HistoryStep::Push
+            && request.body.is_none()
+            && request.html_override.is_none()
+            && self.session.is_some()
+            && is_fragment_navigation(&self.page.url, &request.url)
+        {
+            self.navigate_to_fragment(navigation);
+            return;
+        }
+        let cancel = Arc::clone(&navigation.cancel);
+        self.navigation = Some(navigation);
+        let profile = NetworkProfile::from_service(
+            Arc::clone(&self.host.network),
+            self.host.storage_partition,
+        );
         let commands = self.commands.clone();
         let loader = std::thread::Builder::new()
             .name("ae-browser-document".to_owned())
             .spawn(move || {
-                let result = fetch_document(&host.network, &host.partition, &request, &cancel);
+                let result = fetch_document(&profile, &request, &cancel);
                 let _ = commands.send(ViewCommand::Fetched { id, result });
             });
         if let Err(error) = loader {
@@ -75,28 +138,17 @@ impl View {
         }
     }
 
-    fn may_navigate(&self, request: &NavigationRequest) -> Result<(), EmbedError> {
-        let check = ReputationCheck {
-            url: request.url.clone(),
-        };
-        if self.delegate.on_url_reputation(&check) == ReputationDecision::Block {
-            return Err(failed("navigation blocked by reputation hook"));
-        }
-        if self.delegate.on_navigation(&request.url) == NavigationDecision::Cancel {
-            return Err(failed("navigation cancelled by delegate"));
-        }
-        Ok(())
-    }
-
     /// Moves within the live document.
     ///
     /// Spec: WHATWG HTML §7.4.2.3.3 (fragment navigations).
-    fn navigate_to_fragment(
-        &mut self,
-        id: NavigationId,
-        request: NavigationRequest,
-        tx: Option<ResultSender<NavigationId>>,
-    ) {
+    fn navigate_to_fragment(&mut self, navigation: Navigation) {
+        let Navigation {
+            id,
+            request,
+            carried_policy,
+            reply,
+            ..
+        } = navigation;
         let fragment = Url::parse(&request.url)
             .ok()
             .and_then(|url| url.fragment().map(str::to_owned))
@@ -110,20 +162,16 @@ impl View {
                 self.waiting.insert(request_id, Waiter::Location);
             }
             Err(error) => {
-                if let Some(tx) = tx {
-                    tx.send(Err(error));
-                }
+                reply.settle(Err(error));
                 return;
             }
         }
         let url = request.url.clone();
-        self.commit_history(HistoryStep::Push, request, &url);
+        self.commit_history(HistoryStep::Push, request, carried_policy, &url);
         self.page.url.clone_from(&url);
         self.report_commit(id, url);
-        if let Some(tx) = tx {
-            tx.send(Ok(id));
-        }
-        self.delegate.on_page_state(&self.page);
+        reply.settle(Ok(id));
+        self.callbacks.notify(Notice::PageState(self.page.clone()));
         self.refresh_state();
     }
 
@@ -136,27 +184,40 @@ impl View {
         delta: i32,
         tx: ResultSender<NavigationId>,
     ) {
-        let target = isize::try_from(delta)
-            .ok()
-            .and_then(|delta| self.position.checked_add_signed(delta));
-        let Some((target, entry)) = target.and_then(|at| Some((at, self.history.get(at)?))) else {
-            tx.send(Err(failed(match delta {
+        match self.history_entry(delta) {
+            Some((position, request, carried_policy)) => self.ask_about(Navigation {
+                id,
+                request,
+                carried_policy,
+                step: HistoryStep::To(position),
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: Reply::Navigation(tx),
+                rendering: None,
+            }),
+            None => tx.send(Err(failed(match delta {
                 0 => "there is nothing to reload",
                 ..0 => "there is no earlier entry",
                 _ => "there is no later entry",
-            })));
-            return;
-        };
+            }))),
+        }
+    }
+
+    /// Where `delta` steps lead, and the request that loads it again.
+    fn history_entry(&self, delta: i32) -> Option<(usize, NavigationRequest, String)> {
+        let position = self
+            .position
+            .checked_add_signed(isize::try_from(delta).ok()?)?;
+        let entry = self.history.get(position)?;
         let mut request = entry.request.clone();
         // A same-document change left the entry at another URL.
         if request.html_override.is_none() && request.body.is_none() {
             request.url.clone_from(&entry.url);
         }
-        self.navigate(id, request, HistoryStep::To(target), Some(tx));
+        Some((position, request, entry.carried_policy.clone()))
     }
 
     /// Follows what the page's own script asked for.
-    pub(super) fn page_navigates(&mut self, pending: PendingNavigation) {
+    pub(super) fn page_navigates(&mut self, pending: &PendingNavigation) {
         let id = self.next_navigation();
         if pending.reload {
             let (_, tx) = crate::contract::PendingResult::pair();
@@ -184,13 +245,7 @@ impl View {
             return;
         };
         if url.scheme() == "javascript" {
-            let source = ae_url::percent_decode_str(url.href().split_at("javascript:".len()).1);
-            let submitted = self.submit(|session, trace| {
-                session.submit_eval(session.root_frame(), &source, trace, Instant::now())
-            });
-            if let Ok(request) = submitted {
-                self.waiting.insert(request, Waiter::Location);
-            }
+            self.run_javascript_url(&url);
             return;
         }
         // A page cannot open a top-level `data:` document in its place.
@@ -204,8 +259,8 @@ impl View {
             )
         });
         if new_window {
-            self.delegate
-                .on_new_window(&NewWindowRequest { url: url.href() });
+            self.callbacks
+                .notify(Notice::NewWindow(NewWindowRequest { url: url.href() }));
             return;
         }
         let mut request = NavigationRequest::get(url.href());
@@ -220,11 +275,33 @@ impl View {
                 }
             })
             .filter(|referrer| !(referrer.starts_with("https:") && url.scheme() == "http"));
-        self.navigate(id, request, step, None);
+        self.propose(id, request, step, Reply::Nobody);
+    }
+
+    /// Spec: WHATWG HTML §7.4.2.3.2 (the `javascript:` URL special case) and
+    /// CSP3 §4.2 (which counts it as inline script).
+    fn run_javascript_url(&mut self, url: &Url) {
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| !policy.allows_inline_handlers())
+        {
+            return;
+        }
+        let source = ae_url::percent_decode_str(url.href().split_at("javascript:".len()).1);
+        let submitted = self.submit(|session, trace| {
+            session.submit_eval(session.root_frame(), &source, trace, Instant::now())
+        });
+        if let Ok(request) = submitted {
+            self.waiting.insert(request, Waiter::Location);
+        }
     }
 
     /// Ends the navigation in flight, or interrupts the page's script.
     pub(super) fn stop(&mut self) {
+        if let Some(proposal) = self.proposal.take() {
+            proposal.reply.settle(Err(failed("navigation stopped")));
+        }
         if self.navigation.is_some() {
             self.end_navigation("navigation stopped");
         } else if let Some(session) = self.session.as_mut() {
@@ -236,32 +313,30 @@ impl View {
         let Some(navigation) = self.navigation.take() else {
             return;
         };
-        navigation.cancel.cancel();
+        navigation.cancel.store(true, Ordering::Release);
         if navigation.rendering.is_some()
             && let Some(session) = self.session.as_mut()
         {
             session.stop_frame(session.root_frame(), &mut self.trace);
         }
-        self.delegate.on_load(navigation.id, &LoadEvent::Stopped);
-        if let Some(tx) = navigation.tx {
-            tx.send(Err(failed(reason)));
-        }
+        self.callbacks
+            .notify(Notice::Load(navigation.id, LoadEvent::Stopped));
+        navigation.reply.settle(Err(failed(reason)));
     }
 
     fn fail_navigation(&mut self, error: &EmbedError) {
         let Some(navigation) = self.navigation.take() else {
             return;
         };
-        self.delegate.on_load(
+        self.last_change = Instant::now();
+        self.callbacks.notify(Notice::Load(
             navigation.id,
-            &LoadEvent::Failed {
+            LoadEvent::Failed {
                 url: navigation.request.url,
                 reason: error.to_string(),
             },
-        );
-        if let Some(tx) = navigation.tx {
-            tx.send(Err(failed(error.to_string())));
-        }
+        ));
+        navigation.reply.settle(Err(failed(error.to_string())));
     }
 
     /// Gives a fetched document to the renderer its site belongs to.
@@ -270,29 +345,32 @@ impl View {
         id: NavigationId,
         result: Result<FetchedDocument, EmbedError>,
     ) {
-        if self.navigation.as_ref().is_none_or(|at| at.id != id) {
+        let Some(navigation) = self.navigation.as_ref().filter(|at| at.id == id) else {
             return;
-        }
-        let submitted = result.and_then(|document| self.render(id, &document));
+        };
+        let carried = navigation.carried_policy.clone();
+        let submitted = result.and_then(|mut document| {
+            if !carried.is_empty() {
+                document.policy = carried;
+            }
+            self.render(id, document)
+        });
         if let Err(error) = submitted {
             self.fail_navigation(&error);
         }
     }
 
-    fn render(&mut self, id: NavigationId, document: &FetchedDocument) -> Result<(), EmbedError> {
+    fn render(&mut self, id: NavigationId, document: FetchedDocument) -> Result<(), EmbedError> {
+        // A renderer that died while nothing was asked of it has to go first.
+        self.next_exit_check = Instant::now();
+        self.check_renderer();
         let site = site_of(&document.url);
         if self.session.is_none() || self.site.as_deref() != Some(site.as_str()) {
             self.open_session(&document.url)?;
             self.site = Some(site);
         }
-        let loader = Url::parse(&document.url)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-            .and_then(|url| self.host.partition.key_for(&url))
-            .map(|key| endpoint::open(Arc::clone(&self.host.network), key))
-            .transpose()
-            .map_err(|err| failed(err.to_string()))?;
-        self.resized = false;
+        let loader = self.loader_for(&document)?;
+        self.told = self.extent;
         self.ticking = false;
         self.next_tick = None;
         let extent = self.extent;
@@ -313,9 +391,32 @@ impl View {
         })?;
         self.waiting.insert(request, Waiter::Load(id));
         if let Some(navigation) = self.navigation.as_mut() {
-            navigation.rendering = Some((request, document.url.clone()));
+            navigation.rendering = Some(Rendering {
+                url: document.url,
+                policy: document.policy,
+            });
         }
         Ok(())
+    }
+
+    /// The loader endpoint of a network document, bound to its origin and this
+    /// view's partition before the renderer sees it.
+    fn loader_for(&self, document: &FetchedDocument) -> Result<Option<DocumentLoader>, EmbedError> {
+        let Some(key) = Url::parse(&document.url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .and_then(|url| {
+                NetworkPartitionKey::from_urls(self.host.storage_partition, &url, &url)
+            })
+        else {
+            return Ok(None);
+        };
+        let endpoint = endpoint::open(Arc::clone(&self.host.network), key)
+            .map_err(|err| failed(err.to_string()))?;
+        Ok(Some(DocumentLoader {
+            endpoint,
+            policy: document.policy.clone(),
+        }))
     }
 
     /// Moves the view to the renderer of `url`'s site.
@@ -329,7 +430,7 @@ impl View {
         }
         let mut session = IsolatedSession::with_browser_kernel(
             Arc::clone(&self.host.kernel),
-            self.host.partition.storage_id,
+            self.host.storage_partition,
             url,
             IsolationMode::Site,
         )
@@ -367,18 +468,30 @@ impl View {
         let Some(navigation) = self.navigation.take() else {
             return;
         };
-        let url = navigation
-            .rendering
-            .map_or_else(|| navigation.request.url.clone(), |(_, url)| url);
+        let rendering = navigation.rendering.unwrap_or_else(|| Rendering {
+            url: navigation.request.url.clone(),
+            policy: String::new(),
+        });
+        let url = rendering.url;
         self.epoch = Instant::now();
+        self.last_change = self.epoch;
         self.committed_url.clone_from(&url);
+        self.policy = document_policy(&rendering.policy, &url);
+        self.policy_header = rendering.policy;
         self.page = PageState {
             url: url.clone(),
             ..PageState::default()
         };
         self.document = empty_document_state();
-        self.host.telemetry.set_renderer(self.id, frame.os_process_id);
-        let scroll = self.commit_history(navigation.step, navigation.request, &url);
+        self.host
+            .telemetry
+            .set_renderer(self.id, frame.os_process_id);
+        let scroll = self.commit_history(
+            navigation.step,
+            navigation.request,
+            navigation.carried_policy,
+            &url,
+        );
         self.present(&frame);
         self.report_commit(id, url);
         if scroll != (0, 0) {
@@ -390,11 +503,9 @@ impl View {
                 self.waiting.insert(request, Waiter::Frame);
             }
         }
-        self.delegate.on_page_state(&self.page);
+        self.callbacks.notify(Notice::PageState(self.page.clone()));
         self.refresh_state();
-        if let Some(tx) = navigation.tx {
-            tx.send(Ok(id));
-        }
+        navigation.reply.settle(Ok(id));
     }
 
     fn report_commit(&self, id: NavigationId, url: String) {
@@ -402,9 +513,9 @@ impl View {
             can_go_back: self.position > 0,
             can_go_forward: self.position + 1 < self.history.len(),
         };
-        self.delegate
-            .on_load(id, &LoadEvent::Committed { url, history });
-        self.delegate.on_load(id, &LoadEvent::Finished);
+        self.callbacks
+            .notify(Notice::Load(id, LoadEvent::Committed { url, history }));
+        self.callbacks.notify(Notice::Load(id, LoadEvent::Finished));
     }
 
     /// Applies `step` and returns the scroll offset to restore.
@@ -412,10 +523,12 @@ impl View {
         &mut self,
         step: HistoryStep,
         request: NavigationRequest,
+        carried_policy: String,
         url: &str,
     ) -> (i32, i32) {
         let mut entry = HistoryEntry {
             request,
+            carried_policy,
             url: url.to_owned(),
             scroll: (0, 0),
         };
@@ -452,7 +565,8 @@ fn js_string(text: &str) -> String {
                 out.push(character);
             }
             '\u{2028}' | '\u{2029}' | '\0'..='\u{1f}' => {
-                out.push_str(&format!("\\u{:04x}", u32::from(character)));
+                // Writing to a string cannot fail.
+                let _ = write!(out, "\\u{:04x}", u32::from(character));
             }
             _ => out.push(character),
         }

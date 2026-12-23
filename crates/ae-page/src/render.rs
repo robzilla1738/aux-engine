@@ -109,6 +109,7 @@ use ae_base::NodeSlot;
 use ae_base::phase_trace::{self, Phase, PhaseTrace};
 use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, PhysicalRect};
+use ae_net::document_policy::DocumentPolicy;
 use ae_paint::{BuildDiagnostics, PaintError};
 use ae_raster::{LinearColor, RasterError};
 use ae_render_tree::{CascadeCache, StyleMap};
@@ -199,6 +200,9 @@ pub struct RenderOptions {
     pub network: NetworkPolicy,
     /// Transport for this document's loads; `None` uses the process default.
     pub network_profile: Option<crate::load::net_loader::NetworkProfile>,
+    /// The policy the document was served with, which its loads and scripts
+    /// are held to.
+    pub content_security_policy: Option<Arc<DocumentPolicy>>,
     /// Wall-clock budget for the animation-frame pump, after the document's
     /// scripts and `load`.
     ///
@@ -245,6 +249,7 @@ impl RenderOptions {
             scroll: None,
             network: NetworkPolicy::default(),
             network_profile: None,
+            content_security_policy: None,
             animation_pump_budget: None,
             subresource_cache: None,
             non_blocking_subresources: false,
@@ -273,6 +278,7 @@ impl RenderOptions {
             scroll: None,
             network: NetworkPolicy::default(),
             network_profile: None,
+            content_security_policy: None,
             animation_pump_budget: None,
             subresource_cache: None,
             non_blocking_subresources: false,
@@ -1064,6 +1070,10 @@ pub fn render_url_with_profile(
         )?;
         let mut options = options.clone();
         phase_trace::record_page_url(&document.final_url);
+        options.content_security_policy = crate::load::policy::document_policy(
+            &document.content_security_policy,
+            &document.final_url,
+        );
         options.document_url = Some(document.final_url);
         options.document_dir = None;
         options.server_root = None;

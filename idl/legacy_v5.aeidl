@@ -17,6 +17,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
     const MAX_FORM_BODY_BYTES = 65536;
     const MAX_CHUNK_BYTES = 65536;
     const MAX_RING_DAMAGE = 8;
+    const MAX_POLICY_BYTES = 65536;
 
     enum LegacyShutdownReason {
         Clean = 0,
@@ -396,6 +397,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
         }
         AttachLoader = 26 {
             view: ViewId,
+            policy: string[MAX_POLICY_BYTES],
         }
     }
 

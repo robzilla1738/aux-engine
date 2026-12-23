@@ -16,6 +16,7 @@ const MAX_FIND_MATCHES: u32 = 1024;
 const MAX_FORM_BODY_BYTES: u32 = 65536;
 const MAX_CHUNK_BYTES: u32 = 65536;
 const MAX_RING_DAMAGE: u32 = 8;
+const MAX_POLICY_BYTES: u32 = 65536;
 
 legacy_shutdown_reason = {
     tag: u8,
@@ -311,7 +312,7 @@ legacy_kernel_frame = {
         23 => { view: view_id, nav: nav_id, request: u64le, op: legacy_dom_op }, // Dom
         24 => { bytes: u32le }, // AttachFonts
         25 => { view: view_id, nav: nav_id, task: task_id, request: u64le, url: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>, html_bytes: u32le, scroll_x: u32le, scroll_y: u32le, first_frame: u64le }, // LoadDocumentShm
-        26 => { view: view_id }, // AttachLoader
+        26 => { view: view_id, policy: utf8_bytes<len: u32le | { 0..=MAX_POLICY_BYTES }> }, // AttachLoader
     },
 }
 

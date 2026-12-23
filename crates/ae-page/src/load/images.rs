@@ -11,7 +11,7 @@ use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError};
 
-use super::page_loader::PageLoader;
+use super::page_loader::{PageLoader, ResourceUse};
 use super::{collect_img_urls, collect_page_urls};
 
 /// Default byte budget for retained decoded RGBA8 images (64 MiB).
@@ -573,6 +573,7 @@ pub(crate) fn load_page_images(
     if let Some(loader) = loader {
         let mut hrefs = super::img_references(document, media)?;
         hrefs.extend(style_image_references(styles));
+        hrefs.retain(|href| loader.permits(ResourceUse::Image, href));
         if let Some(cached) = cache.as_deref_mut() {
             hrefs.retain(|raw| {
                 loader

@@ -1,0 +1,486 @@
+#![forbid(unsafe_code)]
+//! HOST-11b: what an embedder can rely on from the multi-process runtime, with
+//! real sandboxed renderers and real loopback servers.
+
+mod support;
+
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use ae_browser::contract::{
+    AgentAction, AsyncViewDelegate, AsyncWebView, CrashInfo, DataKinds, HostSurface, LoadEvent,
+    NavigationDecision, NavigationId, NavigationRequest, PartitionSpec, ScriptWorld, Timestamp,
+};
+use support::{Fixture, Response, Server, TestResult, evaluate, headless, navigate, pixel, within};
+
+#[test]
+fn requests_made_of_a_shut_down_engine_settle() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, "data:text/html,<title>x</title>")?;
+    fixture.engine.shutdown()?;
+    let late = view.clone();
+    let answered = within(Duration::from_secs(20), move || {
+        late.evaluate(ScriptWorld::Main, "1").wait().is_err()
+    })?;
+    assert!(answered, "a view of a shut down engine cannot evaluate");
+    within(Duration::from_secs(20), move || {
+        let _ = view.navigate(NavigationRequest::get("about:blank")).wait();
+        let _ = view.close();
+    })?;
+    Ok(())
+}
+
+/// Calls back into its view, waiting for the answers.
+#[derive(Debug)]
+struct Reentrant {
+    view: std::sync::OnceLock<AsyncWebView>,
+    seen: std::sync::Mutex<mpsc::Sender<&'static str>>,
+}
+
+impl Reentrant {
+    fn use_view(&self, from: &'static str) {
+        let Some(view) = self.view.get() else {
+            return;
+        };
+        let _ = view.resize(200, 120, 1.0);
+        let _ = view.renderer_os_pid();
+        if view.evaluate(ScriptWorld::Main, "1").wait().is_ok()
+            && let Ok(seen) = self.seen.lock()
+        {
+            let _ = seen.send(from);
+        }
+    }
+}
+
+impl AsyncViewDelegate for Reentrant {
+    fn on_navigation(&self, url: &str) -> NavigationDecision {
+        if url.contains("second") {
+            self.use_view("on_navigation");
+        }
+        NavigationDecision::Allow
+    }
+
+    fn on_load(&self, _navigation: NavigationId, event: &LoadEvent) {
+        if matches!(event, LoadEvent::Committed { url, .. } if url.contains("second")) {
+            self.use_view("on_load");
+        }
+    }
+}
+
+#[test]
+fn a_delegate_may_call_back_into_its_view() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (sender, seen) = mpsc::channel();
+    let delegate = Arc::new(Reentrant {
+        view: std::sync::OnceLock::new(),
+        seen: std::sync::Mutex::new(sender),
+    });
+    let (view, _) = fixture.view_with(headless(), delegate.clone())?;
+    delegate.view.set(view.clone()).map_err(|_| "set twice")?;
+    navigate(&view, "data:text/html,<title>first</title>")?;
+    navigate(&view, "data:text/html,<title>second</title>")?;
+    for expected in ["on_navigation", "on_load"] {
+        let from = seen
+            .recv_timeout(Duration::from_secs(20))
+            .map_err(|_| format!("{expected} never got its answer"))?;
+        assert_eq!(from, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_page_loads_its_stylesheet_script_and_image() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/page" => Response::html(
+            "<!doctype html><title>sub</title><link rel=stylesheet href=/sheet.css>\
+             <body style=margin:0><img src=/dot.png width=40 height=40>\
+             <script src=/code.js></script>",
+        ),
+        "/sheet.css" => Response::new("text/css", "body{background:rgb(0,128,0)}"),
+        "/code.js" => Response::new("text/javascript", "globalThis.EXTERNAL = 1"),
+        "/dot.png" => Response::png([0, 0, 255, 255]),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, sink) = fixture.view()?;
+    navigate(&view, &server.url("/page"))?;
+    assert_eq!(evaluate(&view, "String(globalThis.EXTERNAL)")?, "1");
+    let frame = sink.last()?;
+    assert_eq!(pixel(&frame, 10, 10)?, [0, 0, 255], "the image");
+    assert_eq!(pixel(&frame, 100, 100)?, [0, 128, 0], "the stylesheet");
+    Ok(())
+}
+
+#[test]
+fn a_policy_that_names_no_script_source_runs_no_script() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/page" => Response::html(
+            "<!doctype html><title>csp</title>\
+             <script>document.title = 'inline ran'</script>\
+             <script src=/code.js></script>\
+             <body onload=\"document.title = 'handler ran'\">",
+        )
+        .header("Content-Security-Policy", "script-src 'none'"),
+        "/code.js" => Response::new("text/javascript", "document.title = 'external ran'"),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/page"))?;
+    assert_eq!(evaluate(&view, "document.title")?, "csp");
+    assert!(
+        !server.saw("/code.js"),
+        "a blocked script must not be requested"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_policy_allows_what_it_names_and_nothing_else() -> TestResult {
+    let other = Server::start(|_| Response::png([255, 0, 0, 255]))?;
+    let elsewhere = other.url("/tracker.png");
+    let server = Server::start(move |path| {
+        match path {
+        "/page" => Response::html(&format!(
+            "<!doctype html><title>csp</title>\
+             <script>globalThis.PLAIN = 1</script>\
+             <script nonce=n0>globalThis.NAMED = 1;\
+               try {{ eval('globalThis.EVAL = 1') }} catch (error) {{ globalThis.BLOCKED = error.name }}\
+               try {{ new Function('globalThis.FN = 1')() }} catch (error) {{}}\
+               setTimeout('globalThis.TIMER = 1', 0);</script>\
+             <img src=\"{elsewhere}\"><img src=/own.png>"
+        ))
+        .header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'nonce-n0'",
+        ),
+        "/own.png" => Response::png([0, 0, 255, 255]),
+        _ => Response::missing(),
+    }
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/page"))?;
+    let report = "[globalThis.PLAIN, globalThis.NAMED, globalThis.EVAL, globalThis.BLOCKED, \
+                   globalThis.FN, globalThis.TIMER].join(' ')";
+    assert_eq!(evaluate(&view, report)?, " 1  EvalError  ");
+    assert!(server.saw("/own.png"));
+    assert!(!other.saw("/tracker.png"), "another origin is not allowed");
+    Ok(())
+}
+
+#[test]
+fn a_download_is_not_rendered_as_a_page() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/page" => Response::html("<!doctype html><title>page</title>"),
+        "/file" => Response::new(
+            "application/octet-stream",
+            "<script>document.title='ran'</script>",
+        )
+        .header("Content-Disposition", "attachment; filename=x.bin"),
+        "/saved.html" => Response::html("<script>document.title='ran'</script>")
+            .header("Content-Disposition", "attachment"),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/page"))?;
+    for path in ["/file", "/saved.html"] {
+        assert!(navigate(&view, &server.url(path)).is_err(), "{path}");
+        assert_eq!(evaluate(&view, "document.title")?, "page", "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_data_url_is_percent_decoded() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(
+        &view,
+        "data:text/html,%3Ctitle%3Edecoded%3C/title%3E%3Cp%3Ea%20b",
+    )?;
+    assert_eq!(
+        evaluate(&view, "document.title + '|' + document.body.textContent")?,
+        "decoded|a b"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Crashes(std::sync::Mutex<mpsc::Sender<String>>);
+
+impl AsyncViewDelegate for Crashes {
+    fn on_crash(&self, info: &CrashInfo) {
+        if let Ok(sender) = self.0.lock() {
+            let _ = sender.send(info.url.clone());
+        }
+    }
+}
+
+#[test]
+fn a_crashed_page_is_reported_and_can_be_loaded_again() -> TestResult {
+    let server = Server::start(|_| Response::html("<!doctype html><title>alive</title>"))?;
+    let fixture = Fixture::new()?;
+    let (sender, crashes) = mpsc::channel();
+    let delegate = Arc::new(Crashes(std::sync::Mutex::new(sender)));
+    let (view, _) = fixture.view_with(headless(), delegate)?;
+    let url = server.url("/page");
+    navigate(&view, &url)?;
+    let pid = view.renderer_os_pid().ok_or("no renderer")?;
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()?;
+    assert!(killed.success());
+    let reported = crashes
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "on_crash was never called")?;
+    assert_eq!(reported, url);
+    within(Duration::from_secs(30), move || {
+        navigate(&view, &url).map_err(|e| e.to_string())?;
+        let title = evaluate(&view, "document.title").map_err(|e| e.to_string())?;
+        assert_eq!(title, "alive");
+        Ok::<_, String>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn a_slow_server_holds_only_its_own_view() -> TestResult {
+    let server = Server::start(|_| {
+        std::thread::sleep(Duration::from_secs(15));
+        Response::html("<title>slow</title>")
+    })?;
+    let fixture = Fixture::new()?;
+    let (slow, _) = fixture.view()?;
+    let (quick, _) = fixture.view()?;
+    navigate(&quick, "data:text/html,<title>quick</title>")?;
+    let pending = slow.navigate(NavigationRequest::get(server.url("/")));
+    let started = Instant::now();
+    assert_eq!(evaluate(&quick, "document.title")?, "quick");
+    navigate(&quick, "data:text/html,<title>again</title>")?;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    within(Duration::from_secs(10), move || {
+        let _ = slow.close();
+        drop(pending);
+    })?;
+    Ok(())
+}
+
+#[test]
+fn a_looping_page_holds_only_its_own_view() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (stuck, _) = fixture.view()?;
+    let (quick, _) = fixture.view()?;
+    navigate(&stuck, "data:text/html,<title>stuck</title>")?;
+    navigate(&quick, "data:text/html,<title>quick</title>")?;
+    let spinning = stuck.evaluate(ScriptWorld::Main, "while (true) {}");
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    assert_eq!(evaluate(&quick, "document.title")?, "quick");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    within(Duration::from_secs(20), move || {
+        let _ = stuck.close();
+        drop(spinning);
+    })?;
+    Ok(())
+}
+
+#[test]
+fn resize_delivers_a_frame_of_the_new_size() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, sink) = fixture.view()?;
+    navigate(&view, "data:text/html,<body style=margin:0>x")?;
+    view.resize(400, 300, 1.0)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while {
+        let frame = sink.last()?;
+        (frame.width, frame.height) != (400, 300)
+    } {
+        assert!(Instant::now() < deadline, "no frame of the new size");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(evaluate(&view, "String(innerWidth)")?, "400");
+    Ok(())
+}
+
+#[test]
+fn waiting_for_idle_waits_for_work_the_page_has_scheduled() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, "data:text/html,<title>first</title>")?;
+    evaluate(&view, "setTimeout(() => { document.title = 'later' }, 300)")?;
+    let result = view.perform(AgentAction::WaitIdle).wait()?;
+    assert!(result.ok);
+    assert_eq!(evaluate(&view, "document.title")?, "later");
+    Ok(())
+}
+
+#[test]
+fn what_is_not_built_yet_says_so() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let partition = &fixture.partition;
+    assert!(
+        partition
+            .clear_data(DataKinds::STORAGE, Timestamp::epoch())
+            .is_err(),
+        "page storage cannot be cleared yet"
+    );
+    assert!(
+        partition
+            .clear_data(DataKinds::COOKIES, Timestamp::from_unix_ms(1))
+            .is_err(),
+        "clearing a time range is not built"
+    );
+    partition.clear_data(DataKinds::COOKIES, Timestamp::epoch())?;
+    assert!(
+        fixture
+            .engine
+            .partition(PartitionSpec::persistent("profile"))
+            .is_err(),
+        "nothing is written to disk yet"
+    );
+    for surface in [
+        HostSurface::Wayland {
+            display: None,
+            surface_id: 1,
+        },
+        HostSurface::OffscreenGpu {
+            width: 64,
+            height: 64,
+        },
+    ] {
+        assert!(
+            fixture
+                .view_with(
+                    surface,
+                    Arc::new(ae_browser::contract::DefaultAsyncDelegate)
+                )
+                .is_err(),
+            "only CPU frames are delivered"
+        );
+    }
+    assert!(
+        view.attach_audio_tap(Arc::new(support::Silence)).is_err(),
+        "there is no audio output"
+    );
+    assert!(
+        fixture
+            .engine
+            .extensions()
+            .install(support::extension())
+            .is_err(),
+        "extensions are not run"
+    );
+    Ok(())
+}
+
+/// The renderer is reused for the next document of a site, with a loader of its
+/// own.
+#[test]
+fn each_document_of_a_reused_renderer_loads_its_own_resources() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/one" => Response::html("<!doctype html><script src=/one.js></script>"),
+        "/two" => Response::html("<!doctype html><script src=/two.js></script>"),
+        "/one.js" => Response::new("text/javascript", "document.title = 'one'"),
+        "/two.js" => Response::new("text/javascript", "document.title = 'two'"),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let mut processes = Vec::new();
+    for path in ["one", "two", "one"] {
+        navigate(&view, &server.url(&format!("/{path}")))?;
+        assert_eq!(evaluate(&view, "document.title")?, path);
+        processes.push(view.renderer_os_pid().ok_or("no renderer")?);
+    }
+    assert!(
+        processes.windows(2).all(|pair| pair[0] == pair[1]),
+        "{processes:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_page_script_can_post_a_body_and_read_a_large_response() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/page" => Response::html("<!doctype html><title>post</title>"),
+        "/large" => Response::new("text/plain", &"x".repeat(2 * 1024 * 1024)),
+        "/echo" => Response::new("text/plain", "received"),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/page"))?;
+    evaluate(
+        &view,
+        "fetch('/echo', { method: 'POST', body: 'y'.repeat(1 << 20) })\
+           .then(r => r.text()).then(t => globalThis.ECHO = t, e => globalThis.ECHO = String(e));\
+         fetch('/large').then(r => r.text())\
+           .then(t => globalThis.LARGE = t.length, e => globalThis.LARGE = String(e));",
+    )?;
+    assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+    assert_eq!(
+        evaluate(&view, "globalThis.ECHO + ' ' + globalThis.LARGE")?,
+        "received 2097152"
+    );
+    assert!(server.saw("/echo"));
+    Ok(())
+}
+
+#[test]
+fn stop_ends_a_load_that_waits_for_a_subresource() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/page" => Response::html("<!doctype html><script src=/never.js></script>"),
+        "/never.js" => {
+            std::thread::sleep(Duration::from_secs(60));
+            Response::new("text/javascript", "")
+        }
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, "data:text/html,<title>before</title>")?;
+    let pending = view.navigate(NavigationRequest::get(server.url("/page")));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !server.saw("/never.js") {
+        assert!(Instant::now() < deadline, "the script was never requested");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    view.stop();
+    let outcome = within(Duration::from_secs(10), move || pending.wait())?;
+    assert!(outcome.is_err(), "{outcome:?}");
+    navigate(&view, "data:text/html,<title>after</title>")?;
+    assert_eq!(evaluate(&view, "document.title")?, "after");
+    Ok(())
+}
+
+#[test]
+fn clearing_cookies_removes_them() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/set" => Response::html("<!doctype html>").header("Set-Cookie", "who=me; Path=/"),
+        _ => Response::html("<!doctype html><title>page</title>"),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/set"))?;
+    navigate(&view, &server.url("/before"))?;
+    assert!(server.sent_cookie("/before"), "the cookie was not kept");
+    fixture
+        .partition
+        .clear_data(DataKinds::COOKIES, Timestamp::epoch())?;
+    navigate(&view, &server.url("/after"))?;
+    assert!(!server.sent_cookie("/after"), "the cookie was still sent");
+    Ok(())
+}

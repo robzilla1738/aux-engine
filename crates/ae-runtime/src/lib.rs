@@ -106,7 +106,10 @@ pub const WINDOW_NAMED_ELEMENTS: &str = "\
     }\
   } catch (e) {}\
 })()";
-pub use scripts::{ClassicScriptLoad, ClassicScriptReport, SCRIPT_ELEMENT_REFLECTION};
+pub use ae_js_vm::CodePolicy;
+pub use scripts::{
+    ClassicScriptLoad, ClassicScriptReport, SCRIPT_ELEMENT_REFLECTION, ScriptPolicy,
+};
 pub use storage::{
     DEFAULT_STORAGE_QUOTA, LocalStorageBackend, StorageContext, StorageEstimate, TraversableId,
     WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId, WebStorageError, WebStorageEvent,
@@ -186,6 +189,8 @@ pub struct WindowProxy {
     /// Spec: WHATWG HTML §4.12.1, the script element's "already started" and
     /// preparation-time semantics.
     classic_scripts_prepared: HashSet<ae_base::NodeSlot>,
+    /// What the document's policy lets its scripts do.
+    script_policy: Option<Rc<dyn ScriptPolicy>>,
     /// `true` while the window is draining dynamic script elements. The host
     /// queues during a mutation, so the drain is the only re-entry point; the
     /// flag keeps a nested evaluation from starting a second drain.
@@ -351,6 +356,7 @@ impl WindowProxy {
             transitions_running: false,
             console,
             classic_scripts_prepared: HashSet::new(),
+            script_policy: None,
             draining_scripts: false,
             current_script_bridge: false,
             url_base: String::new(),
@@ -1294,6 +1300,12 @@ impl WindowProxy {
     /// Installs the embedder loader backing `<script type="module">` and dynamic `import()`.
     pub fn set_module_loader(&mut self, loader: impl Fn(&str) -> Result<String, String> + 'static) {
         self.realm.set_module_loader(loader);
+    }
+
+    /// Holds the document's scripts to `policy`. Set it before any of them runs.
+    pub fn set_script_policy(&mut self, policy: Rc<dyn ScriptPolicy>) {
+        self.realm.set_code_policy(policy.code_policy());
+        self.script_policy = Some(policy);
     }
 
     /// Prepares queued script elements with the inert loader.

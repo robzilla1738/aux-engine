@@ -151,6 +151,8 @@ pub struct Embed {
     prepared_scripts: std::collections::HashSet<NodeSlot>,
     loaded_links: std::collections::HashSet<NodeSlot>,
     module_index: usize,
+    /// What the document's policy lets its scripts do.
+    script_policy: Option<std::rc::Rc<dyn ae_runtime::ScriptPolicy>>,
     script_loader: ScriptLoaderSlot,
 }
 
@@ -207,6 +209,7 @@ impl Embed {
             prepared_scripts: std::collections::HashSet::new(),
             loaded_links: std::collections::HashSet::new(),
             module_index: 0,
+            script_policy: None,
             script_loader: ScriptLoaderSlot(None),
         })
     }
@@ -513,6 +516,43 @@ impl Embed {
         self.session.set_module_loader(loader);
     }
 
+    /// Holds the document's scripts to `policy`. Set it before
+    /// [`Self::run_document_scripts`].
+    pub fn set_script_policy(&mut self, policy: std::rc::Rc<dyn ae_runtime::ScriptPolicy>) {
+        self.session.set_code_policy(policy.code_policy());
+        self.script_policy = Some(policy);
+    }
+
+    /// Whether the document's policy lets this script element run.
+    ///
+    /// Spec: WHATWG HTML §4.12.1.1 (prepare the script element), the Content
+    /// Security Policy steps.
+    fn policy_allows(&self, script: &PendingScript, parser_inserted: bool) -> bool {
+        let Some(policy) = &self.script_policy else {
+            return true;
+        };
+        // The `nonce` attribute reads empty once the DOM has taken its value
+        // (HTML §2.5.6, nonce hiding).
+        let nonce_of = |slot: NodeSlot| -> Option<String> {
+            let document = self.document.as_ref()?.try_borrow().ok()?;
+            document.cryptographic_nonce(slot).ok()
+        };
+        match script {
+            PendingScript::Inline { slot, text } | PendingScript::ModuleInline { slot, text } => {
+                policy.allows_inline(nonce_of(*slot).as_deref(), text)
+            }
+            PendingScript::ImportMap {
+                slot,
+                external: false,
+                text,
+            } => policy.allows_inline(nonce_of(*slot).as_deref(), text),
+            PendingScript::External { slot, src } | PendingScript::ModuleExternal { slot, src } => {
+                policy.allows_external(src, nonce_of(*slot).as_deref(), parser_inserted)
+            }
+            PendingScript::ImportMap { external: true, .. } | PendingScript::Skipped => true,
+        }
+    }
+
     /// Installs the embedder transport backing `fetch()` and `XMLHttpRequest`
     /// (WHATWG Fetch §5.6 & WHATWG XHR §4).
     pub fn install_fetch_host(&mut self, host: Box<dyn FetchHost>) {
@@ -571,11 +611,11 @@ impl Embed {
             };
             self.execute_pending_scripts(
                 pending,
-                EMBED_SCRIPT_FUEL,
                 &base_str,
                 &mut module_index,
                 resolve,
                 &mut report,
+                false,
             );
         }
         self.prepared_scripts = prepared;
@@ -682,18 +722,19 @@ impl Embed {
         // Spec: WHATWG HTML §4.12.1 — run initial scripts in document order
         // (with deferred external & module scripts after immediate scripts),
         // then drain dynamically inserted scripts up to MAX_DYNAMIC_ROUNDS.
-        for _ in 0..MAX_DYNAMIC_ROUNDS {
+        for round in 0..MAX_DYNAMIC_ROUNDS {
             let pending = self.collect_unprepared_scripts(&mut prepared)?;
             if pending.is_empty() {
                 break;
             }
             self.execute_pending_scripts(
                 pending,
-                EMBED_SCRIPT_FUEL,
                 &base_str,
                 &mut module_index,
                 resolve_external,
                 &mut report,
+                // Later rounds find what the earlier scripts inserted.
+                round == 0,
             );
         }
 
@@ -713,11 +754,11 @@ impl Embed {
             }
             self.execute_pending_scripts(
                 pending,
-                EMBED_SCRIPT_FUEL,
                 &base_str,
                 &mut module_index,
                 resolve_external,
                 &mut report,
+                false,
             );
         }
         self.prepared_scripts = prepared;
@@ -752,18 +793,29 @@ impl Embed {
     fn execute_pending_scripts(
         &mut self,
         pending: Vec<PendingScript>,
-        fuel: u64,
         base_str: &str,
         module_index: &mut usize,
         resolve_external: &mut dyn FnMut(&str) -> Option<String>,
         report: &mut ScriptRunReport,
+        parser_inserted: bool,
     ) {
         for script in pending {
+            if !self.policy_allows(&script, parser_inserted) {
+                report.skipped = report.skipped.saturating_add(1);
+                // A blocked external script fails its fetch.
+                if let PendingScript::External { slot, .. }
+                | PendingScript::ModuleExternal { slot, .. } = script
+                    && let Err(error) = self.session.fire_element_error(node_handle(slot))
+                {
+                    report.errors.push(error.to_string());
+                }
+                continue;
+            }
             match script {
                 PendingScript::Skipped => {
                     report.skipped = report.skipped.saturating_add(1);
                 }
-                PendingScript::ImportMap { external, text } => {
+                PendingScript::ImportMap { external, text, .. } => {
                     if external {
                         report
                             .errors
@@ -776,7 +828,7 @@ impl Embed {
                 }
                 PendingScript::Inline { slot, text } => {
                     let handle = node_handle(slot);
-                    self.session.set_instruction_fuel(fuel);
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                     let _ = self.session.set_current_script(Some(handle));
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self.session.run_script(&text) {
@@ -789,13 +841,13 @@ impl Embed {
                     let handle = node_handle(slot);
                     let Some(text) = resolve_external(&src) else {
                         report.errors.push(format!("cannot load script {src}"));
-                        self.session.set_instruction_fuel(fuel);
+                        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                         if let Err(error) = self.session.fire_element_error(handle) {
                             report.errors.push(error.to_string());
                         }
                         continue;
                     };
-                    self.session.set_instruction_fuel(fuel);
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                     let _ = self.session.set_current_script(Some(handle));
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self.session.run_script(&text) {
@@ -810,7 +862,7 @@ impl Embed {
                 PendingScript::ModuleInline { slot, text } => {
                     *module_index += 1;
                     let entry = format!("{base_str}#inline-module-{}", *module_index);
-                    self.session.set_instruction_fuel(fuel);
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                     let _ = self.session.set_current_script(None);
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self.session.eval_page_module(&entry, Some(&text)) {
@@ -826,7 +878,7 @@ impl Embed {
                         .and_then(|base| ae_url::Url::parse_with_base(&src, Some(&base)).ok())
                         .map_or_else(|| src.clone(), |u| u.href());
                     let preloaded = resolve_external(&src).or_else(|| resolve_external(&resolved));
-                    self.session.set_instruction_fuel(fuel);
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                     let _ = self.session.set_current_script(None);
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self
@@ -1208,7 +1260,11 @@ enum PendingScript {
     /// External classic `src`, resolved by the caller's loader.
     External { slot: NodeSlot, src: String },
     /// `<script type="importmap">` JSON block (WHATWG HTML §8.1.6.5).
-    ImportMap { external: bool, text: String },
+    ImportMap {
+        slot: NodeSlot,
+        external: bool,
+        text: String,
+    },
     /// Inline `<script type="module">` source text.
     ModuleInline { slot: NodeSlot, text: String },
     /// External `<script type="module" src="...">`.
@@ -1530,6 +1586,7 @@ fn collect_pending_scripts(
                     Some("importmap") => {
                         let text = document.text_content(slot).map_err(EmbedError::Document)?;
                         import_maps.push(PendingScript::ImportMap {
+                            slot,
                             external: src.is_some(),
                             text,
                         });

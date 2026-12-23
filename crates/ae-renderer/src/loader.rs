@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::net::Shutdown;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,7 +41,6 @@ struct Loads {
 #[derive(Debug)]
 pub(crate) struct LoaderClient {
     channel: Mutex<RendererChannel>,
-    socket: UnixStream,
     loads: Mutex<Loads>,
     next: AtomicU64,
 }
@@ -64,8 +62,7 @@ impl LoaderClient {
         let socket = UnixStream::from(endpoint);
         let reader = RendererChannel::from_stream(socket.try_clone()?);
         let client = Arc::new(Self {
-            channel: Mutex::new(RendererChannel::from_stream(socket.try_clone()?)),
-            socket,
+            channel: Mutex::new(RendererChannel::from_stream(socket)),
             loads: Mutex::new(Loads::default()),
             next: AtomicU64::new(1),
         });
@@ -159,9 +156,11 @@ impl LoaderClient {
 }
 
 impl Drop for LoaderClient {
-    /// Ends the endpoint, which cancels whatever the browser still loads for it.
+    /// Says goodbye with an empty frame. The browser then closes the endpoint,
+    /// which cancels what it still loads and ends the reader thread: the
+    /// sandbox does not let this process shut the socket down itself.
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        let _ = locked(&self.channel).send_raw(&[]);
     }
 }
 
@@ -221,7 +220,8 @@ impl LoaderClient {
                 None,
             );
         }
-        let (mut pipe, theirs) = UnixStream::pair().map_err(transport_error)?;
+        // A pipe: the sandbox lets this process make no socket.
+        let (theirs, mut pipe) = std::io::pipe().map_err(transport_error)?;
         self.send(
             wire::ClientToNetwork::Start {
                 load_id,

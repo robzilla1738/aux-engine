@@ -436,7 +436,8 @@ pub struct PageSnapshotBlob {
     pub format_version: u16,
     /// Serialized document URL.
     pub url: String,
-    /// Raw encoded payload bytes (`AEBS` magic + version + length-prefixed URL & HTML).
+    /// Raw encoded payload bytes (`AEBS` magic, version, then the length-prefixed
+    /// URL, HTML and, when the document had one, `Content-Security-Policy`).
     pub bytes: Vec<u8>,
 }
 
@@ -446,6 +447,12 @@ impl PageSnapshotBlob {
     /// # Errors
     /// Returns [`EmbedError::Response`] if the payload exceeds [`MAX_SNAPSHOT_BYTES`].
     pub fn encode(url: &str, html: &str) -> Result<Self, EmbedError> {
+        Self::encode_document(url, html, "")
+    }
+
+    /// [`Self::encode`] for a document served with a policy, which has to come
+    /// back with it: the scripts it blocked are still in the markup.
+    pub(crate) fn encode_document(url: &str, html: &str, policy: &str) -> Result<Self, EmbedError> {
         let url_bytes = url.as_bytes();
         let html_bytes = html.as_bytes();
         let total = 4_usize
@@ -453,7 +460,9 @@ impl PageSnapshotBlob {
             .saturating_add(4)
             .saturating_add(url_bytes.len())
             .saturating_add(4)
-            .saturating_add(html_bytes.len());
+            .saturating_add(html_bytes.len())
+            .saturating_add(4)
+            .saturating_add(policy.len());
         if total > MAX_SNAPSHOT_BYTES {
             return Err(EmbedError::Response("page snapshot exceeds 32 MiB".into()));
         }
@@ -468,6 +477,12 @@ impl PageSnapshotBlob {
         bytes.extend_from_slice(url_bytes);
         bytes.extend_from_slice(&html_len.to_le_bytes());
         bytes.extend_from_slice(html_bytes);
+        if !policy.is_empty() {
+            let policy_len = u32::try_from(policy.len())
+                .map_err(|_| EmbedError::Response("snapshot policy too long".into()))?;
+            bytes.extend_from_slice(&policy_len.to_le_bytes());
+            bytes.extend_from_slice(policy.as_bytes());
+        }
         Ok(Self {
             format_version: SNAPSHOT_FORMAT_VERSION,
             url: url.to_owned(),
@@ -480,6 +495,11 @@ impl PageSnapshotBlob {
     /// # Errors
     /// Returns [`EmbedError::Response`] on malformed headers, versions, or bounds.
     pub fn decode(&self) -> Result<(String, String), EmbedError> {
+        self.decode_document().map(|(url, html, _)| (url, html))
+    }
+
+    /// `(url, html, policy)` of this blob.
+    pub(crate) fn decode_document(&self) -> Result<(String, String, String), EmbedError> {
         if self.bytes.len() < 14 || self.bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(EmbedError::Response("invalid snapshot blob length".into()));
         }
@@ -519,13 +539,27 @@ impl PageSnapshotBlob {
         .map_err(|_| EmbedError::Response("snapshot HTML length overflow".into()))?;
         let html_end = html_len_end
             .checked_add(html_len)
-            .filter(|&end| end == self.bytes.len())
+            .filter(|&end| end <= self.bytes.len())
             .ok_or_else(|| EmbedError::Response("snapshot HTML length mismatch".into()))?;
         let html = std::str::from_utf8(&self.bytes[html_len_end..html_end])
             .map_err(|_| EmbedError::Response("snapshot HTML is not UTF-8".into()))?
             .to_owned();
-        Ok((url, html))
+        Ok((url, html, snapshot_policy(&self.bytes[html_end..])?))
     }
+}
+
+/// The optional policy segment that ends a snapshot.
+fn snapshot_policy(rest: &[u8]) -> Result<String, EmbedError> {
+    if rest.is_empty() {
+        return Ok(String::new());
+    }
+    let malformed = || EmbedError::Response("snapshot policy is malformed".into());
+    let (length, policy) = rest.split_at_checked(4).ok_or_else(malformed)?;
+    let length = u32::from_le_bytes(length.try_into().map_err(|_| malformed())?);
+    if usize::try_from(length).map_err(|_| malformed())? != policy.len() {
+        return Err(malformed());
+    }
+    String::from_utf8(policy.to_vec()).map_err(|_| malformed())
 }
 
 /// Options controlling [`AsyncWebView::semantic_tree`].
@@ -941,77 +975,42 @@ pub struct ExtensionInfo {
     pub enabled: bool,
 }
 
-/// Thread-safe extension registry owned by [`AsyncEngine`] (`SPEC.md §21`).
+/// Extension registry owned by [`AsyncEngine`] (`SPEC.md §21`).
+///
+/// The engine runs no extension yet, so it installs none (`EXT-01`).
 #[derive(Debug, Default, Clone)]
-pub struct ExtensionManager {
-    next_id: Arc<AtomicU64>,
-    entries: Arc<Mutex<BTreeMap<ExtensionId, ExtensionInfo>>>,
-}
+pub struct ExtensionManager {}
 
 impl ExtensionManager {
-    /// Installs an extension described by `manifest` (enabled by default).
+    /// Installs an extension described by `manifest`.
     ///
     /// # Errors
-    /// Returns [`EmbedError::Response`] if `manifest.name` is empty or the lock is poisoned.
+    /// Returns [`EmbedError::Response`]: extensions are not run yet.
     pub fn install(&self, manifest: ExtensionManifest) -> Result<ExtensionId, EmbedError> {
-        if manifest.name.trim().is_empty() {
-            return Err(EmbedError::Response(
-                "extension name must be non-empty".into(),
-            ));
-        }
-        let id = ExtensionId(
-            self.next_id
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1),
-        );
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| EmbedError::Response("extension registry poisoned".into()))?;
-        guard.insert(
-            id,
-            ExtensionInfo {
-                id,
-                manifest,
-                enabled: true,
-            },
-        );
-        Ok(id)
+        let ExtensionManifest { name, .. } = manifest;
+        Err(EmbedError::Response(format!(
+            "cannot install '{name}': the engine does not run extensions yet (EXT-01)"
+        )))
     }
 
-    /// Lists all installed extensions in deterministic id order.
+    /// Installed extensions, in id order.
     #[must_use]
     pub fn list(&self) -> Vec<ExtensionInfo> {
-        self.entries
-            .lock()
-            .map(|guard| guard.values().cloned().collect())
-            .unwrap_or_default()
+        Vec::new()
     }
 
     /// Enables or disables `id`.
     ///
     /// # Errors
-    /// Returns [`EmbedError::Response`] if `id` is unknown or the lock is poisoned.
-    pub fn set_enabled(&self, id: ExtensionId, enabled: bool) -> Result<(), EmbedError> {
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| EmbedError::Response("extension registry poisoned".into()))?;
-        let Some(entry) = guard.get_mut(&id) else {
-            return Err(EmbedError::Response(format!("unknown extension {}", id.0)));
-        };
-        entry.enabled = enabled;
-        Ok(())
+    /// Returns [`EmbedError::Response`] for an unknown `id`.
+    pub fn set_enabled(&self, id: ExtensionId, _enabled: bool) -> Result<(), EmbedError> {
+        Err(EmbedError::Response(format!("unknown extension {}", id.0)))
     }
 
     /// Uninstalls `id`, returning `true` when it existed.
     #[must_use]
-    pub fn remove(&self, id: ExtensionId) -> bool {
-        self.entries
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.remove(&id))
-            .is_some()
+    pub fn remove(&self, _id: ExtensionId) -> bool {
+        false
     }
 }
 
@@ -1382,7 +1381,11 @@ pub trait BrowserDriver: Send + Sync + fmt::Debug {
     fn set_visible(&self, view_id: u64, visible: bool);
 
     /// Updates theme/appearance settings for `partition_id`.
-    fn set_appearance(&self, partition_id: u64, config: AppearanceConfig);
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the settings cannot be applied to pages.
+    fn set_appearance(&self, partition_id: u64, config: AppearanceConfig)
+    -> Result<(), EmbedError>;
 
     /// Clears selected browsing data in `partition_id` since `since`.
     ///
@@ -1455,7 +1458,10 @@ pub trait BrowserDriver: Send + Sync + fmt::Debug {
     fn renderer_os_pid(&self, view_id: u64) -> Option<u32>;
 
     /// Returns the current `DevTools` endpoint descriptor for this engine.
-    fn devtools_endpoint(&self, view_id: u64) -> DevToolsEndpoint;
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the engine serves no endpoint.
+    fn devtools_endpoint(&self, view_id: u64) -> Result<DevToolsEndpoint, EmbedError>;
 
     /// Returns current process-pool telemetry.
     fn stats(&self) -> EngineStats;
@@ -1577,11 +1583,16 @@ impl AsyncStoragePartition {
     }
 
     /// Sets theme/accent/translucency settings for views in this partition.
-    pub fn set_appearance(&self, cfg: AppearanceConfig) {
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the settings cannot be applied to pages; the
+    /// partition keeps its previous ones.
+    pub fn set_appearance(&self, cfg: AppearanceConfig) -> Result<(), EmbedError> {
+        self.driver.set_appearance(self.id, cfg.clone())?;
         if let Ok(mut guard) = self.appearance.lock() {
-            *guard = cfg.clone();
+            *guard = cfg;
         }
-        self.driver.set_appearance(self.id, cfg);
+        Ok(())
     }
 
     /// Returns the partition's current appearance settings.
@@ -1734,9 +1745,12 @@ impl AsyncWebView {
     /// Attaches a read-only PCM audio tap detached automatically when [`TapGuard`] drops.
     ///
     /// # Errors
-    /// Returns [`EmbedError`] if the registry cannot accept the tap.
-    pub fn attach_audio_tap(&self, sink: Arc<dyn AudioTap>) -> Result<TapGuard, EmbedError> {
-        Ok(self.audio_taps.register(sink))
+    /// Returns [`EmbedError`]: the engine plays no audio yet (`MEDIA-01`), so a
+    /// tap would never hear anything.
+    pub fn attach_audio_tap(&self, _sink: Arc<dyn AudioTap>) -> Result<TapGuard, EmbedError> {
+        Err(EmbedError::Response(
+            "the engine has no audio output to tap yet (MEDIA-01)".into(),
+        ))
     }
 
     /// Number of currently attached audio taps on this view's partition.
@@ -1746,8 +1760,10 @@ impl AsyncWebView {
     }
 
     /// Returns the `DevTools` CDP/`BiDi` endpoint for this view.
-    #[must_use]
-    pub fn devtools_endpoint(&self) -> DevToolsEndpoint {
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the engine serves no endpoint.
+    pub fn devtools_endpoint(&self) -> Result<DevToolsEndpoint, EmbedError> {
         self.driver.devtools_endpoint(self.view_id)
     }
 
@@ -1782,6 +1798,7 @@ impl AsyncWebView {
 
     /// Delivers one input event to the page. Links, form controls and forms act
     /// on it the way they do for a person.
+    #[must_use]
     pub fn send_input(&self, input: ViewInput) -> PendingResult<InputReply> {
         let (pending, tx) = PendingResult::pair();
         self.driver.send_input(self.view_id, input, tx);
@@ -1850,30 +1867,17 @@ mod tests {
     }
 
     #[test]
-    fn extension_manager_and_audio_tap_guard_lifecycle() -> Result<(), EmbedError> {
+    fn audio_tap_guard_lifecycle() {
         #[derive(Debug)]
         struct NoopTap;
         impl AudioTap for NoopTap {
             fn on_pcm_f32(&self, _rate: u32, _ch: u16, _samples: &[f32]) {}
         }
 
-        let mgr = ExtensionManager::default();
-        let id = mgr.install(ExtensionManifest {
-            name: "Reader".to_owned(),
-            version: "1.0.0".to_owned(),
-            permissions: vec!["activeTab".to_owned()],
-        })?;
-        assert_eq!(mgr.list().len(), 1);
-        mgr.set_enabled(id, false)?;
-        assert!(!mgr.list()[0].enabled);
-        assert!(mgr.remove(id));
-        assert_eq!(mgr.list().len(), 0);
-
         let taps = AudioTapRegistry::default();
         let guard = taps.register(Arc::new(NoopTap));
         assert_eq!(taps.active_count(), 1);
         drop(guard);
         assert_eq!(taps.active_count(), 0);
-        Ok(())
     }
 }

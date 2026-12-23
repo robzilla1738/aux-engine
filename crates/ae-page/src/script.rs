@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_base::phase_trace::{self, Phase};
@@ -36,6 +37,9 @@ fn wire_window_url_and_fetch(
             .map_err(RenderError::Script)?;
     }
     let window = event_loop.window();
+    if let Some(policy) = &base.content_security_policy {
+        window.set_script_policy(crate::load::policy::script_policy(Arc::clone(policy)));
+    }
     if let Some(doc_url) = &base.document_url {
         window.set_url_base(doc_url).map_err(RenderError::Script)?;
     }

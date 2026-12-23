@@ -38,7 +38,7 @@ use ae_ipc_schema::{
 };
 use ae_sandbox::{SandboxProfile, apply_current_process_sandbox, run_sandbox_self_test};
 use loader::LoaderClient;
-use page::{FRAME_FORMAT, Page, stride};
+use page::{DocumentNetwork, FRAME_FORMAT, Page, stride};
 
 /// Exit code for a renderer that broke the protocol or lost its site lock.
 const EXIT_PROTOCOL_VIOLATION: u8 = 4;
@@ -698,7 +698,7 @@ struct State {
     /// Host-brokered read-only system font set shared across views (`R03`).
     brokered_fonts: Option<std::sync::Arc<ae_text::FontSet>>,
     /// Loader endpoints handed over for documents that have not loaded yet.
-    loaders: HashMap<ViewId, Arc<LoaderClient>>,
+    loaders: HashMap<ViewId, DocumentNetwork>,
     running: Option<(TaskId, u64)>,
 }
 
@@ -846,9 +846,9 @@ impl State {
                     first_frame,
                 )?;
             }
-            KernelToRenderer::AttachLoader { view } => {
+            KernelToRenderer::AttachLoader { view, policy } => {
                 let connected = fd.map(LoaderClient::connect).transpose()?;
-                let Some(loader) = connected else {
+                let Some(client) = connected else {
                     send(
                         channel,
                         wire,
@@ -860,7 +860,8 @@ impl State {
                     )?;
                     return Ok(None);
                 };
-                self.loaders.insert(view, loader);
+                self.loaders
+                    .insert(view, DocumentNetwork { client, policy });
             }
             KernelToRenderer::AttachFonts { bytes } => {
                 let Some(fd) = fd else {
@@ -1544,7 +1545,8 @@ impl State {
         };
         let (width, height, scale) = blank.geometry();
         self.running = Some((task, request));
-        let loader = self.loaders.remove(&view);
+        let network = self.loaders.remove(&view);
+        let loader = network.as_ref().map(|network| Arc::clone(&network.client));
         let trace = RendererPageTrace::start();
         let started = Instant::now();
         let parsed = Page::load(
@@ -1558,7 +1560,7 @@ impl State {
             scroll,
             first_frame,
             self.brokered_fonts.clone(),
-            loader.clone(),
+            network,
             |flag| control.attach_interrupt(flag, loader),
         );
         let cancelled = control.finish_active();

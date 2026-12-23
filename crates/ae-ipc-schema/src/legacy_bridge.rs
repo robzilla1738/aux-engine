@@ -634,9 +634,15 @@ pub(crate) fn encode_kernel_v5(msg: &KernelToRenderer) -> Result<Vec<u8>, WireEr
             }
             v5::LegacyKernel::AttachFonts { bytes: *bytes }
         }
-        KernelToRenderer::AttachLoader { view } => v5::LegacyKernel::AttachLoader {
-            view: to_gview(*view)?,
-        },
+        KernelToRenderer::AttachLoader { view, policy } => {
+            if policy.len() > v5::MAX_POLICY_BYTES {
+                return Err(WireError::BlobTooLong);
+            }
+            v5::LegacyKernel::AttachLoader {
+                view: to_gview(*view)?,
+                policy: policy.clone(),
+            }
+        }
         KernelToRenderer::LoadDocumentShm {
             view,
             nav,
@@ -918,8 +924,9 @@ pub(crate) fn decode_kernel_v5(bytes: &[u8]) -> Result<KernelToRenderer, WireErr
             }
             KernelToRenderer::AttachFonts { bytes }
         }
-        v5::LegacyKernel::AttachLoader { view } => KernelToRenderer::AttachLoader {
+        v5::LegacyKernel::AttachLoader { view, policy } => KernelToRenderer::AttachLoader {
             view: from_gview(view)?,
+            policy,
         },
         v5::LegacyKernel::LoadDocumentShm {
             view,

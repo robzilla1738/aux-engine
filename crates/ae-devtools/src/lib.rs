@@ -488,6 +488,11 @@ impl Session {
         self.script_tier
     }
 
+    /// Restricts what page code may compile from strings.
+    pub fn set_code_policy(&mut self, policy: ae_js_vm::CodePolicy) {
+        self.realm.set_code_policy(policy);
+    }
+
     /// Forces the JavaScript execution tier for later evaluations in this
     /// session's realm. Tier 0 is the bytecode interpreter reference; higher
     /// tiers install the real `ae-jit` loop compiler and guarded regions.

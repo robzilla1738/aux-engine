@@ -510,6 +510,28 @@ impl NetworkService {
             .map_err(|_| ClientError::Transport("reactor stopped before cookie reply".to_owned()))
     }
 
+    /// Clears every cookie, every cache entry, or both, of one storage
+    /// partition.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the reactor has stopped.
+    pub fn clear_storage_partition(
+        &self,
+        partition: StoragePartitionId,
+        cookies: bool,
+        cache: bool,
+    ) -> Result<(), ClientError> {
+        let (reply, rx) = mpsc::channel();
+        self.reactor.send_msg(ReactorMsg::ClearStorage {
+            partition,
+            cookies,
+            cache,
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| ClientError::Transport("reactor stopped before clearing".to_owned()))
+    }
+
     /// Clears cookie and cache state for `partition`.
     pub fn clear_partition(&self, partition: &NetworkPartitionKey) -> Result<(), ClientError> {
         let (reply, rx) = mpsc::channel();

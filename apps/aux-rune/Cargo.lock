@@ -27,10 +27,14 @@ dependencies = [
  "ae-base",
  "ae-devtools",
  "ae-dom",
+ "ae-encoding",
+ "ae-ipc",
  "ae-ipc-schema",
  "ae-kernel",
  "ae-net",
+ "ae-page",
  "ae-sandbox",
+ "ae-text",
  "ae-url",
  "rustls",
 ]
@@ -96,6 +100,7 @@ dependencies = [
  "ae-ipc-schema",
  "ae-js-vm",
  "ae-kernel",
+ "ae-net",
  "ae-runtime",
  "ae-sandbox",
  "ae-storage",
@@ -257,10 +262,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-page"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-codec",
+ "ae-css",
+ "ae-dom",
+ "ae-encoding",
+ "ae-layout",
+ "ae-net",
+ "ae-paint",
+ "ae-raster",
+ "ae-render-tree",
+ "ae-runtime",
+ "ae-style",
+ "ae-text",
+ "ae-url",
+ "ae-xml",
+]
+
+[[package]]
+name = "ae-paint"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-css",
+ "ae-layout",
+ "ae-raster",
+ "ae-style",
+]
+
+[[package]]
 name = "ae-pdf"
 version = "0.1.0"
 dependencies = [
  "ae-codec",
+]
+
+[[package]]
+name = "ae-raster"
+version = "0.1.0"
+dependencies = [
+ "ae-gpu",
+ "ae-shader",
 ]
 
 [[package]]

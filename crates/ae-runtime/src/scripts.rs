@@ -75,6 +75,8 @@
 //! - Inline script text changed after the element is prepared does not run
 //!   again: the "already started" flag is set at preparation time.
 
+use std::fmt;
+
 use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
 
@@ -469,10 +471,24 @@ pub enum ClassicScriptLoad {
     Source(String),
 }
 
+/// What a document's policy lets its script elements and code do.
+///
+/// Spec: CSP3 §6.7 and §4.4.
+pub trait ScriptPolicy: fmt::Debug {
+    /// Whether a `<script src>` element may load and run `src`.
+    fn allows_external(&self, src: &str, nonce: Option<&str>, parser_inserted: bool) -> bool;
+    /// Whether an inline `<script>` with `source` may run.
+    fn allows_inline(&self, nonce: Option<&str>, source: &str) -> bool;
+    /// What the page may compile from strings.
+    fn code_policy(&self) -> ae_js_vm::CodePolicy;
+}
+
 /// One classic script element ready for preparation.
 struct ClassicItem {
     slot: NodeSlot,
     kind: ClassicKind,
+    /// Whether the parser inserted the element, as opposed to a script.
+    parser_inserted: bool,
     /// `defer` on an external parser-inserted script; inline scripts clear it.
     deferred: bool,
 }
@@ -746,6 +762,9 @@ impl WindowProxy {
         if self.classic_scripts_prepared.contains(&item.slot) {
             return ClassicScriptReport::default();
         }
+        if !self.policy_allows(&item) {
+            return self.block_script(&item);
+        }
         let mut report = ClassicScriptReport::default();
         let source = match item.kind {
             ClassicKind::Inline(source) => source,
@@ -799,6 +818,16 @@ impl WindowProxy {
             return ClassicScriptReport::default();
         }
         let mut report = ClassicScriptReport::default();
+        let inline = ClassicItem {
+            slot: item.slot,
+            kind: ClassicKind::Inline(item.text.clone()),
+            parser_inserted: true,
+            deferred: false,
+        };
+        if !item.external && !self.policy_allows(&inline) {
+            report.skipped = 1;
+            return report;
+        }
         if item.external {
             // Spec: WHATWG HTML §4.12.1.1 step 17 — external import maps are
             // not supported and fire an `error` event on the script element.
@@ -821,10 +850,51 @@ impl WindowProxy {
         report
     }
 
+    /// Whether the document's policy lets this script element run.
+    ///
+    /// Spec: WHATWG HTML §4.12.1.1 (prepare the script element), the Content
+    /// Security Policy steps.
+    fn policy_allows(&self, item: &ClassicItem) -> bool {
+        let Some(policy) = &self.script_policy else {
+            return true;
+        };
+        // The `nonce` attribute reads empty once the DOM has taken its value
+        // (HTML §2.5.6, nonce hiding).
+        let nonce = self
+            .document()
+            .and_then(|document| document.cryptographic_nonce(item.slot).ok());
+        match &item.kind {
+            ClassicKind::Inline(source) => policy.allows_inline(nonce.as_deref(), source),
+            ClassicKind::External(src) => {
+                policy.allows_external(src, nonce.as_deref(), item.parser_inserted)
+            }
+        }
+    }
+
+    /// Marks a script the policy refused as started. An external one fails its
+    /// fetch, which fires `error` at the element.
+    fn block_script(&mut self, item: &ClassicItem) -> ClassicScriptReport {
+        self.classic_scripts_prepared.insert(item.slot);
+        let mut report = ClassicScriptReport {
+            skipped: 1,
+            ..ClassicScriptReport::default()
+        };
+        if item.is_external()
+            && let Err(error) = self.fire_script_error(item.slot)
+        {
+            report.errors.push(error.to_string());
+        }
+        report
+    }
+
     fn run_module_item(&mut self, item: ClassicItem) -> ClassicScriptReport {
-        if !self.classic_scripts_prepared.insert(item.slot) {
+        if self.classic_scripts_prepared.contains(&item.slot) {
             return ClassicScriptReport::default();
         }
+        if !self.policy_allows(&item) {
+            return self.block_script(&item);
+        }
+        self.classic_scripts_prepared.insert(item.slot);
         let mut report = ClassicScriptReport::default();
         let base_url = (!self.url_base.is_empty())
             .then(|| ae_url::Url::parse(&self.url_base).ok())
@@ -944,7 +1014,8 @@ impl WindowProxy {
                         report.absorb(self.run_import_map_item(&item));
                         progressed = true;
                     }
-                    PreparedScript::Module(item) => {
+                    PreparedScript::Module(mut item) => {
+                        item.parser_inserted = false;
                         if execute_modules {
                             let item_report = self.run_module_item(item);
                             report.absorb(item_report);
@@ -953,7 +1024,8 @@ impl WindowProxy {
                             report.skipped += 1;
                         }
                     }
-                    PreparedScript::Classic(item) => {
+                    PreparedScript::Classic(mut item) => {
+                        item.parser_inserted = false;
                         let item_report = self.run_classic_item(item, load);
                         let started = item_report.executed > 0
                             || self.classic_scripts_prepared.contains(&slot);
@@ -1193,6 +1265,7 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript,
     if is_module_type(type_attr.as_deref()) {
         if let Some(src) = document.attribute(node, "src")? {
             return Ok(PreparedScript::Module(ClassicItem {
+                parser_inserted: true,
                 slot: node,
                 kind: ClassicKind::External(src.to_string()),
                 deferred: true,
@@ -1203,6 +1276,7 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript,
             return Ok(PreparedScript::Empty);
         }
         return Ok(PreparedScript::Module(ClassicItem {
+            parser_inserted: true,
             slot: node,
             kind: ClassicKind::Inline(text),
             deferred: true,
@@ -1222,6 +1296,7 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript,
         let is_async = document.attribute(node, "async")?.is_some();
         let deferred = !is_async && document.attribute(node, "defer")?.is_some();
         return Ok(PreparedScript::Classic(ClassicItem {
+            parser_inserted: true,
             slot: node,
             kind: ClassicKind::External(src.to_string()),
             deferred,
@@ -1234,6 +1309,7 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript,
         Ok(PreparedScript::Empty)
     } else {
         Ok(PreparedScript::Classic(ClassicItem {
+            parser_inserted: true,
             slot: node,
             kind: ClassicKind::Inline(text),
             deferred: false,

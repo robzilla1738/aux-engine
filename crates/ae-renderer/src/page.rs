@@ -26,8 +26,10 @@ use ae_ipc_schema::{
     PointerKind, SelectionOp, SelectionReport, ViewId,
 };
 use ae_js_vm::DomHostError;
+use ae_net::document_policy::DocumentPolicy;
 use ae_page::load::live::PageResources;
 use ae_page::load::net_loader::{NetworkProfile, SharedSubresourceCache};
+use ae_page::load::policy::{document_policy, script_policy};
 use ae_page::render::{
     LiveRenderCache, RenderOptions, layout_live_document_with_cssom,
     render_live_document_view_cached, resolve_live_document_styles_with_cssom,
@@ -109,6 +111,15 @@ impl DocumentView for LiveView {
     }
 }
 
+/// The loader endpoint a network document arrives with, and the policy it
+/// was served with.
+#[derive(Debug, Clone)]
+pub(crate) struct DocumentNetwork {
+    pub(crate) client: Arc<LoaderClient>,
+    /// `Content-Security-Policy` header values joined with commas.
+    pub(crate) policy: String,
+}
+
 /// Where one document's subresources come from.
 #[derive(Debug, Clone, Default)]
 struct ResourceSource {
@@ -125,20 +136,24 @@ struct NetworkSource {
     /// Bytes already fetched, shared by scripts, style, layout and paint.
     cache: SharedSubresourceCache,
     client: Arc<LoaderClient>,
+    policy: Option<Arc<DocumentPolicy>>,
 }
 
 impl ResourceSource {
-    fn new(url: &str, loader: Option<Arc<LoaderClient>>) -> Self {
+    fn new(url: &str, loader: Option<DocumentNetwork>) -> Self {
         let on_network =
             ae_url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
         Self {
             directory: file_document_dir(url),
-            network: loader.filter(|_| on_network).map(|client| NetworkSource {
-                document_url: url.to_owned(),
-                profile: NetworkProfile::from_transport(client.clone()),
-                cache: SharedSubresourceCache::new(),
-                client,
-            }),
+            network: loader
+                .filter(|_| on_network)
+                .map(|DocumentNetwork { client, policy }| NetworkSource {
+                    document_url: url.to_owned(),
+                    profile: NetworkProfile::from_transport(client.clone()),
+                    cache: SharedSubresourceCache::new(),
+                    client,
+                    policy: document_policy(&policy, url),
+                }),
         }
     }
 
@@ -150,8 +165,42 @@ impl ResourceSource {
             options.document_url = Some(network.document_url.clone());
             options.network_profile = Some(network.profile.clone());
             options.subresource_cache = Some(network.cache.clone());
+            options.content_security_policy.clone_from(&network.policy);
         }
         options
+    }
+}
+
+/// Says where the document's scripts, modules and `fetch()` come from.
+fn connect_resources(
+    embed: &mut Embed,
+    directory: Option<&std::path::Path>,
+    resources: Option<&Rc<PageResources>>,
+) {
+    // Classic scripts the host did not inline resolve only from the same
+    // `data:` map; an unknown one fails immediately instead of waiting.
+    let script_resources = resources.cloned();
+    embed.set_script_loader(move |src: &str| {
+        decode_data_module(src).or_else(|| script_resources.as_ref()?.script(src))
+    });
+    // Module graphs resolve from the host-brokered `data:` map first; a
+    // file document falls back to its own directory when it has one.
+    let file_dir = directory.map(std::path::Path::to_path_buf);
+    let module_resources = resources.cloned();
+    embed.set_module_loader(move |spec| {
+        if let Some(text) = decode_data_module(spec) {
+            return Ok(text);
+        }
+        if let Some(resources) = &module_resources {
+            return resources.module(spec);
+        }
+        file_dir
+            .as_deref()
+            .and_then(|dir| read_relative(dir, spec))
+            .ok_or_else(|| format!("cannot read module {spec}"))
+    });
+    if let Some(resources) = resources.cloned() {
+        embed.set_fetch_handler(move |request| resources.fetch(request));
     }
 }
 
@@ -271,7 +320,7 @@ impl Page {
         scroll: (i32, i32),
         first_frame: u64,
         brokered_fonts: Option<Arc<ae_text::FontSet>>,
-        loader: Option<Arc<LoaderClient>>,
+        loader: Option<DocumentNetwork>,
         on_interrupt_handle: impl FnOnce(Arc<AtomicBool>),
     ) -> Result<(Self, LoadReport), PageError> {
         let started = Instant::now();
@@ -286,6 +335,9 @@ impl Page {
             .map(Rc::new);
 
         let mut embed = Embed::empty().map_err(|err| PageError::new(err.to_string()))?;
+        if let Some(policy) = &options.content_security_policy {
+            embed.set_script_policy(script_policy(Arc::clone(policy)));
+        }
         embed
             .load_html(html)
             .map_err(|err| PageError::new(err.to_string()))?;
@@ -301,31 +353,7 @@ impl Page {
                 .map_err(|err| PageError::new(err.to_string()))?;
             let _ = embed.set_url_base(url);
         }
-        // Classic scripts the host did not inline resolve only from the same
-        // `data:` map; an unknown one fails immediately instead of waiting.
-        let script_resources = resources.clone();
-        embed.set_script_loader(move |src: &str| {
-            decode_data_module(src).or_else(|| script_resources.as_ref()?.script(src))
-        });
-        // Module graphs resolve from the host-brokered `data:` map first; a
-        // file document falls back to its own directory when it has one.
-        let file_dir = source.directory.clone();
-        let module_resources = resources.clone();
-        embed.set_module_loader(move |spec| {
-            if let Some(text) = decode_data_module(spec) {
-                return Ok(text);
-            }
-            if let Some(resources) = &module_resources {
-                return resources.module(spec);
-            }
-            file_dir
-                .as_deref()
-                .and_then(|dir| read_relative(dir, spec))
-                .ok_or_else(|| format!("cannot read module {spec}"))
-        });
-        if let Some(resources) = resources.clone() {
-            embed.set_fetch_handler(move |request| resources.fetch(request));
-        }
+        connect_resources(&mut embed, source.directory.as_deref(), resources.as_ref());
         let render_cache = Rc::new(RefCell::new(LiveRenderCache::new()));
         if brokered_fonts.is_some() {
             render_cache.borrow_mut().set_brokered_fonts(brokered_fonts);

@@ -241,6 +241,8 @@ pub enum ContentFailureKind {
     UnsupportedMediaType,
     /// HTML document parsing or DOM installation failed.
     ParseFailed,
+    /// The response is to be saved rather than shown.
+    Download,
 }
 
 impl ContentFailureKind {
@@ -251,6 +253,7 @@ impl ContentFailureKind {
             Self::ContentDecoding => "content_decoding",
             Self::UnsupportedMediaType => "unsupported_media_type",
             Self::ParseFailed => "parse_failed",
+            Self::Download => "download",
         }
     }
 }
@@ -416,6 +419,7 @@ impl NavigationFailure {
                 ContentFailureKind::ContentDecoding => "Could not decode page content",
                 ContentFailureKind::UnsupportedMediaType => "Unsupported page content type",
                 ContentFailureKind::ParseFailed => "Could not parse page document",
+                ContentFailureKind::Download => "This file cannot be saved yet",
             },
             Self::PageScript { .. } => "Page script failed during load",
             Self::Paint { .. } => "Could not display this page",

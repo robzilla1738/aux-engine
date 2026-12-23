@@ -8,7 +8,7 @@
 //! child, hands it one site and one document at a time, validates the frames
 //! that come back, and rejects anything stale before a host can present it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -70,9 +70,9 @@ pub use history::{
 pub use inbound::{Assembly, InboundFrame};
 pub use partition::{PartitionError, PartitionRegistry, StoragePartition, StoragePartitionKey};
 pub use session::{
-    ChildExit, ChildFrame, DEFAULT_HANG_THRESHOLD, DEFAULT_INPUT_ACK_TIMEOUT, EvalOutcome,
-    HitTargetInfo, InputOutcome, IsolatedSession, NavigationOutcome, Outcome, RequestId, Settled,
-    TickOutcome, error_code_name,
+    ChildExit, ChildFrame, DEFAULT_HANG_THRESHOLD, DEFAULT_INPUT_ACK_TIMEOUT, DocumentLoader,
+    EvalOutcome, HitTargetInfo, InputOutcome, IsolatedSession, NavigationOutcome, Outcome,
+    RequestId, Settled, TickOutcome, error_code_name,
 };
 pub use storage_proc::{StorageProcessClient, StorageScopeHeader};
 pub use trace::{CounterKind, Counters, SCHEMA, Trace, Val, redact_url};
@@ -83,6 +83,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time allowed for the version handshake. The child does no work before it.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Replies kept while the kernel waits for one particular answer. A renderer
+/// that sends more than this instead of the answer has broken the protocol.
+const MAX_EARLY_REPLIES: usize = 4096;
 
 /// Errors produced by kernel process lifecycle operations.
 #[derive(Debug)]
@@ -343,6 +346,9 @@ pub struct RendererHandle {
     pending_reply: bool,
     /// Shared-memory frame ring per view, once attached.
     rings: HashMap<ViewId, RingState>,
+    /// Replies to other requests that arrived while the kernel waited for the
+    /// answer to an attach, oldest first. Every later read takes them first.
+    early: VecDeque<RendererToKernel>,
 }
 
 /// One attached ring plus the frame buffer its damage is applied to.
@@ -456,18 +462,22 @@ impl RendererHandle {
         Ok(())
     }
 
-    /// Hands `view`'s next document the renderer end of its loader endpoint.
+    /// Hands `view`'s next document its [`DocumentLoader`].
     ///
     /// # Errors
     /// Returns [`KernelError`] when the descriptor cannot be sent.
     pub fn attach_loader(
         &mut self,
         view: ViewId,
-        loader: &std::os::fd::OwnedFd,
+        loader: &DocumentLoader,
     ) -> Result<(), KernelError> {
         use std::os::fd::AsRawFd as _;
+        let message = KernelToRenderer::AttachLoader {
+            view,
+            policy: loader.policy.clone(),
+        };
         self.channel
-            .send_with_fd(&KernelToRenderer::AttachLoader { view }, loader.as_raw_fd())?;
+            .send_with_fd(&message, loader.endpoint.as_raw_fd())?;
         Ok(())
     }
 
@@ -532,6 +542,9 @@ impl RendererHandle {
     /// # Errors
     /// Returns [`KernelError`] on a transport failure.
     pub fn try_take(&mut self) -> Result<Option<RendererToKernel>, KernelError> {
+        if let Some(message) = self.early.pop_front() {
+            return Ok(Some(message));
+        }
         match self.channel.try_recv() {
             Ok(message) => Ok(message),
             Err(IpcError::Timeout) => Ok(None),
@@ -548,11 +561,22 @@ impl RendererHandle {
     /// # Errors
     /// Returns [`KernelError`] on a transport failure.
     fn take_within(&mut self, deadline: Duration) -> Result<Option<RendererToKernel>, KernelError> {
+        if let Some(message) = self.early.pop_front() {
+            return Ok(Some(message));
+        }
         let deadline = deadline.max(ae_ipc::PROBE_DEADLINE);
         match self.channel.recv_within(deadline) {
             Ok(message) => Ok(Some(message)),
             Err(IpcError::Timeout) => Ok(None),
             Err(err) => Err(KernelError::from(err)),
+        }
+    }
+
+    /// The oldest unread message, waiting up to `deadline` for one.
+    fn next_within(&mut self, deadline: Duration) -> Result<RendererToKernel, KernelError> {
+        match self.early.pop_front() {
+            Some(message) => Ok(message),
+            None => Ok(self.channel.recv_within(deadline)?),
         }
     }
 
@@ -597,7 +621,7 @@ impl RendererHandle {
             if remaining.is_zero() {
                 return Err(KernelError::Timeout);
             }
-            match self.channel.recv_within(remaining)? {
+            match self.next_within(remaining)? {
                 RendererToKernel::FrameReady {
                     view,
                     nav,
@@ -673,9 +697,12 @@ impl RendererHandle {
         deadline: Duration,
         expect: &Expect,
     ) -> Result<InboundFrame, KernelError> {
-        let channel = &mut self.channel;
+        let (early, channel) = (&mut self.early, &mut self.channel);
         Self::finish_assembly_with(assembly, deadline, expect, |remaining| {
-            Ok(channel.recv_within(remaining)?)
+            match early.pop_front() {
+                Some(message) => Ok(message),
+                None => Ok(channel.recv_within(remaining)?),
+            }
         })
     }
 
@@ -765,26 +792,35 @@ impl RendererHandle {
         // across the sandbox boundary.
         self.channel
             .send_with_fd(&KernelToRenderer::AttachRing { view, name, bytes }, raw_fd)?;
-        // The child answers the attach with exactly one message, so this is a
-        // single bounded wait rather than a loop.
+        self.await_ring(view, deadline)
+    }
+
+    /// Waits for the child's answer to an attach. Requests may be in flight, so
+    /// their replies can arrive first; those are kept for whoever reads next.
+    fn await_ring(&mut self, view: ViewId, deadline: Duration) -> Result<bool, KernelError> {
         let started = Instant::now();
-        let remaining = deadline.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(KernelError::Timeout);
-        }
-        match self.channel.recv_within(remaining)? {
-            RendererToKernel::RingAttached { .. } => Ok(true),
-            RendererToKernel::RingFailed { detail, .. } => {
-                let _ = detail;
-                self.rings.remove(&view);
-                Ok(false)
+        loop {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(KernelError::Timeout);
             }
-            RendererToKernel::Error { code, detail, .. } => {
-                Err(KernelError::Renderer { code, detail })
-            }
-            other => {
-                let _ = other;
-                Err(KernelError::ProtocolViolation("expected a ring answer"))
+            match self.channel.recv_within(remaining)? {
+                RendererToKernel::RingAttached { .. } => return Ok(true),
+                RendererToKernel::RingFailed { .. } => {
+                    self.rings.remove(&view);
+                    return Ok(false);
+                }
+                RendererToKernel::Error {
+                    code,
+                    detail,
+                    request: 0,
+                } => return Err(KernelError::Renderer { code, detail }),
+                other => {
+                    if self.early.len() >= MAX_EARLY_REPLIES {
+                        return Err(KernelError::ProtocolViolation("expected a ring answer"));
+                    }
+                    self.early.push_back(other);
+                }
             }
         }
     }
@@ -1231,6 +1267,7 @@ impl RendererPool {
                     accepted_version: PROTOCOL_MIN_VERSION,
                     pending_reply: false,
                     rings: HashMap::new(),
+                    early: VecDeque::new(),
                 };
                 handle.kill_and_reap();
                 return Err(err);
@@ -1250,6 +1287,7 @@ impl RendererPool {
             accepted_version: accepted,
             pending_reply: false,
             rings: HashMap::new(),
+            early: VecDeque::new(),
         };
 
         match handle.channel.recv_within(HANDSHAKE_TIMEOUT) {
@@ -1678,6 +1716,18 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                         nav,
                         request,
                         result,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            // The stub draws into no ring, and says so as a child does.
+            Ok(KernelToRenderer::AttachRing { view, .. }) => {
+                if channel
+                    .send(&RendererToKernel::RingFailed {
+                        view,
+                        detail: "stub renderer".to_owned(),
                     })
                     .is_err()
                 {

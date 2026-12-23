@@ -4,9 +4,9 @@ use std::time::Instant;
 
 use super::{
     ActionResult, ActivateBy, ActivationResult, ActivationTarget, AgentAction, DomOp, DomResult,
-    EmbedError, HistoryStep, ImeKind, InputOutcome, InputReply, InputTx, InputWaiter, KeyKind,
-    LoadEvent, NavigationRequest, Outcome, PointerKind, PointerPhase, ResultSender, ScriptWorld,
-    View, ViewInput, Waiter, failed, unexpected,
+    EmbedError, HistoryStep, IDLE_LIMIT, ImeKind, InputOutcome, InputReply, InputTx, InputWaiter,
+    KeyKind, LoadEvent, NavigationRequest, Notice, Outcome, PointerKind, PointerPhase,
+    QUIET_PERIOD, Reply, ResultSender, ScriptWorld, View, ViewInput, Waiter, failed, unexpected,
 };
 use crate::contract::JsValue;
 use ae_ipc_schema::FocusAction;
@@ -21,6 +21,7 @@ const SHIFT: u8 = 1;
 impl View {
     pub(super) fn input(&mut self, input: ViewInput, reply: InputTx) {
         let now = Instant::now();
+        self.last_change = now;
         let mut activates = None;
         let submitted = match input {
             ViewInput::Pointer {
@@ -82,7 +83,11 @@ impl View {
         }
     }
 
-    fn submit_ime(&mut self, kind: ImeKind, text: &str) -> Result<ae_kernel::RequestId, EmbedError> {
+    fn submit_ime(
+        &mut self,
+        kind: ImeKind,
+        text: &str,
+    ) -> Result<ae_kernel::RequestId, EmbedError> {
         self.submit(|session, trace| {
             let frame = session.root_frame();
             session.submit_ime(frame, kind, text, trace, Instant::now())
@@ -95,7 +100,11 @@ impl View {
         if key == "Enter" {
             let multiline =
                 self.document.focused_tag == "textarea" || self.document.focused_is_editable;
-            return if multiline { "\n".to_owned() } else { String::new() };
+            return if multiline {
+                "\n".to_owned()
+            } else {
+                String::new()
+            };
         }
         if text.chars().any(char::is_control) {
             return String::new();
@@ -118,17 +127,19 @@ impl View {
         let checkable = page.focused_tag == "input"
             && matches!(page.focused_input_type.as_str(), "checkbox" | "radio");
         let types_text = page.focused_is_text_entry || page.focused_is_editable;
+        // Keys that activate the focused element.
+        let activates = match key {
+            "Enter" => button || page.focused_has_link,
+            " " => button || checkable,
+            _ => false,
+        };
         match key {
             "Tab" => Some(ActivateBy::NextStop {
                 backwards: modifiers & SHIFT != 0,
             }),
-            "Enter" if repeat => None,
-            "Enter" if button || page.focused_has_link => {
-                page.focused_handle.map(ActivateBy::Focus)
-            }
+            "Enter" | " " if repeat => None,
+            _ if activates => page.focused_handle.map(ActivateBy::Focus),
             "Enter" if page.focused_tag == "input" => Some(ActivateBy::FormOfFocus),
-            " " if repeat => None,
-            " " if button || checkable => page.focused_handle.map(ActivateBy::Focus),
             _ if types_text => None,
             _ => self.key_scrolls(key, modifiers),
         }
@@ -144,9 +155,8 @@ impl View {
             "ArrowLeft" => (-ARROW_SCROLL, 0.0),
             "ArrowRight" => (ARROW_SCROLL, 0.0),
             "PageUp" => (0.0, -page),
-            "PageDown" => (0.0, page),
             " " if modifiers & SHIFT != 0 => (0.0, -page),
-            " " => (0.0, page),
+            "PageDown" | " " => (0.0, page),
             // The document clamps what lies beyond its ends.
             "Home" => (0.0, -1.0e7),
             "End" => (0.0, 1.0e7),
@@ -195,7 +205,7 @@ impl View {
             }
             ActivateBy::Scroll { dx, dy } => {
                 self.finish_input(waiter.reply, reply);
-                self.scroll_by(dx, dy, |_| Waiter::Frame);
+                self.scroll_by(dx, dy, Waiter::Frame);
                 return;
             }
             ActivateBy::Focus(handle) => self
@@ -308,6 +318,14 @@ impl View {
     /// Spec: WHATWG HTML §4.10.21.3 (form submission algorithm).
     fn submit_form(&mut self, action: String, method: u8, encoding: u8, body: Option<Vec<u8>>) {
         let id = self.next_navigation();
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| !policy.allows_form_action(&action))
+        {
+            self.fail_form(id, action, "the Content Security Policy blocks this form");
+            return;
+        }
         if method == 0 {
             self.follow(id, &action, None, HistoryStep::Push);
             return;
@@ -316,12 +334,10 @@ impl View {
             0 => "application/x-www-form-urlencoded",
             1 => "text/plain",
             _ => {
-                self.delegate.on_load(
+                self.fail_form(
                     id,
-                    &LoadEvent::Failed {
-                        url: action,
-                        reason: "this form uploads files, which is not supported yet".to_owned(),
-                    },
+                    action,
+                    "this form uploads files, which is not supported yet",
                 );
                 return;
             }
@@ -333,7 +349,13 @@ impl View {
             .push(("content-type".to_owned(), content_type.to_owned()));
         request.body = Some(body.unwrap_or_default());
         request.referrer = Some(self.page.url.clone());
-        self.navigate(id, request, HistoryStep::Push, None);
+        self.propose(id, request, HistoryStep::Push, Reply::Nobody);
+    }
+
+    fn fail_form(&self, id: super::NavigationId, url: String, reason: &str) {
+        let reason = reason.to_owned();
+        self.callbacks
+            .notify(Notice::Load(id, LoadEvent::Failed { url, reason }));
     }
 
     fn finish_input(&mut self, tx: InputTx, reply: InputReply) {
@@ -357,7 +379,7 @@ impl View {
     }
 
     /// Scrolls the document by a distance in CSS pixels.
-    fn scroll_by(&mut self, dx: f32, dy: f32, waiter: impl FnOnce(()) -> Waiter) {
+    fn scroll_by(&mut self, dx: f32, dy: f32, waiter: Waiter) {
         #[allow(clippy::cast_possible_truncation)]
         let (dx, dy) = (dx.round() as i32, dy.round() as i32);
         let x = self.document.scroll_x.saturating_add(dx).max(0);
@@ -366,7 +388,7 @@ impl View {
             session.submit_scroll(session.root_frame(), x, y, trace, Instant::now())
         });
         if let Ok(id) = submitted {
-            self.waiting.insert(id, waiter(()));
+            self.waiting.insert(id, waiter);
         }
     }
 
@@ -378,10 +400,7 @@ impl View {
                     self.input(pointer(phase, x, y), InputTx::Nobody);
                 }
                 let summary = format!("click ({x:.1}, {y:.1})");
-                self.input(
-                    pointer(PointerPhase::Up, x, y),
-                    InputTx::Agent(tx, summary),
-                );
+                self.input(pointer(PointerPhase::Up, x, y), InputTx::Agent(tx, summary));
             }
             AgentAction::TypeText { text } => {
                 let summary = format!("typed {} chars", text.chars().count());
@@ -394,20 +413,35 @@ impl View {
                     return;
                 }
                 let summary = format!("scrolled ({dx}, {dy})");
-                self.scroll_by(dx as f32, dy as f32, |()| Waiter::ActionFrame(tx, summary));
+                self.scroll_by(dx as f32, dy as f32, Waiter::ActionFrame(tx, summary));
             }
-            AgentAction::WaitIdle => self.idle.push(tx),
+            AgentAction::WaitIdle => self.idle.push((Instant::now(), tx)),
         }
     }
 
-    /// Answers whoever waits for the view to settle.
+    /// Answers whoever waits for the view to settle: nothing is loading or in
+    /// flight, and the page has not changed for a while.
     pub(super) fn report_idle(&mut self) {
-        if self.idle.is_empty() || self.navigation.is_some() || !self.waiting.is_empty() {
+        if self.idle.is_empty() {
             return;
         }
-        for tx in std::mem::take(&mut self.idle) {
-            tx.send(Ok(self.action_result(false, "idle".to_owned())));
+        let quiet = self.proposal.is_none()
+            && self.navigation.is_none()
+            && self.waiting.is_empty()
+            && self.last_change.elapsed() >= QUIET_PERIOD;
+        let mut still_waiting = Vec::new();
+        for (since, tx) in std::mem::take(&mut self.idle) {
+            if quiet {
+                tx.send(Ok(self.action_result(false, "idle".to_owned())));
+            } else if since.elapsed() >= IDLE_LIMIT {
+                let mut result = self.action_result(false, "the page is still busy".to_owned());
+                result.ok = false;
+                tx.send(Ok(result));
+            } else {
+                still_waiting.push((since, tx));
+            }
         }
+        self.idle = still_waiting;
     }
 
     pub(super) fn evaluate(

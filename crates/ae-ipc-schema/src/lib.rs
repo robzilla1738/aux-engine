@@ -902,6 +902,9 @@ pub enum KernelToRenderer {
     AttachLoader {
         /// View whose next document owns the endpoint.
         view: ViewId,
+        /// That document's `Content-Security-Policy` response headers, joined
+        /// with commas; empty when it has none.
+        policy: String,
     },
     /// Loads a document whose UTF-8 HTML sits in an accompanying read-only SHM fd (`R03`).
     LoadDocumentShm {
@@ -1596,7 +1599,10 @@ mod tests {
                 op: DomOp::TakeNavigation,
             },
             KernelToRenderer::AttachFonts { bytes: 4096 },
-            KernelToRenderer::AttachLoader { view: view()? },
+            KernelToRenderer::AttachLoader {
+                view: view()?,
+                policy: "script-src 'none'".to_owned(),
+            },
             KernelToRenderer::LoadDocumentShm {
                 view: view()?,
                 nav: NavId::new(3),

@@ -1493,6 +1493,26 @@ impl HttpCache {
         }
     }
 
+    /// Clears every entry of `storage_partition`.
+    pub fn clear_storage_partition(&mut self, storage_partition: StoragePartitionId) {
+        let partitions: std::collections::HashSet<CachePartitionKey> = self
+            .entries
+            .keys()
+            .chain(self.partials.keys())
+            .filter(|(partition, _, _)| partition.storage_partition == storage_partition)
+            .map(|(partition, _, _)| partition.clone())
+            .collect();
+        self.remove_buckets_matching(|(partition, _, _)| {
+            partition.storage_partition == storage_partition
+        });
+        if let Some(disk) = self.disk.as_mut() {
+            for partition in &partitions {
+                let _ = disk.clear_partition(partition);
+            }
+            self.sync_disk_index();
+        }
+    }
+
     /// Clears all entries in `storage_partition` whose URI matches `(scheme, host, port)`.
     ///
     /// Spec: W3C Clear Site Data §4.2 (`clear cache for origin`).

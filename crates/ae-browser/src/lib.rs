@@ -2,47 +2,49 @@
 //! Multi-process browser runtime implementing [`contract::BrowserDriver`].
 //!
 //! `ae-browser` is the trusted browser-level broker: it owns one shared
-//! [`ae_kernel::BrowserKernel`], one shared [`ae_net::NetworkService`], and a
-//! dedicated worker thread (`ae-browser-worker`). It fetches live `https://`
-//! documents without parsing untrusted HTML, dispatches document bytes into
+//! [`ae_kernel::BrowserKernel`] and one shared [`ae_net::NetworkService`]. It
+//! fetches documents without parsing untrusted HTML, dispatches them into
 //! OS-sandboxed `ae-renderer` children (one process per `(partition, site)`),
-//! and streams child-rasterized CPU frames through [`FrameSink`].
+//! gives each document a loader endpoint for its subresources, and streams
+//! child-rasterized CPU frames through [`contract::FrameSink`].
+//!
+//! Every view runs on a thread of its own and never blocks on its page, so one
+//! slow or looping page holds up nobody. Frames are delivered on that thread: a
+//! [`contract::FrameSink`] must not wait for an answer from its own view. A
+//! delegate may (see `callbacks`).
 //!
 //! Spec: Aux Engine SPEC §4.4 and §21 (`HOST-11b`).
 
+mod callbacks;
 pub mod contract;
+mod endpoint;
+mod network;
+mod view;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
-use crate::contract::{
-    ActionResult, AgentAction, AppearanceConfig, AsyncViewDelegate, BrowserDriver, DataKinds,
-    DeliveredFrame, DevToolsEndpoint, EmbedError, EngineStats, ExtractedPage, FrameAtomicSnapshot,
-    FramePayload, FrameSink, HostSurface, JsValue, NavigationDecision, NavigationId,
-    NavigationRequest, PageSnapshotBlob, PartitionSpec, ReputationCheck, ReputationDecision,
-    ResultSender, ScriptWorld, SemanticTree, SemanticTreeNode, SnapshotOptions, Timestamp,
-    TreeOptions,
-};
 use ae_agent::ReadOptions;
 use ae_base::StoragePartitionId;
-use ae_ipc_schema::{KeyKind, NavId, PointerKind, ViewId};
-use ae_kernel::{
-    BrowserKernel, Extent, IsolatedSession, IsolationMode, NavigationOutcome, SparePolicy, Trace,
-};
-use ae_net::headers::Headers;
-use ae_net::partition::NetworkPartitionKey;
-use ae_net::service::{LoadEvent, NetworkService, RequestDescriptor};
+use ae_kernel::{BrowserKernel, Extent, SparePolicy};
+use ae_net::service::NetworkService;
 use ae_net::ua::UserAgent;
-use ae_url::Url;
 
-const DEFAULT_VIEWPORT: (u32, u32) = (1024, 768);
+use crate::callbacks::Callbacks;
+use crate::contract::{
+    ActionResult, AgentAction, AppearanceConfig, AsyncViewDelegate, BrowserDriver, DataKinds,
+    DevToolsEndpoint, EmbedError, EngineStats, ExtractedPage, FrameAtomicSnapshot, FrameSink,
+    HostSurface, InputReply, JsValue, NavigationId, NavigationRequest, PageSnapshotBlob,
+    PartitionSpec, PendingResult, ResultSender, ScriptWorld, SemanticTree, SnapshotOptions,
+    Timestamp, TreeOptions, ViewInput,
+};
+use crate::view::{View, ViewCommand, ViewHost};
+
 const DEFAULT_SCALE_MILLI: u32 = 1000;
-const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Configuration for [`BrowserRuntime`].
 #[derive(Clone)]
@@ -53,8 +55,8 @@ pub struct BrowserRuntimeConfig {
     pub spare_policy: SparePolicy,
     /// Optional explicit `rustls` client configuration (defaults to platform trust store).
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
-    /// `DevTools` endpoint descriptor reported by `AsyncWebView::devtools_endpoint`.
-    pub devtools_endpoint: DevToolsEndpoint,
+    /// Whether pages get the system's fonts as well as the built-in ones.
+    pub system_fonts: bool,
 }
 
 impl std::fmt::Debug for BrowserRuntimeConfig {
@@ -63,936 +65,228 @@ impl std::fmt::Debug for BrowserRuntimeConfig {
             .field("renderer_binary", &self.renderer_binary)
             .field("spare_policy", &self.spare_policy)
             .field("custom_tls", &self.tls_config.is_some())
-            .field("devtools_endpoint", &self.devtools_endpoint)
+            .field("system_fonts", &self.system_fonts)
             .finish()
     }
 }
 
 impl BrowserRuntimeConfig {
-    /// Uses platform-verified TLS and default spare pooling.
+    /// Uses platform-verified TLS, default spare pooling and built-in fonts.
     #[must_use]
     pub fn new(renderer_binary: PathBuf) -> Self {
         Self {
             renderer_binary,
             spare_policy: SparePolicy::default(),
             tls_config: None,
-            devtools_endpoint: DevToolsEndpoint::default(),
+            system_fonts: false,
         }
     }
 }
 
-struct PartitionEntry {
-    storage_id: StoragePartitionId,
-    appearance: AppearanceConfig,
-    network_keys: Vec<NetworkPartitionKey>,
+/// What the runtime knows about its renderer processes without asking them.
+#[derive(Debug, Default)]
+pub(crate) struct Telemetry {
+    /// Process of each view's live document.
+    renderers: Mutex<BTreeMap<u64, u32>>,
+    /// Processes that have the system fonts.
+    fonted: Mutex<BTreeSet<u32>>,
 }
 
-struct ViewEntry {
-    partition_id: u64,
-    surface: HostSurface,
-    delegate: Arc<dyn AsyncViewDelegate>,
-    sink: Arc<dyn FrameSink>,
-    extent: Extent,
-    session: Option<IsolatedSession>,
-    current_site: Option<String>,
-    current_url: String,
-    current_view: Option<ViewId>,
-    current_nav: Option<NavId>,
-    os_pid: Option<u32>,
-    last_frame: Option<DeliveredFrame>,
-    sequence: u64,
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-enum RuntimeCmd {
-    CreatePartition {
-        id: u64,
-    },
-    SetAppearance {
-        partition_id: u64,
-        config: AppearanceConfig,
-    },
-    ClearData {
-        partition_id: u64,
-        what: DataKinds,
-        reply: mpsc::Sender<Result<(), EmbedError>>,
-    },
-    CreateView {
-        view_id: u64,
-        partition_id: u64,
-        surface: HostSurface,
-        delegate: Arc<dyn AsyncViewDelegate>,
-        sink: Arc<dyn FrameSink>,
-        reply: mpsc::Sender<Result<(), EmbedError>>,
-    },
-    Navigate {
-        view_id: u64,
-        nav_id: NavigationId,
-        req: NavigationRequest,
-        tx: ResultSender<NavigationId>,
-    },
-    Evaluate {
-        view_id: u64,
-        world: ScriptWorld,
-        source: String,
-        tx: ResultSender<JsValue>,
-    },
-    Fork {
-        source_view_id: u64,
-        new_partition_id: u64,
-        new_view_id: u64,
-        delegate: Arc<dyn AsyncViewDelegate>,
-        sink: Arc<dyn FrameSink>,
-        tx: ResultSender<(u64, u64)>,
-    },
-    SerializeState {
-        view_id: u64,
-        tx: ResultSender<PageSnapshotBlob>,
-    },
-    RestoreState {
-        view_id: u64,
-        blob: PageSnapshotBlob,
-        tx: ResultSender<()>,
-    },
-    SemanticTree {
-        view_id: u64,
-        opts: TreeOptions,
-        tx: ResultSender<SemanticTree>,
-    },
-    ReadPage {
-        view_id: u64,
-        tx: ResultSender<ExtractedPage>,
-    },
-    Perform {
-        view_id: u64,
-        action: AgentAction,
-        tx: ResultSender<ActionResult>,
-    },
-    AtomicSnapshot {
-        view_id: u64,
-        opts: SnapshotOptions,
-        tx: ResultSender<FrameAtomicSnapshot>,
-    },
-    Resize {
-        view_id: u64,
-        width: u32,
-        height: u32,
-        scale: f64,
-        reply: mpsc::Sender<Result<(), EmbedError>>,
-    },
-    CloseView {
-        view_id: u64,
-        reply: mpsc::Sender<Result<(), EmbedError>>,
-    },
-    Shutdown(mpsc::Sender<Result<(), EmbedError>>),
+impl Telemetry {
+    pub(crate) fn set_renderer(&self, view: u64, process: Option<u32>) {
+        let mut renderers = locked(&self.renderers);
+        match process {
+            Some(process) => renderers.insert(view, process),
+            None => renderers.remove(&view),
+        };
+    }
+
+    /// Whether `process` still has to be given the fonts.
+    pub(crate) fn needs_fonts(&self, process: Option<u32>) -> bool {
+        process.is_none_or(|process| locked(&self.fonted).insert(process))
+    }
 }
 
-struct WorkerState {
+struct ViewLink {
+    commands: Sender<ViewCommand>,
+    thread: JoinHandle<()>,
+}
+
+impl ViewLink {
+    /// Closes the view and waits for its thread, unless this is that thread:
+    /// a frame sink may close its own view.
+    fn close(self) {
+        let (done, closed) = channel();
+        if self.commands.send(ViewCommand::Close(Some(done))).is_err()
+            || self.thread.thread().id() == std::thread::current().id()
+        {
+            return;
+        }
+        let _ = closed.recv();
+        let _ = self.thread.join();
+    }
+}
+
+struct Running {
     kernel: Arc<Mutex<BrowserKernel>>,
-    network: NetworkService,
-    partitions: BTreeMap<u64, PartitionEntry>,
-    views: BTreeMap<u64, ViewEntry>,
-    stats: Arc<Mutex<EngineStats>>,
-    os_pids: Arc<Mutex<BTreeMap<u64, u32>>>,
-    trace: Trace,
-}
-
-impl WorkerState {
-    fn sync_telemetry(&self) {
-        if let Ok(kernel) = self.kernel.lock() {
-            let kstats = kernel.stats();
-            if let Ok(mut guard) = self.stats.lock() {
-                *guard = EngineStats {
-                    tabs: kstats.tabs,
-                    live_renderers: kstats.live_renderers,
-                    idle_spares: kstats.idle_spares,
-                    spare_hits: kstats.spare_hits,
-                    sync_spawns: kstats.sync_spawns,
-                    site_reuses: kstats.site_reuses,
-                };
-            }
-        }
-        if let Ok(mut pids) = self.os_pids.lock() {
-            pids.clear();
-            for (&view_id, view) in &self.views {
-                if let Some(pid) = view.os_pid {
-                    pids.insert(view_id, pid);
-                }
-            }
-        }
-    }
-
-    fn fetch_document(
-        &mut self,
-        partition_id: u64,
-        storage_id: StoragePartitionId,
-        req: &NavigationRequest,
-    ) -> Result<(String, String), EmbedError> {
-        if let Some(html) = &req.html_override {
-            return Ok((req.url.clone(), html.clone()));
-        }
-        let parsed = Url::parse(&req.url)
-            .map_err(|err| EmbedError::Response(format!("invalid URL '{}': {err}", req.url)))?;
-        match parsed.scheme() {
-            "about" => Ok((
-                req.url.clone(),
-                "<!doctype html><html><body></body></html>".to_owned(),
-            )),
-            "data" => decode_data_html(&req.url),
-            "http" | "https" => {
-                let partition = NetworkPartitionKey::from_urls(storage_id, &parsed, &parsed)
-                    .ok_or_else(|| EmbedError::Response("URL lacks tuple origin".into()))?;
-                if let Some(entry) = self.partitions.get_mut(&partition_id)
-                    && !entry.network_keys.contains(&partition)
-                {
-                    entry.network_keys.push(partition.clone());
-                }
-                let mut headers = Headers::new();
-                for (name, value) in &req.headers {
-                    headers
-                        .append_str(name, value)
-                        .map_err(|err| EmbedError::Response(format!("invalid header: {err}")))?;
-                }
-                if let Some(referer) = &req.referrer {
-                    headers
-                        .append_str("referer", referer)
-                        .map_err(|err| EmbedError::Response(format!("invalid referer: {err}")))?;
-                }
-                let mut desc = RequestDescriptor::get(&req.url, partition);
-                desc.method.clone_from(&req.method);
-                desc.headers = headers;
-                if let Some(body) = &req.body {
-                    desc.body.clone_from(body);
-                }
-                desc.is_top_level_navigation = true;
-                let (_load_id, rx) = self
-                    .network
-                    .start(desc)
-                    .map_err(|err| EmbedError::Response(format!("network start: {err}")))?;
-                let mut final_url = req.url.clone();
-                let mut body = Vec::new();
-                loop {
-                    let event = rx
-                        .recv_timeout(NETWORK_TIMEOUT)
-                        .map_err(|err| EmbedError::Response(format!("network timeout: {err}")))?;
-                    match event {
-                        LoadEvent::Redirect { next_url, .. } => final_url = next_url,
-                        LoadEvent::Head { head, .. } => final_url = head.url,
-                        LoadEvent::Data { chunk, .. } => {
-                            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                                return Err(EmbedError::Response("document exceeds 16 MiB".into()));
-                            }
-                            body.extend_from_slice(&chunk);
-                        }
-                        LoadEvent::End { .. } => break,
-                        LoadEvent::Failed { error, .. } => {
-                            return Err(EmbedError::Response(format!(
-                                "network load failed: {error}"
-                            )));
-                        }
-                    }
-                }
-                let html = String::from_utf8_lossy(&body).into_owned();
-                Ok((final_url, html))
-            }
-            other => Err(EmbedError::Response(format!(
-                "unsupported URL scheme '{other}'"
-            ))),
-        }
-    }
-
-    fn navigate_view(
-        &mut self,
-        view_id: u64,
-        nav_id: NavigationId,
-        req: &NavigationRequest,
-    ) -> Result<NavigationId, EmbedError> {
-        let (partition_id, storage_id, delegate) = {
-            let view = self
-                .views
-                .get(&view_id)
-                .ok_or_else(|| EmbedError::Response(format!("unknown view {view_id}")))?;
-            let part = self
-                .partitions
-                .get(&view.partition_id)
-                .ok_or_else(|| EmbedError::Response("unknown partition".into()))?;
-            (
-                view.partition_id,
-                part.storage_id,
-                Arc::clone(&view.delegate),
-            )
-        };
-        if delegate.on_url_reputation(&ReputationCheck {
-            url: req.url.clone(),
-        }) == ReputationDecision::Block
-        {
-            return Err(EmbedError::Response(
-                "navigation blocked by reputation hook".into(),
-            ));
-        }
-        if delegate.on_navigation(&req.url) == NavigationDecision::Cancel {
-            return Err(EmbedError::Response(
-                "navigation cancelled by delegate".into(),
-            ));
-        }
-
-        let (final_url, html) = self.fetch_document(partition_id, storage_id, req)?;
-        let site_token = site_key_string(&final_url);
-
-        let needs_new_session = self.views.get(&view_id).is_some_and(|view| {
-            view.session.is_none() || view.current_site.as_deref() != Some(site_token.as_str())
-        });
-        if needs_new_session {
-            let old = self
-                .views
-                .get_mut(&view_id)
-                .and_then(|view| view.session.take());
-            if let Some(old_session) = old {
-                let _ = old_session.shutdown();
-            }
-            let session = IsolatedSession::with_browser_kernel(
-                Arc::clone(&self.kernel),
-                storage_id,
-                &final_url,
-                IsolationMode::Site,
-            )
-            .map_err(|err| EmbedError::Response(format!("spawn/assign renderer: {err}")))?;
-            if let Some(view) = self.views.get_mut(&view_id) {
-                view.session = Some(session);
-                view.current_site = Some(site_token);
-            }
-        }
-
-        let delivered = {
-            let view = self
-                .views
-                .get_mut(&view_id)
-                .ok_or_else(|| EmbedError::Response(format!("unknown view {view_id}")))?;
-            let session = view
-                .session
-                .as_mut()
-                .ok_or_else(|| EmbedError::Response("view missing renderer session".into()))?;
-            session.set_extent(view.extent);
-            let root = session.root_frame();
-            let outcome = session
-                .load_in_frame(root, &final_url, &html, &mut self.trace)
-                .map_err(|err| EmbedError::Response(format!("renderer load failed: {err}")))?;
-            let _ = session.note_presented(&outcome, &mut self.trace);
-            view.current_url.clone_from(&final_url);
-            view.current_view = Some(outcome.view);
-            view.current_nav = Some(outcome.nav);
-            view.os_pid = outcome.os_process_id;
-            emit_cpu_frame(view_id, view, &outcome)
-        };
-        if let Some(frame) = delivered
-            && let Some(view) = self.views.get(&view_id)
-        {
-            view.sink.on_frame(frame);
-        }
-        self.sync_telemetry();
-        Ok(nav_id)
-    }
-
-    fn eval_in_view(
-        &mut self,
-        view_id: u64,
-        world: &ScriptWorld,
-        source: &str,
-    ) -> Result<JsValue, EmbedError> {
-        let script = match world {
-            ScriptWorld::Main => source,
-            ScriptWorld::Isolated(_) => {
-                return Err(EmbedError::Response(
-                    "isolated script worlds require renderer world table support".into(),
-                ));
-            }
-        };
-        let view = self
-            .views
-            .get_mut(&view_id)
-            .ok_or_else(|| EmbedError::Response(format!("unknown view {view_id}")))?;
-        let (child_view, child_nav) = view
-            .current_view
-            .zip(view.current_nav)
-            .ok_or_else(|| EmbedError::Response("view has no committed document".into()))?;
-        let session = view
-            .session
-            .as_mut()
-            .ok_or_else(|| EmbedError::Response("view has no active renderer".into()))?;
-        let root = session.root_frame();
-        let outcome = session
-            .eval_in_frame(root, child_view, child_nav, script, &mut self.trace)
-            .map_err(|err| EmbedError::Response(format!("eval failed: {err}")))?;
-        Ok(JsValue::from_renderer_string(outcome.value))
-    }
-
-    fn capture_snapshot(&mut self, view_id: u64) -> Result<PageSnapshotBlob, EmbedError> {
-        let url = self
-            .views
-            .get(&view_id)
-            .ok_or_else(|| EmbedError::Response(format!("unknown view {view_id}")))?
-            .current_url
-            .clone();
-        let html = self
-            .eval_in_view(
-                view_id,
-                &ScriptWorld::Main,
-                "document.documentElement ? document.documentElement.outerHTML : ''",
-            )?
-            .as_display_string();
-        PageSnapshotBlob::encode(&url, &html)
-    }
-
-    fn capture_semantic_tree(
-        &mut self,
-        view_id: u64,
-        opts: TreeOptions,
-    ) -> Result<SemanticTree, EmbedError> {
-        let view = self
-            .views
-            .get_mut(&view_id)
-            .ok_or_else(|| EmbedError::Response(format!("unknown view {view_id}")))?;
-        let (child_view, child_nav) = view
-            .current_view
-            .zip(view.current_nav)
-            .ok_or_else(|| EmbedError::Response("view has no committed document".into()))?;
-        let session = view
-            .session
-            .as_mut()
-            .ok_or_else(|| EmbedError::Response("view has no active renderer".into()))?;
-        let raw = session
-            .accessibility_in_frame(session.root_frame(), child_view, child_nav, &mut self.trace)
-            .map_err(|err| EmbedError::Response(format!("accessibility failed: {err}")))?;
-        let nodes = raw
-            .into_iter()
-            .filter(|node| !opts.outline_only || is_outline_role(&node.role))
-            .take(opts.max_nodes)
-            .map(|node| SemanticTreeNode {
-                value: node.description,
-                focusable: node.focused || is_focusable_role(&node.role),
-                role: node.role,
-                name: node.name,
-                x: node.x,
-                y: node.y,
-                width: node.width,
-                height: node.height,
-            })
-            .collect();
-        Ok(SemanticTree {
-            revision: view.sequence,
-            nodes,
-        })
-    }
-
-    fn extract_page(&mut self, view_id: u64) -> Result<ExtractedPage, EmbedError> {
-        let title = self
-            .eval_in_view(view_id, &ScriptWorld::Main, "document.title || ''")?
-            .as_display_string();
-        let view = self
-            .views
-            .get_mut(&view_id)
-            .ok_or_else(|| EmbedError::Response(format!("unknown view {view_id}")))?;
-        let (child_view, child_nav) = view
-            .current_view
-            .zip(view.current_nav)
-            .ok_or_else(|| EmbedError::Response("view has no committed document".into()))?;
-        let url = view.current_url.clone();
-        let session = view
-            .session
-            .as_mut()
-            .ok_or_else(|| EmbedError::Response("view has no active renderer".into()))?;
-        let text = session
-            .visible_text_in_frame(session.root_frame(), child_view, child_nav, &mut self.trace)
-            .map_err(|err| EmbedError::Response(format!("visible_text failed: {err}")))?;
-        Ok(ExtractedPage { url, title, text })
-    }
-
-    fn perform_action(
-        &mut self,
-        view_id: u64,
-        action: AgentAction,
-    ) -> Result<ActionResult, EmbedError> {
-        let view = self
-            .views
-            .get_mut(&view_id)
-            .ok_or_else(|| EmbedError::Response(format!("unknown view {view_id}")))?;
-        let (child_view, child_nav) = view
-            .current_view
-            .zip(view.current_nav)
-            .ok_or_else(|| EmbedError::Response("view has no committed document".into()))?;
-        let url = view.current_url.clone();
-        let session = view
-            .session
-            .as_mut()
-            .ok_or_else(|| EmbedError::Response("view has no active renderer".into()))?;
-        let root = session.root_frame();
-        let (dom_changed, summary) = match action {
-            AgentAction::Click { x, y } => {
-                let down = session
-                    .pointer_in_frame(
-                        root,
-                        child_view,
-                        child_nav,
-                        PointerKind::Down,
-                        x,
-                        y,
-                        0.0,
-                        0.0,
-                        0,
-                        1,
-                        0,
-                        &mut self.trace,
-                    )
-                    .map_err(|err| EmbedError::Response(format!("pointer down: {err}")))?;
-                let up = session
-                    .pointer_in_frame(
-                        root,
-                        child_view,
-                        child_nav,
-                        PointerKind::Up,
-                        x,
-                        y,
-                        0.0,
-                        0.0,
-                        0,
-                        1,
-                        0,
-                        &mut self.trace,
-                    )
-                    .map_err(|err| EmbedError::Response(format!("pointer up: {err}")))?;
-                (
-                    down.changed || up.changed,
-                    format!("click ({x:.1}, {y:.1})"),
-                )
-            }
-            AgentAction::TypeText { text } => {
-                let res = session
-                    .key_in_frame(
-                        root,
-                        child_view,
-                        child_nav,
-                        KeyKind::Down,
-                        &text,
-                        "",
-                        &text,
-                        0,
-                        false,
-                        &mut self.trace,
-                    )
-                    .map_err(|err| EmbedError::Response(format!("key input: {err}")))?;
-                (res.changed, format!("typed {} chars", text.chars().count()))
-            }
-            AgentAction::Scroll { dx, dy } => {
-                let outcome = session
-                    .scroll_frame(root, dx, dy, &mut self.trace)
-                    .map_err(|err| EmbedError::Response(format!("scroll: {err}")))?;
-                if let Some(frame) = emit_cpu_frame(view_id, view, &outcome) {
-                    view.sink.on_frame(frame);
-                }
-                (false, format!("scrolled ({dx}, {dy})"))
-            }
-            AgentAction::WaitIdle => (false, "idle".to_owned()),
-        };
-        Ok(ActionResult {
-            ok: true,
-            url,
-            dom_changed,
-            summary,
-        })
-    }
-
-    fn close_view(&mut self, view_id: u64) {
-        if let Some(mut view) = self.views.remove(&view_id)
-            && let Some(session) = view.session.take()
-        {
-            let _ = session.shutdown();
-        }
-        self.sync_telemetry();
-    }
-
-    fn fork_view(
-        &mut self,
-        source_view_id: u64,
-        new_partition_id: u64,
-        new_view_id: u64,
-        delegate: Arc<dyn AsyncViewDelegate>,
-        sink: Arc<dyn FrameSink>,
-    ) -> Result<(u64, u64), EmbedError> {
-        let blob = self.capture_snapshot(source_view_id)?;
-        let (url, html) = blob.decode()?;
-        let surface = self
-            .views
-            .get(&source_view_id)
-            .ok_or_else(|| EmbedError::Response("source view missing".into()))?
-            .surface
-            .clone();
-        let extent = self.views.get(&source_view_id).map_or(
-            Extent::new(DEFAULT_VIEWPORT.0, DEFAULT_VIEWPORT.1, DEFAULT_SCALE_MILLI),
-            |v| v.extent,
-        );
-        self.partitions.insert(
-            new_partition_id,
-            PartitionEntry {
-                storage_id: StoragePartitionId::new(new_partition_id),
-                appearance: AppearanceConfig::default(),
-                network_keys: Vec::new(),
-            },
-        );
-        self.views.insert(
-            new_view_id,
-            ViewEntry {
-                partition_id: new_partition_id,
-                surface,
-                delegate,
-                sink,
-                extent,
-                session: None,
-                current_site: None,
-                current_url: String::new(),
-                current_view: None,
-                current_nav: None,
-                os_pid: None,
-                last_frame: None,
-                sequence: 0,
-            },
-        );
-        let _ = self.navigate_view(
-            new_view_id,
-            NavigationId(1),
-            &NavigationRequest::html(url, html),
-        )?;
-        Ok((new_partition_id, new_view_id))
-    }
-
-    fn resize_view(
-        &mut self,
-        view_id: u64,
-        width: u32,
-        height: u32,
-        scale: f64,
-    ) -> Result<(), EmbedError> {
-        let Some(view) = self.views.get_mut(&view_id) else {
-            return Err(EmbedError::Response("unknown view".into()));
-        };
-        let s = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let milli = (s * 1000.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
-        view.extent = Extent::new(width.max(1), height.max(1), milli);
-        if let Some(session) = view.session.as_mut() {
-            session.set_extent(view.extent);
-        }
-        Ok(())
-    }
-
-    fn create_view_entry(
-        &mut self,
-        view_id: u64,
-        partition_id: u64,
-        surface: HostSurface,
-        delegate: Arc<dyn AsyncViewDelegate>,
-        sink: Arc<dyn FrameSink>,
-    ) -> Result<(), EmbedError> {
-        if !self.partitions.contains_key(&partition_id) {
-            return Err(EmbedError::Response("unknown partition".into()));
-        }
-        let (w, h) = surface_extent(&surface);
-        self.views.insert(
-            view_id,
-            ViewEntry {
-                partition_id,
-                surface,
-                delegate,
-                sink,
-                extent: Extent::new(w, h, DEFAULT_SCALE_MILLI),
-                session: None,
-                current_site: None,
-                current_url: String::new(),
-                current_view: None,
-                current_nav: None,
-                os_pid: None,
-                last_frame: None,
-                sequence: 0,
-            },
-        );
-        self.sync_telemetry();
-        Ok(())
-    }
-
-    fn capture_atomic_snapshot(
-        &mut self,
-        view_id: u64,
-        opts: SnapshotOptions,
-    ) -> Result<FrameAtomicSnapshot, EmbedError> {
-        let tree = self.capture_semantic_tree(view_id, TreeOptions::default())?;
-        let view = self
-            .views
-            .get(&view_id)
-            .ok_or_else(|| EmbedError::Response("unknown view".into()))?;
-        Ok(FrameAtomicSnapshot {
-            revision: tree.revision,
-            url: view.current_url.clone(),
-            tree,
-            frame: if opts.include_pixels {
-                view.last_frame.clone()
-            } else {
-                None
-            },
-        })
-    }
-
-    fn clear_partition_data(
-        &mut self,
-        partition_id: u64,
-        what: DataKinds,
-    ) -> Result<(), EmbedError> {
-        let Some(entry) = self.partitions.get_mut(&partition_id) else {
-            return Err(EmbedError::Response("unknown partition".into()));
-        };
-        if what.contains(DataKinds::COOKIES) || what.contains(DataKinds::CACHE) {
-            let keys = std::mem::take(&mut entry.network_keys);
-            for key in &keys {
-                self.network.clear_partition(key).map_err(|err| {
-                    EmbedError::Response(format!("clear network partition: {err}"))
-                })?;
-            }
-        }
-        Ok(())
-    }
-
-    fn restore_view_state(
-        &mut self,
-        view_id: u64,
-        blob: &PageSnapshotBlob,
-    ) -> Result<(), EmbedError> {
-        let (url, html) = blob.decode()?;
-        self.navigate_view(
-            view_id,
-            NavigationId(0),
-            &NavigationRequest::html(url, html),
-        )
-        .map(|_| ())
-    }
-
-    fn shutdown_all(&mut self) {
-        let view_ids: Vec<u64> = self.views.keys().copied().collect();
-        for id in view_ids {
-            self.close_view(id);
-        }
-        if let Ok(mut kernel) = self.kernel.lock() {
-            let _ = kernel.set_memory_pressure(ae_kernel::MemoryPressure::Critical);
-        }
-    }
-
-    fn create_partition_entry(&mut self, id: u64) {
-        self.partitions.insert(
-            id,
-            PartitionEntry {
-                storage_id: StoragePartitionId::new(id),
-                appearance: AppearanceConfig::default(),
-                network_keys: Vec::new(),
-            },
-        );
-    }
-
-    fn handle(&mut self, cmd: RuntimeCmd) -> bool {
-        match cmd {
-            RuntimeCmd::CreatePartition { id } => self.create_partition_entry(id),
-            RuntimeCmd::SetAppearance {
-                partition_id,
-                config,
-            } => {
-                if let Some(part) = self.partitions.get_mut(&partition_id) {
-                    part.appearance = config;
-                }
-            }
-            RuntimeCmd::ClearData {
-                partition_id,
-                what,
-                reply,
-            } => {
-                let _ = reply.send(self.clear_partition_data(partition_id, what));
-            }
-            RuntimeCmd::CreateView {
-                view_id,
-                partition_id,
-                surface,
-                delegate,
-                sink,
-                reply,
-            } => {
-                let _ = reply.send(self.create_view_entry(
-                    view_id,
-                    partition_id,
-                    surface,
-                    delegate,
-                    sink,
-                ));
-            }
-            RuntimeCmd::Navigate {
-                view_id,
-                nav_id,
-                req,
-                tx,
-            } => tx.send(self.navigate_view(view_id, nav_id, &req)),
-            RuntimeCmd::Evaluate {
-                view_id,
-                world,
-                source,
-                tx,
-            } => tx.send(self.eval_in_view(view_id, &world, &source)),
-            RuntimeCmd::Fork {
-                source_view_id,
-                new_partition_id,
-                new_view_id,
-                delegate,
-                sink,
-                tx,
-            } => tx.send(self.fork_view(
-                source_view_id,
-                new_partition_id,
-                new_view_id,
-                delegate,
-                sink,
-            )),
-            RuntimeCmd::SerializeState { view_id, tx } => tx.send(self.capture_snapshot(view_id)),
-            RuntimeCmd::RestoreState { view_id, blob, tx } => {
-                tx.send(self.restore_view_state(view_id, &blob));
-            }
-            RuntimeCmd::SemanticTree { view_id, opts, tx } => {
-                tx.send(self.capture_semantic_tree(view_id, opts));
-            }
-            RuntimeCmd::ReadPage { view_id, tx } => tx.send(self.extract_page(view_id)),
-            RuntimeCmd::Perform {
-                view_id,
-                action,
-                tx,
-            } => tx.send(self.perform_action(view_id, action)),
-            RuntimeCmd::AtomicSnapshot { view_id, opts, tx } => {
-                tx.send(self.capture_atomic_snapshot(view_id, opts));
-            }
-            RuntimeCmd::Resize {
-                view_id,
-                width,
-                height,
-                scale,
-                reply,
-            } => {
-                let _ = reply.send(self.resize_view(view_id, width, height, scale));
-            }
-            RuntimeCmd::CloseView { view_id, reply } => {
-                self.close_view(view_id);
-                let _ = reply.send(Ok(()));
-            }
-            RuntimeCmd::Shutdown(reply) => {
-                self.shutdown_all();
-                let _ = reply.send(Ok(()));
-                return false;
-            }
-        }
-        true
-    }
-}
-
-fn emit_cpu_frame(
-    view_id: u64,
-    view: &mut ViewEntry,
-    outcome: &NavigationOutcome,
-) -> Option<DeliveredFrame> {
-    if outcome.pixels.is_empty() || outcome.width == 0 || outcome.height == 0 {
-        return None;
-    }
-    view.sequence = view.sequence.saturating_add(1);
-    let stride = usize::try_from(outcome.width)
-        .unwrap_or(0)
-        .saturating_mul(4);
-    let frame = DeliveredFrame {
-        view_id,
-        sequence: view.sequence,
-        width: outcome.width,
-        height: outcome.height,
-        document_url: view.current_url.clone(),
-        payload: FramePayload::CpuRgba8 {
-            bytes: Arc::from(outcome.pixels.clone()),
-            stride,
-        },
-    };
-    view.last_frame = Some(frame.clone());
-    Some(frame)
-}
-
-fn surface_extent(surface: &HostSurface) -> (u32, u32) {
-    match *surface {
-        HostSurface::Headless { width, height } | HostSurface::OffscreenGpu { width, height } => {
-            (width.max(1), height.max(1))
-        }
-        HostSurface::Wayland { .. }
-        | HostSurface::MacOS { .. }
-        | HostSurface::Windows { .. }
-        | HostSurface::Android { .. } => DEFAULT_VIEWPORT,
-    }
-}
-
-fn site_key_string(raw: &str) -> String {
-    Url::parse(raw)
-        .ok()
-        .and_then(|url| url.as_site_key().map(|s| s.to_string()))
-        .unwrap_or_else(|| raw.to_owned())
-}
-
-fn is_focusable_role(role: &str) -> bool {
-    matches!(
-        role,
-        "link" | "button" | "textbox" | "checkbox" | "radio" | "combobox"
-    )
-}
-
-fn decode_data_html(raw: &str) -> Result<(String, String), EmbedError> {
-    let Some((_, rest)) = raw.split_once(',') else {
-        return Err(EmbedError::Response("malformed data URL".into()));
-    };
-    Ok((raw.to_owned(), rest.to_owned()))
-}
-
-fn is_outline_role(role: &str) -> bool {
-    matches!(
-        role,
-        "heading" | "link" | "button" | "textbox" | "main" | "navigation" | "dialog"
-    )
+    network: Arc<NetworkService>,
+    partitions: BTreeSet<u64>,
+    views: BTreeMap<u64, ViewLink>,
 }
 
 /// Real multi-process [`BrowserDriver`] over `BrowserKernel` + `NetworkService`.
 pub struct BrowserRuntime {
-    tx: Mutex<Option<mpsc::Sender<RuntimeCmd>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
-    stats: Arc<Mutex<EngineStats>>,
-    os_pids: Arc<Mutex<BTreeMap<u64, u32>>>,
-    devtools: DevToolsEndpoint,
+    /// `None` after shutdown.
+    state: Arc<Mutex<Option<Running>>>,
+    telemetry: Arc<Telemetry>,
+    system_fonts: bool,
     next_partition: AtomicU64,
-    next_view: AtomicU64,
-    next_nav: AtomicU64,
+    next_view: Arc<AtomicU64>,
+    next_navigation: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for BrowserRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserRuntime")
             .field("stats", &self.stats())
-            .field("devtools", &self.devtools)
             .finish_non_exhaustive()
     }
 }
 
+fn shut_down() -> EmbedError {
+    EmbedError::Response("browser runtime shut down".into())
+}
+
+fn unknown_view() -> EmbedError {
+    EmbedError::Response("unknown view".into())
+}
+
+/// Device pixels of a surface. Only offscreen CPU frames are delivered.
+fn surface_extent(surface: &HostSurface) -> Result<(u32, u32), EmbedError> {
+    let missing = match surface {
+        HostSurface::Headless { width, height } => {
+            return Ok(((*width).max(1), (*height).max(1)));
+        }
+        HostSurface::OffscreenGpu { .. } => "GPU frames arrive with HOST-09b",
+        _ => "native window surfaces arrive with HOST-09a",
+    };
+    Err(EmbedError::Response(format!(
+        "only headless CPU surfaces are supported; {missing}"
+    )))
+}
+
+fn extent_of(width: u32, height: u32, scale: f64) -> Extent {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let milli = (scale * 1000.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+    Extent::new(width.max(1), height.max(1), milli)
+}
+
+/// Creating a view needs only what the runtime shares, so a fork can do it from
+/// a thread of its own.
+struct ViewFactory {
+    state: Arc<Mutex<Option<Running>>>,
+    telemetry: Arc<Telemetry>,
+    system_fonts: bool,
+    next_view: Arc<AtomicU64>,
+    next_navigation: Arc<AtomicU64>,
+}
+
+impl ViewFactory {
+    fn create(
+        &self,
+        partition_id: u64,
+        surface: &HostSurface,
+        delegate: Arc<dyn AsyncViewDelegate>,
+        sink: Arc<dyn FrameSink>,
+    ) -> Result<u64, EmbedError> {
+        let (width, height) = surface_extent(surface)?;
+        let mut state = locked(&self.state);
+        let running = state.as_mut().ok_or_else(shut_down)?;
+        if !running.partitions.contains(&partition_id) {
+            return Err(EmbedError::Response("unknown partition".into()));
+        }
+        let view_id = self.next_view.fetch_add(1, Ordering::Relaxed);
+        let (commands, received) = channel();
+        let spawn = |err: std::io::Error| EmbedError::Response(format!("start the view: {err}"));
+        let callbacks = Callbacks::start(delegate).map_err(spawn)?;
+        let host = ViewHost {
+            kernel: Arc::clone(&running.kernel),
+            network: Arc::clone(&running.network),
+            storage_partition: StoragePartitionId::new(partition_id),
+            telemetry: Arc::clone(&self.telemetry),
+            next_navigation: Arc::clone(&self.next_navigation),
+            system_fonts: self.system_fonts,
+        };
+        let view = View::new(
+            view_id,
+            host,
+            Extent::new(width, height, DEFAULT_SCALE_MILLI),
+            callbacks,
+            sink,
+            commands.clone(),
+        );
+        let thread = std::thread::Builder::new()
+            .name(format!("ae-browser-view-{view_id}"))
+            .spawn(move || view.run(&received))
+            .map_err(spawn)?;
+        running.views.insert(view_id, ViewLink { commands, thread });
+        Ok(view_id)
+    }
+
+    fn send(&self, view_id: u64, command: ViewCommand) -> Result<(), EmbedError> {
+        let state = locked(&self.state);
+        let running = state.as_ref().ok_or_else(shut_down)?;
+        let link = running.views.get(&view_id).ok_or_else(unknown_view)?;
+        link.commands.send(command).map_err(|_| unknown_view())
+    }
+}
+
+/// Copies the document of `source` into a new ephemeral view.
+fn fork(
+    factory: &ViewFactory,
+    source: u64,
+    partition_id: u64,
+    delegate: Arc<dyn AsyncViewDelegate>,
+    sink: Arc<dyn FrameSink>,
+) -> Result<(u64, u64), EmbedError> {
+    let (snapshot, tx) = PendingResult::pair();
+    let (extent_tx, extent) = channel();
+    factory.send(source, ViewCommand::Geometry(extent_tx))?;
+    factory.send(source, ViewCommand::Serialize(tx))?;
+    let blob = snapshot.wait()?;
+    let extent: Extent = extent.recv().map_err(|_| unknown_view())?;
+    if let Some(running) = locked(&factory.state).as_mut() {
+        running.partitions.insert(partition_id);
+    }
+    let surface = HostSurface::Headless {
+        width: extent.width,
+        height: extent.height,
+    };
+    let view_id = factory.create(partition_id, &surface, delegate, sink)?;
+    factory.send(view_id, ViewCommand::Resize(extent))?;
+    let (restored, tx) = PendingResult::pair();
+    factory.send(view_id, ViewCommand::Restore { blob, tx })?;
+    restored.wait()?;
+    Ok((partition_id, view_id))
+}
+
 impl BrowserRuntime {
-    /// Launches the shared `BrowserKernel`, `NetworkService`, and worker thread.
+    /// Launches the shared `BrowserKernel` and `NetworkService`.
     ///
     /// # Errors
-    /// Returns [`EmbedError::Response`] if TLS or the worker thread cannot start.
+    /// Returns [`EmbedError::Response`] if TLS or the network thread cannot start.
     pub fn start(config: BrowserRuntimeConfig) -> Result<Arc<Self>, EmbedError> {
-        let mut raw_kernel = BrowserKernel::new(config.renderer_binary);
-        let _ = raw_kernel.set_spare_policy(config.spare_policy);
-        let kernel = Arc::new(Mutex::new(raw_kernel));
+        let mut kernel = BrowserKernel::new(config.renderer_binary);
+        let _ = kernel.set_spare_policy(config.spare_policy);
         let platform = if cfg!(target_os = "macos") {
             ae_net::ua::Platform::MacOs
         } else if cfg!(target_os = "windows") {
@@ -1006,90 +300,104 @@ impl BrowserRuntime {
             None => NetworkService::with_platform_tls(ua),
         }
         .map_err(|err| EmbedError::Response(format!("start network service: {err}")))?;
-
-        let stats = Arc::new(Mutex::new(EngineStats::default()));
-        let os_pids = Arc::new(Mutex::new(BTreeMap::new()));
-        let (tx, rx) = mpsc::channel::<RuntimeCmd>();
-        let worker_stats = Arc::clone(&stats);
-        let worker_pids = Arc::clone(&os_pids);
-        let worker = std::thread::Builder::new()
-            .name("ae-browser-worker".to_owned())
-            .spawn(move || {
-                let mut runtime = WorkerState {
-                    kernel,
-                    network,
-                    partitions: BTreeMap::new(),
-                    views: BTreeMap::new(),
-                    stats: worker_stats,
-                    os_pids: worker_pids,
-                    trace: Trace::sink(),
-                };
-                while let Ok(cmd) = rx.recv() {
-                    if !runtime.handle(cmd) {
-                        break;
-                    }
-                }
-                if let Ok(kernel) = Arc::try_unwrap(runtime.kernel)
-                    && let Ok(inner) = kernel.into_inner()
-                {
-                    inner.shutdown();
-                }
-            })
-            .map_err(|err| EmbedError::Response(format!("spawn browser worker: {err}")))?;
-
+        let running = Running {
+            kernel: Arc::new(Mutex::new(kernel)),
+            network: Arc::new(network),
+            partitions: BTreeSet::new(),
+            views: BTreeMap::new(),
+        };
         Ok(Arc::new(Self {
-            tx: Mutex::new(Some(tx)),
-            worker: Mutex::new(Some(worker)),
-            stats,
-            os_pids,
-            devtools: config.devtools_endpoint,
+            state: Arc::new(Mutex::new(Some(running))),
+            telemetry: Arc::default(),
+            system_fonts: config.system_fonts,
             next_partition: AtomicU64::new(1),
-            next_view: AtomicU64::new(1),
-            next_nav: AtomicU64::new(1),
+            next_view: Arc::new(AtomicU64::new(1)),
+            next_navigation: Arc::new(AtomicU64::new(1)),
         }))
     }
 
-    fn send(&self, cmd: RuntimeCmd) -> Result<(), EmbedError> {
-        let guard = self
-            .tx
-            .lock()
-            .map_err(|_| EmbedError::Response("browser runtime lock poisoned".into()))?;
-        let Some(tx) = guard.as_ref() else {
-            return Err(EmbedError::Response("browser runtime shut down".into()));
-        };
-        tx.send(cmd)
-            .map_err(|_| EmbedError::Response("browser worker exited".into()))
+    fn factory(&self) -> ViewFactory {
+        ViewFactory {
+            state: Arc::clone(&self.state),
+            telemetry: Arc::clone(&self.telemetry),
+            system_fonts: self.system_fonts,
+            next_view: Arc::clone(&self.next_view),
+            next_navigation: Arc::clone(&self.next_navigation),
+        }
+    }
+
+    /// Gives `command` to its view. A command that cannot be delivered is
+    /// dropped, which settles whatever result it carries with an error.
+    fn command(&self, view_id: u64, command: ViewCommand) {
+        let _ = self.factory().send(view_id, command);
+    }
+
+    fn navigation(&self) -> NavigationId {
+        NavigationId(self.next_navigation.fetch_add(1, Ordering::Relaxed))
     }
 }
 
 impl BrowserDriver for BrowserRuntime {
-    fn create_partition(&self, _spec: &PartitionSpec) -> Result<u64, EmbedError> {
+    fn create_partition(&self, spec: &PartitionSpec) -> Result<u64, EmbedError> {
+        if spec.persistent {
+            return Err(EmbedError::Response(
+                "persistent partitions arrive with UI-03; nothing is written to disk yet".into(),
+            ));
+        }
+        let mut state = locked(&self.state);
+        let running = state.as_mut().ok_or_else(shut_down)?;
         let id = self.next_partition.fetch_add(1, Ordering::Relaxed);
-        self.send(RuntimeCmd::CreatePartition { id })?;
+        running.partitions.insert(id);
         Ok(id)
     }
 
-    fn set_appearance(&self, partition_id: u64, config: AppearanceConfig) {
-        let _ = self.send(RuntimeCmd::SetAppearance {
-            partition_id,
-            config,
-        });
+    fn set_appearance(
+        &self,
+        _partition_id: u64,
+        config: AppearanceConfig,
+    ) -> Result<(), EmbedError> {
+        if config == AppearanceConfig::default() {
+            return Ok(());
+        }
+        Err(EmbedError::Response(
+            "pages cannot be given an appearance yet (R28)".into(),
+        ))
     }
 
     fn clear_data(
         &self,
         partition_id: u64,
         what: DataKinds,
-        _since: Timestamp,
+        since: Timestamp,
     ) -> Result<(), EmbedError> {
-        let (reply, rx) = mpsc::channel();
-        self.send(RuntimeCmd::ClearData {
-            partition_id,
-            what,
-            reply,
-        })?;
-        rx.recv()
-            .map_err(|_| EmbedError::Response("browser worker dropped clear_data".into()))?
+        if since != Timestamp::epoch() {
+            return Err(EmbedError::Response(
+                "clearing a time range arrives with UI-03".into(),
+            ));
+        }
+        let network = {
+            let state = locked(&self.state);
+            let running = state.as_ref().ok_or_else(shut_down)?;
+            if !running.partitions.contains(&partition_id) {
+                return Err(EmbedError::Response("unknown partition".into()));
+            }
+            Arc::clone(&running.network)
+        };
+        let cookies = what.contains(DataKinds::COOKIES);
+        let cache = what.contains(DataKinds::CACHE);
+        if cookies || cache {
+            network
+                .clear_storage_partition(StoragePartitionId::new(partition_id), cookies, cache)
+                .map_err(|err| EmbedError::Response(format!("clear network data: {err}")))?;
+        }
+        if what.contains(DataKinds::STORAGE) || what.contains(DataKinds::INDEXED_DB) {
+            return Err(EmbedError::Response(
+                "page storage lives in the page's process and cannot be cleared yet (UI-03); \
+                 cookies and cache, where asked for, were cleared"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn create_view(
@@ -1099,29 +407,37 @@ impl BrowserDriver for BrowserRuntime {
         delegate: Arc<dyn AsyncViewDelegate>,
         sink: Arc<dyn FrameSink>,
     ) -> Result<u64, EmbedError> {
-        let view_id = self.next_view.fetch_add(1, Ordering::Relaxed);
-        let (reply, rx) = mpsc::channel();
-        self.send(RuntimeCmd::CreateView {
-            view_id,
-            partition_id,
-            surface,
-            delegate,
-            sink,
-            reply,
-        })?;
-        rx.recv()
-            .map_err(|_| EmbedError::Response("browser worker dropped create_view".into()))??;
-        Ok(view_id)
+        self.factory()
+            .create(partition_id, &surface, delegate, sink)
     }
 
     fn navigate(&self, view_id: u64, req: NavigationRequest, tx: ResultSender<NavigationId>) {
-        let nav_id = NavigationId(self.next_nav.fetch_add(1, Ordering::Relaxed));
-        let _ = self.send(RuntimeCmd::Navigate {
+        let id = self.navigation();
+        self.command(
             view_id,
-            nav_id,
-            req,
-            tx,
-        });
+            ViewCommand::Navigate {
+                id,
+                req,
+                tx: Some(tx),
+            },
+        );
+    }
+
+    fn traverse(&self, view_id: u64, delta: i32, tx: ResultSender<NavigationId>) {
+        let id = self.navigation();
+        self.command(view_id, ViewCommand::Traverse { id, delta, tx });
+    }
+
+    fn stop(&self, view_id: u64) {
+        self.command(view_id, ViewCommand::Stop);
+    }
+
+    fn send_input(&self, view_id: u64, input: ViewInput, tx: ResultSender<InputReply>) {
+        self.command(view_id, ViewCommand::Input { input, tx });
+    }
+
+    fn set_visible(&self, view_id: u64, visible: bool) {
+        self.command(view_id, ViewCommand::SetVisible(visible));
     }
 
     fn evaluate(
@@ -1131,12 +447,7 @@ impl BrowserDriver for BrowserRuntime {
         source: String,
         tx: ResultSender<JsValue>,
     ) {
-        let _ = self.send(RuntimeCmd::Evaluate {
-            view_id,
-            world,
-            source,
-            tx,
-        });
+        self.command(view_id, ViewCommand::Evaluate { world, source, tx });
     }
 
     fn fork_ephemeral(
@@ -1146,40 +457,33 @@ impl BrowserDriver for BrowserRuntime {
         sink: Arc<dyn FrameSink>,
         tx: ResultSender<(u64, u64)>,
     ) {
-        let new_partition_id = self.next_partition.fetch_add(1, Ordering::Relaxed);
-        let new_view_id = self.next_view.fetch_add(1, Ordering::Relaxed);
-        let _ = self.send(RuntimeCmd::Fork {
-            source_view_id: view_id,
-            new_partition_id,
-            new_view_id,
-            delegate,
-            sink,
-            tx,
-        });
+        let factory = self.factory();
+        let partition = self.next_partition.fetch_add(1, Ordering::Relaxed);
+        // It waits on both views, so it has a thread of its own. If that cannot
+        // start, `tx` is dropped and settles with an error.
+        let _ = std::thread::Builder::new()
+            .name("ae-browser-fork".to_owned())
+            .spawn(move || tx.send(fork(&factory, view_id, partition, delegate, sink)));
     }
 
     fn serialize_state(&self, view_id: u64, tx: ResultSender<PageSnapshotBlob>) {
-        let _ = self.send(RuntimeCmd::SerializeState { view_id, tx });
+        self.command(view_id, ViewCommand::Serialize(tx));
     }
 
     fn restore_state(&self, view_id: u64, blob: PageSnapshotBlob, tx: ResultSender<()>) {
-        let _ = self.send(RuntimeCmd::RestoreState { view_id, blob, tx });
+        self.command(view_id, ViewCommand::Restore { blob, tx });
     }
 
     fn semantic_tree(&self, view_id: u64, opts: TreeOptions, tx: ResultSender<SemanticTree>) {
-        let _ = self.send(RuntimeCmd::SemanticTree { view_id, opts, tx });
+        self.command(view_id, ViewCommand::SemanticTree { opts, tx });
     }
 
     fn read_page(&self, view_id: u64, _opts: ReadOptions, tx: ResultSender<ExtractedPage>) {
-        let _ = self.send(RuntimeCmd::ReadPage { view_id, tx });
+        self.command(view_id, ViewCommand::ReadPage(tx));
     }
 
     fn perform(&self, view_id: u64, action: AgentAction, tx: ResultSender<ActionResult>) {
-        let _ = self.send(RuntimeCmd::Perform {
-            view_id,
-            action,
-            tx,
-        });
+        self.command(view_id, ViewCommand::Perform { action, tx });
     }
 
     fn atomic_snapshot(
@@ -1188,62 +492,66 @@ impl BrowserDriver for BrowserRuntime {
         opts: SnapshotOptions,
         tx: ResultSender<FrameAtomicSnapshot>,
     ) {
-        let _ = self.send(RuntimeCmd::AtomicSnapshot { view_id, opts, tx });
+        self.command(view_id, ViewCommand::AtomicSnapshot { opts, tx });
     }
 
     fn resize(&self, view_id: u64, width: u32, height: u32, scale: f64) -> Result<(), EmbedError> {
-        let (reply, rx) = mpsc::channel();
-        self.send(RuntimeCmd::Resize {
-            view_id,
-            width,
-            height,
-            scale,
-            reply,
-        })?;
-        rx.recv()
-            .map_err(|_| EmbedError::Response("browser worker dropped resize".into()))?
+        let extent = extent_of(width, height, scale);
+        self.factory().send(view_id, ViewCommand::Resize(extent))
     }
 
     fn renderer_os_pid(&self, view_id: u64) -> Option<u32> {
-        self.os_pids
-            .lock()
-            .ok()
-            .and_then(|pids| pids.get(&view_id).copied())
+        locked(&self.telemetry.renderers).get(&view_id).copied()
     }
 
-    fn devtools_endpoint(&self, _view_id: u64) -> DevToolsEndpoint {
-        self.devtools.clone()
+    fn devtools_endpoint(&self, _view_id: u64) -> Result<DevToolsEndpoint, EmbedError> {
+        Err(EmbedError::Response(
+            "the runtime serves no DevTools endpoint yet (DEV-01)".into(),
+        ))
     }
 
     fn stats(&self) -> EngineStats {
-        self.stats.lock().map(|s| *s).unwrap_or_default()
+        let state = locked(&self.state);
+        let Some(running) = state.as_ref() else {
+            return EngineStats::default();
+        };
+        let kernel = locked(&running.kernel).stats();
+        EngineStats {
+            tabs: kernel.tabs,
+            live_renderers: kernel.live_renderers,
+            idle_spares: kernel.idle_spares,
+            spare_hits: kernel.spare_hits,
+            sync_spawns: kernel.sync_spawns,
+            site_reuses: kernel.site_reuses,
+        }
     }
 
     fn close_view(&self, view_id: u64) -> Result<(), EmbedError> {
-        let (reply, rx) = mpsc::channel();
-        self.send(RuntimeCmd::CloseView { view_id, reply })?;
-        rx.recv()
-            .map_err(|_| EmbedError::Response("browser worker dropped close_view".into()))?
+        let link = locked(&self.state)
+            .as_mut()
+            .and_then(|running| running.views.remove(&view_id));
+        // Waiting happens without the lock: a sink on that thread may be
+        // calling into the runtime right now.
+        if let Some(link) = link {
+            link.close();
+        }
+        Ok(())
     }
 
     fn shutdown(&self) -> Result<(), EmbedError> {
-        let sender = self
-            .tx
-            .lock()
-            .map_err(|_| EmbedError::Response("browser runtime lock poisoned".into()))?
-            .take();
-        if let Some(tx) = sender {
-            let (reply, rx) = mpsc::channel();
-            let _ = tx.send(RuntimeCmd::Shutdown(reply));
-            let _ = rx.recv();
+        let Some(running) = locked(&self.state).take() else {
+            return Ok(());
+        };
+        for link in running.views.into_values() {
+            link.close();
         }
-        if let Some(handle) = self
-            .worker
-            .lock()
-            .map_err(|_| EmbedError::Response("browser worker lock poisoned".into()))?
-            .take()
-        {
-            let _ = handle.join();
+        // A view closing itself may still hold the kernel; its processes then
+        // go when it drops.
+        if let Ok(kernel) = Arc::try_unwrap(running.kernel) {
+            kernel
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shutdown();
         }
         Ok(())
     }

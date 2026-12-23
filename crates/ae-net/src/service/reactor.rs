@@ -109,6 +109,12 @@ pub(crate) enum ReactorMsg {
         partition: NetworkPartitionKey,
         reply: Sender<()>,
     },
+    ClearStorage {
+        partition: StoragePartitionId,
+        cookies: bool,
+        cache: bool,
+        reply: Sender<()>,
+    },
     PoolStats {
         reply: Sender<PoolStats>,
     },
@@ -442,6 +448,20 @@ impl Reactor {
                         state.cookies.clear_partition(&partition);
                     }
                     self.cache.clear_partition(&partition);
+                    let _ = reply.send(());
+                }
+                ReactorMsg::ClearStorage {
+                    partition,
+                    cookies,
+                    cache,
+                    reply,
+                } => {
+                    if cookies && let Some(state) = self.partitions.get_mut(&partition) {
+                        state.cookies.clear();
+                    }
+                    if cache {
+                        self.cache.clear_storage_partition(partition);
+                    }
                     let _ = reply.send(());
                 }
                 ReactorMsg::PoolStats { reply } => {

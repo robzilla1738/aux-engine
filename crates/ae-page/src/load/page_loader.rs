@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ae_net::document_policy::DocumentPolicy;
+
 use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
 use ae_paint::UrlResolver;
@@ -62,6 +64,8 @@ pub enum ResourceFailureReason {
     HttpStatus(u16),
     /// The response `Content-Type` is not acceptable for this use.
     ContentType(String),
+    /// The document's Content Security Policy does not allow this URL.
+    Policy,
     /// The per-resource or per-page fetch budget expired before the bytes
     /// arrived. The page still renders; the use site stays unloaded.
     Deadline,
@@ -76,6 +80,21 @@ pub(crate) struct SubdocumentLoad {
     pub document_dir: Option<PathBuf>,
     /// Final URL of the child document for HTTP relative subresource resolution.
     pub document_url: Option<String>,
+    /// The policy that rules the subdocument: its own from the response that
+    /// brought it, or its creator's for inline markup.
+    pub policy: Option<Arc<DocumentPolicy>>,
+}
+
+/// What a reference is fetched for, which decides the directive of the
+/// document's policy that rules it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResourceUse {
+    Style,
+    Script,
+    Image,
+    Font,
+    Frame,
+    Object,
 }
 
 /// Bytes and text the render pipeline reads for one page.
@@ -87,8 +106,17 @@ pub(crate) trait PageLoader: StylesheetLoader {
     fn read_text(&self, href: &str) -> Option<String>;
     /// Classic script source, or `None` when it cannot be supplied.
     fn read_script(&self, href: &str) -> Option<String>;
-    /// Image, font, or profile bytes, or `None` when they cannot be supplied.
+    /// Image or profile bytes, or `None` when they cannot be supplied.
     fn read_bytes(&self, href: &str) -> Option<Vec<u8>>;
+    /// Font bytes, or `None` when they cannot be supplied.
+    fn read_font(&self, href: &str) -> Option<Vec<u8>> {
+        self.read_bytes(href)
+    }
+    /// Whether the document's policy lets `href` be fetched for `_use_as`. A
+    /// speculative fetch asks first; each `read_*` checks for itself.
+    fn permits(&self, _use_as: ResourceUse, _href: &str) -> bool {
+        true
+    }
     /// Pre-decoded raster image cached off the window thread by a progressive
     /// loader, keyed by canonical resolved URL (`resolve_key`).
     fn read_decoded_image(&self, _key: &str) -> Option<Arc<ae_raster::scene::Image>> {
@@ -220,6 +248,8 @@ impl PageLoader for FilePageLoader {
         }
         let html = std::fs::read_to_string(&path).ok()?;
         Some(SubdocumentLoad {
+            // A file comes without headers.
+            policy: None,
             html,
             document_dir: path.parent().map(std::path::Path::to_path_buf),
             document_url: None,

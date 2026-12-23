@@ -705,7 +705,7 @@ fn load_authored_face(
         let sfnt = decoded_sfnt
             .entry(cache_key)
             .or_insert_with(|| {
-                let bytes = loader.read_bytes(url)?;
+                let bytes = loader.read_font(url)?;
                 if bytes.starts_with(b"wOF2") {
                     ae_text::decode_woff2_with(&bytes, |compressed| {
                         ae_codec::decompress_brotli(compressed, MAX_WOFF2_SFNT_BYTES)

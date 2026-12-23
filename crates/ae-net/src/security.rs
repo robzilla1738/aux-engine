@@ -980,6 +980,8 @@ pub struct CspSourceList {
     pub unsafe_inline: bool,
     /// Whether `'unsafe-eval'` was specified.
     pub unsafe_eval: bool,
+    /// Whether `'strict-dynamic'` was specified.
+    pub strict_dynamic: bool,
     /// Scheme sources like `https:`.
     pub schemes: HashSet<String>,
     /// Structured host sources preserving wildcard/port/path identity.
@@ -1154,6 +1156,7 @@ pub fn parse_csp_source_list(value: &str) -> CspSourceList {
             "'self'" => list.self_ = true,
             "'unsafe-inline'" => list.unsafe_inline = true,
             "'unsafe-eval'" => list.unsafe_eval = true,
+            "'strict-dynamic'" => list.strict_dynamic = true,
             _ => {
                 if lower.starts_with("'nonce-") && token.ends_with('\'') && token.len() > 8 {
                     list.nonces
@@ -1276,6 +1279,8 @@ pub fn parse_csp_source_list(value: &str) -> CspSourceList {
 pub struct ContentSecurityPolicy {
     /// Directive name → source list.
     pub directives: std::collections::BTreeMap<String, CspSourceList>,
+    /// The `allow-*` flags of a `sandbox` directive, when there is one.
+    pub sandbox: Option<Vec<String>>,
     /// `upgrade-insecure-requests` present.
     pub upgrade_insecure_requests: bool,
     /// `block-all-mixed-content` present.
@@ -1298,6 +1303,14 @@ pub fn parse_csp(header: &str) -> ContentSecurityPolicy {
         match name.as_str() {
             "upgrade-insecure-requests" => policy.upgrade_insecure_requests = true,
             "block-all-mixed-content" => policy.block_all_mixed_content = true,
+            "sandbox" => {
+                policy.sandbox.get_or_insert_with(|| {
+                    value
+                        .split_ascii_whitespace()
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                });
+            }
             _ => {
                 policy
                     .directives

@@ -245,7 +245,7 @@ impl SharedRenderer {
     pub(crate) fn attach_loader(
         &mut self,
         view: ViewId,
-        loader: &std::os::fd::OwnedFd,
+        loader: &crate::DocumentLoader,
     ) -> Result<(), KernelError> {
         self.handle.attach_loader(view, loader)
     }
@@ -834,6 +834,10 @@ impl BrowserKernel {
     ) -> Result<(ProcessId, Arc<Mutex<SharedRenderer>>), KernelError> {
         if let Some(&pid) = self.process_map.get(key)
             && let Some(shared) = self.handles.get(&pid)
+            // A process that has exited serves nobody, whoever still holds it.
+            && !shared
+                .lock()
+                .is_ok_and(|mut shared| matches!(shared.try_exit_status(), Ok(Some(_))))
         {
             self.services.stats.site_reuses = self.services.stats.site_reuses.saturating_add(1);
             return Ok((pid, Arc::clone(shared)));

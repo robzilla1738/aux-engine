@@ -1,14 +1,17 @@
 //! One view: its history, its renderer, and the page that runs in it.
 //!
-//! Every view has a thread of its own. It never waits for the page: requests go
-//! to the renderer and are matched with their answers when they come back, so a
-//! page that hangs holds up nobody, and Stop always gets through.
+//! Every view has a thread of its own. It never waits for the page or for the
+//! delegate: requests go to the renderer and are matched with their answers when
+//! they come back, so a page that hangs holds up nobody, and Stop always gets
+//! through.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use ae_base::StoragePartitionId;
 use ae_ipc_schema::{
     ActivationResult, ActivationTarget, DocumentState, DomOp, DomResult, ImeKind, KeyKind,
     PendingNavigation, PointerKind,
@@ -17,18 +20,19 @@ use ae_kernel::{
     BrowserKernel, Extent, InputOutcome, IsolatedSession, IsolationMode, NavigationOutcome,
     Outcome, RequestId, Trace,
 };
+use ae_net::document_policy::DocumentPolicy;
 use ae_net::service::NetworkService;
 use ae_url::Url;
 
+use crate::callbacks::{Callbacks, Notice, Verdict};
 use crate::contract::{
-    ActionResult, AgentAction, AsyncViewDelegate, CrashInfo, DeliveredFrame, EmbedError,
-    ExtractedPage, FocusedElement, FrameAtomicSnapshot, FrameDamage, FramePayload, FrameSink,
-    HistoryState, InputReply, JsValue, LoadEvent, NavigationDecision, NavigationId,
-    NavigationRequest, NewWindowRequest, PageSnapshotBlob, PageState, PointerPhase,
-    ReputationCheck, ReputationDecision, ResultSender, ScriptWorld, SemanticTree,
+    ActionResult, AgentAction, CrashInfo, DeliveredFrame, EmbedError, ExtractedPage,
+    FocusedElement, FrameAtomicSnapshot, FrameDamage, FramePayload, FrameSink, HistoryState,
+    InputReply, JsValue, LoadEvent, NavigationId, NavigationRequest, NewWindowRequest,
+    PageSnapshotBlob, PageState, PointerPhase, ResultSender, ScriptWorld, SemanticTree,
     SemanticTreeNode, SnapshotOptions, TreeOptions, ViewInput,
 };
-use crate::network::{Cancel, FetchedDocument, Partition, fetch_document};
+use crate::network::{FetchedDocument, fetch_document};
 use crate::{Telemetry, endpoint};
 
 /// How soon the view looks for an answer that is due.
@@ -44,6 +48,10 @@ const HIDDEN_INTERVAL: Duration = Duration::from_secs(1);
 const LOAD_DEADLINE: Duration = Duration::from_secs(120);
 /// Age of an unanswered request that makes a page unresponsive.
 const HANG_THRESHOLD: Duration = Duration::from_secs(2);
+/// How long a page has to stay unchanged, with nothing in flight, to be idle.
+const QUIET_PERIOD: Duration = Duration::from_millis(500);
+/// Longest an agent waits for a page that keeps changing.
+const IDLE_LIMIT: Duration = Duration::from_secs(30);
 
 /// What the rest of the browser asks of a view.
 pub(crate) enum ViewCommand {
@@ -58,6 +66,18 @@ pub(crate) enum ViewCommand {
         tx: ResultSender<NavigationId>,
     },
     Stop,
+    /// The delegate answered whether a navigation may go ahead.
+    Decided {
+        id: NavigationId,
+        verdict: Verdict,
+    },
+    /// Brings back a serialized document.
+    Restore {
+        blob: PageSnapshotBlob,
+        tx: ResultSender<()>,
+    },
+    /// Asks how large the view's surface is.
+    Geometry(Sender<Extent>),
     /// A loader thread finished.
     Fetched {
         id: NavigationId,
@@ -96,7 +116,7 @@ pub(crate) enum ViewCommand {
 pub(crate) struct ViewHost {
     pub(crate) kernel: Arc<Mutex<BrowserKernel>>,
     pub(crate) network: Arc<NetworkService>,
-    pub(crate) partition: Arc<Partition>,
+    pub(crate) storage_partition: StoragePartitionId,
     pub(crate) telemetry: Arc<Telemetry>,
     pub(crate) next_navigation: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) system_fonts: bool,
@@ -107,6 +127,8 @@ pub(crate) struct ViewHost {
 /// Spec: WHATWG HTML §7.4.1.1 (session history entries).
 struct HistoryEntry {
     request: NavigationRequest,
+    /// Policy of a document the request carries itself, as a restored one does.
+    carried_policy: String,
     url: String,
     scroll: (i32, i32),
 }
@@ -119,15 +141,40 @@ enum HistoryStep {
     To(usize),
 }
 
-/// A navigation that has not finished.
+/// Who is told how a navigation ended.
+enum Reply {
+    Nobody,
+    Navigation(ResultSender<NavigationId>),
+    Restore(ResultSender<()>),
+}
+
+impl Reply {
+    fn settle(self, outcome: Result<NavigationId, EmbedError>) {
+        match self {
+            Self::Nobody => {}
+            Self::Navigation(tx) => tx.send(outcome),
+            Self::Restore(tx) => tx.send(outcome.map(|_| ())),
+        }
+    }
+}
+
+/// A navigation that has been asked for and not finished.
 struct Navigation {
     id: NavigationId,
     request: NavigationRequest,
+    carried_policy: String,
     step: HistoryStep,
-    cancel: Arc<Cancel>,
-    tx: Option<ResultSender<NavigationId>>,
+    cancel: Arc<AtomicBool>,
+    reply: Reply,
     /// Set once the renderer has the document.
-    rendering: Option<(RequestId, String)>,
+    rendering: Option<Rendering>,
+}
+
+/// The document a renderer is loading.
+struct Rendering {
+    url: String,
+    /// Policy header values it was served with.
+    policy: String,
 }
 
 /// Who waits for a renderer's answer.
@@ -183,26 +230,33 @@ enum InputTx {
 pub(crate) struct View {
     id: u64,
     host: ViewHost,
-    delegate: Arc<dyn AsyncViewDelegate>,
+    callbacks: Callbacks,
     sink: Arc<dyn FrameSink>,
     commands: Sender<ViewCommand>,
     extent: Extent,
-    /// Geometry the page has not been told about.
-    resized: bool,
+    /// Geometry the page was last told about.
+    told: Extent,
     visible: bool,
     session: Option<IsolatedSession>,
     site: Option<String>,
     trace: Trace,
     /// URL the renderer's document was loaded from.
     committed_url: String,
+    /// The committed document's policy, and the header values it came from.
+    policy: Option<Arc<DocumentPolicy>>,
+    policy_header: String,
     page: PageState,
     document: DocumentState,
     history: Vec<HistoryEntry>,
     position: usize,
+    /// A navigation the delegate has not answered about yet.
+    proposal: Option<Navigation>,
     navigation: Option<Navigation>,
     waiting: HashMap<RequestId, Waiter>,
-    /// Agents waiting for the view to settle.
-    idle: Vec<ResultSender<ActionResult>>,
+    /// Agents waiting for the view to settle, and since when.
+    idle: Vec<(Instant, ResultSender<ActionResult>)>,
+    /// When the page last changed.
+    last_change: Instant,
     /// Zero of the document's clock.
     epoch: Instant,
     next_tick: Option<Instant>,
@@ -250,7 +304,7 @@ impl View {
         id: u64,
         host: ViewHost,
         extent: Extent,
-        delegate: Arc<dyn AsyncViewDelegate>,
+        callbacks: Callbacks,
         sink: Arc<dyn FrameSink>,
         commands: Sender<ViewCommand>,
     ) -> Self {
@@ -258,23 +312,27 @@ impl View {
         Self {
             id,
             host,
-            delegate,
+            callbacks,
             sink,
             commands,
             extent,
-            resized: false,
+            told: extent,
             visible: true,
             session: None,
             site: None,
             trace: Trace::sink(),
             committed_url: String::new(),
+            policy: None,
+            policy_header: String::new(),
             page: PageState::default(),
             document: empty_document_state(),
             history: Vec::new(),
             position: 0,
+            proposal: None,
             navigation: None,
             waiting: HashMap::new(),
             idle: Vec::new(),
+            last_change: now,
             epoch: now,
             next_tick: None,
             ticking: false,
@@ -312,11 +370,16 @@ impl View {
     }
 
     fn next_wait(&self) -> Duration {
-        if self.session.is_none() {
-            return Duration::from_secs(3600);
-        }
         if !self.waiting.is_empty() {
             return ANSWER_POLL;
+        }
+        if !self.idle.is_empty() {
+            return QUIET_PERIOD
+                .saturating_sub(self.last_change.elapsed())
+                .max(ANSWER_POLL);
+        }
+        if self.session.is_none() {
+            return Duration::from_secs(3600);
         }
         let exit = self
             .next_exit_check
@@ -328,8 +391,9 @@ impl View {
     }
 
     fn close(&mut self) {
+        self.proposal = None;
         if let Some(navigation) = self.navigation.take() {
-            navigation.cancel.cancel();
+            navigation.cancel.store(true, Ordering::Release);
         }
         self.waiting.clear();
         if let Some(session) = self.session.take() {
@@ -341,7 +405,18 @@ impl View {
     fn handle(&mut self, command: ViewCommand) {
         match command {
             ViewCommand::Navigate { id, req, tx } => {
-                self.navigate(id, req, HistoryStep::Push, tx);
+                let reply = tx.map_or(Reply::Nobody, Reply::Navigation);
+                let step = if req.replace {
+                    HistoryStep::Replace
+                } else {
+                    HistoryStep::Push
+                };
+                self.propose(id, req, step, reply);
+            }
+            ViewCommand::Decided { id, verdict } => self.decided(id, verdict),
+            ViewCommand::Restore { blob, tx } => self.restore(&blob, tx),
+            ViewCommand::Geometry(tx) => {
+                let _ = tx.send(self.extent);
             }
             ViewCommand::Traverse { id, delta, tx } => self.traverse(id, delta, tx),
             ViewCommand::Stop => self.stop(),
@@ -352,7 +427,6 @@ impl View {
                 self.schedule_tick();
             }
             ViewCommand::Resize(extent) => {
-                self.resized |= extent != self.extent;
                 self.extent = extent;
             }
             ViewCommand::Evaluate { world, source, tx } => self.evaluate(&world, &source, tx),
@@ -368,9 +442,9 @@ impl View {
                 tx,
                 Waiter::Serialize,
             ),
-            ViewCommand::SemanticTree { opts, tx } => self.ask_tree(tx, |tx| {
-                Waiter::SemanticTree(opts, tx)
-            }),
+            ViewCommand::SemanticTree { opts, tx } => {
+                self.ask_tree(tx, |tx| Waiter::SemanticTree(opts, tx));
+            }
             ViewCommand::AtomicSnapshot { opts, tx } => {
                 self.ask_tree(tx, |tx| Waiter::Snapshot(opts, tx));
             }
@@ -391,7 +465,10 @@ impl View {
     /// why it could not be sent.
     fn ask<T>(
         &mut self,
-        submit: impl FnOnce(&mut IsolatedSession, &mut Trace) -> Result<RequestId, ae_kernel::KernelError>,
+        submit: impl FnOnce(
+            &mut IsolatedSession,
+            &mut Trace,
+        ) -> Result<RequestId, ae_kernel::KernelError>,
         tx: ResultSender<T>,
         waiter: impl FnOnce(ResultSender<T>) -> Waiter,
     ) {
@@ -405,7 +482,10 @@ impl View {
 
     fn submit(
         &mut self,
-        submit: impl FnOnce(&mut IsolatedSession, &mut Trace) -> Result<RequestId, ae_kernel::KernelError>,
+        submit: impl FnOnce(
+            &mut IsolatedSession,
+            &mut Trace,
+        ) -> Result<RequestId, ae_kernel::KernelError>,
     ) -> Result<RequestId, EmbedError> {
         let session = self
             .session
@@ -450,10 +530,13 @@ impl View {
         let mut settled = session.try_poll(&mut self.trace).unwrap_or_default();
         settled.extend(session.poll_deadline(Instant::now(), &mut self.trace));
         let unresponsive = session.is_frame_unresponsive(session.root_frame())
-            && !self.waiting.values().all(|waiter| matches!(waiter, Waiter::Load(_)));
+            && !self
+                .waiting
+                .values()
+                .all(|waiter| matches!(waiter, Waiter::Load(_)));
         if unresponsive == self.responsive {
             self.responsive = !unresponsive;
-            self.delegate.on_responsive(self.responsive);
+            self.callbacks.notify(Notice::Responsive(self.responsive));
         }
         for answer in settled {
             let Some(waiter) = self.waiting.remove(&answer.id) else {
@@ -485,7 +568,7 @@ impl View {
                     pending: Some(pending),
                 })) = result
                 {
-                    self.page_navigates(pending);
+                    self.page_navigates(&pending);
                 }
             }
             Waiter::Location => {
@@ -501,6 +584,7 @@ impl View {
             Waiter::Activation(waiter, reply) => self.activated(waiter, reply, result),
             Waiter::Evaluate(tx) => match result {
                 Ok(Outcome::Eval(outcome)) => {
+                    self.last_change = Instant::now();
                     if let Some(frame) = &outcome.frame {
                         self.present(frame);
                     }
@@ -512,7 +596,11 @@ impl View {
             Waiter::Serialize(tx) => match result {
                 Ok(Outcome::Eval(outcome)) => {
                     let html = JsValue::from_renderer_string(outcome.value).as_display_string();
-                    tx.send(PageSnapshotBlob::encode(&self.page.url, &html));
+                    tx.send(PageSnapshotBlob::encode_document(
+                        &self.page.url,
+                        &html,
+                        &self.policy_header,
+                    ));
                 }
                 other => tx.send(Err(unexpected(other))),
             },
@@ -532,10 +620,7 @@ impl View {
                         revision: tree.revision,
                         url: self.page.url.clone(),
                         tree,
-                        frame: self
-                            .last_frame
-                            .clone()
-                            .filter(|_| opts.include_pixels),
+                        frame: self.last_frame.clone().filter(|_| opts.include_pixels),
                     });
                 tx.send(snapshot);
             }
@@ -656,6 +741,9 @@ impl View {
         if let Some(frame) = &outcome.frame {
             self.present(frame);
         }
+        if outcome.dom_mutations > 0 {
+            self.last_change = Instant::now();
+        }
         self.document.active_transitions = outcome.active_dom_animations;
         if outcome.callbacks_ran || outcome.dom_mutations > 0 {
             self.refresh_state();
@@ -702,7 +790,7 @@ impl View {
         self.document = state;
         if page != self.page {
             self.page = page;
-            self.delegate.on_page_state(&self.page);
+            self.callbacks.notify(Notice::PageState(self.page.clone()));
         }
         self.schedule_tick();
     }
@@ -722,7 +810,7 @@ impl View {
         if let Some(entry) = self.history.get_mut(self.position) {
             href.clone_into(&mut entry.url);
         }
-        self.delegate.on_page_state(&self.page);
+        self.callbacks.notify(Notice::PageState(self.page.clone()));
     }
 
     fn schedule_tick(&mut self) {
@@ -750,10 +838,10 @@ impl View {
     /// Tells the page about new geometry once nothing else is in flight, so the
     /// frame that answers is the frame of the new size.
     fn send_resize(&mut self) {
-        if !self.resized || !self.waiting.is_empty() || self.session.is_none() {
+        if self.told == self.extent || !self.waiting.is_empty() || self.session.is_none() {
             return;
         }
-        self.resized = false;
+        self.told = self.extent;
         let extent = self.extent;
         let submitted = self.submit(|session, trace| {
             session.submit_resize(session.root_frame(), extent, trace, Instant::now())
@@ -789,13 +877,13 @@ impl View {
         self.ticking = false;
         self.next_tick = None;
         self.host.telemetry.set_renderer(self.id, None);
-        self.delegate.on_crash(&CrashInfo {
+        self.callbacks.notify(Notice::Crash(CrashInfo {
             url: self.page.url.clone(),
             detail: match exit.code {
                 Some(code) => format!("renderer exited with status {code}"),
                 None => "renderer was killed".to_owned(),
             },
-        });
+        }));
     }
 }
 

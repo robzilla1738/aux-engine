@@ -4,6 +4,7 @@ pub(crate) mod images;
 pub mod live;
 pub mod net_loader;
 pub(crate) mod page_loader;
+pub mod policy;
 pub mod progressive;
 
 pub use self::images::{
@@ -25,7 +26,7 @@ use ae_css::{FontFaceSource, Stylesheet};
 use ae_dom::{Document, DomError};
 
 use self::net_loader::NetLoader;
-use self::page_loader::{FilePageLoader, PageLoader};
+use self::page_loader::{FilePageLoader, PageLoader, ResourceUse};
 use crate::layout::media_environment;
 use crate::paint::{DocumentCharset, format_is_supported};
 use crate::render::{RenderError, RenderOptions};
@@ -442,6 +443,7 @@ pub(crate) fn open_loader_with_profile(
             profile,
         )?;
         loader.set_non_blocking(base.non_blocking_subresources);
+        loader.set_document_policy(base.content_security_policy.clone());
         return Ok(OpenedLoader::Net(Box::new(loader)));
     }
     if base.document_dir.is_some() || base.server_root.is_some() {
@@ -533,6 +535,8 @@ pub(crate) fn prefetch_scripts(
 ) -> Result<(), DomError> {
     let (mut srcs, mut modules) = (Vec::new(), Vec::new());
     collect_script_hrefs(document, &mut srcs, &mut modules)?;
+    srcs.retain(|href| loader.permits(ResourceUse::Script, href));
+    modules.retain(|href| loader.permits(ResourceUse::Script, href));
     loader.prefetch_with_modules(&srcs, &modules);
     Ok(())
 }
@@ -612,8 +616,19 @@ pub(crate) fn prefetch_initial_resources(
 ) -> Result<(), DomError> {
     let (mut hrefs, mut modules) = (Vec::new(), Vec::new());
     collect_script_hrefs(document, &mut hrefs, &mut modules)?;
-    collect_link_hrefs(document, Some(&mut modules), &mut hrefs)?;
-    hrefs.extend(img_references(document, media)?);
+    hrefs.retain(|href| loader.permits(ResourceUse::Script, href));
+    let mut links = Vec::new();
+    collect_link_hrefs(document, Some(&mut modules), &mut links)?;
+    // A link may name a sheet or a preload of any kind; one is fetched ahead
+    // only if the policy would let it be either of the usual two.
+    links.retain(|href| {
+        loader.permits(ResourceUse::Style, href) && loader.permits(ResourceUse::Script, href)
+    });
+    hrefs.extend(links);
+    modules.retain(|href| loader.permits(ResourceUse::Script, href));
+    let mut images = img_references(document, media)?;
+    images.retain(|href| loader.permits(ResourceUse::Image, href));
+    hrefs.extend(images);
     loader.prefetch_with_modules(&hrefs, &modules);
     Ok(())
 }
@@ -624,6 +639,7 @@ pub(crate) fn prefetch_sheets(
 ) -> Result<(), DomError> {
     let mut hrefs = Vec::new();
     collect_link_hrefs(document, None, &mut hrefs)?;
+    hrefs.retain(|href| loader.permits(ResourceUse::Style, href));
     loader.prefetch(&hrefs);
     Ok(())
 }
@@ -655,7 +671,10 @@ pub(crate) fn fetch_subresources(
     let media = media_environment(base);
     let mut hrefs = Vec::new();
     collect_link_hrefs(document, None, &mut hrefs).map_err(RenderError::Html)?;
-    hrefs.extend(img_references(document, &media).map_err(RenderError::Html)?);
+    hrefs.retain(|href| loader.permits(ResourceUse::Style, href));
+    let mut images = img_references(document, &media).map_err(RenderError::Html)?;
+    images.retain(|href| loader.permits(ResourceUse::Image, href));
+    hrefs.extend(images);
     loader.prefetch(&hrefs);
     let collected = loader
         .collect_sheets(document)
@@ -691,5 +710,6 @@ fn prefetch_faces(sheets: &[Arc<Stylesheet>], charset: &DocumentCharset, loader:
             }
         }
     }
+    hrefs.retain(|href| loader.permits(ResourceUse::Font, href));
     loader.prefetch(&hrefs);
 }

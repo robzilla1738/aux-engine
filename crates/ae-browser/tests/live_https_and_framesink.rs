@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ae_browser::contract::{
     AgentAction, AsyncEngine, AudioTap, DataKinds, DefaultAsyncDelegate, DeliveredFrame,
-    DevToolsEndpoint, ExtensionManifest, FramePayload, FrameSink, HostSurface, NavigationRequest,
-    PartitionSpec, ReadOptions, ScriptWorld, SnapshotOptions, Timestamp, TreeOptions,
+    ExtensionManifest, FramePayload, FrameSink, HostSurface, NavigationRequest, PartitionSpec,
+    ReadOptions, ScriptWorld, SnapshotOptions, Timestamp, TreeOptions,
 };
 use ae_browser::{BrowserRuntime, BrowserRuntimeConfig};
 use rustls_pki_types::pem::PemObject;
@@ -154,13 +154,14 @@ fn exercise_spec21_apis(
     partition: &ae_browser::contract::AsyncStoragePartition,
     view_a: &ae_browser::contract::AsyncWebView,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let ext_id = engine.extensions().install(ExtensionManifest {
+    // Extensions are not run yet, so none installs.
+    let installed = engine.extensions().install(ExtensionManifest {
         name: "TestExt".to_owned(),
         version: "0.1.0".to_owned(),
         permissions: Vec::new(),
-    })?;
-    assert_eq!(engine.extensions().list().len(), 1);
-    assert!(engine.extensions().remove(ext_id));
+    });
+    assert!(installed.is_err());
+    assert_eq!(engine.extensions().list().len(), 0);
 
     let tree = view_a.semantic_tree(TreeOptions::default()).wait()?;
     assert_ne!(tree.nodes.len(), 0);
@@ -185,12 +186,18 @@ fn exercise_spec21_apis(
     forked.restore_state(blob).wait()?;
     forked.close()?;
 
-    let tap_guard = view_a.attach_audio_tap(Arc::new(RecordingAudioTap))?;
-    assert_eq!(view_a.active_audio_taps(), 1);
-    drop(tap_guard);
+    // No audio is played and no DevTools server runs yet.
+    assert!(
+        view_a
+            .attach_audio_tap(Arc::new(RecordingAudioTap))
+            .is_err()
+    );
     assert_eq!(view_a.active_audio_taps(), 0);
-    assert!(view_a.devtools_endpoint().enabled);
-    partition.clear_data(DataKinds::ALL, Timestamp::epoch())?;
+    assert!(view_a.devtools_endpoint().is_err());
+    partition.clear_data(
+        DataKinds::COOKIES.union(DataKinds::CACHE),
+        Timestamp::epoch(),
+    )?;
     Ok(())
 }
 
@@ -200,11 +207,6 @@ fn live_https_isolated_sites_deliver_cpu_frames_and_survive_sibling_kill()
     let (tls_port, plain_port, tls_config) = start_https_and_http_servers()?;
     let mut cfg = BrowserRuntimeConfig::new(find_renderer()?);
     cfg.tls_config = Some(tls_config);
-    cfg.devtools_endpoint = DevToolsEndpoint {
-        enabled: true,
-        cdp_url: Some("ws://127.0.0.1:9222/devtools/browser".to_owned()),
-        bidi_url: Some("ws://127.0.0.1:9222/session".to_owned()),
-    };
 
     let engine = AsyncEngine::new(BrowserRuntime::start(cfg)?);
     let partition = engine.partition(PartitionSpec::ephemeral("live-https"))?;

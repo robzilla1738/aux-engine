@@ -17,6 +17,7 @@ ae-ipc = { workspace = true }
 ae-ipc-schema = { workspace = true }
 ae-kernel = { workspace = true }
 ae-net = { workspace = true }
+ae-page = { workspace = true }
 ae-sandbox = { workspace = true }
 ae-text = { workspace = true }
 ae-url = { workspace = true }

@@ -766,6 +766,9 @@ pub struct Tier1Execution<T = EvalOutcome> {
 /// without re-running the function prefix. The captured register file is the
 /// base a safepoint overlay edits, so registers the region did not touch keep
 /// their entry values.
+///
+/// A safepoint walk does not see an image. It exists only inside
+/// [`Interp::bail_region`], where nothing collects.
 struct FrameImage<'gc> {
     func: u32,
     regs: Registers<'gc>,
@@ -1516,6 +1519,10 @@ impl<'gc> Interp<'gc> {
             // A script callee leaves its new frame on top, so the completion
             // below returns to the frame index recorded above rather than to
             // whatever is current.
+            //
+            // The dispatch may scavenge, which leaves the guard values stale.
+            // No deferred result reads one, and none may.
+            results.clear();
             self.step()?;
         }
         // Decode once, before any observable write. A predicate must carry

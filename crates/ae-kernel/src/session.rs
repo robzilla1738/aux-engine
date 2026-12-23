@@ -339,7 +339,7 @@ impl ProcHandle {
         deadline: Duration,
     ) -> Result<Option<ae_ipc_schema::RendererToKernel>, KernelError> {
         match self {
-            Self::Owned(handle) => handle.take_within(deadline),
+            Self::Owned(handle) => Ok(handle.take_within(deadline)?.map(|(message, _)| message)),
             Self::Shared(shared) => shared
                 .lock()
                 .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?

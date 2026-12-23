@@ -92,7 +92,8 @@ impl BulkLedger {
         });
     }
 
-    /// Takes one message off the wire, returning it once it is whole.
+    /// Takes one message of `wire_bytes` off the wire, returning it once it is
+    /// whole, with the length of its encoding.
     ///
     /// # Errors
     /// Returns [`KernelError::ProtocolViolation`] when the renderer breaks the
@@ -100,7 +101,8 @@ impl BulkLedger {
     pub(crate) fn receive(
         &mut self,
         msg: RendererToKernel,
-    ) -> Result<Option<RendererToKernel>, KernelError> {
+        wire_bytes: usize,
+    ) -> Result<Option<(RendererToKernel, usize)>, KernelError> {
         match msg {
             RendererToKernel::BulkBegin { request, bytes } => {
                 self.begin(request, bytes)?;
@@ -111,7 +113,7 @@ impl BulkLedger {
                 if let Some(request) = other.answered_request() {
                     self.settle(request);
                 }
-                Ok(Some(other))
+                Ok(Some((other, wire_bytes)))
             }
         }
     }
@@ -143,7 +145,7 @@ impl BulkLedger {
         &mut self,
         request: u64,
         bytes: &[u8],
-    ) -> Result<Option<RendererToKernel>, KernelError> {
+    ) -> Result<Option<(RendererToKernel, usize)>, KernelError> {
         let Some(stream) = self.stream.as_mut() else {
             return Err(KernelError::ProtocolViolation(
                 "bulk chunk without an open answer",
@@ -181,7 +183,7 @@ impl BulkLedger {
                 "bulk answer holds a different message than announced",
             ));
         }
-        Ok(Some(message))
+        Ok(Some((message, whole.len())))
     }
 
     fn settle(&mut self, request: u64) {
@@ -193,10 +195,18 @@ impl BulkLedger {
     }
 }
 
-/// Approximate heap bytes an answer keeps alive while it waits to be read.
-pub(crate) fn answer_bytes(msg: &RendererToKernel) -> usize {
+/// What a message of `wire_bytes` is charged while it waits to be read: the
+/// slot it takes, and its encoded length or the memory it decodes into,
+/// whichever is greater. Every kind of message is charged this way.
+pub(crate) fn queued_charge(msg: &RendererToKernel, wire_bytes: usize) -> usize {
+    size_of::<RendererToKernel>().saturating_add(decoded_bytes(msg).max(wire_bytes))
+}
+
+/// Approximate heap bytes behind the lists and texts of an answer, which can be
+/// several times their encoding.
+fn decoded_bytes(msg: &RendererToKernel) -> usize {
     use ae_ipc_schema::{ActivationResult, DomResult};
-    let payload = match msg {
+    match msg {
         RendererToKernel::EvalDone { value, .. } => value.len(),
         RendererToKernel::VisibleTextDone { text, .. } => text.len(),
         RendererToKernel::FrameChunk { bytes, .. } => bytes.len(),
@@ -219,8 +229,7 @@ pub(crate) fn answer_bytes(msg: &RendererToKernel) -> usize {
             _ => 0,
         },
         _ => 0,
-    };
-    size_of::<RendererToKernel>().saturating_add(payload)
+    }
 }
 
 #[cfg(test)]
@@ -259,15 +268,13 @@ mod tests {
         payload: &[u8],
     ) -> Result<Option<RendererToKernel>, KernelError> {
         let bytes = u32::try_from(payload.len()).map_err(|_| KernelError::QueueFull)?;
-        ledger.receive(RendererToKernel::BulkBegin { request, bytes })?;
+        ledger.receive(RendererToKernel::BulkBegin { request, bytes }, 0)?;
         let mut last = None;
         for chunk in payload.chunks(MAX_CHUNK_BYTES) {
-            last = ledger.receive(RendererToKernel::BulkChunk {
-                request,
-                bytes: chunk.to_vec(),
-            })?;
+            let bytes = chunk.to_vec();
+            last = ledger.receive(RendererToKernel::BulkChunk { request, bytes }, 0)?;
         }
-        Ok(last)
+        Ok(last.map(|(message, _)| message))
     }
 
     #[test]
@@ -304,7 +311,7 @@ mod tests {
             ledger.sent(&eval(7, 1)?, 0);
             let refused = messages
                 .iter()
-                .any(|message| ledger.receive(message.clone()).is_err());
+                .any(|message| ledger.receive(message.clone(), 0).is_err());
             assert!(refused, "accepted {messages:?}");
         }
         Ok(())
@@ -326,19 +333,13 @@ mod tests {
         ledger.sent(&eval(7, 1)?, 500);
         ledger.sent(&eval(8, 2)?, 0);
         let payload = encode_renderer_message(&answer(7, "x".repeat(200_000))?)?;
-        ledger.receive(RendererToKernel::BulkBegin {
-            request: 7,
-            bytes: u32::try_from(payload.len())?,
-        })?;
+        let bytes = u32::try_from(payload.len())?;
+        ledger.receive(RendererToKernel::BulkBegin { request: 7, bytes }, 0)?;
         ledger.forget_view(ViewId::new(1).ok_or("view")?);
         for chunk in payload.chunks(MAX_CHUNK_BYTES) {
-            assert_eq!(
-                ledger.receive(RendererToKernel::BulkChunk {
-                    request: 7,
-                    bytes: chunk.to_vec(),
-                })?,
-                None
-            );
+            let bytes = chunk.to_vec();
+            let next = RendererToKernel::BulkChunk { request: 7, bytes };
+            assert_eq!(ledger.receive(next, 0)?, None);
             assert!(
                 ledger
                     .stream
@@ -363,7 +364,7 @@ mod tests {
         assert!(matches!(ledger.admit(1), Err(KernelError::QueueFull)));
         ledger.forget_view(ViewId::new(1).ok_or("view")?);
         assert!(ledger.admit(1).is_err(), "closing a view frees nothing yet");
-        ledger.receive(answer(1, String::new())?)?;
+        ledger.receive(answer(1, String::new())?, 0)?;
         ledger.admit(1)?;
         Ok(())
     }

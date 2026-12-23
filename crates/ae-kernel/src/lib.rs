@@ -34,6 +34,8 @@ pub mod gpu_service;
 mod history;
 mod inbound;
 mod partition;
+#[cfg(test)]
+mod peer_tests;
 mod session;
 pub mod storage_proc;
 mod trace;
@@ -462,11 +464,19 @@ impl RendererHandle {
     /// A streamed answer keeps its progress when the deadline expires. A
     /// renderer that breaks the stream rules is terminated.
     fn receive(&mut self, deadline: Duration) -> Result<RendererToKernel, KernelError> {
+        Ok(self.receive_sized(deadline)?.0)
+    }
+
+    /// [`Self::receive`] with the encoded length of the message.
+    fn receive_sized(
+        &mut self,
+        deadline: Duration,
+    ) -> Result<(RendererToKernel, usize), KernelError> {
         let started = Instant::now();
         let mut remaining = deadline;
         while !remaining.is_zero() {
-            let message = self.channel.recv_within(remaining)?;
-            if let Some(message) = self.admit_answer(message)? {
+            let frame = self.channel.recv_raw_within(remaining)?;
+            if let Some(message) = self.admit_answer(&frame)? {
                 return Ok(message);
             }
             remaining = deadline.saturating_sub(started.elapsed());
@@ -474,13 +484,14 @@ impl RendererHandle {
         Err(KernelError::Timeout)
     }
 
-    /// Passes one inbound message through the bulk ledger.
+    /// Decodes one inbound frame and passes it through the bulk ledger.
     fn admit_answer(
         &mut self,
-        message: RendererToKernel,
-    ) -> Result<Option<RendererToKernel>, KernelError> {
+        frame: &[u8],
+    ) -> Result<Option<(RendererToKernel, usize)>, KernelError> {
+        let message = ae_ipc_schema::decode_renderer_message(frame).map_err(IpcError::from)?;
         self.bulk
-            .receive(message)
+            .receive(message, frame.len())
             .inspect_err(|_| self.kill_and_reap())
     }
 
@@ -567,15 +578,20 @@ impl RendererHandle {
     /// # Errors
     /// Returns [`KernelError`] on a transport failure.
     pub fn try_take(&mut self) -> Result<Option<RendererToKernel>, KernelError> {
+        Ok(self.try_take_sized()?.map(|(message, _)| message))
+    }
+
+    /// [`Self::try_take`] with the encoded length of the message.
+    fn try_take_sized(&mut self) -> Result<Option<(RendererToKernel, usize)>, KernelError> {
         let started = Instant::now();
         while started.elapsed() < MAX_POLL_TIME {
-            match self.channel.try_recv() {
-                Ok(Some(message)) => {
-                    if let Some(message) = self.admit_answer(message)? {
+            match self.channel.recv_raw_within(ae_ipc::PROBE_DEADLINE) {
+                Ok(frame) => {
+                    if let Some(message) = self.admit_answer(&frame)? {
                         return Ok(Some(message));
                     }
                 }
-                Ok(None) | Err(IpcError::Timeout) => return Ok(None),
+                Err(IpcError::Timeout) => return Ok(None),
                 Err(err) => return Err(KernelError::from(err)),
             }
         }
@@ -590,9 +606,12 @@ impl RendererHandle {
     ///
     /// # Errors
     /// Returns [`KernelError`] on a transport failure.
-    fn take_within(&mut self, deadline: Duration) -> Result<Option<RendererToKernel>, KernelError> {
+    fn take_within(
+        &mut self,
+        deadline: Duration,
+    ) -> Result<Option<(RendererToKernel, usize)>, KernelError> {
         let deadline = deadline.max(ae_ipc::PROBE_DEADLINE);
-        match self.receive(deadline) {
+        match self.receive_sized(deadline) {
             Ok(message) => Ok(Some(message)),
             Err(KernelError::Timeout) => Ok(None),
             Err(err) => Err(err),

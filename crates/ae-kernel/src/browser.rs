@@ -9,7 +9,7 @@
 //! synchronous process spawn when a site process or pre-warmed spare exists.
 
 use std::any::{Any, TypeId};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,7 +23,7 @@ use ae_ipc_schema::{
 use ae_url::Url;
 
 use crate::assign::{AgentClusterKey, IsolationMode};
-use crate::bulk::{MAX_QUEUED_ANSWER_BYTES, answer_bytes};
+use crate::bulk::{MAX_QUEUED_ANSWER_BYTES, queued_charge};
 use crate::inbound::InboundFrame;
 use crate::partition::PartitionRegistry;
 use crate::{KernelError, PoolBackend, RendererHandle, RendererPool};
@@ -217,20 +217,24 @@ impl KernelServices {
 #[derive(Debug)]
 pub(crate) struct SharedRenderer {
     handle: RendererHandle,
-    inbox: HashMap<ViewId, VecDeque<RendererToKernel>>,
-    /// Approximate bytes held in `inbox`.
+    /// Messages read for a tab other than the reader, each with its charge.
+    inbox: HashMap<ViewId, VecDeque<(RendererToKernel, usize)>>,
+    /// Bytes charged for `inbox`.
     queued_bytes: usize,
+    /// Views that exist; nothing is kept for any other.
+    views: HashSet<ViewId>,
     request_views: HashMap<u64, ViewId>,
     task_views: HashMap<TaskId, ViewId>,
     ref_count: usize,
 }
 
 impl SharedRenderer {
-    fn new(handle: RendererHandle) -> Self {
+    pub(crate) fn new(handle: RendererHandle) -> Self {
         Self {
             handle,
             inbox: HashMap::new(),
             queued_bytes: 0,
+            views: HashSet::new(),
             request_views: HashMap::new(),
             task_views: HashMap::new(),
             ref_count: 0,
@@ -239,6 +243,18 @@ impl SharedRenderer {
 
     pub(crate) fn os_process_id(&self) -> Option<u32> {
         self.handle.os_process_id()
+    }
+
+    /// Bytes charged for messages waiting to be read.
+    #[cfg(test)]
+    pub(crate) const fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    /// Messages waiting to be read.
+    #[cfg(test)]
+    pub(crate) fn queued_messages(&self) -> usize {
+        self.inbox.values().map(VecDeque::len).sum()
     }
 
     pub(crate) fn send(&mut self, msg: &KernelToRenderer) -> Result<(), KernelError> {
@@ -266,6 +282,7 @@ impl SharedRenderer {
         scroll_y: i32,
         first_frame: u64,
     ) -> Result<(), KernelError> {
+        self.views.insert(view);
         self.request_views.insert(request, view);
         self.task_views.insert(task, view);
         self.handle.send_load_document(
@@ -282,6 +299,9 @@ impl SharedRenderer {
     }
 
     fn record_route(&mut self, msg: &KernelToRenderer) {
+        if let Some(view) = msg.view() {
+            self.views.insert(view);
+        }
         if let Some((request, view)) = msg.request_route() {
             self.request_views.insert(request, view);
             if let Some(task) = msg.task() {
@@ -292,25 +312,35 @@ impl SharedRenderer {
 
     /// Takes the oldest message already queued for `view`.
     fn pop_queued(&mut self, view: ViewId) -> Option<RendererToKernel> {
-        let msg = self.inbox.get_mut(&view)?.pop_front()?;
-        self.queued_bytes = self.queued_bytes.saturating_sub(answer_bytes(&msg));
+        let (msg, charge) = self.inbox.get_mut(&view)?.pop_front()?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(charge);
         Some(msg)
     }
 
-    /// Queues a message for another tab, within this renderer's budget.
+    /// Queues a message for another tab, within this renderer's budget. A
+    /// message for a view that does not exist is dropped.
     ///
     /// # Errors
     /// Returns [`KernelError::ProtocolViolation`] after terminating a renderer
     /// whose unread messages exceed the budget.
-    fn queue_for(&mut self, view: ViewId, msg: RendererToKernel) -> Result<(), KernelError> {
-        self.queued_bytes = self.queued_bytes.saturating_add(answer_bytes(&msg));
+    fn queue_for(
+        &mut self,
+        view: ViewId,
+        msg: RendererToKernel,
+        wire_bytes: usize,
+    ) -> Result<(), KernelError> {
+        if !self.views.contains(&view) {
+            return Ok(());
+        }
+        let charge = queued_charge(&msg, wire_bytes);
+        self.queued_bytes = self.queued_bytes.saturating_add(charge);
         if self.queued_bytes > MAX_QUEUED_ANSWER_BYTES {
             self.handle.kill_and_reap();
             return Err(KernelError::ProtocolViolation(
                 "renderer queued too many unread answers",
             ));
         }
-        self.inbox.entry(view).or_default().push_back(msg);
+        self.inbox.entry(view).or_default().push_back((msg, charge));
         Ok(())
     }
 
@@ -360,14 +390,14 @@ impl SharedRenderer {
             return Ok(Some(msg));
         }
         loop {
-            let Some(msg) = self.handle.try_take()? else {
+            let Some((msg, wire_bytes)) = self.handle.try_take_sized()? else {
                 return Ok(None);
             };
             let owner = self.route_reply(&msg);
             self.cleanup_terminal(&msg);
             match owner {
                 Some(target) if target != view => {
-                    self.queue_for(target, msg)?;
+                    self.queue_for(target, msg, wire_bytes)?;
                 }
                 _ => return Ok(Some(msg)),
             }
@@ -388,14 +418,14 @@ impl SharedRenderer {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let Some(msg) = self.handle.take_within(remaining)? else {
+            let Some((msg, wire_bytes)) = self.handle.take_within(remaining)? else {
                 return Ok(None);
             };
             let owner = self.route_reply(&msg);
             self.cleanup_terminal(&msg);
             match owner {
                 Some(target) if target != view => {
-                    self.queue_for(target, msg)?;
+                    self.queue_for(target, msg, wire_bytes)?;
                 }
                 _ => return Ok(Some(msg)),
             }
@@ -447,6 +477,7 @@ impl SharedRenderer {
     pub(crate) fn destroy_view(&mut self, view: ViewId) -> Result<(), KernelError> {
         while self.pop_queued(view).is_some() {}
         self.inbox.remove(&view);
+        self.views.remove(&view);
         self.request_views.retain(|_, v| *v != view);
         self.task_views.retain(|_, v| *v != view);
         self.handle.destroy_view(view)

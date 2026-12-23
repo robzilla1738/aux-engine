@@ -11,18 +11,22 @@
 //! Object model. A wrapper is a heap cell whose `text` is
 //! `"\u{1}wasm:<brand>:<id>"`. A script cannot write `text`, so the brand
 //! cannot be forged; the id names an entry in [`Arena`], the out-of-heap table
-//! that owns each compiled module, instance, memory, table, and global. The
-//! arena is thread-local — a realm never crosses a thread — and lives for the
-//! process: a wrapper becoming unreachable does not release its entry.
+//! that owns each compiled module, instance, memory, table, global, tag, and
+//! exception. Unreachable `Module`, `Memory`, `Table`, `Global`, `Tag`, and
+//! `Exception` wrappers release their arena entries through `buffer_registry`.
 //!
-//! Memory bridging. An `ArrayBuffer` backing store in this interpreter is a
-//! plain `Vec<u8>` in the external pointer table, and `ae-wasm` exposes a
-//! linear memory only through its own shared core, so a `Memory` object keeps a
-//! real `ArrayBuffer` — the object `Memory.prototype.buffer` answers — and the
-//! engine image is copied in before an exported call and back out afterwards.
-//! Within one JS/wasm boundary the two views agree. Zero-copy aliasing,
-//! `shared: true` memories, and JS function imports are not implemented; each
-//! is reported as an explicit `TypeError`/`LinkError` rather than a stub.
+//! Memory bridging. Both `ArrayBuffer`/`SharedArrayBuffer` and `ae-wasm`
+//! linear memory share a single [`crate::buffer::DataBlock`] backing store, so
+//! JS <-> Wasm calls execute with zero memory copy (`O(1)` in memory size).
+//! Non-shared `ArrayBuffer` views carry the memory's growth generation and
+//! automatically detach whenever `memory.grow` runs from JS or Wasm;
+//! `shared: true` memories expose a `SharedArrayBuffer` that stays attached.
+//!
+//! Host calls & exceptions. Imported JS functions are linked through
+//! `ImportValue::HostSlot` and driven via `ae-wasm`'s explicit-frame
+//! trampoline (`start_call` / `resume_call`) without holding the arena borrow,
+//! allowing arbitrary re-entrant JS <-> Wasm calls and cross-boundary
+//! `WebAssembly.Tag` / `WebAssembly.Exception` / `WebAssembly.JSTag` flow.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -30,8 +34,9 @@ use std::collections::BTreeMap;
 use ae_gc::external_table::ExternalTypeTag;
 use ae_gc::{ExternalHandle, Gc, GcError, GcScope};
 use ae_wasm::{
-    Error as WasmError, ExportKind, ImportKind, ImportValue, Instance, Module, SharedGlobal,
-    SharedMemory, SharedTable, Store, ValType, Value as WasmValue,
+    AbstractHeap, CallStep, Error as WasmError, ExportKind, HeapType, HostAbort, ImportKind,
+    ImportValue, Instance, Module, RefType, SharedGlobal, SharedMemory, SharedTable, Store,
+    ValType, Value as WasmValue,
 };
 
 use super::exec_run::{fail_gc, parse_key};
@@ -74,6 +79,19 @@ const N_GLOBAL_VALUE_SET: u32 = N_WASM_BASE + 22;
 const N_GLOBAL_VALUE_OF: u32 = N_WASM_BASE + 23;
 const N_CALL_EXPORT: u32 = N_WASM_BASE + 24;
 const N_CALL_ADDRESS: u32 = N_WASM_BASE + 25;
+const N_COMPILE_STREAMING: u32 = N_WASM_BASE + 26;
+const N_INSTANTIATE_STREAMING: u32 = N_WASM_BASE + 27;
+const N_STREAMING_ON_RESPONSE: u32 = N_WASM_BASE + 28;
+const N_STREAMING_ON_BYTES: u32 = N_WASM_BASE + 29;
+const N_TAG: u32 = N_WASM_BASE + 30;
+const N_TAG_TYPE: u32 = N_WASM_BASE + 31;
+const N_EXCEPTION: u32 = N_WASM_BASE + 32;
+const N_EXCEPTION_IS: u32 = N_WASM_BASE + 33;
+const N_EXCEPTION_GET_ARG: u32 = N_WASM_BASE + 34;
+const N_EXCEPTION_STACK: u32 = N_WASM_BASE + 35;
+
+/// High-bit tag marking `buffer_registry` finalizations owned by `wasm_api`.
+pub(crate) const FINALIZER_TAG: u64 = 1 << 63;
 
 /// Whether `id` is dispatched by [`call`].
 pub(crate) fn owns(id: u32) -> bool {
@@ -83,13 +101,22 @@ pub(crate) fn owns(id: u32) -> bool {
 /// Prefix every wrapper's `text` starts with.
 const BRAND_PREFIX: &str = "\u{1}wasm:";
 
-/// Hidden own property of the `WebAssembly` namespace holding the list of live
-/// `Memory` wrappers whose `ArrayBuffer` is copied across each call.
-const MEMORY_LIST: &str = "\u{1}memories";
-
 /// Hidden own property of the `WebAssembly` namespace holding the table-entry
 /// identity records: repeating `(table id, address, function)` triples.
 const REF_LIST: &str = "\u{1}refs";
+
+/// Hidden own property rooting imported JS callables indexed by `HostSlot`.
+const HOST_FUNCS: &str = "\u{1}hostFuncs";
+
+/// Hidden own property rooting JS values interned as Wasm `externref` handles.
+const EXTERN_REFS: &str = "\u{1}externRefs";
+
+/// Releases one finalized arena entry when its JS wrapper is collected.
+pub(crate) fn release_dead_entry(id: u64) {
+    arena(|table| {
+        table.entries.remove(&id);
+    });
+}
 
 /// The brand of one heap wrapper.
 #[derive(Debug, Clone)]
@@ -99,6 +126,8 @@ enum Wrapper {
     Memory(u64),
     Table(u64),
     Global(u64),
+    Tag(u64),
+    Exception(u64),
     /// A callable view of one exported function.
     Func {
         instance: u64,
@@ -132,6 +161,8 @@ fn parse_wrapper(text: &str) -> Option<Wrapper> {
         "memory" => tail.parse().ok().map(Wrapper::Memory),
         "table" => tail.parse().ok().map(Wrapper::Table),
         "global" => tail.parse().ok().map(Wrapper::Global),
+        "tag" => tail.parse().ok().map(Wrapper::Tag),
+        "exception" => tail.parse().ok().map(Wrapper::Exception),
         "func" => {
             let (instance, export) = tail.split_once('\u{1}')?;
             Some(Wrapper::Func {
@@ -173,6 +204,8 @@ fn receiver_id<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>, what: &str) -> Result<
                 Wrapper::Memory(id) => ("Memory", id),
                 Wrapper::Table(id) => ("Table", id),
                 Wrapper::Global(id) => ("Global", id),
+                Wrapper::Tag(id) => ("Tag", id),
+                Wrapper::Exception(id) => ("Exception", id),
                 Wrapper::Func { .. } | Wrapper::Address { .. } => {
                     return Err(vm.type_error("Illegal invocation"));
                 }
@@ -194,6 +227,14 @@ enum Entry {
     Memory(SharedMemory),
     Table(SharedTable),
     Global(SharedGlobal, ValType, bool),
+    Tag {
+        identity: u32,
+        parameters: Vec<ValType>,
+    },
+    Exception {
+        tag_identity: u32,
+        args: Vec<WasmValue>,
+    },
 }
 
 impl std::fmt::Debug for Entry {
@@ -204,6 +245,8 @@ impl std::fmt::Debug for Entry {
             Self::Memory(_) => "Memory",
             Self::Table(_) => "Table",
             Self::Global(..) => "Global",
+            Self::Tag { .. } => "Tag",
+            Self::Exception { .. } => "Exception",
         })
     }
 }
@@ -211,16 +254,22 @@ impl std::fmt::Debug for Entry {
 /// Per-thread table of live WebAssembly objects.
 struct Arena {
     store: Option<Store>,
+    js_tag_identity: Option<u32>,
     entries: BTreeMap<u64, Entry>,
+    host_sigs: BTreeMap<u64, (Vec<ValType>, Vec<ValType>)>,
     next: u64,
+    next_host_slot: u64,
 }
 
 impl Arena {
     fn new() -> Self {
         Self {
             store: None,
+            js_tag_identity: None,
             entries: BTreeMap::new(),
+            host_sigs: BTreeMap::new(),
             next: 1,
+            next_host_slot: 1,
         }
     }
 
@@ -228,11 +277,28 @@ impl Arena {
         self.store.get_or_insert_with(Store::new).clone()
     }
 
+    fn js_tag_identity(&mut self) -> u32 {
+        if let Some(id) = self.js_tag_identity {
+            return id;
+        }
+        let store = self.store();
+        let id = store.new_tag();
+        self.js_tag_identity = Some(id);
+        id
+    }
+
     fn insert(&mut self, entry: Entry) -> u64 {
         let id = self.next;
         self.next = self.next.saturating_add(1);
         self.entries.insert(id, entry);
         id
+    }
+
+    fn alloc_host_slot(&mut self, sig: (Vec<ValType>, Vec<ValType>)) -> u64 {
+        let slot = self.next_host_slot;
+        self.next_host_slot = self.next_host_slot.saturating_add(1);
+        self.host_sigs.insert(slot, sig);
+        slot
     }
 }
 
@@ -317,6 +383,16 @@ pub(crate) fn call<'gc>(
         N_GLOBAL_VALUE_OF => global_value(vm, c.this),
         N_CALL_EXPORT => call_export(vm, c.callee, c.args),
         N_CALL_ADDRESS => call_address(vm, c.callee, c.args),
+        N_COMPILE_STREAMING => compile_streaming(vm, c.arg(0)),
+        N_INSTANTIATE_STREAMING => instantiate_streaming(vm, c.arg(0), c.arg(1)),
+        N_STREAMING_ON_RESPONSE => streaming_on_response(vm, c.callee, c.arg(0)),
+        N_STREAMING_ON_BYTES => streaming_on_bytes(vm, c.callee, c.arg(0)),
+        N_TAG => tag_ctor(vm, c.arg(0), c.construct, c.new_target),
+        N_TAG_TYPE => tag_type(vm, c.this),
+        N_EXCEPTION => exception_ctor(vm, c.arg(0), c.arg(1), c.arg(2), c.construct, c.new_target),
+        N_EXCEPTION_IS => exception_is(vm, c.this, c.arg(0)),
+        N_EXCEPTION_GET_ARG => exception_get_arg(vm, c.this, c.arg(0), c.args.get(1).copied()),
+        N_EXCEPTION_STACK => exception_stack(vm, c.this),
         _ => Err(host(format!("unknown WebAssembly native {id}"))),
     }
 }
@@ -342,7 +418,9 @@ pub(crate) fn install<'gc>(
     let ns = ordinary(scope, object_proto)?;
     for (name, length, id) in [
         ("compile", 1, N_COMPILE),
+        ("compileStreaming", 1, N_COMPILE_STREAMING),
         ("instantiate", 1, N_INSTANTIATE),
+        ("instantiateStreaming", 1, N_INSTANTIATE_STREAMING),
         ("validate", 1, N_VALIDATE),
     ] {
         let func = make_fn(scope, name, length, id, function_proto, false)?;
@@ -560,14 +638,97 @@ pub(crate) fn install<'gc>(
         def_gc(scope, ns, name, ctor, true, false, true)?;
     }
 
-    // The bridge list: one real `ArrayBuffer` per `Memory` wrapper needs the
-    // wrapper in a rooted place to be found at a call boundary.
-    let list = scope.alloc(JsCell::blank(KIND_ARRAY))?;
-    scope.write_field(list, |cell| cell.proto(), Some(object_proto))?;
-    def_gc(scope, ns, MEMORY_LIST, list, false, false, false)?;
+    // `WebAssembly.Tag` (WebAssembly Exception Handling JS API).
+    let tag_proto = ordinary(scope, object_proto)?;
+    let tag_ctor_fn = make_fn(scope, "Tag", 1, N_TAG, function_proto, true)?;
+    def_gc(
+        scope,
+        tag_ctor_fn,
+        "prototype",
+        tag_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        tag_proto,
+        "constructor",
+        tag_ctor_fn,
+        true,
+        false,
+        true,
+    )?;
+    let tag_type_fn = make_fn(scope, "type", 0, N_TAG_TYPE, function_proto, false)?;
+    def_gc(scope, tag_proto, "type", tag_type_fn, true, true, true)?;
+    def_tag(scope, tag_proto, string_proto, "WebAssembly.Tag")?;
+    def_gc(scope, ns, "Tag", tag_ctor_fn, true, false, true)?;
+
+    // `WebAssembly.Exception` (WebAssembly Exception Handling JS API).
+    let exn_proto = ordinary(scope, object_proto)?;
+    let exn_ctor_fn = make_fn(scope, "Exception", 2, N_EXCEPTION, function_proto, true)?;
+    def_gc(
+        scope,
+        exn_ctor_fn,
+        "prototype",
+        exn_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        exn_proto,
+        "constructor",
+        exn_ctor_fn,
+        true,
+        false,
+        true,
+    )?;
+    for (name, length, id) in [
+        ("is", 1, N_EXCEPTION_IS),
+        ("getArg", 2, N_EXCEPTION_GET_ARG),
+    ] {
+        let func = make_fn(scope, name, length, id, function_proto, false)?;
+        def_gc(scope, exn_proto, name, func, true, true, true)?;
+    }
+    let stack_getter = make_fn(
+        scope,
+        "get stack",
+        0,
+        N_EXCEPTION_STACK,
+        function_proto,
+        false,
+    )?;
+    def_enum_accessor(scope, exn_proto, "stack", Some(stack_getter), None)?;
+    def_tag(scope, exn_proto, string_proto, "WebAssembly.Exception")?;
+    def_gc(scope, ns, "Exception", exn_ctor_fn, true, false, true)?;
+
+    // Singleton `WebAssembly.JSTag` with parameter type `["externref"]`.
+    let js_tag_identity = arena(Arena::js_tag_identity);
+    let js_tag_id = insert_entry(Entry::Tag {
+        identity: js_tag_identity,
+        parameters: vec![externref_type()],
+    });
+    let js_tag_cell = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_ORDINARY);
+        cell.set_proto(token.field(tag_proto));
+        cell.set_text(brand_text("tag", js_tag_id));
+        cell
+    })?;
+    def_gc(scope, ns, "JSTag", js_tag_cell, false, true, false)?;
+
+    // Rooted arrays for table references, JS host import callables, and
+    // externref JS values.
     let refs = scope.alloc(JsCell::blank(KIND_ARRAY))?;
     scope.write_field(refs, |cell| cell.proto(), Some(object_proto))?;
     def_gc(scope, ns, REF_LIST, refs, false, false, false)?;
+    let host_funcs = scope.alloc(JsCell::blank(KIND_ARRAY))?;
+    scope.write_field(host_funcs, |cell| cell.proto(), Some(object_proto))?;
+    def_gc(scope, ns, HOST_FUNCS, host_funcs, false, false, false)?;
+    let extern_refs = scope.alloc(JsCell::blank(KIND_ARRAY))?;
+    scope.write_field(extern_refs, |cell| cell.proto(), Some(object_proto))?;
+    def_gc(scope, ns, EXTERN_REFS, extern_refs, false, false, false)?;
     def_tag(scope, ns, string_proto, "WebAssembly")?;
     Ok(ns)
 }
@@ -743,6 +904,18 @@ fn wrap<'gc>(
         cell.set_text(text);
         cell
     })?;
+    if matches!(
+        brand,
+        "module" | "memory" | "table" | "global" | "tag" | "exception"
+    ) {
+        vm.scope.finalization_register(
+            vm.buffer_registry,
+            cell.erase(),
+            FINALIZER_TAG | id,
+            None,
+            None,
+        );
+    }
     Ok(Val::from_cell(cell))
 }
 
@@ -790,7 +963,7 @@ fn wrap_address<'gc>(
     Ok(Val::from_cell(cell))
 }
 
-/// The `ArrayBuffer` a `Memory` wrapper answers from, or `None`.
+/// The `ArrayBuffer` or `SharedArrayBuffer` a `Memory` wrapper exposes, or `None`.
 fn shadow_buffer<'gc>(
     vm: &Interp<'gc>,
     wrapper: Gc<'gc, JsCell>,
@@ -803,14 +976,16 @@ fn shadow_buffer<'gc>(
         return Ok(None);
     };
     let kind = vm.scope.get(target).map_err(fail_gc)?.kind();
-    Ok(if kind == KIND_ARRAY_BUFFER {
-        Some(target)
-    } else {
-        None
-    })
+    Ok(
+        if kind == KIND_ARRAY_BUFFER || kind == KIND_SHARED_ARRAY_BUFFER {
+            Some(target)
+        } else {
+            None
+        },
+    )
 }
 
-/// Sets `target` as the shadow `ArrayBuffer` of a `Memory` wrapper.
+/// Sets `target` as the backing buffer cell of a `Memory` wrapper.
 fn set_shadow<'gc>(
     vm: &mut Interp<'gc>,
     wrapper: Gc<'gc, JsCell>,
@@ -821,37 +996,40 @@ fn set_shadow<'gc>(
         .map_err(fail_gc)
 }
 
-/// Bytes of a real `ArrayBuffer` cell.
+/// Bytes of a real `ArrayBuffer` or `SharedArrayBuffer` cell.
 fn array_buffer_bytes<'gc>(vm: &Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<Vec<u8>, Fail<'gc>> {
     let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
     if handle == 0 {
         return Ok(Vec::new());
     }
     vm.scope
-        .external::<Vec<u8>>(
+        .external::<crate::buffer::DataBlock>(
             ExternalHandle::from_raw(handle),
             ExternalTypeTag::BACKING_STORE,
         )
-        .cloned()
+        .map(crate::buffer::DataBlock::to_vec)
         .map_err(fail_gc)
 }
 
-/// A new real `ArrayBuffer` over `bytes`.
-fn new_array_buffer<'gc>(
+/// Allocates an `ArrayBuffer` or `SharedArrayBuffer` over `block`.
+fn new_data_block_buffer<'gc>(
     vm: &mut Interp<'gc>,
-    bytes: Vec<u8>,
+    block: crate::buffer::DataBlock,
+    shared: bool,
 ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
-    let len = bytes.len() as f64;
-    let handle = vm
-        .scope
-        .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
-        .map_err(fail_gc)?;
-    let proto = vm.array_buffer_proto;
+    let len = block.len() as f64;
+    let handle = vm.insert_data_block(block)?;
+    let (kind, proto) = if shared {
+        (KIND_SHARED_ARRAY_BUFFER, vm.shared_array_buffer_proto)
+    } else {
+        (KIND_ARRAY_BUFFER, vm.array_buffer_proto)
+    };
     let cell = vm.alloc_with(|token| {
-        let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
+        let mut cell = JsCell::blank(kind);
         cell.set_proto(token.field(proto));
         cell.set_primitive_id(handle.raw());
         cell.set_length(len);
+        cell.set_extensible(!shared);
         cell
     })?;
     vm.scope.finalization_register(
@@ -864,6 +1042,14 @@ fn new_array_buffer<'gc>(
     Ok(cell)
 }
 
+/// A new standalone `ArrayBuffer` over `bytes`.
+fn new_array_buffer<'gc>(
+    vm: &mut Interp<'gc>,
+    bytes: Vec<u8>,
+) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+    new_data_block_buffer(vm, crate::buffer::DataBlock::owned(bytes), false)
+}
+
 /// Detaches an `ArrayBuffer`, as `memory.grow` requires (ECMA-262 §25.1.6.4).
 fn detach_array_buffer<'gc>(vm: &mut Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
     let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
@@ -873,22 +1059,32 @@ fn detach_array_buffer<'gc>(vm: &mut Interp<'gc>, cell: Gc<'gc, JsCell>) -> Resu
     vm.scope
         .finalization_unregister(vm.buffer_registry, u64::from(handle));
     vm.scope
-        .mutate_cell(cell, |object, _| object.set_primitive_id(0))
+        .mutate_cell(cell, |object, _| {
+            object.set_primitive_id(0);
+            object.set_length(0.0);
+        })
         .map_err(fail_gc)
 }
 
-/// Replaces the shadow of `wrapper` with a fresh `ArrayBuffer` over `bytes`,
-/// detaching the old one.
-fn reset_shadow<'gc>(
+/// Replaces the buffer view of a `Memory` wrapper with a fresh zero-copy view
+/// over `memory`, detaching the previous non-shared `ArrayBuffer`.
+fn install_memory_view<'gc>(
     vm: &mut Interp<'gc>,
     wrapper: Gc<'gc, JsCell>,
-    bytes: Vec<u8>,
-) -> Result<(), Fail<'gc>> {
-    let fresh = new_array_buffer(vm, bytes)?;
-    if let Some(old) = shadow_buffer(vm, wrapper)? {
+    memory: &SharedMemory,
+) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+    let shared = memory.is_shared();
+    let block = if shared {
+        crate::buffer::DataBlock::wasm_shared(memory)
+    } else {
+        crate::buffer::DataBlock::wasm_unshared(memory)
+    };
+    let fresh = new_data_block_buffer(vm, block, shared)?;
+    if !shared && let Some(old) = shadow_buffer(vm, wrapper)? {
         detach_array_buffer(vm, old)?;
     }
-    set_shadow(vm, wrapper, fresh)
+    set_shadow(vm, wrapper, fresh)?;
+    Ok(fresh)
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,6 +1211,64 @@ fn wrap_u32(number: f64) -> u32 {
     modulo as u32
 }
 
+fn externref_type() -> ValType {
+    ValType::Ref(RefType {
+        nullable: true,
+        heap: HeapType::Abstract(AbstractHeap::Extern),
+    })
+}
+
+fn intern_externref<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    let ns = namespace(vm)?;
+    let list = vm.get_str(ns, EXTERN_REFS)?;
+    let Some(cell) = list.cell() else {
+        return Err(host("WebAssembly externref table missing"));
+    };
+    let idx = to_offset(vm.scope.get(cell).map_err(fail_gc)?.length());
+    vm.array_push_val(list, value)?;
+    // Offset by 1 so `Some(0)` is never confused with a null sentinel.
+    Ok(idx as u64 + 1)
+}
+
+fn lookup_externref<'gc>(vm: &mut Interp<'gc>, id: u64) -> Result<Val<'gc>, Fail<'gc>> {
+    let Some(raw) = id.checked_sub(1).and_then(|v| u32::try_from(v).ok()) else {
+        return Ok(Val::undef());
+    };
+    let ns = namespace(vm)?;
+    let list = vm.get_str(ns, EXTERN_REFS)?;
+    vm.read_index(list, raw)
+}
+
+fn register_host_func<'gc>(
+    vm: &mut Interp<'gc>,
+    callee: Val<'gc>,
+    sig: (Vec<ValType>, Vec<ValType>),
+) -> Result<u64, Fail<'gc>> {
+    let slot = arena(|table| table.alloc_host_slot(sig));
+    let ns = namespace(vm)?;
+    let list = vm.get_str(ns, HOST_FUNCS)?;
+    let key = parse_key(&slot.to_string());
+    vm.define_own_property(
+        list,
+        &key,
+        PropertyDesc {
+            value: Some(callee),
+            writable: Some(true),
+            enumerable: Some(false),
+            configurable: Some(true),
+            getter: None,
+            setter: None,
+        },
+    )?;
+    Ok(slot)
+}
+
+fn lookup_host_func<'gc>(vm: &mut Interp<'gc>, slot: u64) -> Result<Val<'gc>, Fail<'gc>> {
+    let ns = namespace(vm)?;
+    let list = vm.get_str(ns, HOST_FUNCS)?;
+    vm.get_str(list, &slot.to_string())
+}
+
 /// `ToWebAssemblyValue` (WebAssembly JS API §2.3.1) for one parameter type.
 fn to_wasm_value<'gc>(
     vm: &mut Interp<'gc>,
@@ -1034,12 +1288,26 @@ fn to_wasm_value<'gc>(
         }
         ValType::F64 => WasmValue::F64(vm.to_number(value)?.to_bits()),
         ValType::V128 => return Err(vm.type_error("v128 arguments are not supported")),
-        ValType::Ref(_) => reference_argument(vm, value)?,
+        ValType::Ref(ref_ty) => {
+            if matches!(ref_ty.heap, HeapType::Abstract(AbstractHeap::Extern)) {
+                if vm.is_nullish(value) {
+                    if ref_ty.nullable {
+                        WasmValue::ExternRef(None)
+                    } else {
+                        return Err(vm.type_error("non-nullable externref cannot be null"));
+                    }
+                } else {
+                    WasmValue::ExternRef(Some(intern_externref(vm, value)?))
+                }
+            } else {
+                reference_argument(vm, value)?
+            }
+        }
     })
 }
 
-/// A reference argument: null, an exported-function wrapper, or a table entry
-/// wrapper. A plain JavaScript function has no host-call bridge in this tier.
+/// A funcref argument: null, an exported-function wrapper, or a table entry
+/// wrapper.
 fn reference_argument<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<WasmValue, Fail<'gc>> {
     if vm.is_null(value) {
         return Ok(WasmValue::FuncRef(None));
@@ -1079,9 +1347,7 @@ fn to_js_value<'gc>(
         WasmValue::F64(bits) => Val::number(f64::from_bits(bits)),
         WasmValue::FuncRef(None) | WasmValue::ExternRef(None) => Val::null(),
         WasmValue::FuncRef(Some(address)) => wrap_address(vm, instance, address)?,
-        WasmValue::ExternRef(Some(_)) => {
-            return Err(vm.type_error("externref results are not supported"));
-        }
+        WasmValue::ExternRef(Some(id)) => lookup_externref(vm, id)?,
         _ => return Err(vm.type_error("unsupported reference result")),
     })
 }
@@ -1169,6 +1435,125 @@ fn compile<'gc>(vm: &mut Interp<'gc>, source: Val<'gc>) -> Result<Val<'gc>, Fail
         Some(bytes) => compile_bytes(vm, &bytes),
         None => Err(vm.type_error("WebAssembly.compile requires a BufferSource")),
     })
+}
+
+/// `WebAssembly.compileStreaming(source)` (WebAssembly Web API §3.2.1).
+fn compile_streaming<'gc>(vm: &mut Interp<'gc>, source: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    start_streaming(vm, source, None)
+}
+
+/// `WebAssembly.instantiateStreaming(source, importObject)` (WebAssembly Web API §3.2.2).
+fn instantiate_streaming<'gc>(
+    vm: &mut Interp<'gc>,
+    source: Val<'gc>,
+    import_object: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    start_streaming(vm, source, Some(import_object))
+}
+
+fn start_streaming<'gc>(
+    vm: &mut Interp<'gc>,
+    source: Val<'gc>,
+    import_object: Option<Val<'gc>>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let resolved = vm.promise_static_resolve(Val::from_cell(vm.promise_ctor), source, false)?;
+    let function_proto = vm.function_proto;
+    let on_resp = make_fn(
+        &mut vm.scope,
+        "",
+        1,
+        N_STREAMING_ON_RESPONSE,
+        function_proto,
+        false,
+    )
+    .map_err(fail_gc)?;
+    let on_resp_val = Val::from_cell(on_resp);
+    if let Some(imports) = import_object {
+        vm.set_str(on_resp_val, "\u{1}hasImports", Val::bool(true), false)?;
+        vm.set_str(on_resp_val, "\u{1}imports", imports, false)?;
+    }
+    let then_fn = vm.get_str(resolved, "then")?;
+    vm.call_value(then_fn, resolved, &[on_resp_val], super::CallMode::Call)
+}
+
+fn is_wasm_mime(header: &str) -> bool {
+    let essence = header.split(';').next().unwrap_or("").trim();
+    essence.eq_ignore_ascii_case("application/wasm")
+}
+
+fn streaming_on_response<'gc>(
+    vm: &mut Interp<'gc>,
+    callee: Val<'gc>,
+    response: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !vm.is_object(response)? {
+        return Err(vm.type_error("WebAssembly streaming requires a Response"));
+    }
+    let ok = vm.get_str(response, "ok")?;
+    if !vm.to_boolean(ok)? {
+        return Err(vm.type_error("WebAssembly streaming Response is not ok"));
+    }
+    let used = vm.get_str(response, "bodyUsed")?;
+    if vm.to_boolean(used)? {
+        return Err(vm.type_error("WebAssembly streaming Response body is already used"));
+    }
+    let headers = vm.get_str(response, "headers")?;
+    if !vm.is_object(headers)? {
+        return Err(vm.type_error("WebAssembly streaming Response missing headers"));
+    }
+    let get_fn = vm.get_str(headers, "get")?;
+    let ct_key = vm.new_string("content-type")?;
+    let ct_val = vm.call_value(get_fn, headers, &[ct_key], super::CallMode::Call)?;
+    if vm.is_nullish(ct_val) {
+        return Err(vm.type_error("Response has missing Content-Type for application/wasm"));
+    }
+    let ct = vm.to_string(ct_val)?;
+    if !is_wasm_mime(&ct) {
+        return Err(vm.type_error("Response Content-Type must be application/wasm"));
+    }
+    let ab_fn = vm.get_str(response, "arrayBuffer")?;
+    let ab_promise = vm.call_value(ab_fn, response, &[], super::CallMode::Call)?;
+    let function_proto = vm.function_proto;
+    let on_bytes = make_fn(
+        &mut vm.scope,
+        "",
+        1,
+        N_STREAMING_ON_BYTES,
+        function_proto,
+        false,
+    )
+    .map_err(fail_gc)?;
+    let on_bytes_val = Val::from_cell(on_bytes);
+    let has_imports = vm.get_str(callee, "\u{1}hasImports")?;
+    if vm.as_bool(has_imports) == Some(true) {
+        let imports = vm.get_str(callee, "\u{1}imports")?;
+        vm.set_str(on_bytes_val, "\u{1}hasImports", Val::bool(true), false)?;
+        vm.set_str(on_bytes_val, "\u{1}imports", imports, false)?;
+    }
+    let then_fn = vm.get_str(ab_promise, "then")?;
+    vm.call_value(then_fn, ab_promise, &[on_bytes_val], super::CallMode::Call)
+}
+
+fn streaming_on_bytes<'gc>(
+    vm: &mut Interp<'gc>,
+    callee: Val<'gc>,
+    ab_val: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let Some(bytes) = buffer_source(vm, ab_val)? else {
+        return Err(vm.type_error("Response arrayBuffer() did not return bytes"));
+    };
+    let module = compile_bytes(vm, &bytes)?;
+    let has_imports = vm.get_str(callee, "\u{1}hasImports")?;
+    if vm.as_bool(has_imports) != Some(true) {
+        return Ok(module);
+    }
+    let imports = vm.get_str(callee, "\u{1}imports")?;
+    let id = module_id_of(vm, module)?;
+    let instance = instantiate(vm, id, imports)?;
+    let result = vm.new_object()?;
+    vm.create_data_str(result, "module", module)?;
+    vm.create_data_str(result, "instance", instance)?;
+    Ok(result)
 }
 
 /// `WebAssembly.validate(bufferSource)` (WebAssembly JS API §2.1.4).
@@ -1321,11 +1706,19 @@ fn instantiate<'gc>(
         cells.insert((import_kind_tag(import.kind), import.index), value);
     }
     let store = engine_store();
-    let instance = match Instance::instantiate_in_store(&module, values, &store) {
-        Ok(instance) => instance,
-        Err(error) => return Err(engine_fail(vm, &error)),
-    };
+    let (instance, start_addr) =
+        match Instance::instantiate_in_store_deferred_start(&module, values, &store) {
+            Ok(pair) => pair,
+            Err(error) => return Err(engine_fail(vm, &error)),
+        };
     let instance_id = insert_entry(Entry::Instance(instance.clone(), module.clone()));
+    if let Some(addr) = start_addr {
+        let step = match instance.start_call_addr(addr, &[]) {
+            Ok(step) => step,
+            Err(error) => return Err(engine_fail(vm, &error)),
+        };
+        let _ = drive_wasm_call(vm, instance_id, &store, step)?;
+    }
     // WebAssembly JS API §2.4.1: a fresh exports object with a null prototype,
     // one non-writable, enumerable, non-configurable property per export, then
     // made non-extensible.
@@ -1379,7 +1772,22 @@ fn instantiate<'gc>(
                 }
             }
             ExportKind::Tag => {
-                return Err(vm.type_error("tag exports are not supported"));
+                let Some(identity) = instance.shared_tag(&export.name).ok() else {
+                    return Err(host("exported tag is missing"));
+                };
+                if let Some(existing) = cells.get(&(import_kind_tag(ImportKind::Tag), export.index))
+                {
+                    *existing
+                } else {
+                    let parameters = module.exported_tag_type(&export.name).unwrap_or_default();
+                    let id = insert_entry(Entry::Tag {
+                        identity,
+                        parameters,
+                    });
+                    let cell = wrap(vm, "tag", id, "Tag")?;
+                    cells.insert((import_kind_tag(ImportKind::Tag), export.index), cell);
+                    cell
+                }
             }
         };
         define_export(vm, exports, &export.name, value)?;
@@ -1416,15 +1824,13 @@ fn export_memory<'gc>(
     let Some(memory) = instance.shared_memory(name).ok() else {
         return Err(host("exported memory is missing"));
     };
-    let bytes = instance.memory(name).unwrap_or_default();
     let _ = module;
-    let id = insert_entry(Entry::Memory(memory));
+    let id = insert_entry(Entry::Memory(memory.clone()));
     let wrapper = wrap(vm, "memory", id, "Memory")?;
     let Some(cell) = wrapper.cell() else {
         return Err(host("memory wrapper is not an object"));
     };
-    reset_shadow(vm, cell, bytes)?;
-    register_memory(vm, wrapper)?;
+    let _ = install_memory_view(vm, cell, &memory)?;
     Ok(wrapper)
 }
 
@@ -1574,20 +1980,38 @@ fn import_value<'gc>(
                 }
             }
             _ => {
-                // A JavaScript function is the right import kind but this tier
-                // has no host-call bridge into the interpreter, so say so
-                // instead of mislabelling it a type mismatch.
                 if let Some(cell) = value.cell()
                     && vm.kind(cell)? == crate::cell::KIND_FUNCTION
                 {
-                    return Err(vm.type_error(
-                        "JavaScript function imports have no host-call bridge in this tier",
-                    ));
+                    let Some(sig) = module.imported_func_type(import) else {
+                        return Err(link_fail(vm, "function import has no declared type"));
+                    };
+                    let slot = register_host_func(vm, value, sig)?;
+                    return Ok(ImportValue::HostSlot(slot));
                 }
                 Err(link_fail(vm, "import is not a function"))
             }
         },
-        ImportKind::Tag => Err(vm.type_error("tag imports are not supported")),
+        ImportKind::Tag => {
+            let Some(Wrapper::Tag(id)) = wrapper_of(vm, value)? else {
+                return Err(link_fail(vm, "import is not a WebAssembly.Tag"));
+            };
+            let Some(Some((identity, parameters))) = instance_entry(id, |entry| match entry {
+                Entry::Tag {
+                    identity,
+                    parameters,
+                } => Some((*identity, parameters.clone())),
+                _ => None,
+            }) else {
+                return Err(host("tag import has no engine identity"));
+            };
+            if let Some(expected) = module.imported_tag_type(import)
+                && expected != parameters
+            {
+                return Err(link_fail(vm, "imported tag type mismatch"));
+            }
+            Ok(ImportValue::SharedTag(identity))
+        }
     }
 }
 
@@ -1790,9 +2214,10 @@ fn memory_ctor<'gc>(
     if maximum.is_some_and(|max| max < initial) {
         return Err(vm.range_error("memory maximum is below the initial size"));
     }
-    let shared = vm.get_str(descriptor, "shared")?;
-    if vm.to_boolean(shared)? {
-        return Err(vm.type_error("shared memories are not supported"));
+    let shared_val = vm.get_str(descriptor, "shared")?;
+    let shared = vm.to_boolean(shared_val)?;
+    if shared && maximum.is_none() {
+        return Err(vm.type_error("shared WebAssembly.Memory requires 'maximum'"));
     }
     let pages = u64::from(initial);
     let len = usize::try_from(pages.saturating_mul(65_536)).unwrap_or(0);
@@ -1802,44 +2227,47 @@ fn memory_ctor<'gc>(
     }
     bytes.resize(len, 0);
     let store = engine_store();
-    let engine_max = maximum;
-    let memory = match store.new_memory(bytes.clone(), engine_max) {
-        Ok(memory) => memory,
-        Err(error) => return Err(engine_fail(vm, &error)),
+    let memory = if shared {
+        match store.new_shared_memory(bytes, maximum.unwrap_or(initial)) {
+            Ok(memory) => memory,
+            Err(error) => return Err(engine_fail(vm, &error)),
+        }
+    } else {
+        match store.new_memory(bytes, maximum) {
+            Ok(memory) => memory,
+            Err(error) => return Err(engine_fail(vm, &error)),
+        }
     };
-    let id = insert_entry(Entry::Memory(memory));
+    let id = insert_entry(Entry::Memory(memory.clone()));
     let wrapper = wrap(vm, "memory", id, "Memory")?;
     let Some(cell) = wrapper.cell() else {
         return Err(host("memory wrapper is not an object"));
     };
-    reset_shadow(vm, cell, bytes)?;
-    register_memory(vm, wrapper)?;
+    let _ = install_memory_view(vm, cell, &memory)?;
     adopt_new_target(vm, wrapper, new_target)?;
     Ok(wrapper)
 }
 
-/// Adds a `Memory` wrapper to the bridge list.
-fn register_memory<'gc>(vm: &mut Interp<'gc>, wrapper: Val<'gc>) -> Result<(), Fail<'gc>> {
-    let ns = namespace(vm)?;
-    let list = vm.get_str(ns, MEMORY_LIST)?;
-    vm.array_push_val(list, wrapper)
-}
-
-/// The shadow `ArrayBuffer` of `this`, creating it from the engine image when
-/// absent.
+/// The zero-copy `ArrayBuffer` or `SharedArrayBuffer` backing `this`.
 fn memory_buffer<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let id = receiver_id(vm, this, "Memory")?;
     let Some(cell) = this.cell() else {
         return Err(vm.type_error("Illegal invocation"));
     };
-    if let Some(buffer) = shadow_buffer(vm, cell)? {
-        return Ok(Val::from_cell(buffer));
-    }
-    let bytes = engine_memory_bytes(id).unwrap_or_default();
-    reset_shadow(vm, cell, bytes)?;
-    let Some(buffer) = shadow_buffer(vm, cell)? else {
-        return Err(host("memory shadow was not installed"));
+    let Some(Some(memory)) = instance_entry(id, |entry| match entry {
+        Entry::Memory(memory) => Some(memory.clone()),
+        _ => None,
+    }) else {
+        return Err(host("memory entry is missing"));
     };
+    if let Some(buffer) = shadow_buffer(vm, cell)? {
+        let cur_len = vm.scope.get(buffer).map_err(fail_gc)?.length();
+        let same_len = cur_len == memory.byte_len() as f64;
+        if (memory.is_shared() && same_len) || (!memory.is_shared() && !vm.is_detached(buffer)?) {
+            return Ok(Val::from_cell(buffer));
+        }
+    }
+    let buffer = install_memory_view(vm, cell, &memory)?;
     Ok(Val::from_cell(buffer))
 }
 
@@ -1851,112 +2279,19 @@ fn memory_grow<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let id = receiver_id(vm, this, "Memory")?;
     let delta = to_index(vm, delta, "memory growth")?;
-    let grown = arena(|table| match table.entries.get(&id) {
-        Some(Entry::Memory(memory)) => memory.grow(delta),
+    let Some(Some(memory)) = instance_entry(id, |entry| match entry {
+        Entry::Memory(memory) => Some(memory.clone()),
         _ => None,
-    });
-    let Some(previous) = grown else {
+    }) else {
+        return Err(host("memory entry is missing"));
+    };
+    let Some(previous) = memory.grow(delta) else {
         return Err(vm.range_error("memory grow exceeded the maximum"));
     };
-    let bytes = engine_memory_bytes(id).unwrap_or_default();
     if let Some(cell) = this.cell() {
-        reset_shadow(vm, cell, bytes)?;
+        let _ = install_memory_view(vm, cell, &memory)?;
     }
     Ok(Val::number(previous as f64))
-}
-
-/// A copy of one engine memory image.
-fn engine_memory_bytes(id: u64) -> Option<Vec<u8>> {
-    arena(|table| match table.entries.get(&id) {
-        Some(Entry::Memory(memory)) => Some(memory.snapshot()),
-        _ => None,
-    })
-}
-
-/// Copies every live shadow buffer into the engine image.
-fn sync_to_engine<'gc>(vm: &mut Interp<'gc>) -> Result<(), Fail<'gc>> {
-    let wrappers = memory_wrappers(vm)?;
-    let mut images: Vec<(u64, Vec<u8>)> = Vec::new();
-    for wrapper in wrappers {
-        let Some(cell) = wrapper.cell() else {
-            continue;
-        };
-        let Some(Wrapper::Memory(id)) = wrapper_of(vm, wrapper)? else {
-            continue;
-        };
-        let Some(buffer) = shadow_buffer(vm, cell)? else {
-            continue;
-        };
-        images.push((id, array_buffer_bytes(vm, buffer)?));
-    }
-    arena(|table| {
-        for (id, bytes) in images {
-            if let Some(Entry::Memory(memory)) = table.entries.get(&id) {
-                memory.write_all(&bytes);
-            }
-        }
-    });
-    Ok(())
-}
-
-/// Copies every engine memory image back into its shadow buffer, resizing the
-/// buffer when wasm grew the memory.
-fn sync_from_engine<'gc>(vm: &mut Interp<'gc>) -> Result<(), Fail<'gc>> {
-    let wrappers = memory_wrappers(vm)?;
-    for wrapper in wrappers {
-        let Some(cell) = wrapper.cell() else {
-            continue;
-        };
-        let Some(Wrapper::Memory(id)) = wrapper_of(vm, wrapper)? else {
-            continue;
-        };
-        let Some(image) = engine_memory_bytes(id) else {
-            continue;
-        };
-        match shadow_buffer(vm, cell)? {
-            Some(buffer) => {
-                let current = vm.scope.get(buffer).map_err(fail_gc)?.length();
-                if to_offset(current) == image.len() {
-                    let handle = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id();
-                    if handle != 0 {
-                        if let Ok(bytes) = vm.scope.external_mut::<Vec<u8>>(
-                            ExternalHandle::from_raw(handle),
-                            ExternalTypeTag::BACKING_STORE,
-                        ) {
-                            bytes.clear();
-                            bytes.extend_from_slice(&image);
-                        }
-                    }
-                } else {
-                    reset_shadow(vm, cell, image)?;
-                }
-            }
-            None => reset_shadow(vm, cell, image)?,
-        }
-    }
-    Ok(())
-}
-
-/// Every `Memory` wrapper in the bridge list.
-fn memory_wrappers<'gc>(vm: &mut Interp<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
-    let ns = namespace(vm)?;
-    let list = vm.get_str(ns, MEMORY_LIST)?;
-    let Some(cell) = list.cell() else {
-        return Ok(Vec::new());
-    };
-    let length = vm.scope.get(cell).map_err(fail_gc)?.length();
-    let length = to_offset(length);
-    let mut wrappers = Vec::with_capacity(length);
-    for index in 0..length {
-        let Ok(index) = u32::try_from(index) else {
-            break;
-        };
-        let wrapper = vm.read_index(list, index)?;
-        if matches!(wrapper_of(vm, wrapper)?, Some(Wrapper::Memory(_))) {
-            wrappers.push(wrapper);
-        }
-    }
-    Ok(wrappers)
 }
 
 // ---------------------------------------------------------------------------
@@ -2295,8 +2630,317 @@ fn global_value_set<'gc>(
 }
 
 // ---------------------------------------------------------------------------
-// Calls
+// Tags & Exceptions
 // ---------------------------------------------------------------------------
+
+fn val_type_from_str(name: &str) -> Option<ValType> {
+    match name {
+        "i32" => Some(ValType::I32),
+        "i64" => Some(ValType::I64),
+        "f32" => Some(ValType::F32),
+        "f64" => Some(ValType::F64),
+        "v128" => Some(ValType::V128),
+        "externref" => Some(externref_type()),
+        "anyfunc" | "funcref" => Some(ValType::Ref(RefType {
+            nullable: true,
+            heap: HeapType::Abstract(AbstractHeap::Func),
+        })),
+        _ => None,
+    }
+}
+
+fn val_type_name(ty: ValType) -> &'static str {
+    match ty {
+        ValType::I32 => "i32",
+        ValType::I64 => "i64",
+        ValType::F32 => "f32",
+        ValType::F64 => "f64",
+        ValType::V128 => "v128",
+        ValType::Ref(r) => match r.heap {
+            HeapType::Abstract(AbstractHeap::Extern) => "externref",
+            _ => "funcref",
+        },
+    }
+}
+
+fn tag_ctor<'gc>(
+    vm: &mut Interp<'gc>,
+    descriptor: Val<'gc>,
+    construct: bool,
+    new_target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !construct {
+        return Err(vm.type_error("WebAssembly.Tag requires 'new'"));
+    }
+    if !vm.is_object(descriptor)? {
+        return Err(vm.type_error("WebAssembly.Tag descriptor must be an object"));
+    }
+    let params_val = vm.get_str(descriptor, "parameters")?;
+    if !vm.is_object(params_val)? {
+        return Err(vm.type_error("WebAssembly.Tag requires a 'parameters' array"));
+    }
+    let len_val = vm.get_str(params_val, "length")?;
+    let len = to_offset(vm.to_number(len_val)?);
+    let mut parameters = Vec::with_capacity(len);
+    for i in 0..len {
+        let Ok(idx) = u32::try_from(i) else {
+            break;
+        };
+        let item = vm.read_index(params_val, idx)?;
+        let name = vm.to_string(item)?;
+        let Some(ty) = val_type_from_str(&name) else {
+            return Err(vm.type_error(&format!("invalid Tag parameter type '{name}'")));
+        };
+        parameters.push(ty);
+    }
+    let identity = engine_store().new_tag();
+    let id = insert_entry(Entry::Tag {
+        identity,
+        parameters,
+    });
+    let wrapper = wrap(vm, "tag", id, "Tag")?;
+    adopt_new_target(vm, wrapper, new_target)?;
+    Ok(wrapper)
+}
+
+fn tag_type<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let id = receiver_id(vm, this, "Tag")?;
+    let Some(Some(parameters)) = instance_entry(id, |entry| match entry {
+        Entry::Tag { parameters, .. } => Some(parameters.clone()),
+        _ => None,
+    }) else {
+        return Err(host("tag entry is missing"));
+    };
+    let arr = vm.new_array()?;
+    for ty in parameters {
+        let name = vm.new_string(val_type_name(ty))?;
+        vm.array_push_val(arr, name)?;
+    }
+    let out = vm.new_object()?;
+    vm.create_data_str(out, "parameters", arr)?;
+    Ok(out)
+}
+
+fn exception_ctor<'gc>(
+    vm: &mut Interp<'gc>,
+    tag_val: Val<'gc>,
+    payload: Val<'gc>,
+    _options: Val<'gc>,
+    construct: bool,
+    new_target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !construct {
+        return Err(vm.type_error("WebAssembly.Exception requires 'new'"));
+    }
+    let Some(Wrapper::Tag(tag_id)) = wrapper_of(vm, tag_val)? else {
+        return Err(vm.type_error("WebAssembly.Exception requires a WebAssembly.Tag"));
+    };
+    let Some(Some((tag_identity, parameters))) = instance_entry(tag_id, |entry| match entry {
+        Entry::Tag {
+            identity,
+            parameters,
+        } => Some((*identity, parameters.clone())),
+        _ => None,
+    }) else {
+        return Err(host("tag entry is missing"));
+    };
+    let len = if vm.is_undefined(payload) {
+        0
+    } else if vm.is_object(payload)? {
+        let len_val = vm.get_str(payload, "length")?;
+        to_offset(vm.to_number(len_val)?)
+    } else {
+        return Err(vm.type_error("WebAssembly.Exception payload must be iterable"));
+    };
+    if len != parameters.len() {
+        return Err(vm.type_error("WebAssembly.Exception payload length mismatch"));
+    }
+    let mut args = Vec::with_capacity(len);
+    for (i, ty) in parameters.iter().enumerate() {
+        let idx = u32::try_from(i).map_err(|_| host("exception arg overflow"))?;
+        let item = vm.read_index(payload, idx)?;
+        args.push(to_wasm_value(vm, *ty, item)?);
+    }
+    let id = insert_entry(Entry::Exception { tag_identity, args });
+    let wrapper = wrap(vm, "exception", id, "Exception")?;
+    adopt_new_target(vm, wrapper, new_target)?;
+    Ok(wrapper)
+}
+
+fn exception_is<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    tag_val: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let id = receiver_id(vm, this, "Exception")?;
+    let Some(Wrapper::Tag(tag_id)) = wrapper_of(vm, tag_val)? else {
+        return Err(vm.type_error("Exception.prototype.is requires a WebAssembly.Tag"));
+    };
+    let exn_tag = instance_entry(id, |entry| match entry {
+        Entry::Exception { tag_identity, .. } => Some(*tag_identity),
+        _ => None,
+    })
+    .flatten();
+    let target_tag = instance_entry(tag_id, |entry| match entry {
+        Entry::Tag { identity, .. } => Some(*identity),
+        _ => None,
+    })
+    .flatten();
+    Ok(Val::bool(exn_tag.is_some() && exn_tag == target_tag))
+}
+
+fn exception_get_arg<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    tag_val: Val<'gc>,
+    index_val: Option<Val<'gc>>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let id = receiver_id(vm, this, "Exception")?;
+    let Some(Wrapper::Tag(tag_id)) = wrapper_of(vm, tag_val)? else {
+        return Err(vm.type_error("Exception.prototype.getArg requires a WebAssembly.Tag"));
+    };
+    let Some(index_val) = index_val else {
+        return Err(vm.type_error("Exception.prototype.getArg requires an index argument"));
+    };
+    let num = vm.to_number(index_val)?;
+    if !num.is_finite() || num.fract() != 0.0 || num < 0.0 || num > f64::from(u32::MAX) {
+        return Err(vm.range_error("Exception argument index out of range"));
+    }
+    let index = num as usize;
+    let Some(Some((exn_tag, args))) = instance_entry(id, |entry| match entry {
+        Entry::Exception {
+            tag_identity, args, ..
+        } => Some((*tag_identity, args.clone())),
+        _ => None,
+    }) else {
+        return Err(host("exception entry is missing"));
+    };
+    let Some(Some(target_tag)) = instance_entry(tag_id, |entry| match entry {
+        Entry::Tag { identity, .. } => Some(*identity),
+        _ => None,
+    }) else {
+        return Err(host("tag entry is missing"));
+    };
+    if exn_tag != target_tag {
+        return Err(vm.type_error("Exception tag does not match"));
+    }
+    let Some(arg) = args.get(index) else {
+        return Err(vm.range_error("Exception argument index out of range"));
+    };
+    to_js_value(vm, *arg, 0)
+}
+
+fn exception_stack<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let _ = receiver_id(vm, this, "Exception")?;
+    Ok(Val::undef())
+}
+
+// ---------------------------------------------------------------------------
+// Calls (zero-copy, re-entrant JS <-> Wasm trampoline)
+// ---------------------------------------------------------------------------
+
+fn fail_to_host_abort<'gc>(vm: &mut Interp<'gc>, fail: Fail<'gc>) -> Result<HostAbort, Fail<'gc>> {
+    let Fail::Throw(err) = fail else {
+        return Err(fail);
+    };
+    if let Some(Wrapper::Exception(id)) = wrapper_of(vm, err)?
+        && let Some(Some((tag, args))) = instance_entry(id, |entry| match entry {
+            Entry::Exception {
+                tag_identity, args, ..
+            } => Some((*tag_identity, args.clone())),
+            _ => None,
+        })
+    {
+        return Ok(HostAbort::Exception { tag, args });
+    }
+    let ext_id = intern_externref(vm, err)?;
+    let js_tag = arena(Arena::js_tag_identity);
+    Ok(HostAbort::Exception {
+        tag: js_tag,
+        args: vec![WasmValue::ExternRef(Some(ext_id))],
+    })
+}
+
+fn drive_wasm_call<'gc>(
+    vm: &mut Interp<'gc>,
+    instance_id: u64,
+    store: &Store,
+    mut step: CallStep,
+) -> Result<Vec<WasmValue>, Fail<'gc>> {
+    loop {
+        match step {
+            CallStep::Done(values) => return Ok(values),
+            CallStep::Uncaught { tag, args, .. } => {
+                let js_tag = arena(Arena::js_tag_identity);
+                if tag == js_tag
+                    && let Some(WasmValue::ExternRef(Some(ext_id))) = args.first()
+                {
+                    let original = lookup_externref(vm, *ext_id)?;
+                    return Err(Fail::Throw(original));
+                }
+                let exn_id = insert_entry(Entry::Exception {
+                    tag_identity: tag,
+                    args,
+                });
+                let exn_val = wrap(vm, "exception", exn_id, "Exception")?;
+                return Err(Fail::Throw(exn_val));
+            }
+            CallStep::HostCall {
+                slot,
+                args,
+                results,
+                session,
+            } => {
+                let callee = lookup_host_func(vm, slot)?;
+                let mut js_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    js_args.push(to_js_value(vm, arg, instance_id)?);
+                }
+                let outcome =
+                    match vm.call_value(callee, Val::undef(), &js_args, super::CallMode::Call) {
+                        Ok(ret) => {
+                            let converted = if results.is_empty() {
+                                Ok(Vec::new())
+                            } else if results.len() == 1 {
+                                to_wasm_value(vm, results[0], ret).map(|v| vec![v])
+                            } else {
+                                let mut out = Vec::with_capacity(results.len());
+                                let mut err = None;
+                                for (i, ty) in results.iter().enumerate() {
+                                    let Ok(idx) = u32::try_from(i) else {
+                                        break;
+                                    };
+                                    match vm
+                                        .read_index(ret, idx)
+                                        .and_then(|item| to_wasm_value(vm, *ty, item))
+                                    {
+                                        Ok(v) => out.push(v),
+                                        Err(f) => {
+                                            err = Some(f);
+                                            break;
+                                        }
+                                    }
+                                }
+                                match err {
+                                    Some(f) => Err(f),
+                                    None => Ok(out),
+                                }
+                            };
+                            match converted {
+                                Ok(vals) => Ok(vals),
+                                Err(fail) => Err(fail_to_host_abort(vm, fail)?),
+                            }
+                        }
+                        Err(fail) => Err(fail_to_host_abort(vm, fail)?),
+                    };
+                step = match store.resume_call(session, &results, outcome) {
+                    Ok(next) => next,
+                    Err(error) => return Err(engine_fail(vm, &error)),
+                };
+            }
+        }
+    }
+}
 
 /// Invokes one exported function wrapper.
 fn call_export<'gc>(
@@ -2337,24 +2981,29 @@ fn call_address<'gc>(
         }
         _ => wasm_args = numbers_only(vm, args)?,
     }
-    sync_to_engine(vm)?;
-    let outcome = arena(|table| {
-        table
-            .entries
-            .values_mut()
-            .find_map(|entry| match entry {
-                Entry::Instance(target, _) => Some(target.invoke_addr(address, &wasm_args)),
+    let Some(Some(target)) = instance_entry(instance, |entry| match entry {
+        Entry::Instance(target, _) => Some(target.clone()),
+        _ => None,
+    })
+    .or_else(|| {
+        arena(|table| {
+            table.entries.values().find_map(|entry| match entry {
+                Entry::Instance(target, _) => Some(Some(target.clone())),
                 _ => None,
             })
-            .unwrap_or(Err(WasmError::Broken { detail: "instance" }))
-    });
-    sync_from_engine(vm)?;
-    match outcome {
-        Ok(results) => match results.first() {
-            Some(value) => to_js_value(vm, *value, instance),
-            None => Ok(Val::undef()),
-        },
-        Err(error) => Err(engine_fail(vm, &error)),
+        })
+    }) else {
+        return Err(engine_fail(vm, &WasmError::Broken { detail: "instance" }));
+    };
+    let store = target.store();
+    let step = match target.start_call_addr(address, &wasm_args) {
+        Ok(step) => step,
+        Err(error) => return Err(engine_fail(vm, &error)),
+    };
+    let results = drive_wasm_call(vm, instance, &store, step)?;
+    match results.first() {
+        Some(value) => to_js_value(vm, *value, instance),
+        None => Ok(Val::undef()),
     }
 }
 
@@ -2404,16 +3053,20 @@ fn invoke_export<'gc>(
     for (param, value) in params.iter().zip(args) {
         wasm_args.push(to_wasm_value(vm, *param, *value)?);
     }
-    sync_to_engine(vm)?;
-    let outcome = arena(|table| match table.entries.get_mut(&instance) {
-        Some(Entry::Instance(target, _)) => target.invoke(export, &wasm_args),
-        _ => Err(WasmError::Broken { detail: "instance" }),
-    });
-    sync_from_engine(vm)?;
-    let values = match outcome {
-        Ok(values) => values,
+    // Clone the Rc-backed `Instance` handle and release the `ARENA` borrow
+    // before invoking so JS host imports can re-enter Wasm safely.
+    let Some(Some(target)) = instance_entry(instance, |entry| match entry {
+        Entry::Instance(target, _) => Some(target.clone()),
+        _ => None,
+    }) else {
+        return Err(engine_fail(vm, &WasmError::Broken { detail: "instance" }));
+    };
+    let store = target.store();
+    let step = match target.start_call(export, &wasm_args) {
+        Ok(step) => step,
         Err(error) => return Err(engine_fail(vm, &error)),
     };
+    let values = drive_wasm_call(vm, instance, &store, step)?;
     if values.len() != results.len() {
         return Err(host("WebAssembly result arity mismatch"));
     }
@@ -2969,12 +3622,425 @@ mod tests {
 
         let value = eval(
             &mut realm,
-            "var shared = '';
-             try { new WebAssembly.Memory({initial: 1, shared: true, maximum: 1}); }
-             catch (error) { shared = error instanceof TypeError; }
-             shared",
+            "var missingMax = false;
+             try { new WebAssembly.Memory({initial: 1, shared: true}); }
+             catch (error) { missingMax = error instanceof TypeError; }
+             var mem = new WebAssembly.Memory({initial: 1, shared: true, maximum: 2});
+             var sab = mem.buffer;
+             var isSab = sab instanceof SharedArrayBuffer;
+             var view = new Uint8Array(sab);
+             view[0] = 77;
+             var prev = mem.grow(1);
+             missingMax + ',' + isSab + ',' + prev + ',' + (mem.buffer === sab) + ',' + sab.byteLength + ',' + view[0]",
         )?;
-        assert_eq!(value, "true");
+        assert_eq!(value, "true,true,1,false,65536,77");
+        Ok(())
+    }
+
+    #[test]
+    fn js_function_imports_and_reentrant_calls() -> Result<(), VmError> {
+        // (module
+        //   (import "env" "cb" (func $cb (param i32) (result i32)))
+        //   (func (export "inner") (param i32) (result i32) local.get 0 i32.const 2 i32.mul)
+        //   (func (export "entry") (param i32) (result i32) local.get 0 call $cb i32.const 1 i32.add))
+        let types = section(
+            1,
+            &[
+                0x01, // 1 shared type: (i32)->i32
+                0x60, 0x01, 0x7f, 0x01, 0x7f,
+            ],
+        );
+        let mut imports = vec![0x01];
+        imports.extend(name("env"));
+        imports.extend(name("cb"));
+        imports.extend([0x00, 0x00]); // func, type 0
+        let funcs = section(3, &[0x02, 0x00, 0x00]);
+        let mut exports = vec![0x02];
+        exports.extend(name("inner"));
+        exports.extend([0x00, 0x01]);
+        exports.extend(name("entry"));
+        exports.extend([0x00, 0x02]);
+        let inner_body = [0x00, 0x20, 0x00, 0x41, 0x02, 0x6c, 0x0b];
+        let entry_body = [0x00, 0x20, 0x00, 0x10, 0x00, 0x41, 0x01, 0x6a, 0x0b];
+        let mut code = vec![0x02];
+        code.extend(leb(inner_body.len() as u32));
+        code.extend(inner_body);
+        code.extend(leb(entry_body.len() as u32));
+        code.extend(entry_body);
+        let bytes = literal(&assemble(&[
+            types,
+            section(2, &imports),
+            funcs,
+            section(7, &exports),
+            section(10, &code),
+        ]));
+
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var mod = new WebAssembly.Module(new Uint8Array([{bytes}]));
+                 var inst;
+                 var depth = 0;
+                 inst = new WebAssembly.Instance(mod, {{
+                   env: {{
+                     cb: function(n) {{
+                       if (n > 0 && depth < 1) {{
+                         depth++;
+                         return inst.exports.entry(n - 1) + inst.exports.inner(n);
+                       }}
+                       return 5;
+                     }}
+                   }}
+                 }});
+                 inst.exports.entry(7) + ',' + depth"
+            ),
+        )?;
+        // entry(7) -> cb(7) [depth=1] -> entry(6) + inner(7) = (cb(6)=5)+1 + 14 = 20 -> +1 = 21
+        assert_eq!(value, "21,1");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_copy_shared_backing_store_cost_is_independent_of_memory_size() -> Result<(), VmError> {
+        // (module
+        //   (import "env" "mem" (memory 1))
+        //   (func (export "read_byte") (param i32) (result i32) local.get 0 i32.load8_u 0 0)
+        //   (func (export "grow_one") (result i32) i32.const 1 memory.grow 0))
+        let types = section(
+            1,
+            &[0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f],
+        );
+        let mut imports = vec![0x01];
+        imports.extend(name("env"));
+        imports.extend(name("mem"));
+        imports.extend([0x02, 0x00, 0x01]); // memory, min=1, no max
+        let funcs = section(3, &[0x02, 0x00, 0x01]);
+        let mut exports = vec![0x02];
+        exports.extend(name("read_byte"));
+        exports.extend([0x00, 0x00]);
+        exports.extend(name("grow_one"));
+        exports.extend([0x00, 0x01]);
+        let read_body = [0x00, 0x20, 0x00, 0x2d, 0x00, 0x00, 0x0b];
+        let grow_body = [0x00, 0x41, 0x01, 0x40, 0x00, 0x0b];
+        let mut code = vec![0x02];
+        code.extend(leb(read_body.len() as u32));
+        code.extend(read_body);
+        code.extend(leb(grow_body.len() as u32));
+        code.extend(grow_body);
+        let bytes = literal(&assemble(&[
+            types,
+            section(2, &imports),
+            funcs,
+            section(7, &exports),
+            section(10, &code),
+        ]));
+
+        let mut realm = realm()?;
+        let setup = eval(
+            &mut realm,
+            &format!(
+                "var mod = new WebAssembly.Module(new Uint8Array([{bytes}]));
+                 var smallMem = new WebAssembly.Memory({{initial: 1}});
+                 var smallInst = new WebAssembly.Instance(mod, {{ env: {{ mem: smallMem }} }});
+                 new Uint8Array(smallMem.buffer)[100] = 42;
+                 var bigMem = new WebAssembly.Memory({{initial: 1024}});
+                 var bigInst = new WebAssembly.Instance(mod, {{ env: {{ mem: bigMem }} }});
+                 new Uint8Array(bigMem.buffer)[100] = 99;
+                 smallInst.exports.read_byte(100) + ',' + bigInst.exports.read_byte(100)"
+            ),
+        )?;
+        assert_eq!(setup, "42,99");
+
+        // Measure 200 calls against 64 KiB vs 64 MiB (1024x larger).
+        let t_small = std::time::Instant::now();
+        eval(
+            &mut realm,
+            "var s = 0; for (var i = 0; i < 200; i++) { s += smallInst.exports.read_byte(100); } s",
+        )?;
+        let small_us = t_small.elapsed().as_micros().max(1);
+
+        let t_big = std::time::Instant::now();
+        eval(
+            &mut realm,
+            "var b = 0; for (var i = 0; i < 200; i++) { b += bigInst.exports.read_byte(100); } b",
+        )?;
+        let big_us = t_big.elapsed().as_micros().max(1);
+
+        // Copying 64 MiB * 200 = 12.8 GiB would be >1000x slower; zero-copy is O(1).
+        assert!(
+            big_us <= small_us.max(5_000) * 10,
+            "call cost grew with memory size: small={small_us}us big={big_us}us"
+        );
+
+        // Wasm-initiated memory.grow automatically detaches old non-shared ArrayBuffer.
+        let grown = eval(
+            &mut realm,
+            "var oldBuf = smallMem.buffer;
+             var prev = smallInst.exports.grow_one();
+             var newBuf = smallMem.buffer;
+             prev + ',' + oldBuf.detached + ',' + oldBuf.byteLength + ',' + (newBuf !== oldBuf) + ',' + newBuf.byteLength + ',' + new Uint8Array(newBuf)[100]",
+        )?;
+        assert_eq!(grown, "1,true,0,true,131072,42");
+        Ok(())
+    }
+
+    #[test]
+    fn tags_exceptions_and_jstag_cross_js_wasm_boundary() -> Result<(), VmError> {
+        // Types: 0=(i32)->(), 1=()->(), 2=(externref)->(), 3=()->(externref)
+        let types = section(
+            1,
+            &[
+                0x04, // 4 types
+                0x60, 0x01, 0x7f, 0x00, // 0: (i32) -> ()
+                0x60, 0x00, 0x00, // 1: () -> ()
+                0x60, 0x01, 0x6f, 0x00, // 2: (externref) -> ()
+                0x60, 0x00, 0x01, 0x6f, // 3: () -> (externref)
+            ],
+        );
+        let mut imports = vec![0x03];
+        // import 0: func env.boom () -> ()
+        imports.extend(name("env"));
+        imports.extend(name("boom"));
+        imports.extend([0x00, 0x01]);
+        // import 1: tag env.t (i32) -> ()
+        imports.extend(name("env"));
+        imports.extend(name("t"));
+        imports.extend([0x04, 0x00, 0x00]); // kind=tag, attr=0, type=0
+        // import 2: tag env.jt (externref) -> ()
+        imports.extend(name("env"));
+        imports.extend(name("jt"));
+        imports.extend([0x04, 0x00, 0x02]); // kind=tag, attr=0, type=2
+        let funcs = section(3, &[0x02, 0x00, 0x03]);
+        let mut exports = vec![0x03];
+        exports.extend(name("t"));
+        exports.extend([0x04, 0x00]); // tag 0
+        exports.extend(name("throw_wasm"));
+        exports.extend([0x00, 0x01]); // func 1
+        exports.extend(name("catch_js"));
+        exports.extend([0x00, 0x02]); // func 2
+        // throw_wasm(v): local.get 0; throw 0
+        let throw_body = [0x00, 0x20, 0x00, 0x08, 0x00, 0x0b];
+        // catch_js() -> externref:
+        //   block (result externref)
+        //     try_table (result externref) (catch 1 0)
+        //       call 0
+        //       unreachable
+        //     end
+        //   end
+        let catch_body = [
+            0x00, 0x02, 0x6f, 0x1f, 0x6f, 0x01, 0x00, 0x01, 0x00, 0x10, 0x00, 0x00, 0x0b, 0x0b,
+            0x0b,
+        ];
+        let mut code = vec![0x02];
+        code.extend(leb(throw_body.len() as u32));
+        code.extend(throw_body);
+        code.extend(leb(catch_body.len() as u32));
+        code.extend(catch_body);
+        let bytes = literal(&assemble(&[
+            types,
+            section(2, &imports),
+            funcs,
+            section(7, &exports),
+            section(10, &code),
+        ]));
+
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var tag = new WebAssembly.Tag({{ parameters: ['i32'] }});
+                 var other = new WebAssembly.Tag({{ parameters: ['i32'] }});
+                 var direct = new WebAssembly.Exception(tag, [42]);
+                 var sentinel = {{ msg: 'boom-js' }};
+                 var mod = new WebAssembly.Module(new Uint8Array([{bytes}]));
+                 var inst = new WebAssembly.Instance(mod, {{
+                   env: {{
+                     t: tag,
+                     jt: WebAssembly.JSTag,
+                     boom: function() {{ throw sentinel; }}
+                   }}
+                 }});
+                 var caughtWasm = null;
+                 try {{ inst.exports.throw_wasm(99); }} catch (e) {{ caughtWasm = e; }}
+                 var caughtJs = inst.exports.catch_js();
+                 var wrongTagErr = false;
+                 try {{ direct.getArg(other, 0); }} catch (e) {{ wrongTagErr = e instanceof TypeError; }}
+                 [
+                   tag.type().parameters.join(','),
+                   direct.is(tag),
+                   direct.is(other),
+                   direct.getArg(tag, 0),
+                   wrongTagErr,
+                   inst.exports.t === tag,
+                   caughtWasm instanceof WebAssembly.Exception,
+                   caughtWasm.is(tag),
+                   caughtWasm.getArg(tag, 0),
+                   caughtJs === sentinel
+                 ].join(',')"
+            ),
+        )?;
+        assert_eq!(value, "i32,true,false,42,true,true,true,true,99,true");
+        Ok(())
+    }
+
+    #[test]
+    fn compile_and_instantiate_streaming_validate_mime_and_response() -> Result<(), VmError> {
+        let bytes = literal(&add_module());
+        let mut realm = realm()?;
+        realm.install_dom(Box::new(
+            crate::exec::dom_traversal_test_host::TraversalDom::new(),
+        ))?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var raw = new Uint8Array([{bytes}]);
+                 var okRes = '';
+                 var instRes = '';
+                 var badMime = '';
+                 var badStatus = '';
+                 WebAssembly.compileStreaming(new Response(raw, {{
+                   status: 200,
+                   headers: {{ 'content-type': 'application/wasm' }}
+                 }})).then(function(m) {{ okRes = m instanceof WebAssembly.Module; }});
+                 WebAssembly.instantiateStreaming(Promise.resolve(new Response(raw, {{
+                   status: 200,
+                   headers: {{ 'Content-Type': 'application/wasm; charset=utf-8' }}
+                 }})), {{}}).then(function(r) {{
+                   instRes = (r.module instanceof WebAssembly.Module) + ':' + r.instance.exports.add(20, 22);
+                 }});
+                 WebAssembly.compileStreaming(new Response(raw, {{
+                   status: 200,
+                   headers: {{ 'content-type': 'text/plain' }}
+                 }})).catch(function(e) {{ badMime = e instanceof TypeError; }});
+                 WebAssembly.compileStreaming(new Response(raw, {{
+                   status: 404,
+                   headers: {{ 'content-type': 'application/wasm' }}
+                 }})).catch(function(e) {{ badStatus = e instanceof TypeError; }});
+                 'scheduled'"
+            ),
+        )?;
+        assert_eq!(value, "scheduled");
+        let summary = eval(&mut realm, "[okRes, instRes, badMime, badStatus].join('|')")?;
+        assert_eq!(summary, "true|true:42|true|true");
+        Ok(())
+    }
+
+    #[test]
+    fn emscripten_and_wasm_bindgen_style_samples_run_cleanly() -> Result<(), VmError> {
+        // Shared linear memory + host logger reading UTF-8 via TextDecoder +
+        // externref object passthrough + re-entrant malloc call.
+        // Types: 0=(i32,i32)->(), 1=(i32)->i32, 2=(externref)->externref, 3=(i32,i32)->i32
+        let types = section(
+            1,
+            &[
+                0x04, 0x60, 0x02, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x6f,
+                0x01, 0x6f, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+            ],
+        );
+        let mut imports = vec![0x02];
+        imports.extend(name("env"));
+        imports.extend(name("memory"));
+        imports.extend([0x02, 0x00, 0x01]);
+        imports.extend(name("wbg"));
+        imports.extend(name("log"));
+        imports.extend([0x00, 0x00]); // func type 0: (i32, i32) -> ()
+        let funcs = section(3, &[0x03, 0x01, 0x02, 0x03]);
+        let mut exports = vec![0x03];
+        exports.extend(name("malloc"));
+        exports.extend([0x00, 0x01]);
+        exports.extend(name("echo_obj"));
+        exports.extend([0x00, 0x02]);
+        exports.extend(name("hello"));
+        exports.extend([0x00, 0x03]);
+        // malloc(n) = n + 16
+        let malloc_body = [0x00, 0x20, 0x00, 0x41, 0x10, 0x6a, 0x0b];
+        // echo_obj(x) = x
+        let echo_body = [0x00, 0x20, 0x00, 0x0b];
+        // hello(ptr, len): call log(ptr, len); return len
+        let hello_body = [0x00, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x20, 0x01, 0x0b];
+        let mut code = vec![0x03];
+        code.extend(leb(malloc_body.len() as u32));
+        code.extend(malloc_body);
+        code.extend(leb(echo_body.len() as u32));
+        code.extend(echo_body);
+        code.extend(leb(hello_body.len() as u32));
+        code.extend(hello_body);
+        let bytes = literal(&assemble(&[
+            types,
+            section(2, &imports),
+            funcs,
+            section(7, &exports),
+            section(10, &code),
+        ]));
+
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var mem = new WebAssembly.Memory({{ initial: 1 }});
+                 var logged = '';
+                 var allocated = 0;
+                 var inst;
+                 var mod = new WebAssembly.Module(new Uint8Array([{bytes}]));
+                 inst = new WebAssembly.Instance(mod, {{
+                   env: {{ memory: mem }},
+                   wbg: {{
+                     log: function(ptr, len) {{
+                       var slice = new Uint8Array(mem.buffer, ptr, len);
+                       logged = new TextDecoder().decode(slice);
+                       allocated = inst.exports.malloc(len);
+                     }}
+                   }}
+                 }});
+                 var msg = new TextEncoder().encode('hello aux wasm');
+                 new Uint8Array(mem.buffer).set(msg, 32);
+                 var n = inst.exports.hello(32, msg.length);
+                 var token = {{ id: 7 }};
+                 logged + '|' + n + '|' + allocated + '|' + (inst.exports.echo_obj(token) === token)"
+            ),
+        )?;
+        assert_eq!(value, "hello aux wasm|14|30|true");
+        Ok(())
+    }
+
+    #[test]
+    fn collectable_wasm_modules_release_arena_entries() -> Result<(), VmError> {
+        let bytes = literal(&add_module());
+        let mut realm = realm()?;
+        let before = super::arena(|table| {
+            table
+                .entries
+                .values()
+                .filter(|e| matches!(e, super::Entry::Module(..)))
+                .count()
+        });
+        eval(
+            &mut realm,
+            &format!("var __m = new WebAssembly.Module(new Uint8Array([{bytes}]));"),
+        )?;
+        let during = super::arena(|table| {
+            table
+                .entries
+                .values()
+                .filter(|e| matches!(e, super::Entry::Module(..)))
+                .count()
+        });
+        assert_eq!(during, before + 1);
+        eval(&mut realm, "__m = null;")?;
+        realm.collect_major()?;
+        realm.collect_major()?;
+        let after = super::arena(|table| {
+            table
+                .entries
+                .values()
+                .filter(|e| matches!(e, super::Entry::Module(..)))
+                .count()
+        });
+        assert_eq!(
+            after, before,
+            "unreachable Module must be collected from Arena"
+        );
         Ok(())
     }
 }

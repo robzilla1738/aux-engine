@@ -450,6 +450,28 @@ function makeV2Receipt(overrides: JsonObject = {}): JsonObject {
   return { ...base, engineSha: TIP_A, ...overrides };
 }
 
+test("a conformance/wpt-full-suite receipt feeds the wpt/full-corpus gate and outranks the legacy receipt", () => {
+  const root = makeRepo();
+  writeJson(root, "evidence/moonshot05/receipts/conformance-wpt-full-corpus.json", m05Receipt("wpt/full-corpus", "fail", TIP_B, {
+    counts: { passed: 5, failed: 134270, errors: 0, skipped: 0, total: 134275 },
+    checks: [{ id: "full-suite-executed", status: "fail", detail: "legacy" }],
+    failures: [{ id: "wpt/unmeasured-whole-corpus", detail: "legacy unrun", testsBlocked: 134270, sitesBlocked: 0 }],
+  }));
+  writeJson(root, "evidence/conformance/wpt-full-suite.receipt.json", makeV2Receipt({
+    gate: "conformance/wpt-full-suite",
+    counts: { pass: 19234, fail: 32012, error: 3568, timeout: 148, crash: 1, skip: 0, unrun: 76265, manual: 3047, executed: 54963, total: 134275 },
+    selection: { kind: "full", expression: null, inventoryCount: 134275 },
+  }));
+
+  const dashboard = loadAndBuild(root, TIP_A);
+  const gate = gateById(dashboard, "wpt/full-corpus");
+  assert.equal(gate.status, "fail");
+  assert.equal(gate.receiptPath, "evidence/conformance/wpt-full-suite.receipt.json");
+  assert.equal(gate.counts?.passed, 19234);
+  // The receipt's own gate id no longer appears as a duplicate gate.
+  assert.equal(dashboard.gates.find((item) => item.id === "conformance/wpt-full-suite"), undefined);
+});
+
 test("TRUTH-02: rejects today's merged tier-0 and tier-2 Test262 files", () => {
   const tier0Path = resolve(repoRoot, "evidence/test262-full-2026-12-19.json");
   const tier2Path = resolve(repoRoot, "evidence/test262-full-2026-12-19-tier2.json");

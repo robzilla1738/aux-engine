@@ -172,7 +172,8 @@ mod validate;
 pub use ae_codegen::{PeakStats, SmtProof, TargetArch};
 pub use error::{Error, Trap};
 pub use exec::{
-    ImportValue, Instance, MemoryCoreHandle, SharedGlobal, SharedMemory, SharedTable, Store, Value,
+    CallSession, CallStep, HostAbort, ImportValue, Instance, MemoryCoreHandle, SharedGlobal,
+    SharedMemory, SharedTable, Store, Value,
 };
 pub use gc::{
     CanonicalType, Engine, I31Ref, StructInit, StructRef, array_subtype, canonical_type,

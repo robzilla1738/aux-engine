@@ -6,6 +6,8 @@
 
 const MAX_STRING_BYTES: u32 = 4096;
 const MAX_HTML_BYTES: u32 = 262144;
+const MAX_HTML_SHM_BYTES: u32 = 33554432;
+const MAX_FONT_SHM_BYTES: u32 = 67108864;
 const MAX_EXPR_BYTES: u32 = 65536;
 const MAX_FOCUS_STOPS: u32 = 512;
 const MAX_A11Y_NODES: u32 = 1024;
@@ -307,6 +309,8 @@ legacy_kernel_frame = {
         21 => { view: view_id }, // DestroyView
         22 => { view: view_id, nav: nav_id, request: u64le }, // Accessibility
         23 => { view: view_id, nav: nav_id, request: u64le, op: legacy_dom_op }, // Dom
+        24 => { bytes: u32le }, // AttachFonts
+        25 => { view: view_id, nav: nav_id, task: task_id, request: u64le, url: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>, html_bytes: u32le, scroll_x: u32le, scroll_y: u32le, first_frame: u64le }, // LoadDocumentShm
     },
 }
 

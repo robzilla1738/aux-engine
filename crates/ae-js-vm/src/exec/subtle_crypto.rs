@@ -2205,10 +2205,7 @@ pub(super) fn new_array_buffer<'gc>(
     bytes: Vec<u8>,
 ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
     let len = bytes.len() as f64;
-    let handle = vm
-        .scope
-        .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
-        .map_err(fail_gc)?;
+    let handle = vm.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
     let proto = vm.array_buffer_proto;
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
@@ -2233,11 +2230,11 @@ fn array_buffer_bytes<'gc>(vm: &Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<Ve
         return Ok(Vec::new());
     }
     vm.scope
-        .external::<Vec<u8>>(
+        .external::<crate::buffer::DataBlock>(
             ExternalHandle::from_raw(handle),
             ExternalTypeTag::BACKING_STORE,
         )
-        .cloned()
+        .map(crate::buffer::DataBlock::to_vec)
         .map_err(fail_gc)
 }
 
@@ -2359,7 +2356,7 @@ fn integer_typed_span<'gc>(
     }
     let buf_len = vm
         .scope
-        .external::<Vec<u8>>(
+        .external::<crate::buffer::DataBlock>(
             ExternalHandle::from_raw(handle_raw),
             ExternalTypeTag::BACKING_STORE,
         )
@@ -2393,18 +2390,20 @@ fn write_bytes<'gc>(
     let wrote = {
         let store = vm
             .scope
-            .external_mut::<Vec<u8>>(
+            .external_mut::<crate::buffer::DataBlock>(
                 ExternalHandle::from_raw(handle_raw),
                 ExternalTypeTag::BACKING_STORE,
             )
             .map_err(fail_gc)?;
-        let end = start.saturating_add(bytes.len());
-        if start > store.len() || end > store.len() {
-            false
-        } else {
-            store[start..end].copy_from_slice(bytes);
-            true
-        }
+        store.with_bytes_mut(|slice| {
+            let end = start.saturating_add(bytes.len());
+            if start > slice.len() || end > slice.len() {
+                false
+            } else {
+                slice[start..end].copy_from_slice(bytes);
+                true
+            }
+        })
     };
     if wrote {
         Ok(())

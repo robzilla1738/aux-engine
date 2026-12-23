@@ -2238,8 +2238,8 @@
       // Once the frame's document has run scripts of its own, direct `eval`
       // calls against the frame resolve through the same frame scope those
       // scripts used, so they see the frame's `document` and globals.
-      if (view.__wptScope) {
-        return runInFrameScope(view.__wptScope, String(source));
+      if (frameScopes.has(view)) {
+        return runInFrameScope(frameScopes.get(view), String(source));
       }
       return window.eval(source);
     };
@@ -2265,9 +2265,11 @@
   // shared global lexical scope and are not visible on `contentWindow`, and a
   // frame script's strict-mode directive is inert (the `with` wrapper is
   // sloppy by construction).
+  var frameScopes = new WeakMap();
+
   function frameScope(element, view, childDoc) {
-    if (view.__wptScope) {
-      return view.__wptScope;
+    if (frameScopes.has(view)) {
+      return frameScopes.get(view);
     }
     var bindings = {
       window: view,
@@ -2299,21 +2301,18 @@
         return true;
       }
     });
-    try {
-      Object.defineProperty(view, "__wptScope", { value: scope });
-    } catch {
-      view.__wptScope = scope;
-    }
+    frameScopes.set(view, scope);
     return scope;
   }
 
   function runInFrameScope(scope, source) {
-    var previous = window.__wptFrameScope;
-    window.__wptFrameScope = scope;
+    var previous = window.aeRunnerFrameScope;
+    window.aeRunnerFrameScope = scope;
     try {
-      return (0, eval)("with(window.__wptFrameScope){\n" + source + "\n}");
+      // `window.eval` is an indirect eval: the script runs at global scope.
+      return window.eval("with(window.aeRunnerFrameScope){\n" + source + "\n}");
     } finally {
-      window.__wptFrameScope = previous;
+      window.aeRunnerFrameScope = previous;
     }
   }
 
@@ -2340,7 +2339,7 @@
     var after = Object.getOwnPropertyNames(window);
     for (var at = 0; at < after.length; at++) {
       var key = after[at];
-      if (key === "__wptFrameScope") {
+      if (key === "aeRunnerFrameScope") {
         continue;
       }
       var current;

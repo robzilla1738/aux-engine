@@ -13,7 +13,7 @@
 //!
 //! Absent: a headed OS window (see `ae-shell` and `HostSurface`).
 
-pub mod async_sdk;
+pub use ae_browser::contract as async_sdk;
 pub mod host;
 #[cfg(test)]
 mod json;
@@ -25,11 +25,9 @@ use std::cell::Ref;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use ae_a11y::{
-    AccessibleNode, Attribute, Snapshot, SnapshotError, SnapshotNode, accessibility_tree,
-};
+use ae_a11y::{AccessibleNode, Attribute, Snapshot, SnapshotNode, accessibility_tree};
 use ae_base::NodeSlot;
-use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
+use ae_devtools::{DocumentBridge, RuntimeNode, Session};
 pub use ae_devtools::{
     FetchHost, GcConfig, GcHeapStats, HostFetchRequest, HostFetchResponse,
     PendingLocationNavigation, TickReport,
@@ -50,6 +48,24 @@ use json::Json;
 /// typed history rejections, tick outcomes) through the same symbols. Earlier
 /// symbols are unchanged.
 pub const ABI_VERSION: u32 = 3;
+
+pub use ae_browser::contract::EmbedError;
+pub use ae_browser::{BrowserRuntime, BrowserRuntimeConfig};
+pub use ae_kernel::SparePolicy;
+
+/// Launches the multi-process browser runtime and wraps it in the thread-safe
+/// [`async_sdk::AsyncEngine`] client handle.
+///
+/// This is the one constructor applications use: they depend on `ae-embed`
+/// alone (SPEC §21; `xtask boundary`), and the sandboxed `ae-renderer`
+/// children, kernel, and network service all live behind the returned handle.
+///
+/// # Errors
+/// Returns [`EmbedError`] when the kernel, network service, or worker thread
+/// cannot be started.
+pub fn launch_browser(config: BrowserRuntimeConfig) -> Result<async_sdk::AsyncEngine, EmbedError> {
+    Ok(async_sdk::AsyncEngine::new(BrowserRuntime::start(config)?))
+}
 
 type ScriptLoaderFn = Box<dyn FnMut(&str) -> Option<String>>;
 
@@ -142,47 +158,6 @@ impl Drop for Embed {
     fn drop(&mut self) {
         if let Some(context) = self.storage_context.take() {
             let _ = self.storage_runtime.close_context(&context);
-        }
-    }
-}
-
-/// A snapshot, session, protocol, or evaluation failure.
-#[derive(Debug)]
-pub enum EmbedError {
-    /// The devtools realm could not be created.
-    Session(SessionError),
-    /// The snapshot was not a valid accessibility tree input.
-    Snapshot(SnapshotError),
-    /// The runtime document could not be created.
-    Document(DomError),
-    /// CDP returned a protocol error. The value is the error message.
-    Protocol(String),
-    /// The expression threw or was rejected by the virtual machine.
-    Exception(String),
-    /// The CDP response was not a successful evaluation.
-    Response(String),
-}
-
-impl fmt::Display for EmbedError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Session(error) => write!(formatter, "embed session: {error}"),
-            Self::Snapshot(error) => write!(formatter, "embed snapshot: {error}"),
-            Self::Document(error) => write!(formatter, "embed document: {error}"),
-            Self::Protocol(message) => write!(formatter, "embed protocol error: {message}"),
-            Self::Exception(message) => write!(formatter, "embed exception: {message}"),
-            Self::Response(message) => write!(formatter, "embed response: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for EmbedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Session(error) => Some(error),
-            Self::Snapshot(error) => Some(error),
-            Self::Document(error) => Some(error),
-            Self::Protocol(_) | Self::Exception(_) | Self::Response(_) => None,
         }
     }
 }

@@ -10,6 +10,7 @@ publish.workspace = true
 ae-a11y = { workspace = true }
 ae-agent = { workspace = true }
 ae-base = { workspace = true }
+ae-browser = { workspace = true }
 ae-devtools = { workspace = true }
 ae-dom = { workspace = true }
 ae-ipc-schema = { workspace = true }
@@ -19,6 +20,10 @@ ae-runtime = { workspace = true }
 ae-storage = { workspace = true }
 ae-url = { workspace = true }
 ae-sandbox = { workspace = true }
+
+[dev-dependencies]
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 
 [lints]
 workspace = true

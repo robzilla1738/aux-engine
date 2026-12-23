@@ -4,6 +4,7 @@
 //! Opens a live `https://` URL (defaulting to a local loopback TLS server when
 //! none is passed) with OS-sandboxed `ae-renderer` child isolation and prints
 //! the CPU frame dimensions delivered through `ae_embed::async_sdk::FrameSink`.
+//! The only engine crate named anywhere is `ae-embed` (SPEC §21 boundary).
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -12,10 +13,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ae_browser::{BrowserRuntime, BrowserRuntimeConfig};
+use ae_embed::BrowserRuntimeConfig;
 use ae_embed::async_sdk::{
-    AsyncEngine, DefaultAsyncDelegate, DeliveredFrame, FramePayload, FrameSink, NavigationRequest,
-    ScriptWorld,
+    DefaultAsyncDelegate, DeliveredFrame, FramePayload, FrameSink, NavigationRequest, ScriptWorld,
 };
 use ae_embed::sdk::{HostSurface, PartitionSpec};
 use rustls::pki_types::pem::PemObject;
@@ -127,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         url
     };
 
-    let engine = AsyncEngine::new(BrowserRuntime::start(cfg)?);
+    let engine = ae_embed::launch_browser(cfg)?;
     let partition = engine.partition(PartitionSpec::ephemeral("minimal-browser"))?;
     let sink = Arc::new(CountingSink::default());
     let view = partition.create_view(

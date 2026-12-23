@@ -11,13 +11,12 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ae_browser::{BrowserRuntime, BrowserRuntimeConfig};
-use ae_embed::async_sdk::{
+use ae_browser::contract::{
     AgentAction, AsyncEngine, AudioTap, DataKinds, DefaultAsyncDelegate, DeliveredFrame,
-    DevToolsEndpoint, ExtensionManifest, FramePayload, FrameSink, NavigationRequest, ScriptWorld,
-    SnapshotOptions, Timestamp, TreeOptions,
+    DevToolsEndpoint, ExtensionManifest, FramePayload, FrameSink, HostSurface, NavigationRequest,
+    PartitionSpec, ReadOptions, ScriptWorld, SnapshotOptions, Timestamp, TreeOptions,
 };
-use ae_embed::sdk::{HostSurface, PartitionSpec, ReadOptions};
+use ae_browser::{BrowserRuntime, BrowserRuntimeConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -152,8 +151,8 @@ fn non_uniform_pixels(frame: &DeliveredFrame) -> bool {
 
 fn exercise_spec21_apis(
     engine: &AsyncEngine,
-    partition: &ae_embed::async_sdk::AsyncStoragePartition,
-    view_a: &ae_embed::async_sdk::AsyncWebView,
+    partition: &ae_browser::contract::AsyncStoragePartition,
+    view_a: &ae_browser::contract::AsyncWebView,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ext_id = engine.extensions().install(ExtensionManifest {
         name: "TestExt".to_owned(),

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Multi-process browser runtime implementing [`ae_embed::async_sdk::BrowserDriver`].
+//! Multi-process browser runtime implementing [`contract::BrowserDriver`].
 //!
 //! `ae-browser` is the trusted browser-level broker: it owns one shared
 //! [`ae_kernel::BrowserKernel`], one shared [`ae_net::NetworkService`], and a
@@ -10,6 +10,8 @@
 //!
 //! Spec: Aux Engine SPEC §4.4 and §21 (`HOST-11b`).
 
+pub mod contract;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,18 +19,16 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::contract::{
+    ActionResult, AgentAction, AppearanceConfig, AsyncViewDelegate, BrowserDriver, DataKinds,
+    DeliveredFrame, DevToolsEndpoint, EmbedError, EngineStats, ExtractedPage, FrameAtomicSnapshot,
+    FramePayload, FrameSink, HostSurface, JsValue, NavigationDecision, NavigationId,
+    NavigationRequest, PageSnapshotBlob, PartitionSpec, ReputationCheck, ReputationDecision,
+    ResultSender, ScriptWorld, SemanticTree, SemanticTreeNode, SnapshotOptions, Timestamp,
+    TreeOptions,
+};
+use ae_agent::ReadOptions;
 use ae_base::StoragePartitionId;
-use ae_embed::EmbedError;
-use ae_embed::async_sdk::{
-    ActionResult, AgentAction, AsyncViewDelegate, BrowserDriver, DataKinds, DeliveredFrame,
-    DevToolsEndpoint, EngineStats, ExtractedPage, FrameAtomicSnapshot, FramePayload, FrameSink,
-    JsValue, NavigationId, NavigationRequest, PageSnapshotBlob, ResultSender, ScriptWorld,
-    SemanticTree, SemanticTreeNode, SnapshotOptions, Timestamp, TreeOptions,
-};
-use ae_embed::sdk::{
-    AppearanceConfig, HostSurface, NavigationDecision, PartitionSpec, ReadOptions, ReputationCheck,
-    ReputationDecision,
-};
 use ae_ipc_schema::{KeyKind, NavId, PointerKind, ViewId};
 use ae_kernel::{
     BrowserKernel, Extent, IsolatedSession, IsolationMode, NavigationOutcome, SparePolicy, Trace,

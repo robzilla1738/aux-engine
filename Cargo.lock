@@ -43,11 +43,15 @@ version = "0.1.0"
 name = "ae-browser"
 version = "0.1.0"
 dependencies = [
+ "ae-a11y",
+ "ae-agent",
  "ae-base",
- "ae-embed",
+ "ae-devtools",
+ "ae-dom",
  "ae-ipc-schema",
  "ae-kernel",
  "ae-net",
+ "ae-sandbox",
  "ae-url",
  "rustls",
  "rustls-pki-types",
@@ -90,6 +94,7 @@ dependencies = [
  "ae-a11y",
  "ae-base",
  "ae-gc",
+ "ae-ipc",
  "ae-jit",
  "ae-js-vm",
  "ae-net",
@@ -114,6 +119,7 @@ dependencies = [
  "ae-a11y",
  "ae-agent",
  "ae-base",
+ "ae-browser",
  "ae-devtools",
  "ae-dom",
  "ae-ipc-schema",
@@ -123,6 +129,8 @@ dependencies = [
  "ae-sandbox",
  "ae-storage",
  "ae-url",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -460,6 +468,7 @@ dependencies = [
  "ae-devtools",
  "ae-dom",
  "ae-embed",
+ "ae-kernel",
  "ae-net",
  "ae-page",
  "ae-raster",

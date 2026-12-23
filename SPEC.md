@@ -748,7 +748,8 @@ Reused crates are vendored, pinned, audited via `cargo-vet`/`cargo-deny`, fuzzed
 | `ae-a11y` | Accessibility tree, AccName/AAM, OOPIF stitching, owned native `NSAccessibility` & `AT-SPI` adapters | `ae-dom`, `ae-layout` |
 | `ae-devtools` | CDP server, WebDriver BiDi & Classic, Perfetto tracing, owned native Aux Engine DevTools UI | `ae-kernel`, `ae-a11y` |
 | `ae-agent` | Semantic tree, outline/diff, quiescence actor, atomic snapshots, CoW fork, provenance, WebMCP, replay | `ae-a11y`, `ae-devtools`, `ae-storage` |
-| `ae-embed` | Stable standalone Rust embedding SDK, C ABI, Swift/Kotlin/Python/TS bindings | `ae-kernel`, `ae-agent`, `ae-extensions` |
+| `ae-browser` | Browser runtime on top of the kernel: views, partitions, network loads, renderer children, and the embedding contract types | `ae-kernel`, `ae-net` |
+| `ae-embed` | Stable standalone Rust embedding SDK, C ABI, Swift/Kotlin/Python/TS bindings; the only engine crate an app names | `ae-browser`, `ae-kernel`, `ae-agent`, `ae-extensions` |
 | `ae-embed-ffi` | Exported C ABI symbols for `libaux_engine` | `ae-base`, `ae-embed` |
 | `ae-appkit` | Native macOS window for the headed shell | `ae-embed` |
 | `ae-shell` | Minimal standalone headed reference browser for daily-driver QA and dogfooding | `ae-embed` |

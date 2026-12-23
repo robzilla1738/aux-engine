@@ -16,7 +16,6 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 pub use ae_agent::{
     AgentSessionRunner, AtomicSnapshot, NodeBounds, NodeProvenance, NodeRef, ReadOptions,
@@ -26,89 +25,12 @@ pub use ae_agent::{
 
 use super::{Embed, EmbedError, GcHeapStats, ScriptRunReport};
 
-/// A host-owned or offscreen surface a [`WebView`] renders into.
-///
-/// The Linux variant names the Wayland compositor socket; X11 has no variant
-/// on purpose (see [`ae_sandbox::DisplayServer`]: the shell must refuse X11
-/// loudly instead of mispainting). Every variant is alpha-capable for
-/// translucent shells.
-///
-/// Spec: Aux Engine SPEC §21 (`HostSurface`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostSurface {
-    /// Headless CPU/GPU offscreen target at `width` by `height` CSS pixels.
-    Headless {
-        /// Viewport width in CSS pixels.
-        width: u32,
-        /// Viewport height in CSS pixels.
-        height: u32,
-    },
-    /// Linux Wayland surface.
-    Wayland {
-        /// Value of `WAYLAND_DISPLAY`, or `None` for the compositor default.
-        display: Option<String>,
-        /// Host compositor surface identifier.
-        surface_id: u64,
-    },
-    /// macOS `CALayer`/`IOSurface` host surface.
-    MacOS {
-        /// Host layer identifier.
-        layer_id: u64,
-    },
-    /// Windows `HWND`/`DirectComposition` host surface.
-    Windows {
-        /// Host window identifier.
-        window_id: u64,
-    },
-    /// Android host surface.
-    Android {
-        /// Host surface identifier.
-        surface_id: u64,
-    },
-    /// Headless GPU offscreen target at `width` by `height` device pixels.
-    OffscreenGpu {
-        /// Target width in device pixels.
-        width: u32,
-        /// Target height in device pixels.
-        height: u32,
-    },
-}
-
-impl HostSurface {
-    /// Reports whether this surface needs no display server.
-    #[must_use]
-    pub const fn is_headless(&self) -> bool {
-        match self {
-            Self::Headless { .. } | Self::OffscreenGpu { .. } => true,
-            Self::Wayland { .. }
-            | Self::MacOS { .. }
-            | Self::Windows { .. }
-            | Self::Android { .. } => false,
-        }
-    }
-
-    /// Picks the headed surface for this session, or a headless fallback.
-    ///
-    /// On Linux this returns [`HostSurface::Wayland`] when `WAYLAND_DISPLAY`
-    /// (or `WAYLAND_SOCKET`) is set and a headless surface otherwise; on
-    /// macOS it returns [`HostSurface::MacOS`] with layer `0` (the embedder
-    /// replaces the placeholder with its real layer). X11 is never picked:
-    /// it reports headless so the shell falls back to offscreen rendering
-    /// instead of painting into an unsupported protocol.
-    #[must_use]
-    pub fn detect_or_headless(width: u32, height: u32) -> Self {
-        match ae_sandbox::display_server() {
-            ae_sandbox::DisplayServer::Wayland { socket } => Self::Wayland {
-                display: socket,
-                surface_id: 0,
-            },
-            ae_sandbox::DisplayServer::MacOS => Self::MacOS { layer_id: 0 },
-            ae_sandbox::DisplayServer::X11 | ae_sandbox::DisplayServer::Headless => {
-                Self::Headless { width, height }
-            }
-        }
-    }
-}
+pub use ae_browser::contract::{
+    AppearanceConfig, AuthChallenge, AuthDecision, ContextMenuRequest, CrashInfo, DownloadDecision,
+    DownloadRequest, FindResult, HostSurface, NavigationDecision, NavigationEvent,
+    NewWindowRequest, PartitionSpec, PermissionDecision, PermissionRequest, ReputationCheck,
+    ReputationDecision,
+};
 
 /// Engine-wide configuration shared by every partition and view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,87 +152,6 @@ impl Engine {
     }
 }
 
-/// Theme, accent, and translucency configuration for a partition's views.
-///
-/// Spec: Aux Engine SPEC §21 (`StoragePartition::set_appearance`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppearanceConfig {
-    /// Dark theme active.
-    pub dark: bool,
-    /// Accent colour as an `#rrggbb` string.
-    pub accent: String,
-    /// Translucent materials enabled.
-    pub translucent: bool,
-    /// Automatic darkening enabled.
-    pub auto_dark: bool,
-}
-
-impl Default for AppearanceConfig {
-    fn default() -> Self {
-        Self {
-            dark: false,
-            accent: "#2563eb".to_owned(),
-            translucent: false,
-            auto_dark: false,
-        }
-    }
-}
-
-/// Describes one cookie/storage/cache/extension partition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartitionSpec {
-    /// Human-readable partition name (for example a profile name).
-    pub name: String,
-    /// Whether the partition persists to disk.
-    pub persistent: bool,
-    /// Optional profile directory used by [`Engine::open_partition`].
-    pub profile_dir: Option<PathBuf>,
-    /// Optional shared storage quota in bytes across all buckets.
-    pub quota_bytes: Option<u64>,
-}
-
-impl PartitionSpec {
-    /// Creates an ephemeral (in-memory) partition spec.
-    #[must_use]
-    pub fn ephemeral(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-            persistent: false,
-            profile_dir: None,
-            quota_bytes: None,
-        }
-    }
-
-    /// Creates a persistent (on-disk) partition spec.
-    #[must_use]
-    pub fn persistent(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-            persistent: true,
-            profile_dir: None,
-            quota_bytes: None,
-        }
-    }
-
-    /// Creates a persistent partition spec rooted at `profile_dir`.
-    #[must_use]
-    pub fn persistent_at(name: &str, profile_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            name: name.to_owned(),
-            persistent: true,
-            profile_dir: Some(profile_dir.into()),
-            quota_bytes: None,
-        }
-    }
-
-    /// Overrides the shared storage quota (in bytes) for this partition.
-    #[must_use]
-    pub const fn with_quota(mut self, quota_bytes: u64) -> Self {
-        self.quota_bytes = Some(quota_bytes);
-        self
-    }
-}
-
 /// A lightweight storage partition minted by an [`Engine`].
 ///
 /// Spec: Aux Engine SPEC §21 (`StoragePartition`; persistent or ephemeral).
@@ -393,133 +234,6 @@ impl StoragePartition {
             url: String::new(),
         })
     }
-}
-
-/// Whether a navigation proceeds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavigationDecision {
-    /// Load the requested document.
-    Allow,
-    /// Stay on the current document.
-    Cancel,
-}
-
-/// Whether a permission request is granted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionDecision {
-    /// Grant the requested capability.
-    Granted,
-    /// Deny the requested capability.
-    Denied,
-}
-
-/// A navigation event delivered to the embedder before loading.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NavigationEvent {
-    /// The requested URL.
-    pub url: String,
-}
-
-/// Optional Safe Browsing-style URL reputation check (SPEC §21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReputationCheck {
-    /// URL the view is about to load.
-    pub url: String,
-}
-
-/// Reputation verdict returned by [`ViewDelegate::on_url_reputation`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReputationDecision {
-    /// URL is allowed.
-    Allow,
-    /// URL is blocked before any request is sent.
-    Block,
-}
-
-/// One permission request with origin and capability (SPEC §21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PermissionRequest {
-    /// Capability name such as `"geolocation"` or `"camera"`.
-    pub capability: String,
-    /// Origin requesting the capability.
-    pub origin: String,
-}
-
-/// HTTP authentication challenge (SPEC §21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthChallenge {
-    /// Origin presenting the challenge.
-    pub origin: String,
-    /// Authentication realm.
-    pub realm: String,
-}
-
-/// Credentials or cancellation for an [`AuthChallenge`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthDecision {
-    /// Cancel the request without credentials.
-    Cancel,
-    /// Provide a username and password.
-    Provide {
-        /// Username.
-        username: String,
-        /// Password.
-        password: String,
-    },
-}
-
-/// One download request (SPEC §21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DownloadRequest {
-    /// Source URL.
-    pub url: String,
-    /// Suggested file name, if any.
-    pub suggested_name: Option<String>,
-}
-
-/// Whether a download is accepted (SPEC §21).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownloadDecision {
-    /// Accept the download.
-    Accept,
-    /// Discard the download.
-    Discard,
-}
-
-/// A page request to open a new window or tab (SPEC §21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewWindowRequest {
-    /// Requested URL.
-    pub url: String,
-}
-
-/// A context-menu request from the page (SPEC §21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextMenuRequest {
-    /// Target node or element identifier.
-    pub target: String,
-    /// Click coordinates in CSS pixels.
-    pub x: i32,
-    /// Click coordinates in CSS pixels.
-    pub y: i32,
-}
-
-/// Result of `window.find()` / find-in-page (SPEC §21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FindResult {
-    /// Number of matches found.
-    pub matches: u32,
-    /// Index of the active match.
-    pub active_match: Option<u32>,
-}
-
-/// Crash information delivered to [`ViewDelegate::on_crash`] (SPEC §21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CrashInfo {
-    /// URLs or frame description associated with the crash.
-    pub url: String,
-    /// Human-readable crash detail.
-    pub detail: String,
 }
 
 /// Embedder callbacks for one [`WebView`].

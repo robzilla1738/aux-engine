@@ -6,6 +6,7 @@ on:
     paths:
       - "apps/aux-rune/**"
       - "crates/ae-embed/**"
+      - "crates/ae-browser/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "bindings/**"
@@ -14,6 +15,7 @@ on:
     paths:
       - "apps/aux-rune/**"
       - "crates/ae-embed/**"
+      - "crates/ae-browser/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "bindings/**"

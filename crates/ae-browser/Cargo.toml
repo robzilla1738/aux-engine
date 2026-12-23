@@ -7,11 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ae-a11y = { workspace = true }
+ae-agent = { workspace = true }
 ae-base = { workspace = true }
-ae-embed = { workspace = true }
+ae-devtools = { workspace = true }
+ae-dom = { workspace = true }
 ae-ipc-schema = { workspace = true }
 ae-kernel = { workspace = true }
 ae-net = { workspace = true }
+ae-sandbox = { workspace = true }
 ae-url = { workspace = true }
 rustls = { workspace = true }
 

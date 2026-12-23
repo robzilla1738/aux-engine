@@ -21,7 +21,8 @@ use ae_ipc_schema::generated::wire::RawHandle;
 use ae_net::client::{ClientError, NegotiatedProtocol, RedirectMode, TimeoutStage};
 use ae_net::headers::Headers;
 use ae_net::service::{
-    LoadError, LoadEvent, LoadId, LoadTransport, RequestDescriptor, RequestMode, ResponseHead,
+    LoadError, LoadEvent, LoadId, LoadTransport, RequestDescriptor, RequestDestination,
+    RequestMode, ResponseHead,
 };
 
 /// Token of the one descriptor a `Start` message can carry.
@@ -281,10 +282,12 @@ fn request_to_wire(desc: &RequestDescriptor) -> Result<wire::RequestDescriptor, 
         url: desc.url.clone(),
         method,
         headers,
-        destination: if desc.is_top_level_navigation {
-            wire::RequestDestination::Document
-        } else {
-            wire::RequestDestination::Empty
+        destination: match desc.destination {
+            RequestDestination::Fetch => wire::RequestDestination::Fetch,
+            RequestDestination::Element if desc.is_top_level_navigation => {
+                wire::RequestDestination::Document
+            }
+            RequestDestination::Element => wire::RequestDestination::Empty,
         },
         mode: match desc.mode {
             RequestMode::Cors => wire::RequestMode::Cors,

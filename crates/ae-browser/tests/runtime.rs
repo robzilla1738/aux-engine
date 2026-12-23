@@ -584,18 +584,22 @@ fn another_origin_gives_a_page_only_what_it_offers() -> TestResult {
         &format!(
             "const get = (path, init) => fetch('{base}' + path, init)\
                .then(r => r.text().then(t => r.type + ':' + t), () => 'refused');\
+             const blind = path => fetch('{base}' + path, {{ mode: 'no-cors' }})\
+               .then(r => [r.type, r.status, r.ok, [...r.headers].length, r.body].join('/'));\
              Promise.all([get('/closed'), get('/open'),\
                get('/open', {{ headers: {{ 'x-custom': '1' }} }}),\
                get('/closed', {{ mode: 'no-cors' }}),\
                get('/code.js', {{ mode: 'no-cors' }})])\
-             .then(all => globalThis.SEEN = all.join());"
+             .then(all => Promise.all([blind('/closed'), blind('/code.js')])\
+               .then(([blocked, allowed]) => globalThis.SEEN =\
+                 all.join() + ' ' + (blocked === allowed) + ' ' + blocked));"
         ),
     )?;
     assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
     assert_eq!(
         evaluate(&view, "globalThis.SEEN")?,
-        // JSON a page may not read is not fetched blind either.
-        "refused,cors:2,cors:2,refused,opaque:"
+        // JSON a page may not read looks to it like any other opaque response.
+        "refused,cors:2,cors:2,opaque:,opaque: true opaque/0/false/0/"
     );
     Ok(())
 }

@@ -188,6 +188,7 @@ struct Claim {
     headers: Vec<(&'static str, &'static str)>,
     mode: wire::RequestMode,
     credentials: wire::CredentialsMode,
+    destination: wire::RequestDestination,
 }
 
 fn claim(url: impl Into<String>, mode: wire::RequestMode) -> Claim {
@@ -197,6 +198,7 @@ fn claim(url: impl Into<String>, mode: wire::RequestMode) -> Claim {
         headers: Vec::new(),
         mode,
         credentials: wire::CredentialsMode::Include,
+        destination: wire::RequestDestination::Empty,
     }
 }
 
@@ -237,7 +239,7 @@ impl Hostile {
                     value: (*value).to_owned(),
                 })
                 .collect(),
-            destination: wire::RequestDestination::Empty,
+            destination: claim.destination,
             mode: claim.mode,
             credentials: claim.credentials,
             redirect: wire::RedirectMode::Follow,
@@ -408,6 +410,30 @@ fn no_cors_hands_over_only_what_an_element_can_use() -> TestResult {
         let head = got.head.as_ref().ok_or("no head")?;
         assert_eq!(head.response_type, wire::ResponseType::Opaque, "{path}");
         assert_eq!(got.header("x-secret"), None, "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_blocked_response_is_empty_to_a_script_and_an_error_to_an_element() -> TestResult {
+    let (_own, other, mut renderer) = two_origins(|seen| match seen.path.as_str() {
+        "/gone" => answer("application/json", "{\"secret\":1}").status("404 Not Found"),
+        "/strict" => answer("text/html", "<p>secret").header("X-Content-Type-Options", "nosniff"),
+        _ => answer("application/json", "{\"secret\":1}").header("X-Secret", "1"),
+    })?;
+    for path in ["/json", "/gone", "/strict"] {
+        let mut beacon = claim(other.url(path), wire::RequestMode::NoCors);
+        renderer
+            .load(&beacon)?
+            .refused(wire::LoadErrorCode::BlockedByOrb)?;
+        beacon.destination = wire::RequestDestination::Fetch;
+        let got = renderer.load(&beacon)?;
+        got.delivered(b"")?;
+        let head = got.head.ok_or("no head")?;
+        assert_eq!(head.response_type, wire::ResponseType::Opaque, "{path}");
+        assert_eq!(head.status, 200, "{path}");
+        assert!(head.headers.is_empty(), "{path}: {:?}", head.headers);
+        assert_eq!(head.content_length, None, "{path}");
     }
     Ok(())
 }

@@ -33,8 +33,8 @@ use ae_net::headers::Headers;
 use ae_net::mime::MimeType;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::service::{
-    LoadError, LoadEvent, LoadId, LoadTransport, NetworkService, RequestDescriptor, RequestMode,
-    ResponseHead,
+    LoadError, LoadEvent, LoadId, LoadTransport, NetworkService, RequestDescriptor,
+    RequestDestination, RequestMode, ResponseHead,
 };
 use ae_net::ua::{Platform, UserAgent};
 use ae_paint::UrlResolver;
@@ -2342,6 +2342,7 @@ fn execute_script_fetch(
     request.body.clone_from(&input.body);
     request.include_credentials = input.credentials != "omit";
     request.same_origin_credentials = input.credentials == "same-origin";
+    request.destination = RequestDestination::Fetch;
     request.mode = match input.mode.as_str() {
         "cors" => RequestMode::Cors,
         "same-origin" => RequestMode::SameOrigin,

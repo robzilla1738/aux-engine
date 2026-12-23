@@ -49,6 +49,11 @@ impl Stop {
         Self::new(wire::LoadErrorCode::BlockedByCors, detail)
     }
 
+    /// Whether opaque-response blocking ended the load.
+    pub(super) fn is_blocked_response(&self) -> bool {
+        self.code == wire::LoadErrorCode::BlockedByOrb
+    }
+
     pub(super) fn network(error: &LoadError) -> Self {
         use wire::LoadErrorCode as Code;
         let code = match error {
@@ -85,6 +90,8 @@ pub(super) struct Asked {
     body: Vec<u8>,
     priority: wire::RequestPriority,
     initial_credit: usize,
+    /// A script's `fetch()` or XHR, not an element or the document loader.
+    from_script: bool,
 }
 
 /// The parts of a wire request the protocol reads.
@@ -144,6 +151,7 @@ impl Asked {
             body: Vec::new(),
             priority: request.priority,
             initial_credit: usize::try_from(initial_credit).unwrap_or(usize::MAX),
+            from_script: request.destination == wire::RequestDestination::Fetch,
         })
     }
 
@@ -186,6 +194,7 @@ impl Load {
             body,
             priority,
             initial_credit,
+            from_script,
         } = asked;
         let origin = self.context.key.origin.clone();
         let mut hop = FetchHopState {
@@ -231,7 +240,9 @@ impl Load {
                     self.drain(&running);
                     return self.deliver_opaque_redirect(url);
                 }
-                HeadDecision::Opaque => return self.deliver_opaque(&running, &head),
+                HeadDecision::Opaque => {
+                    return self.deliver_opaque(&running, &head, from_script);
+                }
                 HeadDecision::Response {
                     resp_type, headers, ..
                 } => return self.deliver(&running, head, resp_type, headers),

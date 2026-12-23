@@ -114,6 +114,20 @@ pub enum RequestMode {
     Navigate,
 }
 
+/// Who asked for a request, as far as a transport that runs the Fetch protocol
+/// treats them differently.
+///
+/// Spec: WHATWG Fetch §2.2.5 (request destination).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestDestination {
+    /// An element or the document loader, which fails on a blocked response.
+    #[default]
+    Element,
+    /// A script's `fetch()`, `XMLHttpRequest` or beacon, whose destination is
+    /// the empty string.
+    Fetch,
+}
+
 /// Description of one request submitted to [`NetworkService::start`].
 #[derive(Debug, Clone)]
 pub struct RequestDescriptor {
@@ -134,6 +148,8 @@ pub struct RequestDescriptor {
     pub same_origin_credentials: bool,
     /// Fetch mode, for a transport that runs the Fetch protocol.
     pub mode: RequestMode,
+    /// Who asked, for a transport that runs the Fetch protocol.
+    pub destination: RequestDestination,
     /// The least public address space the request may connect to; `None` is
     /// no limit, as for a navigation the user asked for.
     pub address_space_limit: Option<AddressSpace>,
@@ -171,6 +187,7 @@ impl RequestDescriptor {
             include_credentials: true,
             same_origin_credentials: false,
             mode: RequestMode::NoCors,
+            destination: RequestDestination::Element,
             address_space_limit: None,
             is_top_level_navigation: false,
             client_origin: None,

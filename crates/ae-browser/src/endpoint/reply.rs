@@ -53,12 +53,43 @@ impl Load {
     }
 
     /// Hands over an opaque response only if opaque-response blocking lets it
-    /// through, holding it until that is known.
+    /// through. A blocked one fails an element's load; a script's `fetch()`,
+    /// which could read nothing either way, gets an empty one instead, so that
+    /// a beacon to a server that answers with data still counts as sent.
     pub(super) fn deliver_opaque(
         &self,
         running: &Running,
         head: &ResponseHead,
+        from_script: bool,
     ) -> Result<(), Stop> {
+        match self.send_if_usable(running, head) {
+            Err(stop) if from_script && stop.is_blocked_response() => {
+                self.send_empty_opaque(head.url.clone())
+            }
+            other => other,
+        }
+    }
+
+    /// An opaque response with nothing of the original in it but where it came
+    /// from: not its status, headers, length or body.
+    fn send_empty_opaque(&self, url: String) -> Result<(), Stop> {
+        self.send_head(wire::ResponseHead {
+            status: 200,
+            status_text: String::new(),
+            response_type: wire::ResponseType::Opaque,
+            headers: Vec::new(),
+            final_url: url,
+            mime_type: String::new(),
+            content_length: None,
+            from_cache: false,
+            cors_exposed: false,
+        })?;
+        self.send_end(0)
+    }
+
+    /// Sends the response if opaque-response blocking allows it, holding it
+    /// until that is known.
+    fn send_if_usable(&self, running: &Running, head: &ResponseHead) -> Result<(), Stop> {
         let blocked = || {
             let _ = self.context.network.cancel(running.id);
             Stop::new(

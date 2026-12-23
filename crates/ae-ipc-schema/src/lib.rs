@@ -22,6 +22,12 @@
 //! [`WireError::UnsupportedVersion`], so a half-negotiated session cannot
 //! silently interpret mismatched payloads.
 //!
+//! The version is therefore raised whenever the layout of an existing payload
+//! changes, so that builds that disagree on a layout refuse each other at the
+//! handshake instead of misreading one another. Version 6 changed the layouts
+//! of `LoadDocumentShm`, `DestroyView`, `DocumentState` and the answer lists,
+//! and added the bulk messages.
+//!
 //! # Bounds
 //!
 //! One transport frame is capped at [`MAX_MESSAGE_BYTES`]; one logical message at
@@ -50,10 +56,10 @@ mod legacy_bridge;
 pub const PROTOCOL_LEGACY_VERSION: u16 = 1;
 
 /// Lowest protocol version this revision can speak.
-pub const PROTOCOL_MIN_VERSION: u16 = 5;
+pub const PROTOCOL_MIN_VERSION: u16 = 6;
 
 /// Highest protocol version this revision can speak.
-pub const PROTOCOL_MAX_VERSION: u16 = 5;
+pub const PROTOCOL_MAX_VERSION: u16 = 6;
 
 /// Version written into every outbound frame header.
 pub const PROTOCOL_VERSION: u16 = PROTOCOL_MAX_VERSION;
@@ -2017,6 +2023,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_frames() {
+        let [low, high] = PROTOCOL_VERSION.to_le_bytes();
         assert_eq!(decode_kernel_message(&[]), Err(WireError::UnexpectedEof));
         assert_eq!(
             decode_kernel_message(&[99, 0, 11, 0]),
@@ -2025,11 +2032,11 @@ mod tests {
         // Current header with an unknown tag. A v1 header decodes only through
         // `decode_kernel_message_any`, which is the entry point peers use.
         assert_eq!(
-            decode_kernel_message(&[5, 0, 250]),
+            decode_kernel_message(&[low, high, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
-            decode_kernel_message_any(&[5, 0, 250]),
+            decode_kernel_message_any(&[low, high, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
@@ -2037,24 +2044,24 @@ mod tests {
             Err(WireError::UnsupportedVersion(7))
         );
         assert_eq!(
-            decode_kernel_message(&[5, 0, 11, 0, 0xFF]),
+            decode_kernel_message(&[low, high, 11, 0, 0xFF]),
             Err(WireError::TrailingBytes)
         );
         // Non-boolean byte for sandbox_enforced.
         assert_eq!(
-            decode_renderer_message(&[5, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
+            decode_renderer_message(&[low, high, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
             Err(WireError::UnknownVariant(2))
         );
         // Zero view id.
         assert_eq!(
             decode_kernel_message(&[
-                5, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
+                low, high, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
             ]),
             Err(WireError::InvalidDomainValue)
         );
         // An accessibility scan larger than the wire bound is refused before
         // any node is read.
-        let mut oversized = vec![5, 0, 21];
+        let mut oversized = vec![low, high, 21];
         oversized.extend_from_slice(&9_u64.to_le_bytes());
         oversized.extend_from_slice(&1_u64.to_le_bytes());
         oversized.extend_from_slice(&7_u64.to_le_bytes());

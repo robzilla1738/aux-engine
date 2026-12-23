@@ -364,7 +364,7 @@ fn run_verify_step(
             "ae-shell-headless tests passed",
         ),
         "specgen" => {
-            run_specgen_check(root, target)?;
+            run_specgen_check(root, target, corpora)?;
             Ok(StepOutcome::Pass("ae-specgen emit/check clean".to_owned()))
         }
         "smoke/html5lib-tokenizer" => {
@@ -433,13 +433,30 @@ fn receipt_path_for(report_path: &Path) -> PathBuf {
     report_path.with_file_name(receipt_name)
 }
 
-fn run_specgen_check(root: &Path, target: &Path) -> Result<(), String> {
+fn run_specgen_check(root: &Path, target: &Path, corpora: &str) -> Result<(), String> {
     let bin = debug_bin(target, "ae-specgen");
     let bin_str = bin.display().to_string();
     let out = root.join("target/specgen-verify");
     let out_arg = out.display().to_string();
     run_step(root, &bin_str, &["--emit", &out_arg])?;
-    run_step(root, &bin_str, &["--check", &out_arg])
+    run_step(root, &bin_str, &["--check", &out_arg])?;
+    // DOM-01: the committed WebIDL bindings must match what the pinned webref
+    // snapshot generates, so stale generated output fails CI wherever the
+    // webref corpus is provisioned (corpus-pins.toml `corpus.webref`).
+    let webref_idl = Path::new(corpora).join("webref/ed/idl");
+    if !webref_idl.is_dir() {
+        return Ok(());
+    }
+    let webref_arg = webref_idl.display().to_string();
+    let bindings_arg = root
+        .join("crates/ae-js-vm/src/bindings")
+        .display()
+        .to_string();
+    run_step(
+        root,
+        &bin_str,
+        &["--webref", &webref_arg, "--check-bindings", &bindings_arg],
+    )
 }
 
 /// Real `ae-html` tokenizer or tree-construction smoke check (no fixture doubles).

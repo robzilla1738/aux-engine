@@ -77,6 +77,7 @@
 //! image from `ae-jit-masm` is not mapped or run.
 
 mod bigint;
+mod bindings;
 mod buffer;
 mod cell;
 mod date;
@@ -91,6 +92,7 @@ mod native;
 mod regex_cache;
 mod temporal;
 mod value;
+mod webidl_rt;
 
 pub use exec::{
     ConsoleHost, ConsoleLevel, ConsoleRecord, EvalOutcome, FetchEvent, FetchHost, FetchId,

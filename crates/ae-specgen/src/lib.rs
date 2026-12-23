@@ -8,10 +8,12 @@
 //!
 //! Spec: Aux Engine SPEC §7 (Parsing, Serialization, and Spec-Driven Codegen).
 
+pub mod bindings_emit;
 pub mod emit;
 pub mod json;
 pub mod sha256;
 pub mod webidl;
+pub mod webref;
 pub mod webref_css;
 
 pub use emit::{
@@ -27,6 +29,6 @@ pub use webidl::{
     DomJitDescriptor, ExtendedAttribute, IdlArgument, IdlCallback, IdlDictionary,
     IdlDictionaryMember, IdlDocument, IdlEnum, IdlIncludes, IdlInterface, IdlInterfaceMember,
     IdlInterfaceMixin, IdlTypedef, WebIdlError, domjit_descriptor, exposed_targets,
-    has_ce_reactions, has_legacy_unforgeable, has_same_object, parse_webidl,
+    has_ce_reactions, has_legacy_unforgeable, has_same_object, merge_idl_documents, parse_webidl,
 };
 pub use webref_css::emit_webref_property_registry;

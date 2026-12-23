@@ -1,0 +1,45 @@
+{
+  "files": {
+    "cssom.rs": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "053be7293f1e51f21685801d2769080fc1c2b9b6b806fbee7092c36bacebc5c5"
+    },
+    "dom.rs": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "3b6bbb990dae14c6dc411a48f8c926deacc64b47bc892e4666f1e01c6f2d7c5f"
+    },
+    "geometry.rs": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "c698fc366f55815d54c89eaefb03e33513e077c889cacab5aef57feedd204220"
+    },
+    "html_core.rs": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "b85cab7e1bd417d8fc5123cb5f9e0ad3a7b041f30ba751311625033d1dc95ef1"
+    },
+    "html_elements.rs": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "e082b0841cef57b276a2b5c1c7814ed7ac75da4365b88cfd9d4f43409fbd75a1"
+    },
+    "mod.rs": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "31a275bbb12db1e34144a9333dd488fdebe8aaee0228e17ad70e26f3934e439f"
+    },
+    "required_args.rs": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "0ec2fe92066ecc4de1d04de4a4ec0b8af322b4028e964251347172701b1b5851"
+    },
+    "selection.rs": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "b24b4effd8173e1645360ce64d630ce6a6d3748e15f5b74d44a98aab893b81ab"
+    },
+    "uievents.rs": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "1577e6a861536b21311b3c99766c42b46b67892f13043894f60fd21d75a79acb"
+    },
+    "window_coverage.json": {
+      "input_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+      "output_sha256": "234edda61c8f39df49d5a5320d8be2367c7f4382764f7a73f250523ed14d2a86"
+    }
+  },
+  "generator": "ae-specgen"
+}

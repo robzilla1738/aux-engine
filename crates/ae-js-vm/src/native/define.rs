@@ -4,7 +4,7 @@ pub(crate) fn ordinary<'gc>(scope: &mut GcScope<'gc>) -> Result<Gc<'gc, JsCell>,
     scope.alloc(JsCell::ordinary())
 }
 
-pub(super) fn blank<'gc>(scope: &mut GcScope<'gc>, kind: u8) -> Result<Gc<'gc, JsCell>, GcError> {
+pub(crate) fn blank<'gc>(scope: &mut GcScope<'gc>, kind: u8) -> Result<Gc<'gc, JsCell>, GcError> {
     scope.alloc(JsCell::blank(kind))
 }
 
@@ -340,7 +340,7 @@ pub(super) fn def_getter<'gc>(
     def_builtin_accessor_pair(scope, obj, key, Some(getter), None)
 }
 
-pub(super) fn def_sym<'gc>(
+pub(crate) fn def_sym<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     symbol: u32,

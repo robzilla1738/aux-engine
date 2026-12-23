@@ -1,0 +1,1109 @@
+{
+  "schema": "aux-engine/webidl-native-map/1",
+  "entries": [
+    {
+      "native_id": "N_DOM_APPEND_CHILD",
+      "interface": "Node",
+      "member": "appendChild",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_REMOVE_CHILD",
+      "interface": "Node",
+      "member": "removeChild",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CONTAINS",
+      "interface": "Node",
+      "member": "contains",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_COMPARE_DOCUMENT_POSITION",
+      "interface": "Node",
+      "member": "compareDocumentPosition",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_IS_SAME_NODE",
+      "interface": "Node",
+      "member": "isSameNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_IS_EQUAL_NODE",
+      "interface": "Node",
+      "member": "isEqualNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_LOOKUP_NAMESPACE_URI",
+      "interface": "Node",
+      "member": "lookupNamespaceURI",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_LOOKUP_PREFIX",
+      "interface": "Node",
+      "member": "lookupPrefix",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_IS_DEFAULT_NAMESPACE",
+      "interface": "Node",
+      "member": "isDefaultNamespace",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_INSERT_BEFORE",
+      "interface": "Node",
+      "member": "insertBefore",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_REPLACE_CHILD",
+      "interface": "Node",
+      "member": "replaceChild",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_MOVE_BEFORE",
+      "interface": "Document",
+      "member": "moveBefore",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_ADOPT_NODE",
+      "interface": "Document",
+      "member": "adoptNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_IMPORT_NODE",
+      "interface": "Document",
+      "member": "importNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_BY_ID",
+      "interface": "Document",
+      "member": "getElementById",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_BY_ID_IN",
+      "interface": "DocumentFragment",
+      "member": "getElementById",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_QUERY_SELECTOR",
+      "interface": "Document",
+      "member": "querySelector",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_QUERY_SELECTOR_ALL",
+      "interface": "Document",
+      "member": "querySelectorAll",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_BY_TAG_NAME",
+      "interface": "Document",
+      "member": "getElementsByTagName",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_BY_TAG_NAME_NS",
+      "interface": "Document",
+      "member": "getElementsByTagNameNS",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_BY_CLASS_NAME",
+      "interface": "Document",
+      "member": "getElementsByClassName",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_BY_NAME",
+      "interface": "Document",
+      "member": "getElementsByName",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_ELEMENT",
+      "interface": "Document",
+      "member": "createElement",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_ELEMENT_NS",
+      "interface": "Document",
+      "member": "createElementNS",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_TEXT",
+      "interface": "Document",
+      "member": "createTextNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_COMMENT",
+      "interface": "Document",
+      "member": "createComment",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_CDATA_SECTION",
+      "interface": "Document",
+      "member": "createCDATASection",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_ATTRIBUTE",
+      "interface": "Document",
+      "member": "createAttribute",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_ATTRIBUTE_NS",
+      "interface": "Document",
+      "member": "createAttributeNS",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_PROCESSING_INSTRUCTION",
+      "interface": "Document",
+      "member": "createProcessingInstruction",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_PI_CTOR",
+      "interface": "ProcessingInstruction",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_TREE_WALKER",
+      "interface": "Document",
+      "member": "createTreeWalker",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_NODE_ITERATOR",
+      "interface": "Document",
+      "member": "createNodeIterator",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_ATTRIBUTE",
+      "interface": "Element",
+      "member": "getAttribute",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_ATTRIBUTE_NS",
+      "interface": "Element",
+      "member": "getAttributeNS",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SET_ATTRIBUTE",
+      "interface": "Element",
+      "member": "setAttribute",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SET_ATTRIBUTE_NS",
+      "interface": "Element",
+      "member": "setAttributeNS",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_HAS_ATTRIBUTE",
+      "interface": "Element",
+      "member": "hasAttribute",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_HAS_ATTRIBUTE_NS",
+      "interface": "Element",
+      "member": "hasAttributeNS",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_REMOVE_ATTRIBUTE",
+      "interface": "Element",
+      "member": "removeAttribute",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_REMOVE_ATTRIBUTE_NS",
+      "interface": "Element",
+      "member": "removeAttributeNS",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_ATTRIBUTE_NODE",
+      "interface": "Element",
+      "member": "getAttributeNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_GET_ATTRIBUTE_NODE_NS",
+      "interface": "Element",
+      "member": "getAttributeNodeNS",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SET_ATTRIBUTE_NODE",
+      "interface": "Element",
+      "member": "setAttributeNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SET_ATTRIBUTE_NODE_NS",
+      "interface": "Element",
+      "member": "setAttributeNodeNS",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_REMOVE_ATTRIBUTE_NODE",
+      "interface": "Element",
+      "member": "removeAttributeNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_TOGGLE_ATTRIBUTE",
+      "interface": "Element",
+      "member": "toggleAttribute",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_MATCHES",
+      "interface": "Element",
+      "member": "matches",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CLOSEST",
+      "interface": "Element",
+      "member": "closest",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_INSERT_ADJACENT_ELEMENT",
+      "interface": "Element",
+      "member": "insertAdjacentElement",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_INSERT_ADJACENT_TEXT",
+      "interface": "Element",
+      "member": "insertAdjacentText",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_INSERT_ADJACENT_HTML",
+      "interface": "Element",
+      "member": "insertAdjacentHTML",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SPLIT_TEXT",
+      "interface": "Text",
+      "member": "splitText",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_APPEND_DATA",
+      "interface": "CharacterData",
+      "member": "appendData",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_INSERT_DATA",
+      "interface": "CharacterData",
+      "member": "insertData",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_DELETE_DATA",
+      "interface": "CharacterData",
+      "member": "deleteData",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_REPLACE_DATA",
+      "interface": "CharacterData",
+      "member": "replaceData",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SUBSTRING_DATA",
+      "interface": "CharacterData",
+      "member": "substringData",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_OBSERVE",
+      "interface": "MutationObserver",
+      "member": "observe",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_CREATE_DOCUMENT_TYPE",
+      "interface": "DOMImplementation",
+      "member": "createDocumentType",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_IMPL_CREATE_DOCTYPE",
+      "interface": "DOMImplementation",
+      "member": "createDocumentType",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_IMPL_CREATE_DOCUMENT",
+      "interface": "DOMImplementation",
+      "member": "createDocument",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_SET_START",
+      "interface": "Range",
+      "member": "setStart",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_SET_END",
+      "interface": "Range",
+      "member": "setEnd",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_SET_START_BEFORE",
+      "interface": "Range",
+      "member": "setStartBefore",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_SET_START_AFTER",
+      "interface": "Range",
+      "member": "setStartAfter",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_SET_END_BEFORE",
+      "interface": "Range",
+      "member": "setEndBefore",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_SET_END_AFTER",
+      "interface": "Range",
+      "member": "setEndAfter",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_SELECT_NODE",
+      "interface": "Range",
+      "member": "selectNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_SELECT_NODE_CONTENTS",
+      "interface": "Range",
+      "member": "selectNodeContents",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_CREATE_CONTEXTUAL_FRAGMENT",
+      "interface": "Range",
+      "member": "createContextualFragment",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_INSERT_NODE",
+      "interface": "Range",
+      "member": "insertNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_SURROUND_CONTENTS",
+      "interface": "Range",
+      "member": "surroundContents",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_INTERSECTS_NODE",
+      "interface": "Range",
+      "member": "intersectsNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_COMPARE_POINT",
+      "interface": "Range",
+      "member": "comparePoint",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_COMPARE_BOUNDARY_POINTS",
+      "interface": "Range",
+      "member": "compareBoundaryPoints",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_RANGE_IS_POINT_IN_RANGE",
+      "interface": "Range",
+      "member": "isPointInRange",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SELECTION_GET_RANGE_AT",
+      "interface": "Selection",
+      "member": "getRangeAt",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SELECTION_ADD_RANGE",
+      "interface": "Selection",
+      "member": "addRange",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SELECTION_REMOVE_RANGE",
+      "interface": "Selection",
+      "member": "removeRange",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SELECTION_COLLAPSE",
+      "interface": "Selection",
+      "member": "collapse",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SELECTION_SELECT_ALL_CHILDREN",
+      "interface": "Selection",
+      "member": "selectAllChildren",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SELECTION_EXTEND",
+      "interface": "Selection",
+      "member": "extend",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SELECTION_CONTAINS_NODE",
+      "interface": "Selection",
+      "member": "containsNode",
+      "is_static": false
+    },
+    {
+      "native_id": "N_DOM_SELECTION_SET_BASE_AND_EXTENT",
+      "interface": "Selection",
+      "member": "setBaseAndExtent",
+      "is_static": false
+    },
+    {
+      "native_id": "N_URL_CAN_PARSE",
+      "interface": "URL",
+      "member": "canParse",
+      "is_static": true
+    },
+    {
+      "native_id": "N_URL_PARSE",
+      "interface": "URL",
+      "member": "parse",
+      "is_static": true
+    },
+    {
+      "native_id": "N_URL_PARAMS_APPEND",
+      "interface": "URLSearchParams",
+      "member": "append",
+      "is_static": false
+    },
+    {
+      "native_id": "N_URL_PARAMS_DELETE",
+      "interface": "URLSearchParams",
+      "member": "delete",
+      "is_static": false
+    },
+    {
+      "native_id": "N_URL_PARAMS_GET",
+      "interface": "URLSearchParams",
+      "member": "get",
+      "is_static": false
+    },
+    {
+      "native_id": "N_URL_PARAMS_GET_ALL",
+      "interface": "URLSearchParams",
+      "member": "getAll",
+      "is_static": false
+    },
+    {
+      "native_id": "N_URL_PARAMS_HAS",
+      "interface": "URLSearchParams",
+      "member": "has",
+      "is_static": false
+    },
+    {
+      "native_id": "N_URL_PARAMS_SET",
+      "interface": "URLSearchParams",
+      "member": "set",
+      "is_static": false
+    },
+    {
+      "native_id": "N_STORAGE_KEY",
+      "interface": "Storage",
+      "member": "key",
+      "is_static": false
+    },
+    {
+      "native_id": "N_STORAGE_GET",
+      "interface": "Storage",
+      "member": "getItem",
+      "is_static": false
+    },
+    {
+      "native_id": "N_STORAGE_SET",
+      "interface": "Storage",
+      "member": "setItem",
+      "is_static": false
+    },
+    {
+      "native_id": "N_STORAGE_REMOVE",
+      "interface": "Storage",
+      "member": "removeItem",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xpath::N_DOM_XPATH_CREATE_EXPRESSION",
+      "interface": "Document",
+      "member": "createExpression",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xpath::N_DOM_XPATH_CREATE_NS_RESOLVER",
+      "interface": "Document",
+      "member": "createNSResolver",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xpath::N_DOM_XPATH_EVALUATE",
+      "interface": "Document",
+      "member": "evaluate",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xpath::N_DOM_XPATH_EXPRESSION_EVALUATE",
+      "interface": "XPathExpression",
+      "member": "evaluate",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xpath::N_DOM_XPATH_RESULT_SNAPSHOT_ITEM",
+      "interface": "XPathResult",
+      "member": "snapshotItem",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xslt::N_DOM_XSLT_PROCESSOR_IMPORT_STYLESHEET",
+      "interface": "XSLTProcessor",
+      "member": "importStylesheet",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xslt::N_DOM_XSLT_PROCESSOR_TRANSFORM_TO_DOCUMENT",
+      "interface": "XSLTProcessor",
+      "member": "transformToDocument",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xslt::N_DOM_XSLT_PROCESSOR_TRANSFORM_TO_FRAGMENT",
+      "interface": "XSLTProcessor",
+      "member": "transformToFragment",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xslt::N_DOM_XSLT_PROCESSOR_SET_PARAMETER",
+      "interface": "XSLTProcessor",
+      "member": "setParameter",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xslt::N_DOM_XSLT_PROCESSOR_GET_PARAMETER",
+      "interface": "XSLTProcessor",
+      "member": "getParameter",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::xslt::N_DOM_XSLT_PROCESSOR_REMOVE_PARAMETER",
+      "interface": "XSLTProcessor",
+      "member": "removeParameter",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::validation::N_DOM_CONTROL_SET_CUSTOM_VALIDITY",
+      "interface": "HTMLInputElement",
+      "member": "setCustomValidity",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::origin::N_ORIGIN_FROM",
+      "interface": "Origin",
+      "member": "from",
+      "is_static": true
+    },
+    {
+      "native_id": "crate::exec::origin::N_ORIGIN_IS_SAME_ORIGIN",
+      "interface": "Origin",
+      "member": "isSameOrigin",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::origin::N_ORIGIN_IS_SAME_SITE",
+      "interface": "Origin",
+      "member": "isSameSite",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_TOGGLE_EVENT_CTOR",
+      "interface": "ToggleEvent",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_SUBMIT_EVENT_CTOR",
+      "interface": "SubmitEvent",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_COMMAND_EVENT_CTOR",
+      "interface": "CommandEvent",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_FORMDATA_EVENT_CTOR",
+      "interface": "FormDataEvent",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_PAGE_TRANSITION_EVENT_CTOR",
+      "interface": "PageTransitionEvent",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_PAGE_REVEAL_EVENT_CTOR",
+      "interface": "PageRevealEvent",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_PAGE_SWAP_EVENT_CTOR",
+      "interface": "PageSwapEvent",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_TRACK_EVENT_CTOR",
+      "interface": "TrackEvent",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_STORAGE_EVENT_CTOR",
+      "interface": "StorageEvent",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_STORAGE_EVENT_INIT",
+      "interface": "StorageEvent",
+      "member": "initStorageEvent",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::events::N_MESSAGE_EVENT_INIT",
+      "interface": "MessageEvent",
+      "member": "initMessageEvent",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_CANVAS_DRAW_FOCUS_IF_NEEDED",
+      "interface": "CanvasRenderingContext2D",
+      "member": "drawFocusIfNeeded",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_CANVAS_TO_BLOB",
+      "interface": "HTMLCanvasElement",
+      "member": "toBlob",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_OFFSCREEN_CANVAS_CTOR",
+      "interface": "OffscreenCanvas",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_OFFSCREEN_GET_CONTEXT",
+      "interface": "OffscreenCanvas",
+      "member": "getContext",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_IBR_TRANSFER_FROM_IMAGE_BITMAP",
+      "interface": "ImageBitmapRenderingContext",
+      "member": "transferFromImageBitmap",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_CANVAS_CREATE_PATTERN",
+      "interface": "CanvasRenderingContext2D",
+      "member": "createPattern",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_CANVAS_CREATE_LINEAR_GRADIENT",
+      "interface": "CanvasRenderingContext2D",
+      "member": "createLinearGradient",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_CANVAS_CREATE_RADIAL_GRADIENT",
+      "interface": "CanvasRenderingContext2D",
+      "member": "createRadialGradient",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_CANVAS_CREATE_CONIC_GRADIENT",
+      "interface": "CanvasRenderingContext2D",
+      "member": "createConicGradient",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_CANVAS_GRADIENT_ADD_COLOR_STOP",
+      "interface": "CanvasGradient",
+      "member": "addColorStop",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_CANVAS_IS_POINT_IN_PATH",
+      "interface": "CanvasRenderingContext2D",
+      "member": "isPointInPath",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::canvas2d::N_CANVAS_IS_POINT_IN_STROKE",
+      "interface": "CanvasRenderingContext2D",
+      "member": "isPointInStroke",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::forms_extra::N_FORMS_SET_RANGE_TEXT",
+      "interface": "HTMLInputElement",
+      "member": "setRangeText",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::forms_extra::N_FORMS_SET_SELECTION_RANGE",
+      "interface": "HTMLInputElement",
+      "member": "setSelectionRange",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_TIME_RANGES_START",
+      "interface": "TimeRanges",
+      "member": "start",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_TIME_RANGES_END",
+      "interface": "TimeRanges",
+      "member": "end",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_ELEMENT_CAN_PLAY_TYPE",
+      "interface": "HTMLMediaElement",
+      "member": "canPlayType",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_ELEMENT_FAST_SEEK",
+      "interface": "HTMLMediaElement",
+      "member": "fastSeek",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_ELEMENT_ADD_TEXT_TRACK",
+      "interface": "HTMLMediaElement",
+      "member": "addTextTrack",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_TRACK_LIST_GET_BY_ID",
+      "interface": "TextTrackList",
+      "member": "getTrackById",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_TEXT_TRACK_ADD_CUE",
+      "interface": "TextTrack",
+      "member": "addCue",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_TEXT_TRACK_REMOVE_CUE",
+      "interface": "TextTrack",
+      "member": "removeCue",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_CUE_LIST_GET_BY_ID",
+      "interface": "TextTrackCueList",
+      "member": "getCueById",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::media_extra::N_MEDIA_VTT_CUE_CTOR",
+      "interface": "VTTCue",
+      "member": "constructor",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::collections_extra::N_COLL_OPTIONS_ADD",
+      "interface": "HTMLOptionsCollection",
+      "member": "add",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::collections_extra::N_COLL_OPTIONS_REMOVE",
+      "interface": "HTMLOptionsCollection",
+      "member": "remove",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::collections_extra::N_COLL_ALL_NAMED_ITEM",
+      "interface": "HTMLAllCollection",
+      "member": "namedItem",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::collections_extra::N_COLL_STRING_ITEM",
+      "interface": "DOMStringList",
+      "member": "item",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::collections_extra::N_COLL_STRING_CONTAINS",
+      "interface": "DOMStringList",
+      "member": "contains",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::navigator_extra::N_PLUGIN_ARRAY_ITEM",
+      "interface": "PluginArray",
+      "member": "item",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::navigator_extra::N_PLUGIN_ARRAY_NAMED_ITEM",
+      "interface": "PluginArray",
+      "member": "namedItem",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::navigator_extra::N_PLUGIN_ITEM",
+      "interface": "Plugin",
+      "member": "item",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::navigator_extra::N_PLUGIN_NAMED_ITEM",
+      "interface": "Plugin",
+      "member": "namedItem",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::navigator_extra::N_MIME_TYPE_ARRAY_ITEM",
+      "interface": "MimeTypeArray",
+      "member": "item",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::navigator_extra::N_MIME_TYPE_ARRAY_NAMED_ITEM",
+      "interface": "MimeTypeArray",
+      "member": "namedItem",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::navigator_extra::N_NAV_REGISTER_PROTOCOL",
+      "interface": "Navigator",
+      "member": "registerProtocolHandler",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::navigator_extra::N_NAV_UNREGISTER_PROTOCOL",
+      "interface": "Navigator",
+      "member": "unregisterProtocolHandler",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::document_extra::N_DOC_EXEC_COMMAND",
+      "interface": "Document",
+      "member": "execCommand",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::document_extra::N_DOC_QUERY_COMMAND_ENABLED",
+      "interface": "Document",
+      "member": "queryCommandEnabled",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::document_extra::N_DOC_QUERY_COMMAND_INDETERM",
+      "interface": "Document",
+      "member": "queryCommandIndeterm",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::document_extra::N_DOC_QUERY_COMMAND_STATE",
+      "interface": "Document",
+      "member": "queryCommandState",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::document_extra::N_DOC_QUERY_COMMAND_SUPPORTED",
+      "interface": "Document",
+      "member": "queryCommandSupported",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::document_extra::N_DOC_QUERY_COMMAND_VALUE",
+      "interface": "Document",
+      "member": "queryCommandValue",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_SET_HTML",
+      "interface": "Element",
+      "member": "setHTML",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_APPEND_HTML",
+      "interface": "Element",
+      "member": "appendHTML",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_PREPEND_HTML",
+      "interface": "Element",
+      "member": "prependHTML",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_BEFORE_HTML",
+      "interface": "Element",
+      "member": "beforeHTML",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_AFTER_HTML",
+      "interface": "Element",
+      "member": "afterHTML",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_REPLACE_WITH_HTML",
+      "interface": "Element",
+      "member": "replaceWithHTML",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_APPEND_HTML_UNSAFE",
+      "interface": "Element",
+      "member": "appendHTMLUnsafe",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_PREPEND_HTML_UNSAFE",
+      "interface": "Element",
+      "member": "prependHTMLUnsafe",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_BEFORE_HTML_UNSAFE",
+      "interface": "Element",
+      "member": "beforeHTMLUnsafe",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_AFTER_HTML_UNSAFE",
+      "interface": "Element",
+      "member": "afterHTMLUnsafe",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::element_extra::N_EL_REPLACE_WITH_HTML_UNSAFE",
+      "interface": "Element",
+      "member": "replaceWithHTMLUnsafe",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::misc_extra::N_MISC_SCRIPT_SUPPORTS",
+      "interface": "HTMLScriptElement",
+      "member": "supports",
+      "is_static": true
+    },
+    {
+      "native_id": "crate::exec::data_transfer::N_DT_LIST_ADD",
+      "interface": "DataTransferItemList",
+      "member": "add",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::data_transfer::N_DT_LIST_REMOVE",
+      "interface": "DataTransferItemList",
+      "member": "remove",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::data_transfer::N_DT_GET_DATA",
+      "interface": "DataTransfer",
+      "member": "getData",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::data_transfer::N_DT_ITEM_GET_AS_STRING",
+      "interface": "DataTransferItem",
+      "member": "getAsString",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::data_transfer::N_DT_SET_DATA",
+      "interface": "DataTransfer",
+      "member": "setData",
+      "is_static": false
+    },
+    {
+      "native_id": "crate::exec::data_transfer::N_DT_SET_DRAG_IMAGE",
+      "interface": "DataTransfer",
+      "member": "setDragImage",
+      "is_static": false
+    }
+  ]
+}

@@ -1,0 +1,5444 @@
+{
+  "absent": {
+    "ANGLE_instanced_arrays": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (ANGLE_instanced_arrays.idl)",
+      "spec": "ANGLE_instanced_arrays.idl"
+    },
+    "AbsoluteOrientationSensor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (orientation-sensor.idl)",
+      "spec": "orientation-sensor.idl"
+    },
+    "Accelerometer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (accelerometer.idl)",
+      "spec": "accelerometer.idl"
+    },
+    "Alarms": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webextensions.idl)",
+      "spec": "webextensions.idl"
+    },
+    "AmbientLightSensor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (ambient-light.idl)",
+      "spec": "ambient-light.idl"
+    },
+    "AnalyserNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "Animation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-animations.idl)",
+      "spec": "web-animations.idl"
+    },
+    "AnimationEffect": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-animations.idl)",
+      "spec": "web-animations.idl"
+    },
+    "AnimationEvent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-animations.idl)",
+      "spec": "css-animations.idl"
+    },
+    "AnimationNodeList": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-animations-2.idl)",
+      "spec": "web-animations-2.idl"
+    },
+    "AnimationPlaybackEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-animations-2.idl)",
+      "spec": "web-animations-2.idl"
+    },
+    "AnimationTimeline": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-animations.idl)",
+      "spec": "web-animations.idl"
+    },
+    "AnimationTrigger": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (animation-triggers.idl)",
+      "spec": "animation-triggers.idl"
+    },
+    "Attribution": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (attribution.idl)",
+      "spec": "attribution.idl"
+    },
+    "AttributionAggregationServices": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (attribution.idl)",
+      "spec": "attribution.idl"
+    },
+    "AudioBuffer": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioBufferSourceNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioContext": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioData": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "AudioDecoder": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "AudioDestinationNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioEncoder": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "AudioListener": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioParam": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioParamMap": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioPlaybackStats": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioProcessingEvent": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioScheduledSourceNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioSession": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (audio-session.idl)",
+      "spec": "audio-session.idl"
+    },
+    "AudioSinkInfo": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioWorklet": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AudioWorkletNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "AuthenticatorAssertionResponse": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webauthn.idl)",
+      "spec": "webauthn.idl"
+    },
+    "AuthenticatorAttestationResponse": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webauthn.idl)",
+      "spec": "webauthn.idl"
+    },
+    "AuthenticatorResponse": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webauthn.idl)",
+      "spec": "webauthn.idl"
+    },
+    "AutofillEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (autofill-event.idl)",
+      "spec": "autofill-event.idl"
+    },
+    "BackgroundFetchManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (background-fetch.idl)",
+      "spec": "background-fetch.idl"
+    },
+    "BackgroundFetchRecord": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (background-fetch.idl)",
+      "spec": "background-fetch.idl"
+    },
+    "BackgroundFetchRegistration": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (background-fetch.idl)",
+      "spec": "background-fetch.idl"
+    },
+    "BarcodeDetector": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (shape-detection-api.idl)",
+      "spec": "shape-detection-api.idl"
+    },
+    "BaseAudioContext": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "Baseline": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (font-metrics-api.idl)",
+      "spec": "font-metrics-api.idl"
+    },
+    "BatteryManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (battery-status.idl)",
+      "spec": "battery-status.idl"
+    },
+    "BeforeInstallPromptEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (manifest-incubations.idl)",
+      "spec": "manifest-incubations.idl"
+    },
+    "BiquadFilterNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "Blob": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (FileAPI.idl)",
+      "spec": "FileAPI.idl"
+    },
+    "BlobEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediastream-recording.idl)",
+      "spec": "mediastream-recording.idl"
+    },
+    "Bluetooth": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothAdvertisingEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothCharacteristicProperties": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothDataFilter": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth-scanning.idl)",
+      "spec": "bluetooth-scanning.idl"
+    },
+    "BluetoothDevice": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothLEScan": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth-scanning.idl)",
+      "spec": "bluetooth-scanning.idl"
+    },
+    "BluetoothLEScanFilter": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth-scanning.idl)",
+      "spec": "bluetooth-scanning.idl"
+    },
+    "BluetoothLEScanPermissionResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth-scanning.idl)",
+      "spec": "bluetooth-scanning.idl"
+    },
+    "BluetoothManufacturerDataFilter": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth-scanning.idl)",
+      "spec": "bluetooth-scanning.idl"
+    },
+    "BluetoothManufacturerDataMap": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothPermissionResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothRemoteGATTCharacteristic": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothRemoteGATTDescriptor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothRemoteGATTServer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothRemoteGATTService": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothServiceDataFilter": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth-scanning.idl)",
+      "spec": "bluetooth-scanning.idl"
+    },
+    "BluetoothServiceDataMap": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BluetoothUUID": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "BroadcastChannel": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "Browser": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webextensions-browser-global.idl)",
+      "spec": "webextensions-browser-global.idl"
+    },
+    "BrowserCaptureMediaStreamTrack": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-region.idl)",
+      "spec": "mediacapture-region.idl"
+    },
+    "BufferedChangeEvent": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (media-source.idl)",
+      "spec": "media-source.idl"
+    },
+    "ByteLengthQueuingStrategy": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "CSSAnimation": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-animations-2.idl)",
+      "spec": "css-animations-2.idl"
+    },
+    "CSSApplyBlockRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-mixins.idl)",
+      "spec": "css-mixins.idl"
+    },
+    "CSSApplyStatementRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-mixins.idl)",
+      "spec": "css-mixins.idl"
+    },
+    "CSSColor": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSColorProfileRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-color-5.idl)",
+      "spec": "css-color-5.idl"
+    },
+    "CSSColorValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSConditionRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-conditional.idl)",
+      "spec": "css-conditional.idl"
+    },
+    "CSSContainerRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-conditional-5.idl)",
+      "spec": "css-conditional-5.idl"
+    },
+    "CSSContentsBlockRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-mixins.idl)",
+      "spec": "css-mixins.idl"
+    },
+    "CSSContentsStatementRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-mixins.idl)",
+      "spec": "css-mixins.idl"
+    },
+    "CSSCounterStyleRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-counter-styles.idl)",
+      "spec": "css-counter-styles.idl"
+    },
+    "CSSCustomMediaRule": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediaqueries-5.idl)",
+      "spec": "mediaqueries-5.idl"
+    },
+    "CSSFontFaceDescriptors": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-fonts-5.idl)",
+      "spec": "css-fonts-5.idl"
+    },
+    "CSSFontFaceRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-fonts-5.idl)",
+      "spec": "css-fonts-5.idl"
+    },
+    "CSSFontFeatureValuesMap": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-fonts.idl)",
+      "spec": "css-fonts.idl"
+    },
+    "CSSFontFeatureValuesRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-fonts.idl)",
+      "spec": "css-fonts.idl"
+    },
+    "CSSFontPaletteValuesRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-fonts.idl)",
+      "spec": "css-fonts.idl"
+    },
+    "CSSFunctionDeclarations": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-mixins.idl)",
+      "spec": "css-mixins.idl"
+    },
+    "CSSFunctionDescriptors": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-mixins.idl)",
+      "spec": "css-mixins.idl"
+    },
+    "CSSFunctionRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-mixins.idl)",
+      "spec": "css-mixins.idl"
+    },
+    "CSSHSL": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSHWB": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSImageValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSKeyframeRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-animations.idl)",
+      "spec": "css-animations.idl"
+    },
+    "CSSKeyframesRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-animations.idl)",
+      "spec": "css-animations.idl"
+    },
+    "CSSKeywordValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSLCH": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSLab": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSLayerBlockRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-cascade.idl)",
+      "spec": "css-cascade.idl"
+    },
+    "CSSLayerStatementRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-cascade.idl)",
+      "spec": "css-cascade.idl"
+    },
+    "CSSMarginRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (cssom.idl)",
+      "spec": "cssom.idl"
+    },
+    "CSSMathClamp": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSMathInvert": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSMathMax": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSMathMin": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSMathNegate": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSMathProduct": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSMathSum": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSMathValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSMatrixComponent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSMediaRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-conditional.idl)",
+      "spec": "css-conditional.idl"
+    },
+    "CSSMixinRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-mixins.idl)",
+      "spec": "css-mixins.idl"
+    },
+    "CSSNestedDeclarations": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-nesting.idl)",
+      "spec": "css-nesting.idl"
+    },
+    "CSSNumericArray": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSNumericValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSOKLCH": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSOKLab": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSPageDescriptors": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (cssom.idl)",
+      "spec": "cssom.idl"
+    },
+    "CSSPageRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (cssom.idl)",
+      "spec": "cssom.idl"
+    },
+    "CSSParserAtRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-parser-api.idl)",
+      "spec": "css-parser-api.idl"
+    },
+    "CSSParserBlock": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-parser-api.idl)",
+      "spec": "css-parser-api.idl"
+    },
+    "CSSParserDeclaration": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-parser-api.idl)",
+      "spec": "css-parser-api.idl"
+    },
+    "CSSParserFunction": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-parser-api.idl)",
+      "spec": "css-parser-api.idl"
+    },
+    "CSSParserQualifiedRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-parser-api.idl)",
+      "spec": "css-parser-api.idl"
+    },
+    "CSSParserRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-parser-api.idl)",
+      "spec": "css-parser-api.idl"
+    },
+    "CSSParserValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-parser-api.idl)",
+      "spec": "css-parser-api.idl"
+    },
+    "CSSPerspective": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSPositionTryDescriptors": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-anchor-position.idl)",
+      "spec": "css-anchor-position.idl"
+    },
+    "CSSPositionTryRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-anchor-position.idl)",
+      "spec": "css-anchor-position.idl"
+    },
+    "CSSPropertyRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-properties-values-api.idl)",
+      "spec": "css-properties-values-api.idl"
+    },
+    "CSSPseudoElement": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-pseudo.idl)",
+      "spec": "css-pseudo.idl"
+    },
+    "CSSRGB": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSRotate": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSScale": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSScopeRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-cascade-6.idl)",
+      "spec": "css-cascade-6.idl"
+    },
+    "CSSSkew": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSSkewX": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSSkewY": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSStartingStyleRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-transitions-2.idl)",
+      "spec": "css-transitions-2.idl"
+    },
+    "CSSStyleProperties": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (cssom.idl)",
+      "spec": "cssom.idl"
+    },
+    "CSSStyleValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSSupportsConditionRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-conditional-5.idl)",
+      "spec": "css-conditional-5.idl"
+    },
+    "CSSSupportsRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-conditional.idl)",
+      "spec": "css-conditional.idl"
+    },
+    "CSSTransformComponent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSTransformValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSTransition": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-transitions-2.idl)",
+      "spec": "css-transitions-2.idl"
+    },
+    "CSSTranslate": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSUnitValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSUnparsedValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSVariableReferenceValue": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "CSSViewTransitionRule": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-view-transitions.idl)",
+      "spec": "css-view-transitions.idl"
+    },
+    "Cache": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (service-workers.idl)",
+      "spec": "service-workers.idl"
+    },
+    "CacheStorage": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (service-workers.idl)",
+      "spec": "service-workers.idl"
+    },
+    "CanvasCaptureMediaStreamTrack": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-fromelement.idl)",
+      "spec": "mediacapture-fromelement.idl"
+    },
+    "CaptureActionEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-handle-actions.idl)",
+      "spec": "mediacapture-handle-actions.idl"
+    },
+    "CaptureController": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (screen-capture.idl)",
+      "spec": "screen-capture.idl"
+    },
+    "CapturedMouseEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (captured-mouse-events.idl)",
+      "spec": "captured-mouse-events.idl"
+    },
+    "CaretPosition": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (cssom-view.idl)",
+      "spec": "cssom-view.idl"
+    },
+    "ChannelMergerNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "ChannelSplitterNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "ChapterInformation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediasession.idl)",
+      "spec": "mediasession.idl"
+    },
+    "CharacterBoundsUpdateEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (edit-context.idl)",
+      "spec": "edit-context.idl"
+    },
+    "Clipboard": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (clipboard-apis.idl)",
+      "spec": "clipboard-apis.idl"
+    },
+    "ClipboardChangeEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (clipboard-apis.idl)",
+      "spec": "clipboard-apis.idl"
+    },
+    "ClipboardEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (clipboard-apis.idl)",
+      "spec": "clipboard-apis.idl"
+    },
+    "ClipboardItem": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (clipboard-apis.idl)",
+      "spec": "clipboard-apis.idl"
+    },
+    "CloseEvent": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (websockets.idl)",
+      "spec": "websockets.idl"
+    },
+    "CloseWatcher": {
+      "owner": "DOM-07",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "CompressionStream": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (compression.idl)",
+      "spec": "compression.idl"
+    },
+    "ConstantSourceNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "ContactAddress": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (contact-picker.idl)",
+      "spec": "contact-picker.idl"
+    },
+    "ContactsManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (contact-picker.idl)",
+      "spec": "contact-picker.idl"
+    },
+    "ContainerQueryList": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-conditional-5.idl)",
+      "spec": "css-conditional-5.idl"
+    },
+    "ContentIndex": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (content-index.idl)",
+      "spec": "content-index.idl"
+    },
+    "ContentVisibilityAutoStateChangeEvent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-contain.idl)",
+      "spec": "css-contain.idl"
+    },
+    "ConvolverNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "CookieChangeEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (cookiestore.idl)",
+      "spec": "cookiestore.idl"
+    },
+    "CookieStore": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (cookiestore.idl)",
+      "spec": "cookiestore.idl"
+    },
+    "CookieStoreManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (cookiestore.idl)",
+      "spec": "cookiestore.idl"
+    },
+    "CountQueuingStrategy": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "CrashReportContext": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (crash-reporting.idl)",
+      "spec": "crash-reporting.idl"
+    },
+    "CreateMonitor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (writing-assistance-apis.idl)",
+      "spec": "writing-assistance-apis.idl"
+    },
+    "Credential": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (credential-management.idl)",
+      "spec": "credential-management.idl"
+    },
+    "CredentialsContainer": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (credential-management.idl)",
+      "spec": "credential-management.idl"
+    },
+    "CropTarget": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-region.idl)",
+      "spec": "mediacapture-region.idl"
+    },
+    "CrossOriginStorageManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (cross-origin-storage.idl)",
+      "spec": "cross-origin-storage.idl"
+    },
+    "Crypto": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webcrypto.idl)",
+      "spec": "webcrypto.idl"
+    },
+    "CryptoKey": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webcrypto.idl)",
+      "spec": "webcrypto.idl"
+    },
+    "CustomStateSet": {
+      "owner": "DOM-07",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "DOMException": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webidl.idl)",
+      "spec": "webidl.idl"
+    },
+    "DOMPoint": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (geometry.idl)",
+      "spec": "geometry.idl"
+    },
+    "DOMPointReadOnly": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (geometry.idl)",
+      "spec": "geometry.idl"
+    },
+    "DOMQuad": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (geometry.idl)",
+      "spec": "geometry.idl"
+    },
+    "DataCue": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (datacue.idl)",
+      "spec": "datacue.idl"
+    },
+    "DecompressionStream": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (compression.idl)",
+      "spec": "compression.idl"
+    },
+    "DelayNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "DelegatedInkTrailPresenter": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (ink-enhancement.idl)",
+      "spec": "ink-enhancement.idl"
+    },
+    "DeprecationReportBody": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (deprecation-reporting.idl)",
+      "spec": "deprecation-reporting.idl"
+    },
+    "DeviceChangeEvent": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-streams.idl)",
+      "spec": "mediacapture-streams.idl"
+    },
+    "DeviceMotionEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (orientation-event.idl)",
+      "spec": "orientation-event.idl"
+    },
+    "DeviceMotionEventAcceleration": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (orientation-event.idl)",
+      "spec": "orientation-event.idl"
+    },
+    "DeviceMotionEventRotationRate": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (orientation-event.idl)",
+      "spec": "orientation-event.idl"
+    },
+    "DeviceOrientationEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (orientation-event.idl)",
+      "spec": "orientation-event.idl"
+    },
+    "DevicePosture": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (device-posture.idl)",
+      "spec": "device-posture.idl"
+    },
+    "DigitalCredential": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (digital-credentials.idl)",
+      "spec": "digital-credentials.idl"
+    },
+    "DigitalGoodsService": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (digital-goods.idl)",
+      "spec": "digital-goods.idl"
+    },
+    "DocumentPictureInPicture": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (document-picture-in-picture.idl)",
+      "spec": "document-picture-in-picture.idl"
+    },
+    "DocumentPictureInPictureEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (document-picture-in-picture.idl)",
+      "spec": "document-picture-in-picture.idl"
+    },
+    "DocumentTimeline": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-animations.idl)",
+      "spec": "web-animations.idl"
+    },
+    "DynamicsCompressorNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "EXT_blend_minmax": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_blend_minmax.idl)",
+      "spec": "EXT_blend_minmax.idl"
+    },
+    "EXT_clip_control": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_clip_control.idl)",
+      "spec": "EXT_clip_control.idl"
+    },
+    "EXT_color_buffer_float": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_color_buffer_float.idl)",
+      "spec": "EXT_color_buffer_float.idl"
+    },
+    "EXT_color_buffer_half_float": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_color_buffer_half_float.idl)",
+      "spec": "EXT_color_buffer_half_float.idl"
+    },
+    "EXT_conservative_depth": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_conservative_depth.idl)",
+      "spec": "EXT_conservative_depth.idl"
+    },
+    "EXT_depth_clamp": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_depth_clamp.idl)",
+      "spec": "EXT_depth_clamp.idl"
+    },
+    "EXT_disjoint_timer_query": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_disjoint_timer_query.idl)",
+      "spec": "EXT_disjoint_timer_query.idl"
+    },
+    "EXT_disjoint_timer_query_webgl2": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_disjoint_timer_query_webgl2.idl)",
+      "spec": "EXT_disjoint_timer_query_webgl2.idl"
+    },
+    "EXT_float_blend": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_float_blend.idl)",
+      "spec": "EXT_float_blend.idl"
+    },
+    "EXT_frag_depth": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_frag_depth.idl)",
+      "spec": "EXT_frag_depth.idl"
+    },
+    "EXT_polygon_offset_clamp": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_polygon_offset_clamp.idl)",
+      "spec": "EXT_polygon_offset_clamp.idl"
+    },
+    "EXT_render_snorm": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_render_snorm.idl)",
+      "spec": "EXT_render_snorm.idl"
+    },
+    "EXT_sRGB": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_sRGB.idl)",
+      "spec": "EXT_sRGB.idl"
+    },
+    "EXT_shader_texture_lod": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_shader_texture_lod.idl)",
+      "spec": "EXT_shader_texture_lod.idl"
+    },
+    "EXT_texture_compression_bptc": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_texture_compression_bptc.idl)",
+      "spec": "EXT_texture_compression_bptc.idl"
+    },
+    "EXT_texture_compression_rgtc": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_texture_compression_rgtc.idl)",
+      "spec": "EXT_texture_compression_rgtc.idl"
+    },
+    "EXT_texture_filter_anisotropic": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_texture_filter_anisotropic.idl)",
+      "spec": "EXT_texture_filter_anisotropic.idl"
+    },
+    "EXT_texture_mirror_clamp_to_edge": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_texture_mirror_clamp_to_edge.idl)",
+      "spec": "EXT_texture_mirror_clamp_to_edge.idl"
+    },
+    "EXT_texture_norm16": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_texture_norm16.idl)",
+      "spec": "EXT_texture_norm16.idl"
+    },
+    "EditContext": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (edit-context.idl)",
+      "spec": "edit-context.idl"
+    },
+    "ElementInternals": {
+      "owner": "DOM-07",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "EncodedAudioChunk": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "EncodedVideoChunk": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "EpubReadingSystem": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (epub-rs.idl)",
+      "spec": "epub-rs.idl"
+    },
+    "EventCounts": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (event-timing.idl)",
+      "spec": "event-timing.idl"
+    },
+    "EventListener": {
+      "owner": "DOM-02",
+      "reason": "callback interface (not an interface object on Window)",
+      "spec": "dom.idl"
+    },
+    "EventSource": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "Exception": {
+      "owner": "JS-19",
+      "reason": "not yet ported in DOM-01 generated bindings (wasm-js-api.idl)",
+      "spec": "wasm-js-api.idl"
+    },
+    "EyeDropper": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (eyedropper-api.idl)",
+      "spec": "eyedropper-api.idl"
+    },
+    "FaceDetector": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (shape-detection-api.idl)",
+      "spec": "shape-detection-api.idl"
+    },
+    "FederatedCredential": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (credential-management.idl)",
+      "spec": "credential-management.idl"
+    },
+    "Fence": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fenced-frame.idl)",
+      "spec": "fenced-frame.idl"
+    },
+    "FencedFrameConfig": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fenced-frame.idl)",
+      "spec": "fenced-frame.idl"
+    },
+    "FetchLaterResult": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (fetch.idl)",
+      "spec": "fetch.idl"
+    },
+    "File": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (FileAPI.idl)",
+      "spec": "FileAPI.idl"
+    },
+    "FileList": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (FileAPI.idl)",
+      "spec": "FileAPI.idl"
+    },
+    "FileReader": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (FileAPI.idl)",
+      "spec": "FileAPI.idl"
+    },
+    "FileSystem": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (entries-api.idl)",
+      "spec": "entries-api.idl"
+    },
+    "FileSystemDirectoryEntry": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (entries-api.idl)",
+      "spec": "entries-api.idl"
+    },
+    "FileSystemDirectoryHandle": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fs.idl)",
+      "spec": "fs.idl"
+    },
+    "FileSystemDirectoryReader": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (entries-api.idl)",
+      "spec": "entries-api.idl"
+    },
+    "FileSystemEntry": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (entries-api.idl)",
+      "spec": "entries-api.idl"
+    },
+    "FileSystemFileEntry": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (entries-api.idl)",
+      "spec": "entries-api.idl"
+    },
+    "FileSystemFileHandle": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fs.idl)",
+      "spec": "fs.idl"
+    },
+    "FileSystemHandle": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fs.idl)",
+      "spec": "fs.idl"
+    },
+    "FileSystemWritableFileStream": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fs.idl)",
+      "spec": "fs.idl"
+    },
+    "Font": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (font-metrics-api.idl)",
+      "spec": "font-metrics-api.idl"
+    },
+    "FontData": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (local-font-access.idl)",
+      "spec": "local-font-access.idl"
+    },
+    "FontFace": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-font-loading.idl)",
+      "spec": "css-font-loading.idl"
+    },
+    "FontFaceFeatures": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-font-loading.idl)",
+      "spec": "css-font-loading.idl"
+    },
+    "FontFacePalette": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-font-loading.idl)",
+      "spec": "css-font-loading.idl"
+    },
+    "FontFacePalettes": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-font-loading.idl)",
+      "spec": "css-font-loading.idl"
+    },
+    "FontFaceSet": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-font-loading.idl)",
+      "spec": "css-font-loading.idl"
+    },
+    "FontFaceSetLoadEvent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-font-loading.idl)",
+      "spec": "css-font-loading.idl"
+    },
+    "FontFaceVariationAxis": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-font-loading.idl)",
+      "spec": "css-font-loading.idl"
+    },
+    "FontFaceVariations": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-font-loading.idl)",
+      "spec": "css-font-loading.idl"
+    },
+    "FontMetrics": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (font-metrics-api.idl)",
+      "spec": "font-metrics-api.idl"
+    },
+    "FormData": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (xhr.idl)",
+      "spec": "xhr.idl"
+    },
+    "FragmentDirective": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (scroll-to-text-fragment.idl)",
+      "spec": "scroll-to-text-fragment.idl"
+    },
+    "GPU": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUAdapter": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUAdapterInfo": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUBindGroup": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUBindGroupLayout": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUBuffer": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUCanvasContext": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUCommandBuffer": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUCommandEncoder": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUCompilationInfo": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUCompilationMessage": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUComputePassEncoder": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUComputePipeline": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUDevice": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUDeviceLostInfo": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUError": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUExternalTexture": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUInternalError": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUOutOfMemoryError": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUPipelineError": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUPipelineLayout": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUQuerySet": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUQueue": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPURenderBundle": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPURenderBundleEncoder": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPURenderPassEncoder": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPURenderPipeline": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUSampler": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUShaderModule": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUSupportedFeatures": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUSupportedLimits": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUTexture": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUTextureView": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUUncapturedErrorEvent": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GPUValidationError": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "GainNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "Gamepad": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (gamepad.idl)",
+      "spec": "gamepad.idl"
+    },
+    "GamepadButton": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (gamepad.idl)",
+      "spec": "gamepad.idl"
+    },
+    "GamepadEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (gamepad.idl)",
+      "spec": "gamepad.idl"
+    },
+    "GamepadHapticActuator": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (gamepad.idl)",
+      "spec": "gamepad.idl"
+    },
+    "Geolocation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (geolocation.idl)",
+      "spec": "geolocation.idl"
+    },
+    "GeolocationCoordinates": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (geolocation.idl)",
+      "spec": "geolocation.idl"
+    },
+    "GeolocationPosition": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (geolocation.idl)",
+      "spec": "geolocation.idl"
+    },
+    "GeolocationPositionError": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (geolocation.idl)",
+      "spec": "geolocation.idl"
+    },
+    "Global": {
+      "owner": "JS-19",
+      "reason": "not yet ported in DOM-01 generated bindings (wasm-js-api.idl)",
+      "spec": "wasm-js-api.idl"
+    },
+    "GravitySensor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (accelerometer.idl)",
+      "spec": "accelerometer.idl"
+    },
+    "GroupEffect": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-animations-2.idl)",
+      "spec": "web-animations-2.idl"
+    },
+    "Gyroscope": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (gyroscope.idl)",
+      "spec": "gyroscope.idl"
+    },
+    "HID": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (hid.idl)",
+      "spec": "hid.idl"
+    },
+    "HIDConnectionEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (hid.idl)",
+      "spec": "hid.idl"
+    },
+    "HIDDevice": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (hid.idl)",
+      "spec": "hid.idl"
+    },
+    "HIDInputReportEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (hid.idl)",
+      "spec": "hid.idl"
+    },
+    "HTMLCameraElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-extensions.idl)",
+      "spec": "mediacapture-extensions.idl"
+    },
+    "HTMLFencedFrameElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fenced-frame.idl)",
+      "spec": "fenced-frame.idl"
+    },
+    "HTMLGeolocationElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (geolocation-element.idl)",
+      "spec": "geolocation-element.idl"
+    },
+    "HTMLInstallElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (install-element.idl)",
+      "spec": "install-element.idl"
+    },
+    "HTMLMicrophoneElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-extensions.idl)",
+      "spec": "mediacapture-extensions.idl"
+    },
+    "HTMLModelElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (model-element.idl)",
+      "spec": "model-element.idl"
+    },
+    "HTMLPortalElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (portals.idl)",
+      "spec": "portals.idl"
+    },
+    "HTMLUserMediaElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-extensions.idl)",
+      "spec": "mediacapture-extensions.idl"
+    },
+    "HandwritingDrawing": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (handwriting-recognition.idl)",
+      "spec": "handwriting-recognition.idl"
+    },
+    "HandwritingRecognizer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (handwriting-recognition.idl)",
+      "spec": "handwriting-recognition.idl"
+    },
+    "HandwritingStroke": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (handwriting-recognition.idl)",
+      "spec": "handwriting-recognition.idl"
+    },
+    "Headers": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (fetch.idl)",
+      "spec": "fetch.idl"
+    },
+    "Highlight": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-highlight-api.idl)",
+      "spec": "css-highlight-api.idl"
+    },
+    "HighlightRegistry": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-highlight-api.idl)",
+      "spec": "css-highlight-api.idl"
+    },
+    "IDBCursor": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBCursorWithValue": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBDatabase": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBFactory": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBIndex": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBKeyRange": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBObjectStore": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBOpenDBRequest": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBRecord": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBRequest": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBTransaction": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IDBVersionChangeEvent": {
+      "owner": "STO-03",
+      "reason": "not yet ported in DOM-01 generated bindings (IndexedDB.idl)",
+      "spec": "IndexedDB.idl"
+    },
+    "IIRFilterNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "IdentityCredential": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fedcm.idl)",
+      "spec": "fedcm.idl"
+    },
+    "IdentityCredentialError": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fedcm.idl)",
+      "spec": "fedcm.idl"
+    },
+    "IdentityProvider": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (fedcm.idl)",
+      "spec": "fedcm.idl"
+    },
+    "IdleDeadline": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (requestidlecallback.idl)",
+      "spec": "requestidlecallback.idl"
+    },
+    "IdleDetector": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (idle-detection.idl)",
+      "spec": "idle-detection.idl"
+    },
+    "ImageCapture": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (image-capture.idl)",
+      "spec": "image-capture.idl"
+    },
+    "ImageDecoder": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "ImageTrack": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "ImageTrackList": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "Ink": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (ink-enhancement.idl)",
+      "spec": "ink-enhancement.idl"
+    },
+    "InputDeviceCapabilities": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (input-device-capabilities.idl)",
+      "spec": "input-device-capabilities.idl"
+    },
+    "InputDeviceInfo": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-streams.idl)",
+      "spec": "mediacapture-streams.idl"
+    },
+    "InstallResultEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (install-element.idl)",
+      "spec": "install-element.idl"
+    },
+    "Instance": {
+      "owner": "JS-19",
+      "reason": "not yet ported in DOM-01 generated bindings (wasm-js-api.idl)",
+      "spec": "wasm-js-api.idl"
+    },
+    "InteractionContentfulPaint": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (soft-navigations.idl)",
+      "spec": "soft-navigations.idl"
+    },
+    "IntersectionObserver": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (intersection-observer.idl)",
+      "spec": "intersection-observer.idl"
+    },
+    "IntersectionObserverEntry": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (intersection-observer.idl)",
+      "spec": "intersection-observer.idl"
+    },
+    "InterventionReportBody": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (intervention-reporting.idl)",
+      "spec": "intervention-reporting.idl"
+    },
+    "KHR_parallel_shader_compile": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (KHR_parallel_shader_compile.idl)",
+      "spec": "KHR_parallel_shader_compile.idl"
+    },
+    "Keyboard": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (keyboard-lock.idl)",
+      "spec": "keyboard-lock.idl"
+    },
+    "KeyboardLayoutMap": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (keyboard-map.idl)",
+      "spec": "keyboard-map.idl"
+    },
+    "KeyframeEffect": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-animations.idl)",
+      "spec": "web-animations.idl"
+    },
+    "LanguageDetector": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (translation-api.idl)",
+      "spec": "translation-api.idl"
+    },
+    "LanguageModel": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (prompt-api.idl)",
+      "spec": "prompt-api.idl"
+    },
+    "LanguageModelParams": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (prompt-api.idl)",
+      "spec": "prompt-api.idl"
+    },
+    "LanguageModelToolCall": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (prompt-api.idl)",
+      "spec": "prompt-api.idl"
+    },
+    "LanguageModelToolError": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (prompt-api.idl)",
+      "spec": "prompt-api.idl"
+    },
+    "LanguageModelToolSuccess": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (prompt-api.idl)",
+      "spec": "prompt-api.idl"
+    },
+    "LargestContentfulPaint": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (largest-contentful-paint.idl)",
+      "spec": "largest-contentful-paint.idl"
+    },
+    "LaunchParams": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-app-launch.idl)",
+      "spec": "web-app-launch.idl"
+    },
+    "LaunchQueue": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-app-launch.idl)",
+      "spec": "web-app-launch.idl"
+    },
+    "LayoutShift": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (layout-instability.idl)",
+      "spec": "layout-instability.idl"
+    },
+    "LayoutShiftAttribution": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (layout-instability.idl)",
+      "spec": "layout-instability.idl"
+    },
+    "LinearAccelerationSensor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (accelerometer.idl)",
+      "spec": "accelerometer.idl"
+    },
+    "Lock": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-locks.idl)",
+      "spec": "web-locks.idl"
+    },
+    "LockManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-locks.idl)",
+      "spec": "web-locks.idl"
+    },
+    "MIDIAccess": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmidi.idl)",
+      "spec": "webmidi.idl"
+    },
+    "MIDIConnectionEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmidi.idl)",
+      "spec": "webmidi.idl"
+    },
+    "MIDIInput": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmidi.idl)",
+      "spec": "webmidi.idl"
+    },
+    "MIDIInputMap": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmidi.idl)",
+      "spec": "webmidi.idl"
+    },
+    "MIDIMessageEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmidi.idl)",
+      "spec": "webmidi.idl"
+    },
+    "MIDIOutput": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmidi.idl)",
+      "spec": "webmidi.idl"
+    },
+    "MIDIOutputMap": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmidi.idl)",
+      "spec": "webmidi.idl"
+    },
+    "MIDIPort": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmidi.idl)",
+      "spec": "webmidi.idl"
+    },
+    "ML": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webnn.idl)",
+      "spec": "webnn.idl"
+    },
+    "MLContext": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webnn.idl)",
+      "spec": "webnn.idl"
+    },
+    "MLGraph": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webnn.idl)",
+      "spec": "webnn.idl"
+    },
+    "MLGraphBuilder": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webnn.idl)",
+      "spec": "webnn.idl"
+    },
+    "MLOperand": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webnn.idl)",
+      "spec": "webnn.idl"
+    },
+    "MLTensor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webnn.idl)",
+      "spec": "webnn.idl"
+    },
+    "Magnetometer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (magnetometer.idl)",
+      "spec": "magnetometer.idl"
+    },
+    "ManagedMediaSource": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (media-source.idl)",
+      "spec": "media-source.idl"
+    },
+    "ManagedSourceBuffer": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (media-source.idl)",
+      "spec": "media-source.idl"
+    },
+    "MathMLAnchorElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mathml-core.idl)",
+      "spec": "mathml-core.idl"
+    },
+    "MathMLElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mathml-core.idl)",
+      "spec": "mathml-core.idl"
+    },
+    "MediaCapabilities": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (media-capabilities.idl)",
+      "spec": "media-capabilities.idl"
+    },
+    "MediaDeviceInfo": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-streams.idl)",
+      "spec": "mediacapture-streams.idl"
+    },
+    "MediaDevices": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-streams.idl)",
+      "spec": "mediacapture-streams.idl"
+    },
+    "MediaElementAudioSourceNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "MediaEncryptedEvent": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (encrypted-media.idl)",
+      "spec": "encrypted-media.idl"
+    },
+    "MediaKeyMessageEvent": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (encrypted-media.idl)",
+      "spec": "encrypted-media.idl"
+    },
+    "MediaKeySession": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (encrypted-media.idl)",
+      "spec": "encrypted-media.idl"
+    },
+    "MediaKeyStatusMap": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (encrypted-media.idl)",
+      "spec": "encrypted-media.idl"
+    },
+    "MediaKeySystemAccess": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (encrypted-media.idl)",
+      "spec": "encrypted-media.idl"
+    },
+    "MediaKeys": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (encrypted-media.idl)",
+      "spec": "encrypted-media.idl"
+    },
+    "MediaMetadata": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediasession.idl)",
+      "spec": "mediasession.idl"
+    },
+    "MediaQueryListEvent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (cssom-view.idl)",
+      "spec": "cssom-view.idl"
+    },
+    "MediaRecorder": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediastream-recording.idl)",
+      "spec": "mediastream-recording.idl"
+    },
+    "MediaSession": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediasession.idl)",
+      "spec": "mediasession.idl"
+    },
+    "MediaSource": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (media-source.idl)",
+      "spec": "media-source.idl"
+    },
+    "MediaSourceHandle": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (media-source.idl)",
+      "spec": "media-source.idl"
+    },
+    "MediaStream": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-streams.idl)",
+      "spec": "mediacapture-streams.idl"
+    },
+    "MediaStreamAudioDestinationNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "MediaStreamAudioSourceNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "MediaStreamTrack": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-streams.idl)",
+      "spec": "mediacapture-streams.idl"
+    },
+    "MediaStreamTrackAudioSourceNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "MediaStreamTrackAudioStats": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-extensions.idl)",
+      "spec": "mediacapture-extensions.idl"
+    },
+    "MediaStreamTrackEvent": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-streams.idl)",
+      "spec": "mediacapture-streams.idl"
+    },
+    "MediaStreamTrackHandle": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-transform.idl)",
+      "spec": "mediacapture-transform.idl"
+    },
+    "MediaStreamTrackVideoStats": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-extensions.idl)",
+      "spec": "mediacapture-extensions.idl"
+    },
+    "Memory": {
+      "owner": "JS-19",
+      "reason": "not yet ported in DOM-01 generated bindings (wasm-js-api.idl)",
+      "spec": "wasm-js-api.idl"
+    },
+    "ModelContext": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmcp.idl)",
+      "spec": "webmcp.idl"
+    },
+    "Module": {
+      "owner": "JS-19",
+      "reason": "not yet ported in DOM-01 generated bindings (wasm-js-api.idl)",
+      "spec": "wasm-js-api.idl"
+    },
+    "MouseEvent": {
+      "owner": "INPUT-01",
+      "reason": "not yet ported in DOM-01 generated bindings (pointerevents.idl)",
+      "spec": "pointerevents.idl"
+    },
+    "MulticastController": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (direct-sockets.idl)",
+      "spec": "direct-sockets.idl"
+    },
+    "NDEFMessage": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-nfc.idl)",
+      "spec": "web-nfc.idl"
+    },
+    "NDEFReader": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-nfc.idl)",
+      "spec": "web-nfc.idl"
+    },
+    "NDEFReadingEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-nfc.idl)",
+      "spec": "web-nfc.idl"
+    },
+    "NDEFRecord": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-nfc.idl)",
+      "spec": "web-nfc.idl"
+    },
+    "NV_shader_noperspective_interpolation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (NV_shader_noperspective_interpolation.idl)",
+      "spec": "NV_shader_noperspective_interpolation.idl"
+    },
+    "NamedFlow": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-regions.idl)",
+      "spec": "css-regions.idl"
+    },
+    "NamedFlowMap": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-regions.idl)",
+      "spec": "css-regions.idl"
+    },
+    "NavigateEvent": {
+      "owner": "HTML-02",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "Navigation": {
+      "owner": "HTML-02",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "NavigationCurrentEntryChangeEvent": {
+      "owner": "HTML-02",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "NavigationDestination": {
+      "owner": "HTML-02",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "NavigationEvent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-nav.idl)",
+      "spec": "css-nav.idl"
+    },
+    "NavigationHistoryEntry": {
+      "owner": "HTML-02",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "NavigationPrecommitController": {
+      "owner": "HTML-02",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "NavigationPreloadManager": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (service-workers.idl)",
+      "spec": "service-workers.idl"
+    },
+    "NavigationTransition": {
+      "owner": "HTML-02",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "NavigatorLogin": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (login-status.idl)",
+      "spec": "login-status.idl"
+    },
+    "NavigatorManagedData": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (device-attributes.idl)",
+      "spec": "device-attributes.idl"
+    },
+    "NavigatorUAData": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (ua-client-hints.idl)",
+      "spec": "ua-client-hints.idl"
+    },
+    "NetworkInformation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (netinfo.idl)",
+      "spec": "netinfo.idl"
+    },
+    "NotRestoredReasonDetails": {
+      "owner": "HTML-02",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "NotRestoredReasons": {
+      "owner": "HTML-02",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "Notification": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (notifications.idl)",
+      "spec": "notifications.idl"
+    },
+    "OES_draw_buffers_indexed": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_draw_buffers_indexed.idl)",
+      "spec": "OES_draw_buffers_indexed.idl"
+    },
+    "OES_element_index_uint": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_element_index_uint.idl)",
+      "spec": "OES_element_index_uint.idl"
+    },
+    "OES_fbo_render_mipmap": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_fbo_render_mipmap.idl)",
+      "spec": "OES_fbo_render_mipmap.idl"
+    },
+    "OES_sample_variables": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_sample_variables.idl)",
+      "spec": "OES_sample_variables.idl"
+    },
+    "OES_shader_multisample_interpolation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_shader_multisample_interpolation.idl)",
+      "spec": "OES_shader_multisample_interpolation.idl"
+    },
+    "OES_standard_derivatives": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_standard_derivatives.idl)",
+      "spec": "OES_standard_derivatives.idl"
+    },
+    "OES_texture_float": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_texture_float.idl)",
+      "spec": "OES_texture_float.idl"
+    },
+    "OES_texture_float_linear": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_texture_float_linear.idl)",
+      "spec": "OES_texture_float_linear.idl"
+    },
+    "OES_texture_half_float": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_texture_half_float.idl)",
+      "spec": "OES_texture_half_float.idl"
+    },
+    "OES_texture_half_float_linear": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_texture_half_float_linear.idl)",
+      "spec": "OES_texture_half_float_linear.idl"
+    },
+    "OES_vertex_array_object": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_vertex_array_object.idl)",
+      "spec": "OES_vertex_array_object.idl"
+    },
+    "OTPCredential": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-otp.idl)",
+      "spec": "web-otp.idl"
+    },
+    "OVR_multiview2": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OVR_multiview2.idl)",
+      "spec": "OVR_multiview2.idl"
+    },
+    "Observable": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (observable.idl)",
+      "spec": "observable.idl"
+    },
+    "OfflineAudioCompletionEvent": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "OfflineAudioContext": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "OnAlarmEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webextensions.idl)",
+      "spec": "webextensions.idl"
+    },
+    "OrientationSensor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (orientation-sensor.idl)",
+      "spec": "orientation-sensor.idl"
+    },
+    "OscillatorNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "OverconstrainedError": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (mediacapture-streams.idl)",
+      "spec": "mediacapture-streams.idl"
+    },
+    "OverscrollEvent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-overscroll.idl)",
+      "spec": "css-overscroll.idl"
+    },
+    "PannerNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "PasswordCredential": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (credential-management.idl)",
+      "spec": "credential-management.idl"
+    },
+    "PaymentManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-based-payment-handler.idl)",
+      "spec": "web-based-payment-handler.idl"
+    },
+    "PaymentMethodChangeEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (payment-request.idl)",
+      "spec": "payment-request.idl"
+    },
+    "PaymentRequest": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (payment-request.idl)",
+      "spec": "payment-request.idl"
+    },
+    "PaymentRequestUpdateEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (payment-request.idl)",
+      "spec": "payment-request.idl"
+    },
+    "PaymentResponse": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (payment-request.idl)",
+      "spec": "payment-request.idl"
+    },
+    "Performance": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (hr-time.idl)",
+      "spec": "hr-time.idl"
+    },
+    "PerformanceContainerTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (container-timing.idl)",
+      "spec": "container-timing.idl"
+    },
+    "PerformanceElementTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (element-timing.idl)",
+      "spec": "element-timing.idl"
+    },
+    "PerformanceEntry": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (performance-timeline.idl)",
+      "spec": "performance-timeline.idl"
+    },
+    "PerformanceEventTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (event-timing.idl)",
+      "spec": "event-timing.idl"
+    },
+    "PerformanceLongAnimationFrameTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (long-animation-frames.idl)",
+      "spec": "long-animation-frames.idl"
+    },
+    "PerformanceLongTaskTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (longtasks.idl)",
+      "spec": "longtasks.idl"
+    },
+    "PerformanceMark": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (user-timing.idl)",
+      "spec": "user-timing.idl"
+    },
+    "PerformanceMeasure": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (user-timing.idl)",
+      "spec": "user-timing.idl"
+    },
+    "PerformanceNavigation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (navigation-timing.idl)",
+      "spec": "navigation-timing.idl"
+    },
+    "PerformanceNavigationTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (navigation-timing.idl)",
+      "spec": "navigation-timing.idl"
+    },
+    "PerformanceObserver": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (performance-timeline.idl)",
+      "spec": "performance-timeline.idl"
+    },
+    "PerformanceObserverEntryList": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (performance-timeline.idl)",
+      "spec": "performance-timeline.idl"
+    },
+    "PerformancePaintTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (paint-timing.idl)",
+      "spec": "paint-timing.idl"
+    },
+    "PerformanceResourceTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (resource-timing.idl)",
+      "spec": "resource-timing.idl"
+    },
+    "PerformanceScriptTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (long-animation-frames.idl)",
+      "spec": "long-animation-frames.idl"
+    },
+    "PerformanceServerTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (server-timing.idl)",
+      "spec": "server-timing.idl"
+    },
+    "PerformanceSoftNavigation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (soft-navigations.idl)",
+      "spec": "soft-navigations.idl"
+    },
+    "PerformanceTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (navigation-timing.idl)",
+      "spec": "navigation-timing.idl"
+    },
+    "PerformanceTimingConfidence": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (navigation-timing.idl)",
+      "spec": "navigation-timing.idl"
+    },
+    "PeriodicSyncManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (periodic-background-sync.idl)",
+      "spec": "periodic-background-sync.idl"
+    },
+    "PeriodicWave": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "PermissionStatus": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (permissions.idl)",
+      "spec": "permissions.idl"
+    },
+    "Permissions": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (permissions.idl)",
+      "spec": "permissions.idl"
+    },
+    "PermissionsPolicy": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (permissions-policy.idl)",
+      "spec": "permissions-policy.idl"
+    },
+    "PermissionsPolicyViolationReportBody": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (permissions-policy.idl)",
+      "spec": "permissions-policy.idl"
+    },
+    "PictureInPictureEvent": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (picture-in-picture.idl)",
+      "spec": "picture-in-picture.idl"
+    },
+    "PictureInPictureWindow": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (picture-in-picture.idl)",
+      "spec": "picture-in-picture.idl"
+    },
+    "PointerEvent": {
+      "owner": "INPUT-01",
+      "reason": "not yet ported in DOM-01 generated bindings (pointerevents.idl)",
+      "spec": "pointerevents.idl"
+    },
+    "PointerTimeline": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (pointer-animations.idl)",
+      "spec": "pointer-animations.idl"
+    },
+    "PortalActivateEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (portals.idl)",
+      "spec": "portals.idl"
+    },
+    "PortalHost": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (portals.idl)",
+      "spec": "portals.idl"
+    },
+    "PreferenceManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediaqueries-5.idl)",
+      "spec": "mediaqueries-5.idl"
+    },
+    "PreferenceObject": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (mediaqueries-5.idl)",
+      "spec": "mediaqueries-5.idl"
+    },
+    "Presentation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (presentation-api.idl)",
+      "spec": "presentation-api.idl"
+    },
+    "PresentationAvailability": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (presentation-api.idl)",
+      "spec": "presentation-api.idl"
+    },
+    "PresentationConnection": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (presentation-api.idl)",
+      "spec": "presentation-api.idl"
+    },
+    "PresentationConnectionAvailableEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (presentation-api.idl)",
+      "spec": "presentation-api.idl"
+    },
+    "PresentationConnectionCloseEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (presentation-api.idl)",
+      "spec": "presentation-api.idl"
+    },
+    "PresentationConnectionList": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (presentation-api.idl)",
+      "spec": "presentation-api.idl"
+    },
+    "PresentationReceiver": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (presentation-api.idl)",
+      "spec": "presentation-api.idl"
+    },
+    "PresentationRequest": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (presentation-api.idl)",
+      "spec": "presentation-api.idl"
+    },
+    "PressureObserver": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (compute-pressure.idl)",
+      "spec": "compute-pressure.idl"
+    },
+    "PressureRecord": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (compute-pressure.idl)",
+      "spec": "compute-pressure.idl"
+    },
+    "Profiler": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (js-self-profiling.idl)",
+      "spec": "js-self-profiling.idl"
+    },
+    "ProgressEvent": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (xhr.idl)",
+      "spec": "xhr.idl"
+    },
+    "Proofreader": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (proofreader-api.idl)",
+      "spec": "proofreader-api.idl"
+    },
+    "ProximitySensor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (proximity.idl)",
+      "spec": "proximity.idl"
+    },
+    "PublicKeyCredential": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webauthn.idl)",
+      "spec": "webauthn.idl"
+    },
+    "PushManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (push-api.idl)",
+      "spec": "push-api.idl"
+    },
+    "PushSubscription": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (push-api.idl)",
+      "spec": "push-api.idl"
+    },
+    "PushSubscriptionOptions": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (push-api.idl)",
+      "spec": "push-api.idl"
+    },
+    "QuotaExceededError": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webidl.idl)",
+      "spec": "webidl.idl"
+    },
+    "RTCCertificate": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCDTMFSender": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCDTMFToneChangeEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCDataChannel": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCDataChannelEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCDtlsTransport": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCEncodedAudioFrame": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-encoded-transform.idl)",
+      "spec": "webrtc-encoded-transform.idl"
+    },
+    "RTCEncodedVideoFrame": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-encoded-transform.idl)",
+      "spec": "webrtc-encoded-transform.idl"
+    },
+    "RTCError": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCErrorEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCIceCandidate": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCIceCandidatePair": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCIceCandidatePairEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-extensions.idl)",
+      "spec": "webrtc-extensions.idl"
+    },
+    "RTCIceTransport": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCIdentityAssertion": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-identity.idl)",
+      "spec": "webrtc-identity.idl"
+    },
+    "RTCPeerConnection": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCPeerConnectionIceErrorEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCPeerConnectionIceEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCRtpReceiver": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCRtpSFrameDecryptor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-encoded-transform.idl)",
+      "spec": "webrtc-encoded-transform.idl"
+    },
+    "RTCRtpSFrameEncryptor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-encoded-transform.idl)",
+      "spec": "webrtc-encoded-transform.idl"
+    },
+    "RTCRtpScriptTransform": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-encoded-transform.idl)",
+      "spec": "webrtc-encoded-transform.idl"
+    },
+    "RTCRtpSender": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCRtpTransceiver": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCSctpTransport": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCSessionDescription": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCStatsReport": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "RTCTrackEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc.idl)",
+      "spec": "webrtc.idl"
+    },
+    "ReadableByteStreamController": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "ReadableStream": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "ReadableStreamBYOBReader": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "ReadableStreamBYOBRequest": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "ReadableStreamDefaultController": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "ReadableStreamDefaultReader": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "RelativeOrientationSensor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (orientation-sensor.idl)",
+      "spec": "orientation-sensor.idl"
+    },
+    "RemotePlayback": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (remote-playback.idl)",
+      "spec": "remote-playback.idl"
+    },
+    "ReportingObserver": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (reporting.idl)",
+      "spec": "reporting.idl"
+    },
+    "Request": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (fetch.idl)",
+      "spec": "fetch.idl"
+    },
+    "ResizeObserver": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (resize-observer.idl)",
+      "spec": "resize-observer.idl"
+    },
+    "ResizeObserverEntry": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (resize-observer.idl)",
+      "spec": "resize-observer.idl"
+    },
+    "ResizeObserverSize": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (resize-observer.idl)",
+      "spec": "resize-observer.idl"
+    },
+    "Response": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (fetch.idl)",
+      "spec": "fetch.idl"
+    },
+    "RestrictionTarget": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (element-capture.idl)",
+      "spec": "element-capture.idl"
+    },
+    "Rewriter": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (writing-assistance-apis.idl)",
+      "spec": "writing-assistance-apis.idl"
+    },
+    "SFrameDecryptorStream": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-encoded-transform.idl)",
+      "spec": "webrtc-encoded-transform.idl"
+    },
+    "SFrameEncryptorStream": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-encoded-transform.idl)",
+      "spec": "webrtc-encoded-transform.idl"
+    },
+    "SFrameTransformErrorEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webrtc-encoded-transform.idl)",
+      "spec": "webrtc-encoded-transform.idl"
+    },
+    "SVGAElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAngle": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimateElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (svg-animations.idl)",
+      "spec": "svg-animations.idl"
+    },
+    "SVGAnimateMotionElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (svg-animations.idl)",
+      "spec": "svg-animations.idl"
+    },
+    "SVGAnimateTransformElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (svg-animations.idl)",
+      "spec": "svg-animations.idl"
+    },
+    "SVGAnimatedAngle": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedBoolean": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedEnumeration": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedInteger": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedLength": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedLengthList": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedNumber": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedNumberList": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedPreserveAspectRatio": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedRect": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedString": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimatedTransformList": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGAnimationElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (svg-animations.idl)",
+      "spec": "svg-animations.idl"
+    },
+    "SVGCircleElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGClipPathElement": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-masking.idl)",
+      "spec": "css-masking.idl"
+    },
+    "SVGComponentTransferFunctionElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGDefsElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGDescElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGEllipseElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGFEBlendElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEColorMatrixElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEComponentTransferElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFECompositeElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEConvolveMatrixElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEDiffuseLightingElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEDisplacementMapElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEDistantLightElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEDropShadowElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEFloodElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEFuncAElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEFuncBElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEFuncGElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEFuncRElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEGaussianBlurElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEImageElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEMergeElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEMergeNodeElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEMorphologyElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEOffsetElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFEPointLightElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFESpecularLightingElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFESpotLightElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFETileElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFETurbulenceElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGFilterElement": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (filter-effects.idl)",
+      "spec": "filter-effects.idl"
+    },
+    "SVGForeignObjectElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGGElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGGeometryElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGGradientElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGGraphicsElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGImageElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGLength": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGLengthList": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGLineElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGLinearGradientElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGMPathElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (svg-animations.idl)",
+      "spec": "svg-animations.idl"
+    },
+    "SVGMarkerElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGMaskElement": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-masking.idl)",
+      "spec": "css-masking.idl"
+    },
+    "SVGMetadataElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGNumber": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGNumberList": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGPathElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGPatternElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGPointList": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGPolygonElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGPolylineElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGPreserveAspectRatio": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGRadialGradientElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGRectElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGSVGElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGScriptElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGSetElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (svg-animations.idl)",
+      "spec": "svg-animations.idl"
+    },
+    "SVGStopElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGStringList": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGStyleElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGSwitchElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGSymbolElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGTSpanElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGTextContentElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGTextElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGTextPathElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGTextPositioningElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGTitleElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGTransform": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGTransformList": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGUnitTypes": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGUseElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SVGViewElement": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "Sanitizer": {
+      "owner": "DOM-07",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "Scheduler": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (scheduling-apis.idl)",
+      "spec": "scheduling-apis.idl"
+    },
+    "Scheduling": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (is-input-pending.idl)",
+      "spec": "is-input-pending.idl"
+    },
+    "ScreenDetailed": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (window-management.idl)",
+      "spec": "window-management.idl"
+    },
+    "ScreenDetails": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (window-management.idl)",
+      "spec": "window-management.idl"
+    },
+    "ScreenOrientation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (screen-orientation.idl)",
+      "spec": "screen-orientation.idl"
+    },
+    "ScriptProcessorNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "ScriptingPolicyReportBody": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (csp-next.idl)",
+      "spec": "csp-next.idl"
+    },
+    "ScrollTimeline": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (scroll-animations.idl)",
+      "spec": "scroll-animations.idl"
+    },
+    "SecurityPolicyViolationEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (CSP.idl)",
+      "spec": "CSP.idl"
+    },
+    "Sensor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (generic-sensor.idl)",
+      "spec": "generic-sensor.idl"
+    },
+    "SensorErrorEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (generic-sensor.idl)",
+      "spec": "generic-sensor.idl"
+    },
+    "SequenceEffect": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-animations-2.idl)",
+      "spec": "web-animations-2.idl"
+    },
+    "Serial": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (serial.idl)",
+      "spec": "serial.idl"
+    },
+    "SerialPort": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (serial.idl)",
+      "spec": "serial.idl"
+    },
+    "ServiceWorker": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (service-workers.idl)",
+      "spec": "service-workers.idl"
+    },
+    "ServiceWorkerContainer": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (service-workers.idl)",
+      "spec": "service-workers.idl"
+    },
+    "ServiceWorkerRegistration": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (service-workers.idl)",
+      "spec": "service-workers.idl"
+    },
+    "ShadowAnimation": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (SVG.idl)",
+      "spec": "SVG.idl"
+    },
+    "SharedWorker": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "SmartCardConnection": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-smart-card.idl)",
+      "spec": "web-smart-card.idl"
+    },
+    "SmartCardContext": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-smart-card.idl)",
+      "spec": "web-smart-card.idl"
+    },
+    "SmartCardError": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-smart-card.idl)",
+      "spec": "web-smart-card.idl"
+    },
+    "SmartCardResourceManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (web-smart-card.idl)",
+      "spec": "web-smart-card.idl"
+    },
+    "SnapEvent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-scroll-snap-2.idl)",
+      "spec": "css-scroll-snap-2.idl"
+    },
+    "SourceBuffer": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (media-source.idl)",
+      "spec": "media-source.idl"
+    },
+    "SourceBufferList": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (media-source.idl)",
+      "spec": "media-source.idl"
+    },
+    "SpeechGrammar": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechGrammarList": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechRecognition": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechRecognitionAlternative": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechRecognitionErrorEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechRecognitionEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechRecognitionPhrase": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechRecognitionResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechRecognitionResultList": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechSynthesis": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechSynthesisErrorEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechSynthesisEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechSynthesisUtterance": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "SpeechSynthesisVoice": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (speech-api.idl)",
+      "spec": "speech-api.idl"
+    },
+    "StereoPannerNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "StorageAccessHandle": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (saa-non-cookie-storage.idl)",
+      "spec": "saa-non-cookie-storage.idl"
+    },
+    "StorageBucket": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (storage-buckets.idl)",
+      "spec": "storage-buckets.idl"
+    },
+    "StorageBucketManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (storage-buckets.idl)",
+      "spec": "storage-buckets.idl"
+    },
+    "StorageManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (storage.idl)",
+      "spec": "storage.idl"
+    },
+    "StylePropertyMap": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "StylePropertyMapReadOnly": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-typed-om.idl)",
+      "spec": "css-typed-om.idl"
+    },
+    "Subscriber": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (observable.idl)",
+      "spec": "observable.idl"
+    },
+    "SubtleCrypto": {
+      "owner": "SEC-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webcrypto.idl)",
+      "spec": "webcrypto.idl"
+    },
+    "Summarizer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (writing-assistance-apis.idl)",
+      "spec": "writing-assistance-apis.idl"
+    },
+    "SyncManager": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (background-sync.idl)",
+      "spec": "background-sync.idl"
+    },
+    "TCPServerSocket": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (direct-sockets.idl)",
+      "spec": "direct-sockets.idl"
+    },
+    "TCPSocket": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (direct-sockets.idl)",
+      "spec": "direct-sockets.idl"
+    },
+    "Table": {
+      "owner": "JS-19",
+      "reason": "not yet ported in DOM-01 generated bindings (wasm-js-api.idl)",
+      "spec": "wasm-js-api.idl"
+    },
+    "Tag": {
+      "owner": "JS-19",
+      "reason": "not yet ported in DOM-01 generated bindings (wasm-js-api.idl)",
+      "spec": "wasm-js-api.idl"
+    },
+    "TaskAttributionTiming": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (longtasks.idl)",
+      "spec": "longtasks.idl"
+    },
+    "TaskController": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (scheduling-apis.idl)",
+      "spec": "scheduling-apis.idl"
+    },
+    "TaskPriorityChangeEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (scheduling-apis.idl)",
+      "spec": "scheduling-apis.idl"
+    },
+    "TaskSignal": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (scheduling-apis.idl)",
+      "spec": "scheduling-apis.idl"
+    },
+    "TextDecoder": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (encoding.idl)",
+      "spec": "encoding.idl"
+    },
+    "TextDecoderStream": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (encoding.idl)",
+      "spec": "encoding.idl"
+    },
+    "TextDetector": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (text-detection-api.idl)",
+      "spec": "text-detection-api.idl"
+    },
+    "TextEncoder": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (encoding.idl)",
+      "spec": "encoding.idl"
+    },
+    "TextEncoderStream": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (encoding.idl)",
+      "spec": "encoding.idl"
+    },
+    "TextFormat": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (edit-context.idl)",
+      "spec": "edit-context.idl"
+    },
+    "TextFormatUpdateEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (edit-context.idl)",
+      "spec": "edit-context.idl"
+    },
+    "TextUpdateEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (edit-context.idl)",
+      "spec": "edit-context.idl"
+    },
+    "TimeEvent": {
+      "owner": "R15",
+      "reason": "not yet ported in DOM-01 generated bindings (svg-animations.idl)",
+      "spec": "svg-animations.idl"
+    },
+    "Tool": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmcp.idl)",
+      "spec": "webmcp.idl"
+    },
+    "ToolActivatedEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmcp.idl)",
+      "spec": "webmcp.idl"
+    },
+    "ToolCancelEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webmcp.idl)",
+      "spec": "webmcp.idl"
+    },
+    "Touch": {
+      "owner": "INPUT-01",
+      "reason": "not yet ported in DOM-01 generated bindings (touch-events.idl)",
+      "spec": "touch-events.idl"
+    },
+    "TouchEvent": {
+      "owner": "INPUT-01",
+      "reason": "not yet ported in DOM-01 generated bindings (touch-events.idl)",
+      "spec": "touch-events.idl"
+    },
+    "TouchList": {
+      "owner": "INPUT-01",
+      "reason": "not yet ported in DOM-01 generated bindings (touch-events.idl)",
+      "spec": "touch-events.idl"
+    },
+    "TransformStream": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "TransformStreamDefaultController": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "TransitionEvent": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-transitions.idl)",
+      "spec": "css-transitions.idl"
+    },
+    "Translator": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (translation-api.idl)",
+      "spec": "translation-api.idl"
+    },
+    "TrustedHTML": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (trusted-types.idl)",
+      "spec": "trusted-types.idl"
+    },
+    "TrustedHTMLParserOptions": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (trusted-types.idl)",
+      "spec": "trusted-types.idl"
+    },
+    "TrustedScript": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (trusted-types.idl)",
+      "spec": "trusted-types.idl"
+    },
+    "TrustedScriptURL": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (trusted-types.idl)",
+      "spec": "trusted-types.idl"
+    },
+    "TrustedTypePolicy": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (trusted-types.idl)",
+      "spec": "trusted-types.idl"
+    },
+    "TrustedTypePolicyFactory": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (trusted-types.idl)",
+      "spec": "trusted-types.idl"
+    },
+    "UDPSocket": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (direct-sockets.idl)",
+      "spec": "direct-sockets.idl"
+    },
+    "URL": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (url.idl)",
+      "spec": "url.idl"
+    },
+    "URLPattern": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (urlpattern.idl)",
+      "spec": "urlpattern.idl"
+    },
+    "URLSearchParams": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (url.idl)",
+      "spec": "url.idl"
+    },
+    "USB": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBAlternateInterface": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBConfiguration": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBConnectionEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBDevice": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBEndpoint": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBInTransferResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBInterface": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBIsochronousInTransferPacket": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBIsochronousInTransferResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBIsochronousOutTransferPacket": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBIsochronousOutTransferResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBOutTransferResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "USBPermissionResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (usb.idl)",
+      "spec": "usb.idl"
+    },
+    "UncalibratedMagnetometer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (magnetometer.idl)",
+      "spec": "magnetometer.idl"
+    },
+    "VTTCue": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webvtt.idl)",
+      "spec": "webvtt.idl"
+    },
+    "VTTRegion": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webvtt.idl)",
+      "spec": "webvtt.idl"
+    },
+    "ValueEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (bluetooth.idl)",
+      "spec": "bluetooth.idl"
+    },
+    "VideoColorSpace": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "VideoDecoder": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "VideoEncoder": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "VideoFrame": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webcodecs.idl)",
+      "spec": "webcodecs.idl"
+    },
+    "VideoPlaybackQuality": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (media-playback-quality.idl)",
+      "spec": "media-playback-quality.idl"
+    },
+    "ViewTimeline": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (scroll-animations.idl)",
+      "spec": "scroll-animations.idl"
+    },
+    "ViewTransition": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-view-transitions.idl)",
+      "spec": "css-view-transitions.idl"
+    },
+    "ViewTransitionTypeSet": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-view-transitions.idl)",
+      "spec": "css-view-transitions.idl"
+    },
+    "Viewport": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-viewport.idl)",
+      "spec": "css-viewport.idl"
+    },
+    "VirtualKeyboard": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (virtual-keyboard.idl)",
+      "spec": "virtual-keyboard.idl"
+    },
+    "VisibilityStateEntry": {
+      "owner": "DOM-07",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "VisualViewport": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (cssom-view.idl)",
+      "spec": "cssom-view.idl"
+    },
+    "WEBGL_blend_equation_advanced_coherent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_blend_equation_advanced_coherent.idl)",
+      "spec": "WEBGL_blend_equation_advanced_coherent.idl"
+    },
+    "WEBGL_blend_func_extended": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_blend_func_extended.idl)",
+      "spec": "WEBGL_blend_func_extended.idl"
+    },
+    "WEBGL_clip_cull_distance": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_clip_cull_distance.idl)",
+      "spec": "WEBGL_clip_cull_distance.idl"
+    },
+    "WEBGL_color_buffer_float": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_color_buffer_float.idl)",
+      "spec": "WEBGL_color_buffer_float.idl"
+    },
+    "WEBGL_compressed_texture_astc": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_compressed_texture_astc.idl)",
+      "spec": "WEBGL_compressed_texture_astc.idl"
+    },
+    "WEBGL_compressed_texture_etc": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_compressed_texture_etc.idl)",
+      "spec": "WEBGL_compressed_texture_etc.idl"
+    },
+    "WEBGL_compressed_texture_etc1": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_compressed_texture_etc1.idl)",
+      "spec": "WEBGL_compressed_texture_etc1.idl"
+    },
+    "WEBGL_compressed_texture_pvrtc": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_compressed_texture_pvrtc.idl)",
+      "spec": "WEBGL_compressed_texture_pvrtc.idl"
+    },
+    "WEBGL_compressed_texture_s3tc": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_compressed_texture_s3tc.idl)",
+      "spec": "WEBGL_compressed_texture_s3tc.idl"
+    },
+    "WEBGL_compressed_texture_s3tc_srgb": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_compressed_texture_s3tc_srgb.idl)",
+      "spec": "WEBGL_compressed_texture_s3tc_srgb.idl"
+    },
+    "WEBGL_debug_renderer_info": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_debug_renderer_info.idl)",
+      "spec": "WEBGL_debug_renderer_info.idl"
+    },
+    "WEBGL_debug_shaders": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_debug_shaders.idl)",
+      "spec": "WEBGL_debug_shaders.idl"
+    },
+    "WEBGL_depth_texture": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_depth_texture.idl)",
+      "spec": "WEBGL_depth_texture.idl"
+    },
+    "WEBGL_draw_buffers": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_draw_buffers.idl)",
+      "spec": "WEBGL_draw_buffers.idl"
+    },
+    "WEBGL_draw_instanced_base_vertex_base_instance": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_draw_instanced_base_vertex_base_instance.idl)",
+      "spec": "WEBGL_draw_instanced_base_vertex_base_instance.idl"
+    },
+    "WEBGL_lose_context": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_lose_context.idl)",
+      "spec": "WEBGL_lose_context.idl"
+    },
+    "WEBGL_multi_draw": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_multi_draw.idl)",
+      "spec": "WEBGL_multi_draw.idl"
+    },
+    "WEBGL_multi_draw_instanced_base_vertex_base_instance": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_multi_draw_instanced_base_vertex_base_instance.idl)",
+      "spec": "WEBGL_multi_draw_instanced_base_vertex_base_instance.idl"
+    },
+    "WEBGL_polygon_mode": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_polygon_mode.idl)",
+      "spec": "WEBGL_polygon_mode.idl"
+    },
+    "WEBGL_provoking_vertex": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_provoking_vertex.idl)",
+      "spec": "WEBGL_provoking_vertex.idl"
+    },
+    "WEBGL_render_shared_exponent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_render_shared_exponent.idl)",
+      "spec": "WEBGL_render_shared_exponent.idl"
+    },
+    "WEBGL_shader_pixel_local_storage": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_shader_pixel_local_storage.idl)",
+      "spec": "WEBGL_shader_pixel_local_storage.idl"
+    },
+    "WEBGL_stencil_texturing": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (WEBGL_stencil_texturing.idl)",
+      "spec": "WEBGL_stencil_texturing.idl"
+    },
+    "WGSLLanguageFeatures": {
+      "owner": "API-05",
+      "reason": "not yet ported in DOM-01 generated bindings (webgpu.idl)",
+      "spec": "webgpu.idl"
+    },
+    "WakeLock": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (screen-wake-lock.idl)",
+      "spec": "screen-wake-lock.idl"
+    },
+    "WakeLockSentinel": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (screen-wake-lock.idl)",
+      "spec": "screen-wake-lock.idl"
+    },
+    "WaveShaperNode": {
+      "owner": "API-09",
+      "reason": "not yet ported in DOM-01 generated bindings (webaudio.idl)",
+      "spec": "webaudio.idl"
+    },
+    "WebGL2RenderingContext": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl2.idl)",
+      "spec": "webgl2.idl"
+    },
+    "WebGLActiveInfo": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLBuffer": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLContextEvent": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLFramebuffer": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLObject": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLProgram": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLQuery": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl2.idl)",
+      "spec": "webgl2.idl"
+    },
+    "WebGLRenderbuffer": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLRenderingContext": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLSampler": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl2.idl)",
+      "spec": "webgl2.idl"
+    },
+    "WebGLShader": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLShaderPrecisionFormat": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLSync": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl2.idl)",
+      "spec": "webgl2.idl"
+    },
+    "WebGLTexture": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLTimerQueryEXT": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (EXT_disjoint_timer_query.idl)",
+      "spec": "EXT_disjoint_timer_query.idl"
+    },
+    "WebGLTransformFeedback": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl2.idl)",
+      "spec": "webgl2.idl"
+    },
+    "WebGLUniformLocation": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl1.idl)",
+      "spec": "webgl1.idl"
+    },
+    "WebGLVertexArrayObject": {
+      "owner": "API-06",
+      "reason": "not yet ported in DOM-01 generated bindings (webgl2.idl)",
+      "spec": "webgl2.idl"
+    },
+    "WebGLVertexArrayObjectOES": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (OES_vertex_array_object.idl)",
+      "spec": "OES_vertex_array_object.idl"
+    },
+    "WebSocket": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (websockets.idl)",
+      "spec": "websockets.idl"
+    },
+    "WebTransport": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (webtransport.idl)",
+      "spec": "webtransport.idl"
+    },
+    "WebTransportBidirectionalStream": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (webtransport.idl)",
+      "spec": "webtransport.idl"
+    },
+    "WebTransportDatagramDuplexStream": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (webtransport.idl)",
+      "spec": "webtransport.idl"
+    },
+    "WebTransportDatagramsWritable": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (webtransport.idl)",
+      "spec": "webtransport.idl"
+    },
+    "WebTransportError": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (webtransport.idl)",
+      "spec": "webtransport.idl"
+    },
+    "WebTransportReceiveStream": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (webtransport.idl)",
+      "spec": "webtransport.idl"
+    },
+    "WebTransportSendGroup": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (webtransport.idl)",
+      "spec": "webtransport.idl"
+    },
+    "WebTransportSendStream": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (webtransport.idl)",
+      "spec": "webtransport.idl"
+    },
+    "WebTransportWriter": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (webtransport.idl)",
+      "spec": "webtransport.idl"
+    },
+    "WheelEvent": {
+      "owner": "INPUT-01",
+      "reason": "not yet ported in DOM-01 generated bindings (pointerevents.idl)",
+      "spec": "pointerevents.idl"
+    },
+    "WindowControlsOverlay": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (window-controls-overlay.idl)",
+      "spec": "window-controls-overlay.idl"
+    },
+    "WindowControlsOverlayGeometryChangeEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (window-controls-overlay.idl)",
+      "spec": "window-controls-overlay.idl"
+    },
+    "Worker": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "Worklet": {
+      "owner": "JS-23",
+      "reason": "not yet ported in DOM-01 generated bindings (html.idl)",
+      "spec": "html.idl"
+    },
+    "WorkletAnimation": {
+      "owner": "DOM-10",
+      "reason": "not yet ported in DOM-01 generated bindings (css-animation-worklet.idl)",
+      "spec": "css-animation-worklet.idl"
+    },
+    "WritableStream": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "WritableStreamDefaultController": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "WritableStreamDefaultWriter": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (streams.idl)",
+      "spec": "streams.idl"
+    },
+    "Writer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (writing-assistance-apis.idl)",
+      "spec": "writing-assistance-apis.idl"
+    },
+    "XMLHttpRequest": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (xhr.idl)",
+      "spec": "xhr.idl"
+    },
+    "XMLHttpRequestEventTarget": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (xhr.idl)",
+      "spec": "xhr.idl"
+    },
+    "XMLHttpRequestUpload": {
+      "owner": "NET-01",
+      "reason": "not yet ported in DOM-01 generated bindings (xhr.idl)",
+      "spec": "xhr.idl"
+    },
+    "XPathNSResolver": {
+      "owner": "DOM-02",
+      "reason": "callback interface (not an interface object on Window)",
+      "spec": "dom.idl"
+    },
+    "XRAnchor": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (anchors.idl)",
+      "spec": "anchors.idl"
+    },
+    "XRAnchorSet": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (anchors.idl)",
+      "spec": "anchors.idl"
+    },
+    "XRBody": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (body-tracking.idl)",
+      "spec": "body-tracking.idl"
+    },
+    "XRBodySpace": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (body-tracking.idl)",
+      "spec": "body-tracking.idl"
+    },
+    "XRBoundedReferenceSpace": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRCPUDepthInformation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-depth-sensing.idl)",
+      "spec": "webxr-depth-sensing.idl"
+    },
+    "XRCamera": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (raw-camera-access.idl)",
+      "spec": "raw-camera-access.idl"
+    },
+    "XRCompositionLayer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRCubeLayer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRCylinderLayer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRDepthInformation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-depth-sensing.idl)",
+      "spec": "webxr-depth-sensing.idl"
+    },
+    "XREquirectLayer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRFisheyeLayer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRFrame": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRGPUBinding": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-webgpu-binding.idl)",
+      "spec": "webxr-webgpu-binding.idl"
+    },
+    "XRGPUDepthInformation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-depth-sensing.idl)",
+      "spec": "webxr-depth-sensing.idl"
+    },
+    "XRGPUSubImage": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-webgpu-binding.idl)",
+      "spec": "webxr-webgpu-binding.idl"
+    },
+    "XRHand": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-hand-input.idl)",
+      "spec": "webxr-hand-input.idl"
+    },
+    "XRHitTestResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-hit-test.idl)",
+      "spec": "webxr-hit-test.idl"
+    },
+    "XRHitTestSource": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-hit-test.idl)",
+      "spec": "webxr-hit-test.idl"
+    },
+    "XRInputSource": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRInputSourceArray": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRInputSourceEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRInputSourcesChangeEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRJointPose": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-hand-input.idl)",
+      "spec": "webxr-hand-input.idl"
+    },
+    "XRJointSpace": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-hand-input.idl)",
+      "spec": "webxr-hand-input.idl"
+    },
+    "XRLayer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRLayerEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRLightEstimate": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-lighting-estimation.idl)",
+      "spec": "webxr-lighting-estimation.idl"
+    },
+    "XRLightProbe": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-lighting-estimation.idl)",
+      "spec": "webxr-lighting-estimation.idl"
+    },
+    "XRMediaBinding": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRMesh": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (real-world-meshing.idl)",
+      "spec": "real-world-meshing.idl"
+    },
+    "XRMeshSet": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (real-world-meshing.idl)",
+      "spec": "real-world-meshing.idl"
+    },
+    "XRPermissionStatus": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRPlane": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-plane-detection.idl)",
+      "spec": "webxr-plane-detection.idl"
+    },
+    "XRPlaneSet": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-plane-detection.idl)",
+      "spec": "webxr-plane-detection.idl"
+    },
+    "XRPose": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRProjectionLayer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRQuadLayer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRRay": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-hit-test.idl)",
+      "spec": "webxr-hit-test.idl"
+    },
+    "XRReferenceSpace": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRReferenceSpaceEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRRenderState": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRRigidTransform": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRSession": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRSessionEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRSpace": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRSubImage": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRSystem": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRTransientInputHitTestResult": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-hit-test.idl)",
+      "spec": "webxr-hit-test.idl"
+    },
+    "XRTransientInputHitTestSource": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-hit-test.idl)",
+      "spec": "webxr-hit-test.idl"
+    },
+    "XRView": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRViewerPose": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRViewport": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRVisibilityMaskChangeEvent": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRWebGLBinding": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    },
+    "XRWebGLDepthInformation": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr-depth-sensing.idl)",
+      "spec": "webxr-depth-sensing.idl"
+    },
+    "XRWebGLLayer": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxr.idl)",
+      "spec": "webxr.idl"
+    },
+    "XRWebGLSubImage": {
+      "owner": "DOM-12",
+      "reason": "not yet ported in DOM-01 generated bindings (webxrlayers.idl)",
+      "spec": "webxrlayers.idl"
+    }
+  },
+  "absent_count": 928,
+  "generated": {
+    "AbortController": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "AbortSignal": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "AbstractRange": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "Attr": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "AudioTrack": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "AudioTrackList": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "BarProp": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "BeforeUnloadEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "CDATASection": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "CSSGroupingRule": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "CSSImportRule": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "CSSNamespaceRule": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "CSSRule": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "CSSRuleList": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "CSSStyleDeclaration": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "CSSStyleRule": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "CSSStyleSheet": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "CanvasGradient": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "CanvasPattern": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "CanvasRenderingContext2D": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "CharacterData": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "CommandEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Comment": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "CompositionEvent": {
+      "family": "uievents",
+      "spec": "uievents.idl"
+    },
+    "CustomElementRegistry": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "CustomEvent": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "DOMImplementation": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "DOMMatrix": {
+      "family": "geometry",
+      "spec": "geometry.idl"
+    },
+    "DOMMatrixReadOnly": {
+      "family": "geometry",
+      "spec": "geometry.idl"
+    },
+    "DOMParser": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "DOMRect": {
+      "family": "geometry",
+      "spec": "geometry.idl"
+    },
+    "DOMRectList": {
+      "family": "geometry",
+      "spec": "geometry.idl"
+    },
+    "DOMRectReadOnly": {
+      "family": "geometry",
+      "spec": "geometry.idl"
+    },
+    "DOMStringList": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "DOMStringMap": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "DOMTokenList": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "DataTransfer": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "DataTransferItem": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "DataTransferItemList": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Document": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "DocumentFragment": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "DocumentType": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "DragEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Element": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "ErrorEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Event": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "EventTarget": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "External": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "FocusEvent": {
+      "family": "uievents",
+      "spec": "uievents.idl"
+    },
+    "FormDataEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLAllCollection": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLAnchorElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLAreaElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLAudioElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLBRElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLBaseElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLBodyElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLButtonElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLCanvasElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLCollection": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "HTMLDListElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLDataElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLDataListElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLDetailsElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLDialogElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLDirectoryElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLDivElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLEmbedElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLFieldSetElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLFontElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLFormControlsCollection": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLFormElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLFrameElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLFrameSetElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLHRElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLHeadElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLHeadingElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLHtmlElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLIFrameElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLImageElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLInputElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLLIElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLLabelElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLLegendElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLLinkElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLMapElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLMarqueeElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLMediaElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLMenuElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLMetaElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLMeterElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLModElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLOListElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLObjectElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLOptGroupElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLOptionElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLOptionsCollection": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLOutputElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLParagraphElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLParamElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLPictureElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLPreElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLProgressElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLQuoteElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLScriptElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLSelectElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLSelectedContentElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLSlotElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLSourceElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLSpanElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLStyleElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTableCaptionElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTableCellElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTableColElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTableElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTableRowElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTableSectionElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTemplateElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTextAreaElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTimeElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTitleElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLTrackElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLUListElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLUnknownElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HTMLVideoElement": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "HashChangeEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "History": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "ImageBitmap": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "ImageBitmapRenderingContext": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "ImageData": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "InputEvent": {
+      "family": "uievents",
+      "spec": "uievents.idl"
+    },
+    "KeyboardEvent": {
+      "family": "uievents",
+      "spec": "uievents.idl"
+    },
+    "Location": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "MediaError": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "MediaList": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "MediaQueryList": {
+      "family": "cssom",
+      "spec": "cssom-view.idl"
+    },
+    "MessageChannel": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "MessageEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "MessagePort": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "MimeType": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "MimeTypeArray": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "MutationObserver": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "MutationRecord": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "NamedNodeMap": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "NavigationActivation": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Navigator": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Node": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "NodeFilter": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "NodeIterator": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "NodeList": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "NodeRange": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "OffscreenCanvas": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "OffscreenCanvasRenderingContext2D": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Origin": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "PageRevealEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "PageSwapEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "PageTransitionEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Path2D": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Plugin": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "PluginArray": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "PopStateEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "ProcessingInstruction": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "PromiseRejectionEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "RadioNodeList": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Range": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "Screen": {
+      "family": "cssom",
+      "spec": "cssom-view.idl"
+    },
+    "Selection": {
+      "family": "selection",
+      "spec": "selection-api.idl"
+    },
+    "ShadowRoot": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "StaticRange": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "Storage": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "StorageEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "StyleSheet": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "StyleSheetList": {
+      "family": "cssom",
+      "spec": "cssom.idl"
+    },
+    "SubmitEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Text": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "TextEvent": {
+      "family": "uievents",
+      "spec": "uievents.idl"
+    },
+    "TextMetrics": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "TextTrack": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "TextTrackCue": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "TextTrackCueList": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "TextTrackList": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "TimeRanges": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "ToggleEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "TrackEvent": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "TreeWalker": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "UIEvent": {
+      "family": "uievents",
+      "spec": "uievents.idl"
+    },
+    "UserActivation": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "ValidityState": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "VideoTrack": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "VideoTrackList": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "Window": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "XMLDocument": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "XMLSerializer": {
+      "family": "html",
+      "spec": "html.idl"
+    },
+    "XPathEvaluator": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "XPathExpression": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "XPathResult": {
+      "family": "dom",
+      "spec": "dom.idl"
+    },
+    "XSLTProcessor": {
+      "family": "dom",
+      "spec": "dom.idl"
+    }
+  },
+  "generated_count": 198,
+  "schema": "aux-engine/webidl-window-coverage/1",
+  "total_window_exposed": 1126,
+  "webref_corpus_sha256": "9e134daccb5b8b261ab33d66997d6cbcca18f56f058bb2483b470d314b166e46",
+  "webref_revision": "a25be9ee875449b4849f47c82c7da36a72f82e5a"
+}

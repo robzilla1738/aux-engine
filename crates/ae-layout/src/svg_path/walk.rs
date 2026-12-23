@@ -622,13 +622,36 @@ impl<'a> Walker<'_, 'a> {
             referenced: parent.referenced,
             size: None,
         };
+        // Spec: SVG 2 §§10 and 12.3 — a graphics element with nothing to draw
+        // is not rendered, so its filter does not run either.
+        let Some(graphic) = graphic(node, &site) else {
+            return;
+        };
         if !self.open_element(node) || !self.open_effects(node, &site) {
             return;
         }
+        match graphic {
+            Graphic::Shape(ops) => self.visit_shape(node, ops, &site),
+            Graphic::Image(draw) => {
+                if site.state.visible || self.ctx.open_effects.get() > 0 {
+                    self.emit(SvgDraw::Image(draw));
+                }
+            }
+            Graphic::Other => self.visit_structure(node, parent.size, site),
+        }
+    }
+
+    /// Visits a container, a reference, or a conditional element.
+    fn visit_structure(
+        &mut self,
+        node: &'a SvgNode<'a>,
+        used_dimensions: Option<[Option<f64>; 2]>,
+        site: Site,
+    ) {
         match node.name {
             "g" | "a" => self.push_children(node, &site),
             "svg" => {
-                let [width, height] = parent.size.unwrap_or_default();
+                let [width, height] = used_dimensions.unwrap_or_default();
                 let x = attr_len(node, "x", site.viewport.0).unwrap_or(0.0);
                 let y = attr_len(node, "y", site.viewport.1).unwrap_or(0.0);
                 let width = width.or_else(|| attr_len(node, "width", site.viewport.0));
@@ -636,13 +659,6 @@ impl<'a> Walker<'_, 'a> {
                 self.open_viewport(node, &site, [x, y], [width, height]);
             }
             "use" => self.visit_use(node, &site),
-            "image" => {
-                if let Some(draw) = svg_image_draw(node, &site)
-                    && (site.state.visible || self.ctx.open_effects.get() > 0)
-                {
-                    self.emit(SvgDraw::Image(Box::new(draw)));
-                }
-            }
             // Spec: SVG 2 §5.8 — `switch` renders the first direct child whose
             // conditional processing attributes all evaluate to true.
             "switch" => {
@@ -650,7 +666,7 @@ impl<'a> Walker<'_, 'a> {
                     self.steps.push(Step::Visit(child, site));
                 }
             }
-            _ => self.visit_shape(node, &site),
+            _ => {}
         }
     }
 
@@ -775,10 +791,7 @@ impl<'a> Walker<'_, 'a> {
     }
 
     /// Draws one basic shape or path and its markers.
-    fn visit_shape(&mut self, node: &'a SvgNode<'a>, site: &Site) {
-        let Some(ops) = shape_ops(node, site.viewport).filter(|ops| !ops.is_empty()) else {
-            return;
-        };
+    fn visit_shape(&mut self, node: &'a SvgNode<'a>, ops: Vec<SvgPathOp>, site: &Site) {
         let state = &site.state;
         let markers =
             if state.visible && matches!(node.name, "path" | "line" | "polyline" | "polygon") {
@@ -836,6 +849,27 @@ impl<'a> Walker<'_, 'a> {
                 })))
             })
             .collect()
+    }
+}
+
+/// What an element draws itself.
+enum Graphic {
+    Shape(Vec<SvgPathOp>),
+    Image(Box<SvgImageDraw>),
+    /// A container, a reference, or an element this walk does not draw.
+    Other,
+}
+
+/// `None` when a shape or image has nothing to draw.
+fn graphic(node: &SvgNode<'_>, site: &Site) -> Option<Graphic> {
+    match node.name {
+        "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
+            shape_ops(node, site.viewport)
+                .filter(|ops| !ops.is_empty())
+                .map(Graphic::Shape)
+        }
+        "image" => svg_image_draw(node, site).map(|draw| Graphic::Image(Box::new(draw))),
+        _ => Some(Graphic::Other),
     }
 }
 

@@ -396,6 +396,26 @@ fn hidden_shapes_still_size_and_run_a_filter() -> TestResult {
 }
 
 #[test]
+fn elements_with_nothing_to_draw_do_not_run_their_filter() -> TestResult {
+    let image = render(
+        r#"<svg width="40" height="10">
+        <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="10">
+          <feFlood flood-color="green"/></filter>
+        <rect x="5" width="0" height="0" filter="url(#f)"/>
+        <circle cx="5" cy="5" r="0" filter="url(#f)"/>
+        <ellipse cx="5" cy="5" rx="0" ry="4" filter="url(#f)"/>
+        <path d="" filter="url(#f)"/>
+        <path filter="url(#f)"/>
+        <polygon points="" filter="url(#f)"/>
+        <polyline points="" stroke="red" filter="url(#f)"/>
+        <image width="10" height="0" href="missing.png" filter="url(#f)"/>
+        </svg>"#,
+    )?;
+    sample(&image, 5, 5, [255, 255, 255])?;
+    sample(&image, 35, 5, [255, 255, 255])
+}
+
+#[test]
 fn an_invalid_filter_value_is_not_a_declaration() -> TestResult {
     let image = render(
         r#"<svg width="40" height="10">

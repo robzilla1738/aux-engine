@@ -6321,4 +6321,78 @@ mod tests {
         assert!((bounds.x1 - 150.0).abs() <= 0.5);
         Ok(())
     }
+
+    /// A page whose `@font-face` family `Face` is `font`, one of the WPT
+    /// css-fonts files, painted by the shell renderer at 300 by `height`.
+    fn render_with_corpus_font(
+        font: &str,
+        body: &str,
+        height: u32,
+    ) -> Result<Image, Box<dyn std::error::Error>> {
+        let fonts = PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt/css/css-fonts");
+        let mut doc = Document::new()?;
+        doc.set_document_html(&format!(
+            "<!doctype html><style>@font-face {{ font-family: Face; src: url('{font}') }} \
+             body {{ margin: 0; font: 60px/80px Face }} div {{ height: 80px }}</style>{body}"
+        ))?;
+        let mut opts = RenderOptions::new(300.0);
+        opts.viewport_height = f64::from(height);
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = false;
+        opts.document_dir = Some(fonts);
+        Ok(ViewportRenderer::new()
+            .render_document_view(&doc, &opts)?
+            .image)
+    }
+
+    /// The RGB of each pixel in rows `top..top + 80`.
+    fn row_pixels(image: &Image, top: u32) -> impl Iterator<Item = [u8; 4]> + '_ {
+        let (pixels, _) = image.pixels.as_chunks::<4>();
+        let width = image.width as usize;
+        pixels
+            .iter()
+            .skip(top as usize * width)
+            .take(80 * width)
+            .copied()
+    }
+
+    /// Spec: CSS Fonts 4 §8.2 — text that differs only in
+    /// `font-variation-settings` draws different glyphs, not one cached mask.
+    #[test]
+    fn shell_paints_each_variation_instance_with_its_own_glyphs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let image = render_with_corpus_font(
+            "support/fonts/Inter-VF.subset.ttf",
+            "<div style=\"font-variation-settings:'wght' 100\">text</div>\
+             <div style=\"font-variation-settings:'wght' 900\">text</div>",
+            160,
+        )?;
+        let ink = |top| row_pixels(&image, top).filter(|p| p[0] < 128).count();
+        let (thin, black) = (ink(0), ink(80));
+        assert!(thin > 0, "no text");
+        assert!(black > thin * 2, "thin {thin} against black {black}");
+        Ok(())
+    }
+
+    /// Spec: OpenType `COLR` and CSS Fonts 4 §9 — the shell draws a color
+    /// glyph in its palette's colors, and `font-palette` selects the palette.
+    #[test]
+    fn shell_paints_color_glyphs_from_the_selected_palette()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let image = render_with_corpus_font(
+            "resources/COLR-palettes-test-font.ttf",
+            "<div>A</div><div style='font-palette: dark'>A</div>",
+            160,
+        )?;
+        let colored = |top| {
+            row_pixels(&image, top)
+                .filter(|p| p[0].abs_diff(p[1]) > 64 || p[1].abs_diff(p[2]) > 64)
+                .collect::<Vec<_>>()
+        };
+        let (normal, dark) = (colored(0), colored(80));
+        assert!(!normal.is_empty(), "the color glyph is monochrome");
+        assert!(!dark.is_empty(), "the dark palette draws no color");
+        assert_ne!(normal, dark, "both rows use one palette");
+        Ok(())
+    }
 }

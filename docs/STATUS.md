@@ -66,7 +66,7 @@ This section is written by hand in the template. It lists what landed in `main` 
 - **Garbage collection**: dead `ArrayBuffer` stores are freed while a script runs and count toward the heap budget (`38f9ba8b6`). Collections that run beside a script move young cells only and rewrite the roots on its stack; old-space compaction waits until no script runs (`569ed504f`, JS-05).
 - **Window**: one tiled rasterizer with exact coverage draws the window (`145c82c9f`), and Stop drops a page before layout and paint (`74379055e`). A repaint covers every changed row; before, updates with many separate changed bands left the lower ones stale (`2e13dd033`). Glyphs and shaping results are stored packed, which takes a page with 4 MiB of text from 1715 to 346 MiB in the renderer (`699f3cc61`).
 - **Performance lab** (`0604cb7eb`): the memory lab opens real tabs whose content is laid out and painted, startup counts every launch from process start, and recorded pages replay over one shared, throttled link.
-- **Verification**: `cargo xtask verify` passes on macOS arm64 and Linux x86-64 again. Timing tests judge many samples and leave out only time that the host took away, and the fetch tests check what the server sees.
+- **Verification**: `cargo xtask verify` passes on macOS arm64 (macOS 27), Linux x86-64 and Linux arm64. On GitHub the macOS 15 job, the Perf Lab, Aux Rune and the nightly JavaScript comparison fail on this `main`, and the Linux jobs stop at two `css-color` reftests. [Unlanded work](roadmap/README.md#unlanded-work-december-23-2026) lists the fixes. Timing tests judge many samples and leave out only time that the host took away, and the fetch tests check what the server sees.
 
 Earlier the same day, pull requests [#1](https://github.com/robzilla1738/aux-engine/pull/1) (page loading), [#2](https://github.com/robzilla1738/aux-engine/pull/2) (script speed) and [#3](https://github.com/robzilla1738/aux-engine/pull/3) (stack limits) landed. They were timed only on local pages made by [`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py).
 
@@ -81,7 +81,9 @@ On a virtualized Linux host, so not a claim against the targets: warm start to t
 - A script task that runs longer than its budget is stopped.
 - IndexedDB is not available to pages, and pages have no workers.
 - Tier 2 and Tier 3 can return a wrong value for `x && true` and `x || false`.
-- Two `css-color` reftests that passed on December 21 fail: an underline is painted below the background of the text it belongs to, and `currentcolor` in a filter ignores `::first-line`.
+- An underline does not reach text in a child element: `<a><span>text</span></a>` has none. For this reason, and because `currentcolor` in a filter ignores `::first-line`, two `css-color` reftests that passed on December 21 fail.
+- Sandboxed processes do not start on macOS 15, so pages and persistent storage do not work there. They start on macOS 27.
+- On x86-64, `Math.min(-0, 0)` returns `0` and `Math.max(0, -0)` returns `-0`.
 - Live pages do not meet the 2 ms limit on major garbage-collection steps (JS-05 is reopened).
 - Extremely deep markup can exhaust the native stack and end the process. HTML and CSS parsing, SVG, XSLT, layout and paint recurse without the stack check that script execution has.
 - Recursion that keeps a lot of data per level can use 1.5 to 3 GB before it reaches the limit.

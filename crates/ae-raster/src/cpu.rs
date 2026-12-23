@@ -13,6 +13,7 @@ mod glyph;
 mod image;
 mod layer;
 mod path;
+pub(crate) mod projected;
 mod simd;
 #[cfg(test)]
 mod tests;
@@ -403,6 +404,11 @@ fn draw_command(
         }
         DisplayCommand::Image { .. } | DisplayCommand::RepeatedImage { .. } => {
             draw_image_command(framebuffer, width, height, command, blender)?;
+        }
+        DisplayCommand::ProjectedImage { .. } => {
+            if let Some(projected) = projected::Projected::of(command) {
+                projected.draw(framebuffer, width, height, blender, None)?;
+            }
         }
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }

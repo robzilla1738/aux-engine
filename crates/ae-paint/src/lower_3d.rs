@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use ae_raster::{
-    DisplayCommand, FillRule, GradientKind, Image, LayerFilter, LinearColor, Path, Point, Rect,
+    DisplayCommand, FillRule, GradientKind, Image, LayerFilter, LinearColor, Path, Point,
+    Projection, Rect,
 };
 
 use crate::PaintError;
@@ -22,12 +23,6 @@ const PLANE_EPS: f32 = 1.0e-3;
 const MAX_BSP_DEPTH: usize = 32;
 /// Maximum total polygon fragments produced by BSP plane splitting.
 const MAX_BSP_FRAGMENTS: usize = 1024;
-/// Pixel budget for one perspective-warp buffer. A projection whose screen
-/// bounds exceed it is drawn as horizontal strips of at most this many pixels
-/// each, so no image is ever dropped. The strips stay in the scene until it is
-/// rasterized: one projected image costs its screen bounds, at most the scene.
-const MAX_WARP_PIXELS: usize = 4_194_304;
-
 /// A single item participating in a `preserve-3d` rendering context.
 pub(crate) struct SceneItem3d<'a> {
     pub(crate) orig_idx: usize,
@@ -618,34 +613,24 @@ fn emit_kind_3d(
             }
         }
         DisplayItemKind::Image(tile) => {
-            warp_image_3d(
-                tile.rect,
+            commands.extend(project_image(
+                scene,
+                (scene_w, scene_h),
                 &tile.image,
-                scene.world,
-                scene.scale_f32,
-                scene_w,
-                scene_h,
-                scene.opacity,
-                scene.clip,
-                false,
                 tile.rect,
-                commands,
-            );
+                tile.rect,
+                false,
+            ));
         }
         DisplayItemKind::RepeatedImage { rect, tile } => {
-            warp_image_3d(
-                *rect,
+            commands.extend(project_image(
+                scene,
+                (scene_w, scene_h),
                 &tile.image,
-                scene.world,
-                scene.scale_f32,
-                scene_w,
-                scene_h,
-                scene.opacity,
-                scene.clip,
-                true,
+                *rect,
                 tile.rect,
-                commands,
-            );
+                true,
+            ));
         }
         DisplayItemKind::GlyphRun(run) => {
             if !run.face.size_px.is_finite() || run.face.size_px <= 0.0 {
@@ -779,191 +764,52 @@ fn emit_kind_3d(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-fn warp_image_3d(
-    dest_rect: Rect,
-    image: &Image,
-    world: Matrix4,
-    scale_f32: f32,
-    scene_w: u32,
-    scene_h: u32,
-    opacity: f32,
-    clip: Option<Rect>,
+/// The command drawing `image` over `area` of the item's plane, one copy
+/// covering `tile`; `None` when nothing of it reaches the screen.
+fn project_image(
+    scene: &SceneItem3d<'_>,
+    (scene_w, scene_h): (u32, u32),
+    image: &Arc<Image>,
+    area: Rect,
+    tile: Rect,
     repeating: bool,
-    tile_rect: Rect,
-    commands: &mut Vec<DisplayCommand>,
-) {
-    if dest_rect.is_empty() || tile_rect.is_empty() || opacity <= 0.0 {
-        return;
-    }
-    let poly = rect_poly_3d(dest_rect, world);
-    let Some((x0, y0, x1, y1)) = poly_aabb_2d(&poly) else {
-        return;
-    };
-    let mut bbox = Rect {
-        x0: (x0 * scale_f32).floor().max(0.0),
-        y0: (y0 * scale_f32).floor().max(0.0),
-        x1: (x1 * scale_f32).ceil().min(scene_w as f32),
-        y1: (y1 * scale_f32).ceil().min(scene_h as f32),
-    };
-    if let Some(c) = clip {
-        let Some(clipped) = bbox.intersection(c) else {
-            return;
-        };
-        bbox = clipped;
-    }
-    let bw = (bbox.x1 - bbox.x0).ceil() as u32;
-    let bh = (bbox.y1 - bbox.y0).ceil() as u32;
-    if bw == 0 || bh == 0 {
-        return;
-    }
-    // Never drop a projection: a screen area past the working budget renders
-    // as horizontal strips of at most MAX_WARP_PIXELS pixels each.
-    let strip_rows = u32::try_from((MAX_WARP_PIXELS / bw.max(1) as usize).max(1)).unwrap_or(1);
-    let mut strip_y = 0_u32;
-    while strip_y < bh {
-        let rows = strip_rows.min(bh - strip_y);
-        let strip = Rect {
-            x0: bbox.x0,
-            y0: bbox.y0 + strip_y as f32,
-            x1: bbox.x1,
-            y1: bbox.y0 + (strip_y + rows) as f32,
-        };
-        if let Some(cmd) = warp_image_strip(
-            dest_rect, image, world, scale_f32, opacity, clip, repeating, tile_rect, strip, bw,
-            rows,
-        ) {
-            commands.push(cmd);
-        }
-        strip_y += rows;
-    }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-fn warp_image_strip(
-    dest_rect: Rect,
-    image: &Image,
-    world: Matrix4,
-    scale_f32: f32,
-    opacity: f32,
-    clip: Option<Rect>,
-    repeating: bool,
-    tile_rect: Rect,
-    bbox: Rect,
-    bw: u32,
-    bh: u32,
 ) -> Option<DisplayCommand> {
-    let inv = world.inverse_planar_homography()?;
-    let iw = image.width as f32;
-    let ih = image.height as f32;
-    let mut pixels = vec![0_u8; (bw as usize) * (bh as usize) * 4];
-    let inv_scale = 1.0 / scale_f32;
-    let tw = tile_rect.width();
-    let th = tile_rect.height();
-
-    for py in 0..bh {
-        let sy = (bbox.y0 + py as f32 + 0.5) * inv_scale;
-        for px in 0..bw {
-            let sx = (bbox.x0 + px as f32 + 0.5) * inv_scale;
-            let Some(local) = Matrix4::apply_homography(inv, Point { x: sx, y: sy }) else {
-                continue;
-            };
-            if !dest_rect.contains(local) {
-                continue;
-            }
-            // The plane's mirror image from behind the viewer has negative
-            // homogeneous w: it is never visible, so never sampled.
-            if world.transform_point4(local.x, local.y, 0.0)[3] <= 0.0 {
-                continue;
-            }
-            let (u, v) = if repeating {
-                let mut rx = (local.x - tile_rect.x0).rem_euclid(tw);
-                let mut ry = (local.y - tile_rect.y0).rem_euclid(th);
-                if rx >= tw {
-                    rx = 0.0;
-                }
-                if ry >= th {
-                    ry = 0.0;
-                }
-                (rx / tw * iw, ry / th * ih)
-            } else {
-                (
-                    (local.x - dest_rect.x0) / dest_rect.width() * iw,
-                    (local.y - dest_rect.y0) / dest_rect.height() * ih,
-                )
-            };
-            let sample = sample_bilinear_rgba(image, u - 0.5, v - 0.5, opacity);
-            let idx = ((py * bw + px) as usize) * 4;
-            pixels[idx..idx + 4].copy_from_slice(&sample);
-        }
+    if area.is_empty() || tile.is_empty() || scene.opacity <= 0.0 {
+        return None;
     }
-    let warped = Image::new(bw, bh, pixels).ok()?;
-    Some(DisplayCommand::Image {
-        rect: bbox,
-        image: Arc::new(warped),
-        opacity: 1.0,
-        clip,
-    })
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn sample_bilinear_rgba(image: &Image, sample_x: f32, sample_y: f32, opacity: f32) -> [u8; 4] {
-    let width = image.width.cast_signed();
-    let height = image.height.cast_signed();
-    if width == 0 || height == 0 {
-        return [0, 0, 0, 0];
-    }
-    let fx = sample_x.floor();
-    let fy = sample_y.floor();
-    let tx = (sample_x - fx).clamp(0.0, 1.0);
-    let ty = (sample_y - fy).clamp(0.0, 1.0);
-    let x0 = (fx as i32).clamp(0, width - 1) as usize;
-    let y0 = (fy as i32).clamp(0, height - 1) as usize;
-    let x1 = (x0 + 1).min(width as usize - 1);
-    let y1 = (y0 + 1).min(height as usize - 1);
-    let stride = width as usize;
-    let px = |cx: usize, cy: usize| -> [f32; 4] {
-        let byte_idx = (cy * stride + cx) * 4;
-        let pixel = &image.pixels[byte_idx..byte_idx + 4];
-        let alpha = f32::from(pixel[3]) / 255.0;
-        [
-            f32::from(pixel[0]) * alpha,
-            f32::from(pixel[1]) * alpha,
-            f32::from(pixel[2]) * alpha,
-            alpha,
-        ]
+    let world = scene.world;
+    let (x0, y0, x1, y1) = poly_aabb_2d(&rect_poly_3d(area, world))?;
+    #[allow(clippy::cast_precision_loss)]
+    let mut rect = Rect {
+        x0: (x0 * scene.scale_f32).floor().max(0.0),
+        y0: (y0 * scene.scale_f32).floor().max(0.0),
+        x1: (x1 * scene.scale_f32).ceil().min(scene_w as f32),
+        y1: (y1 * scene.scale_f32).ceil().min(scene_h as f32),
     };
-    let p00 = px(x0, y0);
-    let p10 = px(x1, y0);
-    let p01 = px(x0, y1);
-    let p11 = px(x1, y1);
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let mut premul = [0.0_f32; 4];
-    for c in 0..4 {
-        let top = lerp(p00[c], p10[c], tx);
-        let bot = lerp(p01[c], p11[c], tx);
-        premul[c] = lerp(top, bot, ty);
+    if let Some(clip) = scene.clip {
+        rect = rect.intersection(clip)?;
     }
-    if premul[3] <= 1.0e-5 {
-        return [0, 0, 0, 0];
+    if rect.is_empty() {
+        return None;
     }
-    let inv_a = 1.0 / premul[3];
-    [
-        (premul[0] * inv_a).round().clamp(0.0, 255.0) as u8,
-        (premul[1] * inv_a).round().clamp(0.0, 255.0) as u8,
-        (premul[2] * inv_a).round().clamp(0.0, 255.0) as u8,
-        (premul[3] * opacity * 255.0).round().clamp(0.0, 255.0) as u8,
-    ]
+    let mut to_plane = world.inverse_planar_homography()?;
+    // From device pixels rather than CSS pixels.
+    for index in [0, 1, 3, 4, 6, 7] {
+        to_plane[index] /= scene.scale_f32;
+    }
+    Some(DisplayCommand::ProjectedImage {
+        rect,
+        image: Arc::clone(image),
+        projection: Projection {
+            to_plane,
+            depth: [world.m[3], world.m[7], world.m[15]],
+            area,
+            tile,
+            repeating,
+        },
+        opacity: scene.opacity,
+        clip: scene.clip,
+    })
 }
 
 /// Returns whether a 3D context root id changes across a contiguous slice.

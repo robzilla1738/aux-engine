@@ -37,7 +37,7 @@ pub use gpu::HybridRasterizer;
 pub use path::{FillRule, LineSegment, Path, PathBuilder, PathCommand};
 pub use scene::{
     BlendMode, DisplayCommand, DisplayScene, GlyphPlacement, GradientKind, GradientSpace,
-    GradientStop, Image, LayerFilter, LinearGradient,
+    GradientStop, Image, LayerFilter, LinearGradient, Projection,
 };
 
 /// Errors returned by validation, path processing, CPU rasterization, or GPU execution.

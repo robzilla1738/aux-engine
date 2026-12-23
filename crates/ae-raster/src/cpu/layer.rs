@@ -311,6 +311,12 @@ pub(super) fn command_pixel_bounds(
             opacity,
             clip,
             ..
+        }
+        | DisplayCommand::ProjectedImage {
+            rect,
+            opacity,
+            clip,
+            ..
         } => {
             let bounds = (*opacity > 0.0)
                 .then(|| effective_rect_bounds(*rect, *clip, width, height))

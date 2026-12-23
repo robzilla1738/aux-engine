@@ -32,6 +32,7 @@ use ae_gpu::{
 
 use crate::RasterError;
 use crate::color::{ColorSpace, LinearColor, quantize_u8};
+use crate::cpu::projected::Projected;
 use crate::cpu::{REFERENCE_FLATTEN_TOLERANCE, REFERENCE_SAMPLES_PER_AXIS};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::glyph::GlyphMask;
@@ -1430,6 +1431,29 @@ impl HybridRasterizer {
                             image,
                             *opacity,
                             *clip,
+                        )?;
+                    }
+                }
+                DisplayCommand::ProjectedImage { .. } => {
+                    self.flush_rects(&mut target.buffer, &mut stack, root_bounds, &mut rect_batch)?;
+                    if let Some(ab) = active_bounds(&stack, root_bounds)
+                        && let Some(projected) = Projected::of(command)
+                        && let Some((rect, image)) = projected.warp(
+                            scene.width,
+                            scene.height,
+                            (ab.x0, ab.y0, ab.x1, ab.y1),
+                        )?
+                    {
+                        self.dispatch_image(
+                            active_buffer_mut(&mut target.buffer, &mut stack)?,
+                            ab,
+                            scene.width,
+                            scene.height,
+                            rect,
+                            None,
+                            &image,
+                            1.0,
+                            None,
                         )?;
                     }
                 }
@@ -3559,6 +3583,12 @@ fn compute_layer_bounds(
                             opacity,
                             clip,
                             ..
+                        }
+                        | DisplayCommand::ProjectedImage {
+                            rect,
+                            opacity,
+                            clip,
+                            ..
                         } => (
                             (*opacity > 0.0)
                                 .then(|| effective_rect_bounds(*rect, *clip, width, height))
@@ -3879,9 +3909,22 @@ mod tests {
                 DisplayCommand::RepeatedImage {
                     rect: Rect::new(10.0, 10.0, 29.0, 27.0)?,
                     tile: Rect::new(10.0, 10.0, 16.0, 16.0)?,
-                    image: img,
+                    image: Arc::clone(&img),
                     opacity: 0.7,
                     clip: None,
+                },
+                DisplayCommand::ProjectedImage {
+                    rect: Rect::new(0.0, 0.0, 32.0, 32.0)?,
+                    image: img,
+                    projection: crate::scene::Projection {
+                        to_plane: [1.0, 0.2, -4.0, 0.1, 1.0, -6.0, 0.004, 0.0, 1.0],
+                        depth: [0.0, 0.0, 1.0],
+                        area: Rect::new(0.0, 0.0, 22.0, 18.0)?,
+                        tile: Rect::new(0.0, 0.0, 22.0, 18.0)?,
+                        repeating: false,
+                    },
+                    opacity: 0.9,
+                    clip: Some(Rect::new(2.0, 3.0, 28.0, 25.0)?),
                 },
             ],
         )?;

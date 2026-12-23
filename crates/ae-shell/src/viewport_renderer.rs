@@ -4019,7 +4019,8 @@ fn command_bounds(cmd: &DisplayCommand) -> Option<Rect> {
         | DisplayCommand::LinearGradientRect { rect, clip, .. }
         | DisplayCommand::BackdropFilter { rect, clip, .. }
         | DisplayCommand::Image { rect, clip, .. }
-        | DisplayCommand::RepeatedImage { rect, clip, .. } => intersect_opt_rect(*rect, *clip),
+        | DisplayCommand::RepeatedImage { rect, clip, .. }
+        | DisplayCommand::ProjectedImage { rect, clip, .. } => intersect_opt_rect(*rect, *clip),
         DisplayCommand::FillPath { path, clip, .. }
         | DisplayCommand::FillGradient { path, clip, .. }
         | DisplayCommand::EndClipLayer { path, clip, .. } => path
@@ -4185,6 +4186,19 @@ fn translate_layer_or_media_command(
         } => DisplayCommand::Image {
             rect: shift_rect_by(*rect, dx, dy),
             image: Arc::clone(image),
+            opacity: *opacity,
+            clip: shift_clip(*clip),
+        },
+        DisplayCommand::ProjectedImage {
+            rect,
+            image,
+            projection,
+            opacity,
+            clip,
+        } => DisplayCommand::ProjectedImage {
+            rect: shift_rect_by(*rect, dx, dy),
+            image: Arc::clone(image),
+            projection: projection.translated(dx, dy),
             opacity: *opacity,
             clip: shift_clip(*clip),
         },

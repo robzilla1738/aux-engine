@@ -21,11 +21,13 @@
 //! - `grow` calls the page's own `window.__aePerfLabGrow` hook inside every
 //!   tab's renderer (the lab fixture builds its article content there, since
 //!   document markup over IPC is capped), answered by
-//!   `perf-lab grown tabs=<n> built_bytes=<sum> laid_out_px=<h> repainted=<r>
-//!   last_painted=<l>`, where `h` is the smallest height the built content was
-//!   laid out at in any tab, `r` counts the tabs whose pixels the content
-//!   changed and `l` those whose frame showed its last paragraph when the page
-//!   scrolled there.
+//!   `perf-lab grown tabs=<n> built_bytes=<sum> laid_out_px=<h> repainted=<r>`,
+//!   where `h` is the smallest height the built content was laid out at in any
+//!   tab and `r` counts the tabs whose pixels the content changed.
+//! - `check-last` scrolls every tab to its last built paragraph and back,
+//!   answered by `perf-lab checked tabs=<n> last_painted=<l>`, where `l`
+//!   counts the tabs whose frame showed that paragraph's text. The lab sends it
+//!   after sampling memory, which the scrolling would otherwise move.
 //! - `leak` retains one extra copy of the live document inside every tab
 //!   (the lab's checked-in negative control; never on any page-driven path),
 //!   answered by `perf-lab leaked tabs=<n> retained_bytes=<sum>`.
@@ -243,6 +245,7 @@ fn hold_loop(tabs: &mut [InteractiveBrowser]) -> Result<(), String> {
         match line.trim() {
             "exit" => return Ok(()),
             "grow" => emit(&grow_tabs(tabs)?)?,
+            "check-last" => emit(&check_last_paragraphs(tabs)?)?,
             "leak" => {
                 let retained = eval_sum_in_tabs(tabs, LEAK_ONE_DOCUMENT_JS, "leak")?;
                 emit(&format!(
@@ -264,20 +267,29 @@ fn grow_tabs(tabs: &mut [InteractiveBrowser]) -> Result<String, String> {
     let mut built: u64 = 0;
     let mut laid_out: Option<u64> = None;
     let mut repainted = 0_usize;
-    let mut last_painted = 0_usize;
     for browser in tabs.iter_mut() {
         let before = root_pixels(browser)?;
         built = built.saturating_add(grow_tab_content(browser)?);
         let height = eval_u64(browser, LAID_OUT_HEIGHT_JS, "content height")?;
         laid_out = Some(laid_out.map_or(height, |least| least.min(height)));
         repainted += usize::from(root_pixels(browser)? != before);
-        last_painted += usize::from(last_paragraph_painted(browser)?);
     }
     Ok(format!(
-        "perf-lab grown tabs={} built_bytes={built} laid_out_px={} repainted={repainted} \
-         last_painted={last_painted}",
+        "perf-lab grown tabs={} built_bytes={built} laid_out_px={} repainted={repainted}",
         tabs.len(),
         laid_out.unwrap_or(0)
+    ))
+}
+
+/// Counts the tabs that paint their last built paragraph.
+fn check_last_paragraphs(tabs: &mut [InteractiveBrowser]) -> Result<String, String> {
+    let mut painted = 0_usize;
+    for browser in tabs.iter_mut() {
+        painted += usize::from(last_paragraph_painted(browser)?);
+    }
+    Ok(format!(
+        "perf-lab checked tabs={} last_painted={painted}",
+        tabs.len()
     ))
 }
 

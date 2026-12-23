@@ -681,8 +681,6 @@ pub struct GrowReport {
     pub laid_out_px: u64,
     /// Tabs whose pixels the built content changed.
     pub repainted: u64,
-    /// Tabs whose frame showed the last paragraph once scrolled to it.
-    pub last_painted: u64,
 }
 
 impl GrowReport {
@@ -695,7 +693,6 @@ impl GrowReport {
             built_bytes: field("built_bytes=")?,
             laid_out_px: field("laid_out_px=")?,
             repainted: field("repainted=")?,
-            last_painted: field("last_painted=")?,
         })
     }
 }
@@ -818,8 +815,7 @@ impl AuxTabsSession {
         if report.built_bytes == 0 {
             return Err(harness("fixture page built zero content bytes"));
         }
-        let tabs = self.tabs as u64;
-        if report.laid_out_px == 0 || report.repainted != tabs || report.last_painted != tabs {
+        if report.laid_out_px == 0 || report.repainted != self.tabs as u64 {
             return Err(harness(format!(
                 "content was not laid out and painted in every tab: {line:?}"
             )));
@@ -841,6 +837,27 @@ impl AuxTabsSession {
             .and_then(|(_, bytes)| bytes.trim().parse::<u64>().ok())
             .ok_or_else(|| harness(format!("unparsable leak answer {line:?}")))?;
         Ok(retained)
+    }
+
+    /// Confirms that every tab paints the last paragraph it built. It scrolls
+    /// each tab there and back, so it runs after memory has been sampled.
+    ///
+    /// # Errors
+    /// Returns [`MemoryError::Harness`] on protocol failure, or when a tab's
+    /// frame lacks the paragraph.
+    pub fn check_last_painted(&mut self) -> Result<(), MemoryError> {
+        self.send("check-last")?;
+        let line = self.await_line_with("perf-lab checked ")?;
+        let painted = line
+            .rsplit_once("last_painted=")
+            .and_then(|(_, count)| count.trim().parse::<usize>().ok());
+        if painted == Some(self.tabs) {
+            Ok(())
+        } else {
+            Err(harness(format!(
+                "a tab did not paint its last paragraph: {line:?}"
+            )))
+        }
     }
 
     /// Confirms that the renderer of every tab is still running. A renderer
@@ -1376,6 +1393,7 @@ pub fn measure_aux_tabs(
     }
     let settled = settle_tree_pss(session.shell_pid, settle)?;
     session.every_renderer_runs()?;
+    session.check_last_painted()?;
     session.shutdown()?;
     Ok(MemoryRow {
         tabs,
@@ -1658,7 +1676,6 @@ mod tests {
         // Built content is on the page, not held in a detached element.
         assert!(report.laid_out_px > 768, "{report:?}");
         assert_eq!(report.repainted, 2);
-        assert_eq!(report.last_painted, 2);
         let grown = settle_tree_pss(session.shell_pid, &settle)?;
         // The renderers hold the content, so a sampler that sees only the
         // root process cannot account for it.
@@ -1668,6 +1685,7 @@ mod tests {
             "tree PSS {} is not {built} bytes above the root process's {root_only}",
             grown.bytes
         );
+        session.check_last_painted()?;
         let retained = session.leak_one_document_per_tab()?;
         assert!(retained >= two_tabs_content / 2);
         let leaked = settle_tree_pss(session.shell_pid, &settle)?;

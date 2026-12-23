@@ -17,6 +17,7 @@ pub mod display;
 pub mod lower;
 mod lower_3d;
 pub mod properties;
+mod surface_3d;
 
 pub use builder::effects::{
     AnimatedLocalTransform, AnimatedPropertyHandles, resolve_animated_property_values,

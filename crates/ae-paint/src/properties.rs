@@ -1209,6 +1209,11 @@ impl EffectTree {
         Ok(id)
     }
 
+    /// Applies `change` to every registered group mask.
+    pub(crate) fn map_masks(&mut self, change: impl FnMut(&mut GroupMask)) {
+        self.masks.iter_mut().for_each(change);
+    }
+
     /// Looks up a registered group mask by id.
     #[must_use]
     pub fn mask(&self, id: u32) -> Option<&GroupMask> {

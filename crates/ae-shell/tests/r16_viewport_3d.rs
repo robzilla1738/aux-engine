@@ -32,8 +32,10 @@ fn differing_pixels(a: &ae_raster::Image, b: &ae_raster::Image) -> usize {
         return usize::MAX;
     }
     a.pixels
-        .chunks_exact(4)
-        .zip(b.pixels.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels.as_chunks::<4>().0)
         .filter(|(x, y)| x != y)
         .count()
 }
@@ -93,8 +95,9 @@ fn animated_3d_transforms_never_reuse_a_stale_sprite() -> Result<()> {
         ["0%:10", "20%:30", "40%:50", "60%:70", "80%:40", "100%:20"]
             .iter()
             .filter_map(|step| step.split_once(':'))
-            .map(|(at, deg)| format!("{at}{{transform:{}}}", functions.replace('$', deg)))
-            .collect()
+            .fold(String::new(), |frames, (at, deg)| {
+                frames + at + "{transform:" + &functions.replace('$', deg) + "}"
+            })
     };
     let spin = "from{transform:perspective(400px) rotateY(0deg)}
                 to{transform:perspective(400px) rotateY(170deg)}";
@@ -131,6 +134,17 @@ fn animated_3d_transforms_never_reuse_a_stale_sprite() -> Result<()> {
         ("step2d_control", keyframes(&stepped("rotate($deg)"), "")),
         ("spin", keyframes(spin, "")),
         ("cube", cube),
+        // A sprite cached while the box only translated must not be reused
+        // once it turns out of its plane, under a perspective that has no 2D
+        // form.
+        (
+            "translate_then_3d",
+            keyframes(
+                "0%{transform:translateX(0px)}50%{transform:translateX(40px)}
+                 100%{transform:translateX(40px) perspective(400px) rotateY(60deg)}",
+                "",
+            ),
+        ),
         ("flat_to_3d", flat_to_3d.to_owned()),
         ("child_translate_z", child_translate_z.to_owned()),
         (
@@ -193,7 +207,18 @@ fn hoisted_boxes_join_the_rendering_context_of_their_dom_parent() -> Result<()> 
          .abspos{position:absolute;top:0;left:0;transform:translateZ(20px);background:red}
          .sibling{position:absolute;top:0;left:0;transform:translateZ(10px);background:green}</style>
          <div class=cb><div class=parent><div class=abspos></div></div><div class=sibling></div></div>";
-    assert_matches_cold(&[("abspos_dom_parent", body.to_owned())])
+    assert_matches_cold(&[("abspos_dom_parent", body.to_owned())])?;
+    // And both are right: the box is positioned against the context root, but
+    // its DOM parent is flat, so it stays behind the sibling plane.
+    let mut options = RenderOptions::new(200.0);
+    options.viewport_height = 120.0;
+    options.canvas_covers_viewport = true;
+    options.system_fonts = false;
+    let mut document = Document::new()?;
+    document.set_document_html(&format!("<!doctype html><body style='margin:0'>{body}"))?;
+    let image = render_live_document_view(&document, &options)?.image;
+    assert_eq!(image.pixel(50, 50), Some([0, 128, 0, 255]));
+    Ok(())
 }
 
 #[test]
@@ -235,5 +260,27 @@ fn window_hit_testing_follows_the_projection_and_depth() -> Result<()> {
     assert_eq!(hit(280.0, 90.0)?.as_deref(), Some("tilted"));
     assert_ne!(hit(110.0, 90.0)?.as_deref(), Some("tilted"));
     assert_eq!(hit(50.0, 250.0)?.as_deref(), Some("near"));
+    Ok(())
+}
+
+/// Spec: CSS Transforms 2 §4. An inline element in a 3D context is flat unless
+/// it says otherwise, so what it holds stays in its plane.
+#[test]
+fn an_inline_child_of_a_3d_context_flattens_its_descendants() -> Result<()> {
+    let body =
+        "<div style='transform-style:preserve-3d;position:relative;width:100px;height:100px'>
+         <span style='opacity:0.99'><span style='display:inline-block;width:100px;height:100px;
+             background:red;transform:translateZ(50px)'></span></span>
+         <div style='position:absolute;left:0;top:0;width:100px;height:100px;background:blue;
+             transform:translateZ(20px)'></div></div>";
+    assert_matches_cold(&[("inline_child", body.to_owned())])?;
+    let mut options = RenderOptions::new(200.0);
+    options.viewport_height = 120.0;
+    options.canvas_covers_viewport = true;
+    options.system_fonts = false;
+    let mut document = Document::new()?;
+    document.set_document_html(&format!("<!doctype html><body style='margin:0'>{body}"))?;
+    let image = render_live_document_view(&document, &options)?.image;
+    assert_eq!(image.pixel(50, 50), Some([0, 0, 255, 255]));
     Ok(())
 }

@@ -1019,6 +1019,9 @@ impl Recorder<'_> {
                         {
                             installed.own.effect = eff_id;
                             installed.children.effect = eff_id;
+                            self.properties
+                                .group_spaces
+                                .insert(eff_id, installed.own.transform);
                             self.property_diagnostics.effect_nodes += 1;
                             group_masked = true;
                         }

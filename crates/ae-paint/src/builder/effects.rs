@@ -489,6 +489,7 @@ pub(crate) fn install(
                     .insert_full(current, *opacity, FilterEffect::None, *blend_mode, None)
             {
                 current = id;
+                trees.group_spaces.insert(id, installed.own.transform);
                 diagnostics.effect_nodes += 1;
             } else {
                 diagnostics.property_node_failures += 1;
@@ -511,6 +512,7 @@ pub(crate) fn install(
                         .insert_full(current, node_opacity, *filter, node_blend, None)
                 {
                     current = id;
+                    trees.group_spaces.insert(id, installed.own.transform);
                     diagnostics.effect_nodes += 1;
                 } else {
                     diagnostics.property_node_failures += 1;

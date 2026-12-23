@@ -3,6 +3,7 @@
 //! Spec: Aux Engine SPEC §13 (cached per-box display items); CSS Geometry
 //! Interfaces 1 §5 (hit-test coordinate spaces).
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use ae_base::NodeSlot;
@@ -234,6 +235,9 @@ pub struct PaintPropertyTrees {
     pub effects: EffectTree,
     /// Scroll tree.
     pub scrolls: ScrollTree,
+    /// The transform node of the element that owns each group effect, the
+    /// plane its filters and masks apply in.
+    pub group_spaces: HashMap<EffectNodeId, TransformNodeId>,
 }
 
 impl Default for PaintPropertyTrees {
@@ -251,6 +255,7 @@ impl PaintPropertyTrees {
             clips: ClipTree::new(),
             effects: EffectTree::new(),
             scrolls: ScrollTree::new(),
+            group_spaces: HashMap::new(),
         }
     }
 

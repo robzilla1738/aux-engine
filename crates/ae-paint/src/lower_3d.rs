@@ -22,10 +22,10 @@ const PLANE_EPS: f32 = 1.0e-3;
 const MAX_BSP_DEPTH: usize = 32;
 /// Maximum total polygon fragments produced by BSP plane splitting.
 const MAX_BSP_FRAGMENTS: usize = 1024;
-/// Pixel budget for one perspective-warp working buffer. A projection whose
-/// screen bounds exceed it is drawn in horizontal strips of at most this many
-/// pixels each, so no image is ever dropped and peak extra memory stays
-/// bounded by one strip (the strips together cover at most the scene).
+/// Pixel budget for one perspective-warp buffer. A projection whose screen
+/// bounds exceed it is drawn as horizontal strips of at most this many pixels
+/// each, so no image is ever dropped. The strips stay in the scene until it is
+/// rasterized: one projected image costs its screen bounds, at most the scene.
 const MAX_WARP_PIXELS: usize = 4_194_304;
 
 /// A single item participating in a `preserve-3d` rendering context.

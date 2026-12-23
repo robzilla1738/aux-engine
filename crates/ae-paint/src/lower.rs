@@ -228,6 +228,24 @@ pub fn lower_display_list_with_text_scaled(
     )
 }
 
+/// The device scale as `f32` and the scene's device extent.
+fn scaled_scene(width: u32, height: u32, device_scale: f64) -> Result<(f32, u32, u32), PaintError> {
+    #[allow(clippy::cast_possible_truncation)]
+    let scale = device_scale as f32;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(PaintError::Validation("device_scale overflows f32".into()));
+    }
+    if (device_scale - 1.0).abs() > f64::EPSILON {
+        Ok((
+            scale,
+            scale_dimension(width, device_scale)?,
+            scale_dimension(height, device_scale)?,
+        ))
+    } else {
+        Ok((scale, width, height))
+    }
+}
+
 fn scale_dimension(dim: u32, scale: f64) -> Result<u32, PaintError> {
     if dim == 0 {
         return Ok(0);
@@ -324,22 +342,43 @@ fn lower_with(
     trees: &PaintPropertyTrees,
     text: &mut dyn TextProvider,
 ) -> Result<DisplayScene, PaintError> {
-    #[allow(clippy::cast_possible_truncation)]
-    let scale_f32 = device_scale as f32;
-    if !scale_f32.is_finite() || scale_f32 <= 0.0 {
-        return Err(PaintError::Validation("device_scale overflows f32".into()));
-    }
+    lower_surface(
+        (width, height),
+        device_scale,
+        background,
+        display_list,
+        trees,
+        0,
+        text,
+    )
+}
+
+/// [`lower_display_list_with_text_scaled`] for a scene `depth` 3D surfaces
+/// inside the page's.
+pub(crate) fn lower_surface(
+    (width, height): (u32, u32),
+    device_scale: f64,
+    background: LinearColor,
+    display_list: &DisplayList,
+    trees: &PaintPropertyTrees,
+    depth: u32,
+    text: &mut dyn TextProvider,
+) -> Result<DisplayScene, PaintError> {
+    let (scale_f32, scene_w, scene_h) = scaled_scene(width, height, device_scale)?;
     let has_scale = (device_scale - 1.0).abs() > f64::EPSILON;
-    let (scene_w, scene_h) = if has_scale {
-        (
-            scale_dimension(width, device_scale)?,
-            scale_dimension(height, device_scale)?,
-        )
-    } else {
-        (width, height)
-    };
     let scale_tx = AffineTransform::scale(scale_f32, scale_f32);
     let layers = isolation_layers(display_list, trees)?;
+    let extent = crate::surface_3d::SceneExtent {
+        width: scene_w,
+        height: scene_h,
+        scale: scale_f32,
+        depth,
+    };
+    let flattened = crate::surface_3d::flatten_planes(display_list, trees, &layers, extent, text)?;
+    let (display_list, trees, layers) = match &flattened {
+        Some(planes) => (&planes.list, &planes.trees, &planes.layers),
+        None => (display_list, trees, &layers),
+    };
     let mut commands = Vec::with_capacity(display_list.items.len());
     let mut cursor = LayerCursor::default();
     let mut caches = LowerCaches::new();
@@ -363,7 +402,7 @@ fn lower_with(
                 scene_w,
                 scene_h,
                 trees,
-                &layers,
+                layers,
                 &mut caches,
                 &mut cursor,
                 &mut last_scope,
@@ -377,13 +416,13 @@ fn lower_with(
             has_scale,
             scale_tx,
             trees,
-            &layers,
+            layers,
             &mut caches,
             &mut cursor,
             &mut last_scope,
             &mut commands,
         )?;
-        let opacity = caches.baked_opacity(trees, item.effect, &layers)?;
+        let opacity = caches.baked_opacity(trees, item.effect, layers)?;
         let item_clip = if resolved_clip.complex.is_empty() {
             resolved_clip.rect
         } else {
@@ -399,7 +438,7 @@ fn lower_with(
                 scene_w,
                 scene_h,
                 trees,
-                &layers,
+                layers,
                 text,
                 &mut commands,
             )?;
@@ -412,7 +451,7 @@ fn lower_with(
             opacity,
             item_clip,
             trees,
-            &layers,
+            layers,
             text,
             &mut commands,
         )?;
@@ -1465,7 +1504,7 @@ fn face_description(face: &FontFaceId) -> String {
     )
 }
 
-fn isolation_layers(
+pub(crate) fn isolation_layers(
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
 ) -> Result<HashSet<EffectNodeId>, PaintError> {

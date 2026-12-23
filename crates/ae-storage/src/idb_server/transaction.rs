@@ -215,7 +215,7 @@ fn change_schema(view: &mut View<'_>, meta: &mut DatabaseMeta, op: Op) -> OpResu
                 unique,
                 multi_entry,
             };
-            found.next_index += 1;
+            found.next_index = following(found.next_index)?;
             found.indexes.push(index.clone());
             let target = Target {
                 database,
@@ -255,6 +255,11 @@ fn change_schema(view: &mut View<'_>, meta: &mut DatabaseMeta, op: Op) -> OpResu
     }
 }
 
+/// The next store or index number; numbers are never reused.
+fn following(number: u32) -> OpResult<u32> {
+    number.checked_add(1).ok_or(ErrorKind::Unknown)
+}
+
 fn create_store(
     meta: &mut DatabaseMeta,
     name: Name,
@@ -272,7 +277,7 @@ fn create_store(
         auto_increment,
         indexes: Vec::new(),
     });
-    meta.next_store += 1;
+    meta.next_store = following(meta.next_store)?;
     Ok(())
 }
 

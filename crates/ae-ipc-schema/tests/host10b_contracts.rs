@@ -127,6 +127,18 @@ impl storage::ClientToStorageHandler for StorageSink {
     fn on_credit(&mut self, _req_id: StorageReqId, _amount: u64) -> Result<(), Self::Error> {
         Ok(())
     }
+    fn on_idb(
+        &mut self,
+        _req_id: StorageReqId,
+        _page: u64,
+        _chunk: Vec<u8>,
+        _last: bool,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn on_idb_more(&mut self, _req_id: StorageReqId) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 impl storage::StorageToClientHandler for StorageSink {
@@ -174,6 +186,14 @@ impl storage::StorageToClientHandler for StorageSink {
         _req_id: StorageReqId,
         _code: storage::StorageErrorCode,
         _detail: String,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn on_idb_events(
+        &mut self,
+        _req_id: StorageReqId,
+        _chunk: Vec<u8>,
+        _last: bool,
     ) -> Result<(), Self::Error> {
         Ok(())
     }

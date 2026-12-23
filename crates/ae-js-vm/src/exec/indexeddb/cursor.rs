@@ -10,8 +10,8 @@ use super::convert::js_to_encoded_key;
 use super::events::{cache_get, cache_proto, id_slot, new_request, set_id_slot, set_pending};
 use super::install::{KEY_CURSOR_PROTO, KEY_CURSOR_VALUE_PROTO};
 use super::store::{
-    clone_value, data_request, direction_name, place, require_active, require_writable, serialize,
-    unsigned_long,
+    Handle, clone_value, data_request, direction_name, existing, place, require_active,
+    require_writable, serialize, source, unsigned_long,
 };
 use super::*;
 use crate::cell::KIND_ORDINARY;
@@ -65,12 +65,13 @@ fn require_cursor<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Id, Fail<
 pub(super) fn open<'gc>(
     vm: &mut Interp<'gc>,
     source_object: Val<'gc>,
-    txn: u64,
+    handle: Handle,
     source: Source,
     range: IdbKeyRange,
     direction: Direction,
     with_value: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    let txn = handle.txn;
     let proto = cache_proto(
         vm,
         if with_value {
@@ -103,7 +104,7 @@ pub(super) fn open<'gc>(
             txn,
             request: id,
             request_key: key.clone(),
-            source: source.clone(),
+            source: handle,
             range: range.clone(),
             direction,
             with_value,
@@ -162,45 +163,33 @@ fn usable<'gc>(vm: &mut Interp<'gc>, id: Id, writes: bool) -> Result<Standing, F
     let Some(cursor) = vm.idb.cursors.get(&id.cursor) else {
         return Err(without_value(vm));
     };
-    let standing = Standing {
-        direction: cursor.direction,
-        indexed: cursor.source.index.is_some(),
-        key_only: !cursor.with_value,
-        position: cursor.position.clone().filter(|_| cursor.got_value),
-        source: cursor.source.clone(),
-    };
-    let exists = vm
-        .idb
-        .transactions
-        .get(&id.txn)
-        .and_then(|txn| vm.idb.connections.get(&txn.connection))
-        .and_then(|c| {
-            c.stores
-                .iter()
-                .find(|s| s.schema.name == standing.source.store)
-        })
-        .is_some_and(|store| {
-            standing
-                .source
-                .index
-                .as_ref()
-                .is_none_or(|name| store.indexes.iter().any(|i| &i.schema.name == name))
-        });
-    if !exists {
+    let (handle, direction, key_only) = (cursor.source, cursor.direction, !cursor.with_value);
+    let position = cursor.position.clone().filter(|_| cursor.got_value);
+    if existing(&vm.idb, handle).is_none() {
         return Err(deleted(vm));
     }
-    Ok(standing)
+    Ok(Standing {
+        direction,
+        indexed: handle.index.is_some(),
+        key_only,
+        position,
+        source: source(vm, handle)?,
+    })
 }
 
 /// Queues the cursor's request again for the next step.
 fn step<'gc>(vm: &mut Interp<'gc>, id: Id, seek: Seek) -> Result<Val<'gc>, Fail<'gc>> {
+    let Some(handle) = vm.idb.cursors.get(&id.cursor).map(|cursor| cursor.source) else {
+        return Err(without_value(vm));
+    };
+    let source = source(vm, handle)?;
     let Some(cursor) = vm.idb.cursors.get_mut(&id.cursor) else {
         return Err(without_value(vm));
     };
     cursor.got_value = false;
     let (request, key) = (cursor.request, cursor.request_key.clone());
     let op = Op::Iterate {
-        source: cursor.source.clone(),
+        source,
         range: cursor.range.clone(),
         direction: cursor.direction,
         seek,
@@ -341,15 +330,10 @@ fn update<'gc>(
     let primary = current(vm, &standing)?;
     let key_path = vm
         .idb
-        .transactions
-        .get(&id.txn)
-        .and_then(|txn| vm.idb.connections.get(&txn.connection))
-        .and_then(|c| {
-            c.stores
-                .iter()
-                .find(|s| s.schema.name == standing.source.store)
-        })
-        .and_then(|store| store.schema.key_path.clone());
+        .cursors
+        .get(&id.cursor)
+        .and_then(|cursor| existing(&vm.idb, cursor.source))
+        .and_then(|(store, _)| store.schema.key_path.clone());
     let (graph, root) = clone_value(vm, id.txn, value)?;
     let key = if let Some(path) = key_path {
         let own = path

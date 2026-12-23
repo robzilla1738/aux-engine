@@ -330,7 +330,7 @@ struct Cursor {
     txn: u64,
     request: u64,
     request_key: String,
-    source: Source,
+    source: store::Handle,
     range: ae_storage::IdbKeyRange,
     direction: ae_storage::idb::Direction,
     with_value: bool,

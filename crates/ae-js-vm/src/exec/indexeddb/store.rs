@@ -630,7 +630,7 @@ fn open_cursor<'gc>(
     let direction = parse_direction(vm, direction)?;
     let source = require_usable(vm, handle)?;
     let range = js_to_key_range(vm, query)?;
-    super::cursor::open(vm, this, handle.txn, source, range, direction, with_value)
+    super::cursor::open(vm, this, handle, source, range, direction, with_value)
 }
 
 // ---------- Schema ----------

@@ -16,7 +16,6 @@ use super::events::{
 use super::install::{KEY_DB_PROTO, KEY_TX_PROTO};
 use super::store::{store_handle, string_list};
 use super::*;
-use crate::cell::KIND_DOM_COLLECTION;
 
 pub(super) fn call<'gc>(
     vm: &mut Interp<'gc>,
@@ -497,12 +496,7 @@ fn transaction_store_names<'gc>(
     if let Some(names) = upgrading {
         return string_list(vm, names);
     }
-    let list = vm.get_str(this, "\0idb.scope")?;
-    debug_assert!(
-        list.cell
-            .is_some_and(|cell| vm.kind(cell).is_ok_and(|kind| kind == KIND_DOM_COLLECTION))
-    );
-    Ok(list)
+    vm.get_str(this, "\0idb.scope")
 }
 
 fn object_store<'gc>(

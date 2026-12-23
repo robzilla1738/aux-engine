@@ -11,10 +11,12 @@ use ae_base::NodeSlot;
 
 pub mod capture;
 pub mod dispatch;
+pub mod edit;
 pub mod hit_test;
 
 pub use capture::{CaptureTransition, PointerCaptureTable};
 pub use dispatch::{DispatchOutcome, InputDispatcher, wheel_pixel_delta};
+pub use edit::TextEdit;
 pub use hit_test::{
     FocusCandidate, closest_link_slot, collect_focusables, hit_test_fragment, link_box_at_point,
 };
@@ -52,6 +54,22 @@ impl InputModifiers {
             | ((self.ctrl as u8) << 1)
             | ((self.meta as u8) << 2)
             | ((self.shift as u8) << 3)
+    }
+}
+
+/// The `buttons` bit of a DOM `button` number.
+///
+/// Spec: UI Events §5.3.1: the secondary button (`button` 2) is bit 2 and the
+/// auxiliary button (`button` 1) is bit 4.
+#[must_use]
+pub const fn buttons_for(button: u16) -> u16 {
+    match button {
+        0 => 1,
+        1 => 4,
+        2 => 2,
+        3 => 8,
+        4 => 16,
+        _ => 0,
     }
 }
 
@@ -351,6 +369,19 @@ pub trait InputEventSink {
         is_composing: bool,
         cancelable: bool,
     ) -> Result<bool, String>;
+
+    /// A text control's selection in UTF-16 units; `None` when the realm has
+    /// recorded none, which puts the caret at the end.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the realm cannot be entered.
+    fn text_selection(&mut self, target: NodeSlot) -> Result<Option<(u32, u32)>, String>;
+
+    /// Moves a text control's caret after a user edit.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the realm cannot be entered.
+    fn set_text_selection(&mut self, target: NodeSlot, caret: u32) -> Result<(), String>;
 
     /// Dispatches a trusted `FocusEvent`.
     ///

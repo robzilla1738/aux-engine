@@ -639,6 +639,8 @@ impl<'gc> Interp<'gc> {
         let Some(active) = self.dom_host_call(|host| host.focused_element())? else {
             return Ok(Val::null());
         };
+        // Focus deeper in a nested shadow tree is reported as that tree's host.
+        let active = self.dom_retarget_handle(active, Some(&root.to_string()))?;
         let mut seen = HashSet::new();
         let mut current = Some(active);
         while let Some(node) = current {

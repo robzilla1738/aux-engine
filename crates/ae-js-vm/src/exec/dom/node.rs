@@ -245,8 +245,7 @@ impl<'gc> Interp<'gc> {
 
     /// `HTMLElement.click()`.
     ///
-    /// Spec: WHATWG HTML §6.5 ("the `click()` method"). An element carrying a
-    /// `disabled` attribute — this tier's reading of a disabled form control —
+    /// Spec: WHATWG HTML §6.5 ("the `click()` method"). A disabled form control
     /// returns without firing, and a click listener that calls `click()` on the
     /// same element does not re-enter: each element has a click-in-progress flag,
     /// held here in a hidden handle-keyed object. The fired event is an untrusted
@@ -255,9 +254,7 @@ impl<'gc> Interp<'gc> {
     /// of its activation behavior.
     pub(crate) fn dom_click(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_element_handle(this)?;
-        let disabled = self
-            .dom_host_call(|host| host.get_attribute(handle, "disabled"))?
-            .is_some();
+        let disabled = self.dom_host_call(|host| host.disabled_control(handle))?;
         if disabled || self.dom_click_in_progress(handle)? {
             return Ok(Val::undef());
         }
@@ -343,10 +340,11 @@ impl<'gc> Interp<'gc> {
     /// to the body element and then the document element; a document with
     /// neither is `null`.
     pub(crate) fn dom_active_element(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let focused = self.dom_host_call(|host| host.focused_element())?;
         let handle = match focused {
-            Some(handle) => Some(handle),
+            // An element inside a shadow tree is reported as its host.
+            Some(handle) => Some(self.dom_retarget_handle(handle, Some(&document.to_string()))?),
             None => match self.dom_host_call(|host| host.body())? {
                 Some(body) => Some(body),
                 None => self.dom_host_call(|host| host.document_element())?,

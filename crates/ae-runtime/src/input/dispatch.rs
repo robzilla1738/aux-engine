@@ -14,6 +14,7 @@ use ae_base::NodeSlot;
 use ae_dom::Document;
 
 use super::capture::PointerCaptureTable;
+use super::edit::{self, TextEdit};
 use super::{
     InputEventSink, NativeCompositionAction, NativeCompositionEvent, NativeKeyAction,
     NativeKeyEvent, NativePointerAction, NativePointerEvent, NativeTouchEvent, NativeTouchPoint,
@@ -71,7 +72,8 @@ pub struct InputDispatcher {
     /// Active and pending pointer captures.
     pub capture: PointerCaptureTable,
     hovered: Option<NodeSlot>,
-    down_target: Option<NodeSlot>,
+    /// Press target and its ancestors, per `(pointer id, button)` still down.
+    pressed: BTreeMap<(i32, i32), Vec<NodeSlot>>,
     composing: bool,
     ime_preedit: String,
     active_touches: BTreeMap<i32, (NodeSlot, NativeTouchPoint)>,
@@ -106,7 +108,7 @@ impl InputDispatcher {
     pub fn reset(&mut self) {
         self.capture.clear();
         self.hovered = None;
-        self.down_target = None;
+        self.pressed.clear();
         self.composing = false;
         self.ime_preedit.clear();
         self.active_touches.clear();
@@ -236,7 +238,7 @@ impl InputDispatcher {
                 event.action,
                 NativePointerAction::Up | NativePointerAction::Cancel
             ) {
-                self.down_target = None;
+                self.pressed.remove(&(event.pointer_id, event.button));
                 let _ = self.capture.release_implicit(event.pointer_id);
             }
             return Ok(outcome);
@@ -244,6 +246,11 @@ impl InputDispatcher {
         let (x, y) = (event.sample.x, event.sample.y);
         match event.action {
             NativePointerAction::Down => {
+                // Recorded before any listener can move or remove the target,
+                // and even when canceled: canceling suppresses compatibility
+                // mouse events, not `click` (Pointer Events 3 §11).
+                self.pressed
+                    .insert((event.pointer_id, event.button), ancestors(doc, target));
                 outcome.changes.hover = self.update_hover(sink, doc, Some(target), event)?;
                 let ptr_ok = sink.pointer_event(target, "pointerdown", event, None, true, true)?;
                 let mouse_ok = if event.is_primary && ptr_ok {
@@ -265,7 +272,6 @@ impl InputDispatcher {
                 };
                 outcome.allowed = ptr_ok && mouse_ok;
                 if outcome.allowed {
-                    self.down_target = Some(target);
                     outcome.changes.focus = self.set_focus(sink, doc, Some(target), false)?;
                 }
             }
@@ -292,11 +298,11 @@ impl InputDispatcher {
                 outcome.allowed = ptr_ok && mouse_ok;
             }
             NativePointerAction::Up => {
-                self.pointer_up(sink, target, event, &mut outcome)?;
+                self.pointer_up(sink, doc, target, event, &mut outcome)?;
             }
             NativePointerAction::Cancel => {
                 let _ = sink.pointer_event(target, "pointercancel", event, None, true, false)?;
-                self.down_target = None;
+                self.pressed.retain(|(id, _), _| *id != event.pointer_id);
                 if let Some(lost) = self.capture.release_implicit(event.pointer_id) {
                     let _ =
                         sink.pointer_event(lost, "lostpointercapture", event, None, true, false)?;
@@ -315,16 +321,22 @@ impl InputDispatcher {
     }
 
     /// The `pointerup` tail of [`Self::dispatch_pointer`]: `pointerup`,
-    /// `mouseup`, `click`/`auxclick`/`dblclick` on the down target, implicit
-    /// capture release, and the activation target.
+    /// `mouseup`, `click`/`auxclick`/`dblclick`, implicit capture release, and
+    /// the activation target.
+    ///
+    /// Spec: UI Events §5.3 and Pointer Events 3 §11: the click target is the
+    /// nearest common inclusive ancestor of the press and release targets.
     fn pointer_up(
         &mut self,
         sink: &mut dyn InputEventSink,
+        doc: &RefCell<Document>,
         target: NodeSlot,
         event: &NativePointerEvent,
         outcome: &mut DispatchOutcome,
     ) -> Result<(), String> {
         let (x, y) = (event.sample.x, event.sample.y);
+        let released = ancestors(doc, target);
+        let pressed = self.pressed.remove(&(event.pointer_id, event.button));
         let ptr_ok = sink.pointer_event(target, "pointerup", event, None, true, true)?;
         let mouse_ok = if event.is_primary {
             sink.mouse_event(
@@ -344,13 +356,23 @@ impl InputDispatcher {
             ptr_ok
         };
         let mut click_ok = true;
-        if event.is_primary && event.click_count >= 1 {
+        // A press in another document, or one whose whole chain has left the
+        // tree, has no common ancestor and therefore no click.
+        let click_target = pressed.and_then(|chain| {
+            let document = doc.try_borrow().ok()?;
+            chain.into_iter().find(|node| {
+                released.contains(node) && document.is_connected(*node).unwrap_or(false)
+            })
+        });
+        if let Some(click_target) = click_target
+            && event.is_primary
+            && event.click_count >= 1
+        {
             let click_type = if event.button == 0 {
                 "click"
             } else {
                 "auxclick"
             };
-            let click_target = self.down_target.unwrap_or(target);
             click_ok = sink.mouse_event(
                 click_target,
                 click_type,
@@ -383,7 +405,6 @@ impl InputDispatcher {
                 outcome.activation_target = Some(click_target);
             }
         }
-        self.down_target = None;
         if let Some(lost) = self.capture.release_implicit(event.pointer_id) {
             let _ = sink.pointer_event(lost, "lostpointercapture", event, None, true, false)?;
             outcome.capture_transitions += 1;
@@ -511,54 +532,25 @@ impl InputDispatcher {
         if event.action != NativeKeyAction::Down || !key_ok {
             return Ok(outcome);
         }
-        if !event.text.is_empty() && !event.modifiers.ctrl && !event.modifiers.meta {
-            let before_ok = sink.input_event(
+        let typed = !event.text.is_empty() && !event.modifiers.ctrl && !event.modifiers.meta;
+        if typed && edit::accepts_text(doc, target) {
+            outcome.changes.edited = apply_edit(
+                sink,
+                doc,
                 target,
-                "beforeinput",
-                Some(&event.text),
+                TextEdit::Insert(&event.text),
                 "insertText",
                 event.is_composing,
-                true,
             )?;
-            if before_ok
-                && doc
-                    .try_borrow_mut()
-                    .is_ok_and(|mut d| insert_user_text(&mut d, target, &event.text))
-            {
-                outcome.changes.edited = true;
-                let _ = sink.input_event(
-                    target,
-                    "input",
-                    Some(&event.text),
-                    "insertText",
-                    event.is_composing,
-                    false,
-                )?;
-            }
-        } else if event.key == "Backspace" {
-            let before_ok = sink.input_event(
+        } else if event.key == "Backspace" && edit::accepts_text(doc, target) {
+            outcome.changes.edited = apply_edit(
+                sink,
+                doc,
                 target,
-                "beforeinput",
-                None,
+                TextEdit::DeleteBackward,
                 "deleteContentBackward",
                 event.is_composing,
-                true,
             )?;
-            if before_ok
-                && doc
-                    .try_borrow_mut()
-                    .is_ok_and(|mut d| delete_user_char_back(&mut d, target))
-            {
-                outcome.changes.edited = true;
-                let _ = sink.input_event(
-                    target,
-                    "input",
-                    None,
-                    "deleteContentBackward",
-                    event.is_composing,
-                    false,
-                )?;
-            }
         } else if event.key == "Enter" || event.key == " " {
             let click_ok = sink.mouse_event(
                 target,
@@ -619,30 +611,15 @@ impl InputDispatcher {
                     self.ime_preedit.clear();
                     event.text.clone()
                 };
-                if !committed.is_empty() {
-                    let before_ok = sink.input_event(
+                if !committed.is_empty() && edit::accepts_text(doc, target) {
+                    outcome.changes.edited = apply_edit(
+                        sink,
+                        doc,
                         target,
-                        "beforeinput",
-                        Some(&committed),
+                        TextEdit::Insert(&committed),
                         "insertCompositionText",
                         true,
-                        true,
                     )?;
-                    if before_ok
-                        && doc
-                            .try_borrow_mut()
-                            .is_ok_and(|mut d| insert_user_text(&mut d, target, &committed))
-                    {
-                        outcome.changes.edited = true;
-                        let _ = sink.input_event(
-                            target,
-                            "input",
-                            Some(&committed),
-                            "insertCompositionText",
-                            false,
-                            false,
-                        )?;
-                    }
                 }
                 self.composing = false;
                 let _ = sink.composition_event(target, "compositionend", &committed)?;
@@ -657,74 +634,62 @@ impl InputDispatcher {
     }
 }
 
-/// Appends user text to an `<input>`/`<textarea>` or `contenteditable` target.
-pub fn insert_user_text(document: &mut Document, target: NodeSlot, text: &str) -> bool {
-    document.set_user_activation(true);
-    let Ok(tag) = document.element_local_name(target) else {
-        return false;
+/// `target` and its ancestors along the event path, innermost first.
+///
+/// Spec: WHATWG DOM §2.9 "get the parent": the assigned slot, else the parent,
+/// and the host above a shadow root. Only elements can receive a `click`.
+fn ancestors(doc: &RefCell<Document>, target: NodeSlot) -> Vec<NodeSlot> {
+    let Ok(document) = doc.try_borrow() else {
+        return Vec::new();
     };
-    if matches!(tag, "input" | "textarea") {
-        let mut next = document
-            .control_value(target)
-            .or_else(|_| {
-                document
-                    .attribute(target, "value")
-                    .map(|opt| opt.unwrap_or("").to_owned())
-            })
-            .unwrap_or_default();
-        next.push_str(text);
-        return document
-            .set_control_value_from_user(target, &next)
-            .or_else(|_| document.set_attribute(target, "value", &next))
-            .is_ok();
-    }
-    if !document.is_editable(target).unwrap_or(false) {
-        return false;
-    }
-    match document.first_child(target) {
-        Ok(Some(child)) if document.node_name(child).ok().as_deref() == Some("#text") => {
-            let mut next = document.text_content(child).unwrap_or_default();
-            next.push_str(text);
-            document.set_text_content(child, &next).is_ok()
+    let mut chain = Vec::new();
+    let mut current = Some(target);
+    while let Some(node) = current {
+        if document.node_type(node).ok() == Some(1) {
+            chain.push(node);
         }
-        _ => document
-            .create_text(text)
-            .and_then(|child| document.append_child(target, child).map(|_| ()))
-            .is_ok(),
+        current = document
+            .assigned_slot_node(node)
+            .ok()
+            .flatten()
+            .or_else(|| document.parent(node).ok().flatten())
+            .or_else(|| document.shadow_host(node).ok().flatten());
     }
+    chain
 }
 
-/// Removes one character from an `<input>`/`<textarea>` or `contenteditable` target.
-pub fn delete_user_char_back(document: &mut Document, target: NodeSlot) -> bool {
-    document.set_user_activation(true);
-    let Ok(tag) = document.element_local_name(target) else {
-        return false;
+/// Fires `beforeinput`, performs the edit at the caret, and fires `input`.
+///
+/// Spec: UI Events §5.5 and Input Events 2. Returns whether text changed.
+fn apply_edit(
+    sink: &mut dyn InputEventSink,
+    doc: &RefCell<Document>,
+    target: NodeSlot,
+    change: TextEdit<'_>,
+    input_type: &str,
+    is_composing: bool,
+) -> Result<bool, String> {
+    let data = match change {
+        TextEdit::Insert(text) => Some(text),
+        TextEdit::DeleteBackward => None,
     };
-    if matches!(tag, "input" | "textarea") {
-        let mut next = document
-            .control_value(target)
-            .or_else(|_| {
-                document
-                    .attribute(target, "value")
-                    .map(|opt| opt.unwrap_or("").to_owned())
-            })
-            .unwrap_or_default();
-        if next.pop().is_none() {
-            return false;
-        }
-        return document
-            .set_control_value_from_user(target, &next)
-            .or_else(|_| document.set_attribute(target, "value", &next))
-            .is_ok();
+    if !sink.input_event(target, "beforeinput", data, input_type, is_composing, true)? {
+        return Ok(false);
     }
-    if let Ok(Some(child)) = document.first_child(target)
-        && document.node_name(child).ok().as_deref() == Some("#text")
-    {
-        let mut next = document.text_content(child).unwrap_or_default();
-        if next.pop().is_none() {
-            return false;
-        }
-        return document.set_text_content(child, &next).is_ok();
+    let selection = sink.text_selection(target)?;
+    let Ok(mut document) = doc.try_borrow_mut() else {
+        return Ok(false);
+    };
+    let edited = edit::apply(&mut document, target, change, selection);
+    drop(document);
+    let Some(edited) = edited else {
+        return Ok(false);
+    };
+    if let Some(caret) = edited.caret {
+        sink.set_text_selection(target, caret)?;
     }
-    false
+    // A committed composition is over by the time its `input` event fires.
+    let composing = is_composing && input_type != "insertCompositionText";
+    let _ = sink.input_event(target, "input", data, input_type, composing, false)?;
+    Ok(true)
 }

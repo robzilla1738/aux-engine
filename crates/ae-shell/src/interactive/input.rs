@@ -90,18 +90,6 @@ impl InteractiveBrowser {
         self.link_for_dom_hit(&hit)
     }
 
-    /// Resolves the hit's nearest link into a click navigation.
-    fn resolved_hit_navigation(
-        &self,
-        hit: &DomHit,
-    ) -> Result<Option<ClickNavigation>, InteractionError> {
-        let Some(href) = hit.href.as_deref() else {
-            return Ok(None);
-        };
-        let frame_url = self.frame_ref(hit.frame_id)?.url.clone();
-        Ok(resolve_click_navigation(&frame_url, href, None))
-    }
-
     /// Resolves the hit's nearest link against its frame URL.
     fn link_for_dom_hit(&self, hit: &DomHit) -> Result<Option<String>, InteractionError> {
         let Some(href) = hit.href.as_deref() else {
@@ -411,17 +399,6 @@ impl InteractiveBrowser {
             0,
         )?;
         let applied = step.changed;
-        let target_element = hit
-            .element
-            .or_else(|| down.as_ref().and_then(|d| d.element));
-        let Some(element) = target_element else {
-            return Ok(ClickOutcome {
-                navigation: self.resolved_hit_navigation(&hit)?,
-                hit,
-                activated: applied,
-                applied,
-            });
-        };
         let frame_id = hit.frame_id;
         let has_drag_selection = dragging && !self.child_state(frame_id)?.selected_text.is_empty();
         if has_drag_selection {
@@ -438,7 +415,7 @@ impl InteractiveBrowser {
             .or_else(|| self.frame_location_href(frame_id));
         let activated = step.allowed;
         let mut navigation = if activated {
-            self.activation_target(frame_id, element)?
+            self.click_activation(frame_id)?
         } else {
             None
         };
@@ -507,18 +484,11 @@ impl InteractiveBrowser {
     pub fn click_at(&mut self, root_x: f32, root_y: f32) -> Result<ClickOutcome, InteractionError> {
         let hit = self.hit_test_point(root_x, root_y)?;
         let down = self.child_pointer(&hit, ae_kernel::PointerKind::Down, 0.0, 0.0, 0, 1, 0)?;
-        let Some(element) = hit.element else {
-            let step = self.child_pointer(&hit, ae_kernel::PointerKind::Up, 0.0, 0.0, 0, 1, 0)?;
-            return Ok(ClickOutcome {
-                hit: hit.clone(),
-                navigation: self.resolved_hit_navigation(&hit)?,
-                activated: step.changed,
-                applied: step.changed,
-            });
-        };
         let frame_id = hit.frame_id;
         let before_loc = self.frame_location_href(frame_id);
-        if down.allowed {
+        if down.allowed
+            && let Some(element) = hit.element
+        {
             let _ = self.refresh_frame_focusables(frame_id);
             if let Some(target_stop) = self.stop_id_for_slot(frame_id, element) {
                 self.advance_focus_until(frame_id, target_stop)?;
@@ -531,7 +501,7 @@ impl InteractiveBrowser {
         let applied = up.changed;
         let activated = up.allowed;
         let mut navigation = if activated {
-            self.activation_target(frame_id, element)?
+            self.click_activation(frame_id)?
         } else {
             None
         };
@@ -560,6 +530,15 @@ impl InteractiveBrowser {
         Ok((state.scroll_x, state.scroll_y))
     }
 
+    /// Runs the activation behavior of the `click` the frame's last pointer
+    /// release fired; nothing when it fired none.
+    fn click_activation(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<Option<ClickNavigation>, InteractionError> {
+        self.run_activation(frame_id, ActivationTarget::Clicked)
+    }
+
     /// Runs the activation behavior for a completed click at `element` and
     /// returns the navigation it requests, if any.
     ///
@@ -573,10 +552,18 @@ impl InteractiveBrowser {
         frame_id: FrameId,
         element: NodeSlot,
     ) -> Result<Option<ClickNavigation>, InteractionError> {
-        let DomResult::Activation(result) = self.await_dom(
+        self.run_activation(
             frame_id,
-            DomOp::Activate(ActivationTarget::Handle(handle_from_slot(element))),
-        )?
+            ActivationTarget::Handle(handle_from_slot(element)),
+        )
+    }
+
+    fn run_activation(
+        &mut self,
+        frame_id: FrameId,
+        target: ActivationTarget,
+    ) -> Result<Option<ClickNavigation>, InteractionError> {
+        let DomResult::Activation(result) = self.await_dom(frame_id, DomOp::Activate(target))?
         else {
             return Err(InteractionError::InvalidState(
                 "unexpected activation outcome".to_owned(),

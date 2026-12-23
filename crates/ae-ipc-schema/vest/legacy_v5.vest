@@ -231,6 +231,7 @@ legacy_activation_target = {
     body: choose(tag) {
         0 => u64le, // Handle
         1 => empty, // FocusedForm
+        2 => empty, // Clicked
     },
 }
 

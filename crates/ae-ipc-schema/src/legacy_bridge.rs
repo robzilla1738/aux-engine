@@ -157,6 +157,7 @@ fn to_dom_op(op: &DomOp) -> v5::LegacyDomOp {
         DomOp::Activate(a) => v5::LegacyDomOp::Activate(match a {
             ActivationTarget::Handle(h) => v5::LegacyActivationTarget::Handle(*h),
             ActivationTarget::FocusedForm => v5::LegacyActivationTarget::FocusedForm,
+            ActivationTarget::Clicked => v5::LegacyActivationTarget::Clicked,
         }),
         DomOp::ControlWrite {
             handle,
@@ -215,6 +216,7 @@ fn from_dom_op(op: v5::LegacyDomOp) -> Result<DomOp, WireError> {
         v5::LegacyDomOp::Activate(a) => DomOp::Activate(match a {
             v5::LegacyActivationTarget::Handle(h) => ActivationTarget::Handle(h),
             v5::LegacyActivationTarget::FocusedForm => ActivationTarget::FocusedForm,
+            v5::LegacyActivationTarget::Clicked => ActivationTarget::Clicked,
         }),
         v5::LegacyDomOp::ControlWrite(c) => DomOp::ControlWrite {
             handle: c.handle,

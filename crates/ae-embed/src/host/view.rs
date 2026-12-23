@@ -184,6 +184,8 @@ pub(super) struct ViewState {
     pub(super) focus: Option<HitTarget>,
     pub(super) capture: bool,
     pub(super) input: ae_runtime::input::InputDispatcher,
+    /// Node the button went down on; the release is delivered to it.
+    pub(super) pressed: Option<HitTarget>,
     pub(super) shortcuts: BTreeMap<String, ShortcutAction>,
     pub(super) pending: BTreeSet<CommandId>,
     pub(super) active_navigation: Option<ActiveNavigation>,
@@ -236,6 +238,7 @@ impl ViewState {
             focus: None,
             capture: false,
             input: ae_runtime::input::InputDispatcher::new(),
+            pressed: None,
             shortcuts: default_shortcuts(),
             pending: BTreeSet::new(),
             active_navigation: None,
@@ -629,6 +632,8 @@ impl ViewState {
         self.owner = DocumentOwner::Host;
         self.focus = None;
         self.capture = false;
+        self.pressed = None;
+        self.input.reset();
         self.frames.retire_all();
         self.frames.reset_sequence();
         self.url.clone_from(&request.url);
@@ -1097,7 +1102,7 @@ impl ViewState {
                     pointer_type: ae_runtime::input::NativePointerType::Mouse,
                     action: ae_runtime::input::NativePointerAction::Down,
                     button: i32::from(button.dom_button()),
-                    buttons: 1_u16 << button.dom_button().min(4),
+                    buttons: ae_runtime::input::buttons_for(button.dom_button()),
                     click_count: 1,
                     modifiers: ae_runtime::input::InputModifiers::default(),
                     is_primary: true,
@@ -1110,6 +1115,7 @@ impl ViewState {
                     coalesced: Vec::new(),
                     predicted: Vec::new(),
                 };
+                self.pressed = Some(target);
                 let mut sink = self.embed.input_sink();
                 let outcome = self
                     .input
@@ -1144,8 +1150,7 @@ impl ViewState {
                 }
             }
             InputEvent::PointerUp { x, y, button } => {
-                let target = self.focus;
-                let Some(target) = target else {
+                let Some(target) = self.pressed.take().or(self.focus) else {
                     diag.bump(OutcomeClass::Error);
                     return Err(HostError::Input(InputReject::NoTarget));
                 };
@@ -1777,6 +1782,8 @@ impl ViewState {
         self.owner = DocumentOwner::Host;
         self.focus = None;
         self.capture = false;
+        self.pressed = None;
+        self.input.reset();
         self.frames.retire_all();
         self.frames.reset_sequence();
         self.url.clone_from(&target.final_url);

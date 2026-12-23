@@ -294,12 +294,43 @@ impl<'gc> Interp<'gc> {
         composed: bool,
         event: Val<'gc>,
     ) -> Result<bool, Fail<'gc>> {
-        let path =
+        let mut path =
             self.dom_event_dispatch_keys_composed(&handle.to_string(), type_name, composed)?;
-        let verdict = self.dom_dispatch_path_host_trusted(event, &path)?;
-        let allowed = self.as_bool(verdict).unwrap_or(false);
-        self.drain_microtasks()?;
-        Ok(allowed)
+        let activates = matches!(type_name, "click" | "auxclick" | "dblclick");
+        let blocked = if activates || matches!(type_name, "mousedown" | "mouseup") {
+            self.dom_disabled_control_index(&path)?
+        } else {
+            None
+        };
+        if let Some(index) = blocked {
+            path.truncate(index);
+        }
+        let allowed = if path.is_empty() {
+            true
+        } else {
+            let verdict = self.dom_dispatch_path_host_trusted(event, &path)?;
+            let allowed = self.as_bool(verdict).unwrap_or(false);
+            self.drain_microtasks()?;
+            allowed
+        };
+        // A disabled control has no activation behaviour, so tell the
+        // dispatcher there is nothing to run.
+        Ok(allowed && !(activates && blocked.is_some()))
+    }
+
+    /// Where a user's mouse event stops: the first disabled form control on
+    /// the event path. It and everything above it hear nothing.
+    ///
+    /// Spec: WHATWG HTML §4.10.18.5.
+    fn dom_disabled_control_index(&mut self, path: &[String]) -> Result<Option<usize>, Fail<'gc>> {
+        for (index, key) in path.iter().enumerate() {
+            if let Ok(node) = key.parse::<u64>()
+                && self.dom_host_call(|host| host.disabled_control(node))?
+            {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
     }
 
     fn dom_alloc_pointer_cell(

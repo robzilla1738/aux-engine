@@ -902,6 +902,26 @@ impl Session {
             .map_err(SessionError::Realm)
     }
 
+    /// A text control's selection in UTF-16 units, if one was recorded.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot be entered.
+    pub fn text_selection(&mut self, handle: u64) -> Result<Option<(u32, u32)>, SessionError> {
+        self.realm
+            .dom_text_selection(handle)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Moves a text control's caret after a user edit.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot be entered.
+    pub fn set_text_caret(&mut self, handle: u64, caret: u32) -> Result<(), SessionError> {
+        self.realm
+            .set_dom_text_caret(handle, caret)
+            .map_err(SessionError::Realm)
+    }
+
     /// Fires a trusted host `FocusEvent`.
     ///
     /// # Errors

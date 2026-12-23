@@ -303,6 +303,31 @@ impl crate::Realm {
         })
     }
 
+    /// A text control's selection in UTF-16 units, if one was recorded.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot be entered.
+    pub fn dom_text_selection(
+        &mut self,
+        handle: u64,
+    ) -> Result<Option<(u32, u32)>, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.forms_user_selection(handle)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Moves a text control's caret after a user edit.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot be entered.
+    pub fn set_dom_text_caret(&mut self, handle: u64, caret: u32) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.forms_set_user_caret(handle, caret)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
     /// Fires a trusted host `FocusEvent` (`focus`, `blur`, `focusin`, `focusout`).
     ///
     /// # Errors

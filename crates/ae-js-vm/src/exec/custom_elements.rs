@@ -793,16 +793,6 @@ impl<'gc> Interp<'gc> {
         Ok(value::to_uint32(self.length_of(store.defs)?) != 0)
     }
 
-    /// Flushes queued custom element reactions if any roots are pending.
-    ///
-    /// Spec: WHATWG HTML §4.13.6 (`[CEReactions]`).
-    pub(crate) fn ce_flush_if_pending(&mut self) -> Result<(), Fail<'gc>> {
-        if self.ce_pending_roots.is_empty() {
-            return Ok(());
-        }
-        self.ce_process()
-    }
-
     /// Runs the custom element reaction pass for the queued mutation roots.
     fn ce_process(&mut self) -> Result<(), Fail<'gc>> {
         let store = self.ce_store()?;

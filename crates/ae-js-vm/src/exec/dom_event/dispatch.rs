@@ -525,7 +525,11 @@ impl<'gc> Interp<'gc> {
     }
 
     /// WHATWG DOM §2.8: retarget `a` against `b_key`.
-    fn dom_retarget_handle(&mut self, mut a: u64, b_key: Option<&str>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_retarget_handle(
+        &mut self,
+        mut a: u64,
+        b_key: Option<&str>,
+    ) -> Result<u64, Fail<'gc>> {
         let b_handle = b_key.and_then(|k| k.parse::<u64>().ok());
         loop {
             let root = self.dom_uncomposed_root(a)?;

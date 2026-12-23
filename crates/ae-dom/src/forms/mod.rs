@@ -284,6 +284,20 @@ impl Document {
             .ok_or(DomError::InvalidNode)
     }
 
+    /// Whether `element` is a form control that is disabled, by its own
+    /// attribute or by a `fieldset`. Such a control takes no `click`.
+    ///
+    /// Spec: WHATWG HTML §4.10.18.5.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale node.
+    pub fn is_disabled_control(&self, element: NodeSlot) -> Result<bool, DomError> {
+        if self.node_type(element)? != 1 || !self.is_control(element)? {
+            return Ok(false);
+        }
+        Ok(self.attribute(element, "disabled")?.is_some() || self.effectively_disabled(element)?)
+    }
+
     /// Records that `select` is a customizable select. The popup machine is the same.
     ///
     /// # Errors

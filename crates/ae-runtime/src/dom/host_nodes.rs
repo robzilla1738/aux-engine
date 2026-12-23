@@ -1280,6 +1280,12 @@ impl DomHost for RuntimeDomHost {
                 .map(|v| v.is_some())
         })
     }
+    fn disabled_control(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        let index = unpack(handle).0;
+        self.read_at(index, |document| {
+            document.is_disabled_control(slot_of(handle))
+        })
+    }
     fn set_control_disabled(&mut self, handle: u64, disabled: bool) -> Result<(), DomHostError> {
         let index = unpack(handle).0;
         self.with_at(index, |document| {

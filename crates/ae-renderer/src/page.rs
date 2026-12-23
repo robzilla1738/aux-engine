@@ -37,8 +37,8 @@ use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
 use ae_runtime::input::{
     InputDispatcher, InputModifiers, NativeCompositionAction, NativeCompositionEvent,
     NativeKeyAction, NativeKeyEvent, NativePointerAction, NativePointerEvent, NativePointerType,
-    NativeWheelDeltaMode, NativeWheelEvent, PointerSample, closest_link_slot, collect_focusables,
-    hit_test_fragment, link_box_at_point,
+    NativeWheelDeltaMode, NativeWheelEvent, PointerSample, buttons_for, closest_link_slot,
+    collect_focusables, hit_test_fragment, link_box_at_point,
 };
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
@@ -156,6 +156,9 @@ pub(crate) struct Page {
     previous: Option<Vec<u8>>,
     /// Per-view trusted native input dispatcher (zero JS `eval`).
     input: InputDispatcher,
+    /// Target of the `click` the last pointer release fired, waiting for the
+    /// host to run its activation.
+    clicked: Option<NodeSlot>,
 }
 
 impl Page {
@@ -186,6 +189,7 @@ impl Page {
             ring: None,
             previous: None,
             input: InputDispatcher::new(),
+            clicked: None,
         })
     }
 
@@ -304,6 +308,7 @@ impl Page {
             ring: None,
             previous: None,
             input: InputDispatcher::new(),
+            clicked: None,
         };
         let image = page.render()?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -680,6 +685,7 @@ impl Page {
             raw.or_else(|| document_fallback_target(&document))
         };
         let mods = InputModifiers::from_bits(modifiers);
+        self.clicked = None;
         let outcome = if pointer == PointerKind::Wheel {
             let Some(target) = hit_target else {
                 return Ok(PointerReport {
@@ -706,7 +712,7 @@ impl Page {
             let (action, buttons, pressure) = match pointer {
                 PointerKind::Down => (
                     NativePointerAction::Down,
-                    1_u16 << u16::from(button.min(4)),
+                    buttons_for(u16::from(button)),
                     0.5,
                 ),
                 PointerKind::Up => (NativePointerAction::Up, 0, 0.0),
@@ -735,6 +741,7 @@ impl Page {
                 .dispatch_pointer(&mut sink, &doc_ref, hit_target, &ev)
                 .map_err(PageError::new)?
         };
+        self.clicked = outcome.activation_target;
         let mut changed = u32::from(self.embed.dom_mutation_epoch() != before_epoch)
             .saturating_add(u32::from(outcome.changes.focus))
             .saturating_add(u32::from(outcome.changes.edited));
@@ -1233,13 +1240,24 @@ impl Page {
                             body,
                         })
                     };
+                let clicked = self.clicked.take();
                 let result = self
                     .embed
                     .with_document_mut(|document| -> Result<ActivationResult, DomError> {
                         match target {
-                            ActivationTarget::Handle(handle) => {
-                                let slot = node_slot(handle);
-                                if !document.is_connected(slot).unwrap_or(false) {
+                            ActivationTarget::Handle(_) | ActivationTarget::Clicked => {
+                                let slot = match target {
+                                    ActivationTarget::Handle(handle) => Some(node_slot(handle)),
+                                    _ => clicked
+                                        .map(|hit| activation_element(document, hit))
+                                        .transpose()?,
+                                };
+                                let Some(slot) = slot else {
+                                    return Ok(ActivationResult::None);
+                                };
+                                if !document.is_connected(slot).unwrap_or(false)
+                                    || document.is_disabled_control(slot)?
+                                {
                                     return Ok(ActivationResult::None);
                                 }
                                 let tag = document.element_local_name(slot)?.to_ascii_lowercase();
@@ -1262,6 +1280,7 @@ impl Page {
                                     };
                                 }
                                 if let Some((href, target)) = link_target_at(document, slot)? {
+                                    let href = against_base_element(document, href);
                                     if href.len() > MAX_STRING_BYTES
                                         || target
                                             .as_ref()
@@ -1474,12 +1493,13 @@ pub(crate) struct TickReport {
 }
 
 fn resolve_href(document: &Document, raw: &str) -> String {
+    let href = against_base_element(document, raw.to_owned());
     if let Some(base) = document.document_url()
-        && let Ok(joined) = base.join(raw)
+        && let Ok(joined) = base.join(&href)
     {
         return joined.to_string();
     }
-    raw.to_owned()
+    href
 }
 
 fn document_fallback_target(document: &Document) -> Option<NodeSlot> {
@@ -1700,6 +1720,55 @@ fn is_text_entry_control(document: &Document, element: NodeSlot) -> Result<bool,
         input_type.as_str(),
         "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
     ))
+}
+
+/// The element whose activation behaviour a `click` at `target` runs: the
+/// nearest inclusive ancestor that has one, else `target` itself.
+///
+/// Spec: WHATWG DOM §2.9, the activation target of an event path.
+fn activation_element(document: &Document, target: NodeSlot) -> Result<NodeSlot, DomError> {
+    let mut current = Some(target);
+    while let Some(node) = current {
+        if document.node_type(node)? == 1 {
+            let name = document.element_local_name(node)?;
+            let activates = matches!(name, "button" | "input" | "label" | "summary")
+                || (matches!(name, "a" | "area") && document.attribute(node, "href")?.is_some());
+            if activates {
+                return Ok(node);
+            }
+        }
+        current = match document.parent(node)? {
+            Some(parent) => Some(parent),
+            None => document.shadow_host(node)?,
+        };
+    }
+    Ok(target)
+}
+
+/// `href` resolved against the document's `<base href>`, when it has one. Without
+/// one the host resolves it against the frame's address.
+///
+/// Spec: WHATWG HTML §2.4.3, the document base URL.
+fn against_base_element(document: &Document, href: String) -> String {
+    let mut base = None;
+    let _ = document.visit_shadow_including_elements(|slot, host| {
+        if base.is_none()
+            && host.is_none()
+            && document.element_local_name(slot)? == "base"
+            && let Some(value) = document.attribute(slot, "href")?
+        {
+            base = Some(value.to_owned());
+        }
+        Ok(())
+    });
+    let Some(base) = base else {
+        return href;
+    };
+    let resolved = match document.document_url() {
+        Some(page) => page.join(&base).and_then(|base| base.join(&href)),
+        None => ae_url::Url::parse(&base).and_then(|base| base.join(&href)),
+    };
+    resolved.map_or(href, |url| url.to_string())
 }
 
 fn link_target_at(

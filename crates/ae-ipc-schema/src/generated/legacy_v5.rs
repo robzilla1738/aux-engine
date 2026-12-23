@@ -1306,6 +1306,8 @@ pub enum LegacyActivationTarget {
     Handle(u64),
     /// Variant `FocusedForm`.
     FocusedForm,
+    /// Variant `Clicked`.
+    Clicked,
 }
 
 impl LegacyActivationTarget {
@@ -1318,6 +1320,9 @@ impl LegacyActivationTarget {
             Self::FocusedForm => {
                 w.write_u8(1);
             }
+            Self::Clicked => {
+                w.write_u8(2);
+            }
         }
         Ok(())
     }
@@ -1325,6 +1330,7 @@ impl LegacyActivationTarget {
         match r.read_u8()? {
             0 => Ok(Self::Handle(r.read_u64()?)),
             1 => Ok(Self::FocusedForm),
+            2 => Ok(Self::Clicked),
             other => Err(WireError::UnknownVariant(other)),
         }
     }
@@ -1332,6 +1338,7 @@ impl LegacyActivationTarget {
         match self {
             Self::Handle(v) => format!("Handle({})", format!("{}", v)),
             Self::FocusedForm => "FocusedForm".to_owned(),
+            Self::Clicked => "Clicked".to_owned(),
         }
     }
 }

@@ -1322,6 +1322,12 @@ pub trait DomHost {
         Ok(self.get_attribute(handle, "disabled")?.is_some())
     }
 
+    /// Whether `handle` is a form control disabled by its own attribute or a
+    /// `fieldset` (WHATWG HTML §4.10.18.5).
+    fn disabled_control(&mut self, _handle: u64) -> Result<bool, DomHostError> {
+        Ok(false)
+    }
+
     /// Sets a control's own disabled state. The default reflects the attribute.
     fn set_control_disabled(&mut self, handle: u64, disabled: bool) -> Result<(), DomHostError> {
         if disabled {

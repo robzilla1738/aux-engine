@@ -423,7 +423,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.form_receiver(this, &VALUE_INTERFACES)?;
         let text = self.to_string(value)?;
-        self.dom_host_call(|host| host.set_control_value(handle, &text))?;
+        self.forms_set_value_from_script(handle, &text)?;
         Ok(Val::undef())
     }
 

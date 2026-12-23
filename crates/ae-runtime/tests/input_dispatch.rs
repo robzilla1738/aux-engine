@@ -120,6 +120,14 @@ impl InputEventSink for RecordingSink {
         Ok(self.allow_or_cancel(type_name))
     }
 
+    fn text_selection(&mut self, _target: NodeSlot) -> Result<Option<(u32, u32)>, String> {
+        Ok(None)
+    }
+
+    fn set_text_selection(&mut self, _target: NodeSlot, _caret: u32) -> Result<(), String> {
+        Ok(())
+    }
+
     fn focus_event(
         &mut self,
         target: NodeSlot,

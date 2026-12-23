@@ -716,6 +716,47 @@ impl<'gc> Interp<'gc> {
         Ok(Some((start, end, direction)))
     }
 
+    /// Writes a control's value for script and, when the value changed, puts
+    /// a recorded selection back at the end.
+    ///
+    /// Spec: WHATWG HTML §4.10.5.4, the `value` IDL attribute setter.
+    pub(super) fn forms_set_value_from_script(
+        &mut self,
+        handle: u64,
+        text: &str,
+    ) -> Result<(), Fail<'gc>> {
+        if self.forms_selection_cached(handle)?.is_none() {
+            return self.dom_host_call(|host| host.set_control_value(handle, text));
+        }
+        let before = self.dom_host_call(|host| host.control_value(handle))?;
+        self.dom_host_call(|host| host.set_control_value(handle, text))?;
+        let after = self.forms_control_utf16(handle)?;
+        if before.encode_utf16().ne(after.iter().copied()) {
+            let end = u32::try_from(after.len()).unwrap_or(u32::MAX);
+            self.forms_store_selection(handle, end, end, "none")?;
+        }
+        Ok(())
+    }
+
+    /// The selection a user's next keystroke replaces, in UTF-16 units.
+    pub(crate) fn forms_user_selection(
+        &mut self,
+        handle: u64,
+    ) -> Result<Option<(u32, u32)>, Fail<'gc>> {
+        Ok(self
+            .forms_selection_cached(handle)?
+            .map(|(start, end, _)| (start, end)))
+    }
+
+    /// Records the caret left by a user edit.
+    pub(crate) fn forms_set_user_caret(
+        &mut self,
+        handle: u64,
+        caret: u32,
+    ) -> Result<(), Fail<'gc>> {
+        self.forms_store_selection(handle, caret, caret, "none")
+    }
+
     fn forms_selection_state(&mut self, handle: u64) -> Result<(u32, u32, String), Fail<'gc>> {
         let len = u32::try_from(self.forms_control_utf16(handle)?.len()).unwrap_or(u32::MAX);
         if let Some((start, end, direction)) = self.forms_selection_cached(handle)? {

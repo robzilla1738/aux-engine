@@ -506,6 +506,8 @@ pub enum ActivationTarget {
     Handle(u64),
     /// Run implicit form submission for the focused element.
     FocusedForm,
+    /// Whatever the last pointer release's `click` landed on, if it fired one.
+    Clicked,
 }
 
 /// What activating a target produced inside the child.

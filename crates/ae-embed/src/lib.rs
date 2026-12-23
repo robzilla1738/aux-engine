@@ -1502,6 +1502,20 @@ impl InputEventSink for EmbedInputSink<'_> {
             .map_err(|err| err.to_string())
     }
 
+    fn text_selection(&mut self, target: NodeSlot) -> Result<Option<(u32, u32)>, String> {
+        self.embed
+            .session
+            .text_selection(node_handle(target))
+            .map_err(|err| err.to_string())
+    }
+
+    fn set_text_selection(&mut self, target: NodeSlot, caret: u32) -> Result<(), String> {
+        self.embed
+            .session
+            .set_text_caret(node_handle(target), caret)
+            .map_err(|err| err.to_string())
+    }
+
     fn focus_event(
         &mut self,
         target: NodeSlot,

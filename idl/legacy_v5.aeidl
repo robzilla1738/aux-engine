@@ -203,6 +203,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
     enum LegacyActivationTarget {
         Handle(u64) = 0,
         FocusedForm = 1,
+        Clicked = 2,
     }
 
     enum LegacyActivationResult {

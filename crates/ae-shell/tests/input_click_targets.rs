@@ -1,0 +1,332 @@
+#![forbid(unsafe_code)]
+
+//! INPUT-01: what a trusted pointer or key gesture reaches, driven through the
+//! shell and the sandboxed renderer.
+//!
+//! Spec: UI Events §5.3 and Pointer Events 3 §11 (the click target is the
+//! nearest common inclusive ancestor of the press and release targets),
+//! WHATWG HTML §6.5 (activation behaviour), §4.10.18.5 (disabled controls),
+//! §6.6.6 (`activeElement`).
+
+use std::time::{Duration, Instant};
+
+use ae_embed::sdk::HostSurface;
+use ae_shell::{ClickNavigation, ClickOutcome, InteractiveBrowser, ProcessLauncher};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn launcher() -> ProcessLauncher {
+    let renderer = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .and_then(std::path::Path::parent)
+                .map(|debug| debug.join("ae-renderer"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("target/debug/ae-renderer"));
+    ProcessLauncher::SandboxedRenderer(renderer)
+}
+
+/// Every element row is 40px tall with a 10px gap, so row `i` is centred at
+/// `y = 50 * i + 20`. `LOG` records `type@target-id` for every event below.
+const HEAD: &str = r"<!doctype html><html><head><style>
+button,input,textarea,a,.row{display:block;width:200px;height:40px;margin:0 0 10px 0;padding:0;border:0;overflow:hidden}
+</style><script>
+window.L=[];
+function name(t){return t===document?'#doc':t===window?'#win':(t&&t.id)||(t&&t.nodeName)||'?';}
+['pointerdown','mousedown','pointerup','mouseup','click','auxclick','keydown','beforeinput','input','change']
+.forEach(function(k){window.addEventListener(k,function(e){L.push(k+'@'+name(e.target));},true);});
+</script></head><body style='margin:0'>";
+
+fn open(body: &str) -> Result<InteractiveBrowser, Box<dyn std::error::Error>> {
+    Ok(InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 800,
+            height: 600,
+        },
+        launcher(),
+        "https://example.test/start",
+        &format!("{HEAD}{body}</body></html>"),
+    )?)
+}
+
+fn row(i: u16) -> f32 {
+    f32::from(i) * 50.0 + 20.0
+}
+
+fn gesture(
+    browser: &mut InteractiveBrowser,
+    press: u16,
+    release: u16,
+) -> Result<ClickOutcome, Box<dyn std::error::Error>> {
+    let _ = browser.pointer_down(50.0, row(press), 1)?;
+    Ok(browser.pointer_up(50.0, row(release))?)
+}
+
+fn eval(
+    browser: &mut InteractiveBrowser,
+    script: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let frame = browser.root_frame();
+    Ok(browser.evaluate_in_frame(frame, script)?)
+}
+
+/// Drains the event log as one space-separated string.
+fn log(browser: &mut InteractiveBrowser) -> Result<String, Box<dyn std::error::Error>> {
+    eval(browser, "var out=L.join(' ');L=[];out")
+}
+
+/// Waits for every submitted input request to be answered.
+fn settle(browser: &mut InteractiveBrowser) -> TestResult {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let done = browser.poll_requests(Instant::now());
+        if !done.is_empty() {
+            for request in done {
+                let _ = request.result?;
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err("input request was not answered".into())
+}
+
+fn press_key(browser: &mut InteractiveBrowser, key: &str, text: &str) -> TestResult {
+    let frame = browser.root_frame();
+    let _ = browser.submit_key(frame, ae_kernel::KeyKind::Down, key, key, text, 0, false)?;
+    settle(browser)
+}
+
+#[test]
+fn release_away_from_the_press_clicks_their_common_ancestor_only() -> TestResult {
+    let mut browser = open(
+        "<div id=box><button id=a>a</button><button id=z>z</button></div>\
+         <a id=l href=/link>link</a><button id=y>y</button>\
+         <form action=/sent><button id=s>send</button></form>",
+    )?;
+
+    let outcome = gesture(&mut browser, 0, 1)?;
+    assert_eq!(outcome.navigation, None);
+    let seen = log(&mut browser)?;
+    assert!(seen.contains("mousedown@a"), "{seen}");
+    assert!(seen.contains("mouseup@z"), "{seen}");
+    assert!(seen.ends_with("click@box"), "{seen}");
+
+    // Dragging off a link must not follow it.
+    let outcome = gesture(&mut browser, 2, 3)?;
+    assert_eq!(outcome.navigation, None);
+    let seen = log(&mut browser)?;
+    assert!(seen.ends_with("click@BODY"), "{seen}");
+
+    // Releasing over a submit button that was never pressed submits nothing.
+    let outcome = gesture(&mut browser, 3, 4)?;
+    assert_eq!(outcome.navigation, None);
+
+    // The same elements still work when pressed and released on them.
+    let outcome = gesture(&mut browser, 2, 2)?;
+    assert_eq!(
+        outcome.navigation,
+        Some(ClickNavigation::Load(
+            "https://example.test/link".to_owned()
+        ))
+    );
+    let outcome = gesture(&mut browser, 4, 4)?;
+    assert!(
+        outcome.navigation.is_some(),
+        "the pressed submit button submits"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn a_press_on_a_child_of_a_control_activates_the_control() -> TestResult {
+    let mut browser = open(
+        "<form action=/sent><button id=s><span id=inside class=row>send</span></button></form>",
+    )?;
+    let outcome = gesture(&mut browser, 0, 0)?;
+    assert!(
+        outcome.navigation.is_some(),
+        "clicking the label of a submit button submits its form"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn a_pressed_element_removed_before_release_clicks_its_former_parent() -> TestResult {
+    let mut browser = open(
+        "<div id=box class=row><button id=a>a</button></div><script>\
+         document.getElementById('a').addEventListener('pointerdown',function(){\
+         this.remove();});</script>",
+    )?;
+    let _ = gesture(&mut browser, 0, 0)?;
+    let seen = log(&mut browser)?;
+    assert!(seen.ends_with("click@box"), "{seen}");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn a_canceled_pointerdown_still_clicks() -> TestResult {
+    let mut browser = open(
+        "<button id=a>a</button><script>document.getElementById('a')\
+         .addEventListener('pointerdown',function(e){e.preventDefault()});</script>",
+    )?;
+    let _ = gesture(&mut browser, 0, 0)?;
+    let seen = log(&mut browser)?;
+    assert!(seen.ends_with("click@a"), "{seen}");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn disabled_controls_get_no_click_and_do_not_activate() -> TestResult {
+    let mut browser = open(
+        "<form action=/a><button id=x disabled>x</button></form>\
+         <form action=/b><input id=y type=submit disabled></form>\
+         <input id=c type=checkbox disabled>\
+         <fieldset disabled style='margin:0;padding:0;border:0;height:50px'>\
+         <input id=f type=checkbox></fieldset>\
+         <form action=/c><button id=n disabled><span id=in class=row>n</span></button></form>\
+         <script>document.getElementById('in').addEventListener('click',function(){\
+         window.heard=true;});</script>",
+    )?;
+    for index in 0..4 {
+        let outcome = gesture(&mut browser, index, index)?;
+        assert_eq!(outcome.navigation, None, "row {index}");
+        assert!(!outcome.activated, "row {index}");
+    }
+    let seen = log(&mut browser)?;
+    for blocked in ["mousedown@", "mouseup@", "click@", "change@"] {
+        assert!(!seen.contains(blocked), "{blocked} in {seen}");
+    }
+    for allowed in ["pointerdown@x", "pointerup@c"] {
+        assert!(seen.contains(allowed), "missing {allowed} in {seen}");
+    }
+    assert_eq!(
+        eval(
+            &mut browser,
+            "String(document.getElementById('c').checked)+document.getElementById('f').checked"
+        )?,
+        "falsefalse"
+    );
+
+    // Content of a disabled button still hears the click, the button and
+    // everything above it do not, and nothing submits.
+    let outcome = gesture(&mut browser, 4, 4)?;
+    assert_eq!(outcome.navigation, None);
+    assert_eq!(eval(&mut browser, "String(window.heard)")?, "true");
+    let seen = log(&mut browser)?;
+    assert!(!seen.contains("click@"), "{seen}");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn buttons_bitmask_follows_ui_events_order() -> TestResult {
+    let mut browser = open(
+        "<button id=a>a</button><script>window.B=[];document.getElementById('a')\
+         .addEventListener('pointerdown',function(e){B.push(e.button+'/'+e.buttons)});</script>",
+    )?;
+    let frame = browser.root_frame();
+    for button in [0_u8, 1, 2, 3, 4] {
+        for kind in [ae_kernel::PointerKind::Down, ae_kernel::PointerKind::Up] {
+            let _ = browser.submit_pointer(frame, kind, 50.0, row(0), 0.0, 0.0, button, 1, 0)?;
+            settle(&mut browser)?;
+        }
+    }
+    assert_eq!(eval(&mut browser, "B.join(' ')")?, "0/1 1/4 2/2 3/8 4/16");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn typed_keys_respect_readonly_maxlength_the_caret_and_the_input_type() -> TestResult {
+    let mut browser = open(
+        "<input id=ro readonly value=keep><input id=m maxlength=2><input id=t value=ac>\
+         <input id=c type=checkbox>",
+    )?;
+    let _ = gesture(&mut browser, 0, 0)?;
+    press_key(&mut browser, "x", "x")?;
+    press_key(&mut browser, "Backspace", "")?;
+    assert_eq!(
+        eval(&mut browser, "document.getElementById('ro').value")?,
+        "keep"
+    );
+
+    let _ = gesture(&mut browser, 1, 1)?;
+    for _ in 0..4 {
+        press_key(&mut browser, "x", "x")?;
+    }
+    assert_eq!(
+        eval(&mut browser, "document.getElementById('m').value")?,
+        "xx"
+    );
+
+    let _ = gesture(&mut browser, 2, 2)?;
+    let _ = eval(
+        &mut browser,
+        "document.getElementById('t').setSelectionRange(1,1)",
+    )?;
+    press_key(&mut browser, "b", "b")?;
+    let state = "var t=document.getElementById('t');t.value+':'+t.selectionStart";
+    assert_eq!(eval(&mut browser, state)?, "abc:2");
+    press_key(&mut browser, "Backspace", "")?;
+    assert_eq!(eval(&mut browser, state)?, "ac:1");
+    let _ = eval(
+        &mut browser,
+        "document.getElementById('t').setSelectionRange(0,2)",
+    )?;
+    press_key(&mut browser, "z", "z")?;
+    assert_eq!(eval(&mut browser, state)?, "z:1");
+
+    let _ = gesture(&mut browser, 3, 3)?;
+    press_key(&mut browser, "x", "x")?;
+    assert_eq!(
+        eval(&mut browser, "document.getElementById('c').value")?,
+        "on"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn link_addresses_resolve_against_the_base_element() -> TestResult {
+    let mut browser = open("<base href='https://other.test/dir/'><a id=a href=page>x</a>")?;
+    let hover = browser.pointer_move(50.0, row(0), false)?;
+    assert_eq!(
+        hover.hovered_link.as_deref(),
+        Some("https://other.test/dir/page")
+    );
+    let outcome = gesture(&mut browser, 0, 0)?;
+    assert_eq!(
+        outcome.navigation,
+        Some(ClickNavigation::Load(
+            "https://other.test/dir/page".to_owned()
+        ))
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn active_element_is_retargeted_to_the_shadow_host() -> TestResult {
+    let mut browser = open(
+        "<div id=h class=row></div><script>\
+         window.R=document.getElementById('h').attachShadow({mode:'closed'});\
+         R.innerHTML='<button id=inner style=\"display:block;width:200px;height:40px\">i</button>';\
+         </script>",
+    )?;
+    let _ = gesture(&mut browser, 0, 0)?;
+    let seen = "name(document.activeElement)+' '+name(R.activeElement)";
+    assert_eq!(eval(&mut browser, seen)?, "h inner");
+    let _ = eval(
+        &mut browser,
+        "R.getElementById('inner').blur();R.getElementById('inner').focus()",
+    )?;
+    assert_eq!(eval(&mut browser, seen)?, "h inner");
+    browser.shutdown()?;
+    Ok(())
+}

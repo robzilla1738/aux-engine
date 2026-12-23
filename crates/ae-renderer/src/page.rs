@@ -27,13 +27,13 @@ use ae_ipc_schema::{
     PointerKind, SelectionOp, SelectionReport, ViewId,
 };
 use ae_js_vm::DomHostError;
-use ae_page::paint::element_painted_at;
 use ae_page::render::{
     LiveRenderCache, RenderOptions, layout_live_document_with_cssom,
     render_live_document_view_cached, resolve_live_document_styles_with_cssom,
 };
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
+use ae_runtime::dom::element_at_point;
 use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
 use ae_runtime::input::{
     InputDispatcher, InputModifiers, NativeCompositionAction, NativeCompositionEvent,
@@ -573,10 +573,11 @@ impl Page {
             return Err(PageError::new("page has no live document"));
         };
         let (styles, fragment) = self.live_layout(&document)?;
-        let hit = element_painted_at(
+        let hit = element_at_point(
             &document,
             &styles,
-            fragment.clone(),
+            &fragment,
+            self.css_viewport(),
             f64::from(x),
             f64::from(y),
         )
@@ -679,9 +680,15 @@ impl Page {
         let hit_target = {
             let document = doc_ref.borrow();
             let (styles, fragment) = self.live_layout(&document)?;
-            element_painted_at(&document, &styles, fragment, f64::from(x), f64::from(y))
-                .map_err(|err| PageError::new(err.to_string()))?
-                .or_else(|| document_fallback_target(&document))
+            element_at_point(
+                &document,
+                &styles,
+                &fragment,
+                self.css_viewport(),
+                f64::from(x),
+                f64::from(y),
+            )
+            .map_err(|err| PageError::new(err.to_string()))?
         };
         let mods = InputModifiers::from_bits(modifiers);
         self.clicked = None;
@@ -1418,6 +1425,12 @@ impl Page {
 
     /// Lays out `document` through the page's shared render cache, with the
     /// live CSSOM state, so geometry queries see what is painted.
+    /// The layout viewport in CSS pixels, where pointer coordinates are.
+    fn css_viewport(&self) -> (f64, f64) {
+        let options = render_options(self.width, self.height, self.scale_milli);
+        (options.viewport_width, options.viewport_height)
+    }
+
     fn live_layout(
         &self,
         document: &Document,

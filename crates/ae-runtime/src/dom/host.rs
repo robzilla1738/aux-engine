@@ -1,12 +1,12 @@
 use super::{
     AdoptedSheetMap, AnimationLayoutImpact, Arc, CDATA_NODE, DOCUMENT_FRAGMENT_NODE,
     DOCUMENT_SHIFT, Document, DocumentMeta, DocumentRef, DocumentView, DomError, DomHostError,
-    ELEMENT_NODE, FIELD_MASK, GENERATION_SHIFT, HTML_NAMESPACE_URI, LISTED_FORM_ASSOCIATED,
-    LayoutCacheKey, LiveRangeId, MAX_DOCUMENTS, Namespace, NodeSlot, ObserverId, OfflineView,
-    PARSERERROR_NAMESPACE, Rc, Ref, RefCell, RuntimeDomHost, ShadowRootMode, SharedDocuments,
-    SharedDocumentsRef, SlotAssignmentMode, StyleInvalidation, StyledLayout, TEXT_NODE,
-    XMLNS_NAMESPACE, XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser, hit_test, selectors,
-    stylesheets,
+    ELEMENT_NODE, FIELD_MASK, GENERATION_SHIFT, HTML_NAMESPACE_URI, HitScene,
+    LISTED_FORM_ASSOCIATED, LayoutCacheKey, LiveRangeId, MAX_DOCUMENTS, Namespace, NodeSlot,
+    ObserverId, OfflineView, PARSERERROR_NAMESPACE, Rc, Ref, RefCell, RuntimeDomHost,
+    ShadowRootMode, SharedDocuments, SharedDocumentsRef, SlotAssignmentMode, StyleInvalidation,
+    StyledLayout, TEXT_NODE, XMLNS_NAMESPACE, XmlDocument, XmlEvent, XmlName, XmlNodeKind,
+    XmlParser, hit_test, paint_scene, selectors, stylesheets,
 };
 
 pub(crate) fn primary_cssom_state(
@@ -66,6 +66,7 @@ impl RuntimeDomHost {
             pending_deltas: Vec::new(),
             paint_epoch: 0,
             cached_layout: None,
+            cached_hit_scene: None,
             layout_anim_impact: None,
             cached_styles: None,
             cached_cssom_styles: None,
@@ -406,6 +407,7 @@ impl RuntimeDomHost {
             pending_deltas: Vec::new(),
             paint_epoch: 0,
             cached_layout: None,
+            cached_hit_scene: None,
             layout_anim_impact: None,
             cached_styles: None,
             cached_cssom_styles: None,
@@ -861,6 +863,37 @@ impl RuntimeDomHost {
             shared.cached_layout = Some((key, Arc::clone(&built)));
         }
         Ok(built)
+    }
+
+    /// The primary document's hit-test boxes, in viewport coordinates.
+    pub(super) fn cached_hit_scene(
+        &self,
+        document: &Document,
+        overrides: &std::collections::HashMap<NodeSlot, String>,
+        adopted: &hit_test::AdoptedSheetMap,
+    ) -> Result<Arc<ae_paint::HitTestScene>, DomHostError> {
+        let layout = self.cached_layout(document, overrides, adopted)?;
+        let scroll = document.scroll_offset();
+        if let Ok(shared) = self.shared.try_borrow()
+            && let Some(cached) = &shared.cached_hit_scene
+            && cached.layout.as_ptr() == Arc::as_ptr(&layout)
+            && cached.scroll == scroll
+            && cached.element_scrolls == *document.element_scroll_offsets()
+        {
+            return Ok(Arc::clone(&cached.scene));
+        }
+        let scene = Arc::new(
+            paint_scene::hit_test_scene(document, &layout.0, &layout.1).map_err(dom_host_error)?,
+        );
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            shared.cached_hit_scene = Some(HitScene {
+                layout: Arc::downgrade(&layout),
+                scroll,
+                element_scrolls: document.element_scroll_offsets().clone(),
+                scene: Arc::clone(&scene),
+            });
+        }
+        Ok(scene)
     }
 
     /// Whether the last style read of this document still holds: one of the

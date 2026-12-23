@@ -6,6 +6,7 @@
 use ae_base::NodeSlot;
 use ae_raster::cpu::sample_is_filled;
 use ae_raster::{FillRule, LinearColor, LinearGradient, Path, Point, Rect};
+use std::ops::ControlFlow;
 
 use crate::PaintError;
 use crate::builder::text::GlyphRun;
@@ -359,6 +360,38 @@ impl HitTestScene {
         point: Point,
         properties: &PaintPropertyTrees,
     ) -> Result<Option<HitTestRegion>, PaintError> {
+        let mut top = None;
+        self.visit_hits(point, properties, &mut |region| {
+            top = Some(*region);
+            ControlFlow::Break(())
+        })?;
+        Ok(top)
+    }
+
+    /// Every region under `point`, front-most first.
+    ///
+    /// Spec: CSSOM View §5 (`elementsFromPoint`).
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on non-finite coordinates or invalid property ids.
+    pub fn hit_test_all(&self, point: Point) -> Result<Vec<HitTestRegion>, PaintError> {
+        let mut hits = Vec::new();
+        self.visit_hits(point, &self.properties, &mut |region| {
+            hits.push(*region);
+            ControlFlow::Continue(())
+        })?;
+        Ok(hits)
+    }
+
+    /// Calls `visit` for each region under `point`, in reverse paint order.
+    ///
+    /// Spec: CSS 2.2 Appendix E.
+    fn visit_hits(
+        &self,
+        point: Point,
+        properties: &PaintPropertyTrees,
+        visit: &mut dyn FnMut(&HitTestRegion) -> ControlFlow<()>,
+    ) -> Result<(), PaintError> {
         if !point.x.is_finite() || !point.y.is_finite() {
             return Err(PaintError::Validation(
                 "hit-test point coordinates must be finite".into(),
@@ -376,11 +409,11 @@ impl HitTestScene {
                 continue;
             };
             let local = inverse.transform_point(point);
-            if region.rect.contains(local) {
-                return Ok(Some(*region));
+            if region.rect.contains(local) && visit(region).is_break() {
+                break;
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Returns the transformed, clip-intersected document-space visual

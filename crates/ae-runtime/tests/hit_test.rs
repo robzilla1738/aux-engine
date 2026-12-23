@@ -111,3 +111,34 @@ fn only_the_root_blockifies_shared_contents_styles() -> Result<(), Box<dyn Error
     assert_eq!(result.value, "block,contents,inline-block");
     Ok(())
 }
+
+/// `elementFromPoint` answers with what is painted on top: `z-index`, inline
+/// boxes and `visibility` all decide, as they do for a click.
+///
+/// Spec: CSSOM View §5; CSS 2.2 Appendix E.
+#[test]
+fn element_from_point_follows_paint_order() -> Result<(), Box<dyn Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    let window = event_loop.window();
+    window.install_dom()?;
+    window.set_document_html(
+        r#"<!doctype html>
+        <style>body{margin:0;font:16px/20px monospace}
+        div{position:absolute;width:100px;height:40px}</style>
+        <div id="over" style="left:0;top:0;z-index:2"></div>
+        <div id="under" style="left:0;top:0;z-index:1"></div>
+        <div id="seen" style="left:0;top:50px"></div>
+        <div id="hidden" style="left:0;top:50px;visibility:hidden"></div>
+        <p style="position:absolute;left:0;top:100px;margin:0;width:200px"><span
+          id="inline">words in a span</span></p>"#,
+    )?;
+    let result = window.eval(
+        "function at(x, y) { return document.elementFromPoint(x, y).id; }
+         function all(x, y) {
+             return document.elementsFromPoint(x, y).map(function (e) {
+                 return e.id || e.localName; }).join(' '); }
+         [at(10, 10), all(10, 10), at(10, 60), at(10, 110)].join('|')",
+    )?;
+    assert_eq!(result.value, "over|over under html|seen|inline");
+    Ok(())
+}

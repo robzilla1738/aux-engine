@@ -325,9 +325,8 @@ impl RuntimeDomHost {
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         let viewport = self.view().viewport();
         self.read_host_at(index, |document| {
-            let cached = self.cached_layout(document, &overrides, &adopted)?;
-            let slot =
-                hit_test::element_from_point_in(&cached.0, &cached.1, viewport, document, x, y)?;
+            let scene = self.cached_hit_scene(document, &overrides, &adopted)?;
+            let slot = hit_test::element_from_point_in(&scene, viewport, document, x, y)?;
             Ok(slot.map(|slot| pack_in(index, slot)))
         })
     }
@@ -344,9 +343,8 @@ impl RuntimeDomHost {
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         let viewport = self.view().viewport();
         self.read_host_at(index, |document| {
-            let cached = self.cached_layout(document, &overrides, &adopted)?;
-            let slots =
-                hit_test::elements_from_point_in(&cached.0, &cached.1, viewport, document, x, y)?;
+            let scene = self.cached_hit_scene(document, &overrides, &adopted)?;
+            let slots = hit_test::elements_from_point_in(&scene, viewport, document, x, y)?;
             Ok(slots.into_iter().map(|slot| pack_in(index, slot)).collect())
         })
     }
@@ -778,10 +776,8 @@ impl RuntimeDomHost {
         let (overrides, adopted) = self.cssom_state_for_doc(0)?;
         let viewport = self.view().viewport();
         let hit = self.read_host_at(0, |doc| {
-            let cached = self.cached_layout(doc, &overrides, &adopted)?;
-            Ok(hit_test::unretargeted_element_from_point_in(
-                &cached.0, &cached.1, viewport, doc, x, y,
-            ))
+            let scene = self.cached_hit_scene(doc, &overrides, &adopted)?;
+            hit_test::unretargeted_element_from_point_in(&scene, viewport, doc, x, y)
         })?;
         let moved = self.with_at_no_layout(0, |doc| {
             let previous = doc.hovered_element().map(|slot| pack_in(0, slot));

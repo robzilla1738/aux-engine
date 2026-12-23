@@ -949,6 +949,15 @@ pub(super) fn push_inline<'a>(
     if track_edges {
         stamp_rel_ends(items, before, origin, path, &edges);
     }
+    // The break before an inline's first content belongs to the element around
+    // it, not to the inline itself (CSS Text 3 §5.1: nearest common ancestor).
+    let first = items[before..]
+        .iter_mut()
+        .map(|item| &mut item.body)
+        .find(|body| matches!(body, InlineBody::Text { .. } | InlineBody::Atomic { .. }));
+    if let Some(InlineBody::Atomic { wraps, .. }) = first {
+        *wraps = emit.wraps;
+    }
     Ok(())
 }
 

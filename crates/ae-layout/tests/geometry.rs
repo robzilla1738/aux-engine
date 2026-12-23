@@ -5574,7 +5574,31 @@ fn inline_blocks_do_not_wrap_under_nowrap() -> Result<(), String> {
     let boxes = inline_blocks(&laid.fragment_tree.root);
     let second = boxes.get(1).ok_or("missing second inline-block")?;
     near("second x", second.rect.x, 40.0)?;
-    near("second y", second.rect.y, boxes[0].rect.y)
+    near("second y", second.rect.y, boxes[0].rect.y)?;
+
+    // Between two `nowrap` inlines the block around them decides.
+    let block = styles(&[("width", "50px")]);
+    let span = styles(&[("display", "inline"), ("white-space", "nowrap")]);
+    let root = element(
+        &block,
+        vec![
+            Node::Element(element(
+                &span,
+                vec![Node::Element(element(&box_style, Vec::new()))],
+            )),
+            Node::Element(element(
+                &span,
+                vec![Node::Element(element(&box_style, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(50.0))
+        .map_err(|err| err.to_string())?;
+    let boxes = inline_blocks(&laid.fragment_tree.root);
+    let second = boxes.get(1).ok_or("missing second wrapped box")?;
+    near("wrapped x", second.rect.x, 0.0)?;
+    assert!(second.rect.y > boxes[0].rect.y, "the second box must wrap");
+    Ok(())
 }
 
 #[test]

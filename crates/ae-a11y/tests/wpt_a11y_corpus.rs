@@ -47,6 +47,16 @@ fn workspace_root() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
+/// Root of the pinned corpora: the `AUX_CORPORA_DIR` environment variable at
+/// run time, falling back to the workspace default baked in by
+/// `.cargo/config.toml`.
+fn corpora_dir() -> PathBuf {
+    match std::env::var("AUX_CORPORA_DIR") {
+        Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
+        _ => PathBuf::from(env!("AUX_CORPORA_DIR")),
+    }
+}
+
 fn collect_html(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(Result::ok)
@@ -1128,9 +1138,10 @@ fn run_file(path: &Path, relative: &str, totals: &mut Totals) {
 
 fn run_corpus() -> Vec<(&'static str, Totals)> {
     let root = workspace_root();
+    let corpora = corpora_dir();
     let mut results = Vec::new();
     for directory in DIRECTORIES {
-        let dir = root.join(".corpora/wpt").join(directory);
+        let dir = corpora.join("wpt").join(directory);
         let mut files = Vec::new();
         if collect_html(&dir, &mut files).is_err() {
             continue;
@@ -1196,7 +1207,11 @@ fn wpt_a11y_corpus_has_no_regressions() {
         total_failed += totals.failed.len();
         total_parse_errors += totals.parse_errors.len();
     }
-    assert!(total_rows > 0, "corpus not found under .corpora/wpt");
+    assert!(
+        total_rows > 0,
+        "corpus not found under {}",
+        corpora_dir().join("wpt").display()
+    );
     assert_eq!(
         total_failed, 0,
         "{total_failed} of {total_rows} static WPT accessibility rows failed; see stderr"
@@ -1209,9 +1224,9 @@ fn wpt_a11y_corpus_has_no_regressions() {
 
 #[test]
 fn every_corpus_directory_is_present() {
-    let root = workspace_root();
+    let corpora = corpora_dir();
     for directory in DIRECTORIES {
-        let path = root.join(".corpora/wpt").join(directory);
+        let path = corpora.join("wpt").join(directory);
         assert!(path.is_dir(), "missing corpus directory {}", path.display());
     }
 }

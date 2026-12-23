@@ -492,7 +492,7 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("IdleDeadline.prototype is not installed"))?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_ORDINARY);
-            object.proto = token.field(proto_cell);
+            object.set_proto(token.field(proto_cell));
             object
         })?;
         self.def_val(

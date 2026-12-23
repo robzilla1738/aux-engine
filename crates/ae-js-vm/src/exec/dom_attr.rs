@@ -151,9 +151,9 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_ATTR);
-            cell.proto = token.field(proto);
-            cell.name = parts.name;
-            cell.extra_mut().keys = vec![
+            cell.set_proto(token.field(proto));
+            cell.set_name(parts.name);
+            cell.extra_mut().set_keys(vec![
                 parts.local_name,
                 parts.prefix.unwrap_or_default(),
                 parts.namespace.unwrap_or_default(),
@@ -161,9 +161,9 @@ impl<'gc> Interp<'gc> {
                     .document
                     .map(|handle| handle.to_string())
                     .unwrap_or_default(),
-            ];
-            cell.primitive_id = parts.mode;
-            cell.text = parts.text;
+            ]);
+            cell.set_primitive_id(parts.mode);
+            cell.set_text(parts.text);
             cell
         })
     }
@@ -198,12 +198,12 @@ impl<'gc> Interp<'gc> {
         let namespace = keys.next().filter(|part| !part.is_empty()).cloned();
         let document = keys.next().and_then(|part| part.parse::<u64>().ok());
         Ok(AttrParts {
-            mode: object.primitive_id,
-            name: object.name.clone(),
+            mode: object.primitive_id(),
+            name: object.name().to_owned(),
             local_name,
             prefix,
             namespace,
-            text: object.text.clone(),
+            text: object.text().to_owned(),
             document,
         })
     }
@@ -268,9 +268,9 @@ impl<'gc> Interp<'gc> {
         }
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.primitive_id = ATTR_DETACHED;
-                object.text = value;
-                let keys = &mut object.extra_mut().keys;
+                object.set_primitive_id(ATTR_DETACHED);
+                object.set_text(value);
+                let keys = object.extra_mut().keys_mut();
                 keys.truncate(3);
                 keys.push(
                     document
@@ -287,8 +287,8 @@ impl<'gc> Interp<'gc> {
         let key = Self::dom_attr_key(element, parts.namespace.as_deref(), &parts.local_name);
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.primitive_id = ATTR_ATTACHED;
-                object.text = element.to_string();
+                object.set_primitive_id(ATTR_ATTACHED);
+                object.set_text(element.to_string());
             })
             .map_err(fail_gc)?;
         self.dom_cache_store(&key, Val::from_cell(cell))
@@ -666,8 +666,8 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_ATTR_MAP);
-            cell.proto = token.field(proto);
-            cell.text = element.to_string();
+            cell.set_proto(token.field(proto));
+            cell.set_text(element.to_string());
             cell
         })?;
         let value = Val::from_cell(cell);
@@ -686,7 +686,7 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_ATTR_MAP {
             return Err(self.type_error("Illegal invocation"));
         }
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         let element = text
             .parse::<u64>()
             .map_err(|_| host("NamedNodeMap holds a corrupt handle"))?;
@@ -709,7 +709,7 @@ impl<'gc> Interp<'gc> {
         element: u64,
     ) -> Result<usize, Fail<'gc>> {
         let names = self.dom_host_call(|host| host.attribute_names_ns(element))?;
-        let previous = self.scope.get(map).map_err(fail_gc)?.primitive_id as usize;
+        let previous = self.scope.get(map).map_err(fail_gc)?.primitive_id() as usize;
         let previous_names = self.scope.get(map).map_err(fail_gc)?.keys_slice().to_vec();
         for index in names.len()..previous {
             // The refresh is engine bookkeeping: Web IDL §3.9.4 would report a
@@ -757,8 +757,8 @@ impl<'gc> Interp<'gc> {
         let count = u32::try_from(length).unwrap_or(u32::MAX);
         self.scope
             .mutate_cell(map, |object, _| {
-                object.primitive_id = count;
-                object.extra_mut().keys = supported;
+                object.set_primitive_id(count);
+                object.extra_mut().set_keys(supported);
             })
             .map_err(fail_gc)?;
         Ok(length)
@@ -948,7 +948,7 @@ impl<'gc> Interp<'gc> {
     /// `Attr.name`, WHATWG DOM §4.9.
     pub(crate) fn dom_attr_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_attr_cell(this)?;
-        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         self.new_string(&name)
     }
 

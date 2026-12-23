@@ -146,7 +146,7 @@ impl<'gc> Interp<'gc> {
         let dead_buffers = self.scope.drain_finalization_registry(self.buffer_registry);
         for record in dead_buffers {
             if let Ok(raw) = u32::try_from(record.held_value) {
-                let _removed = self.scope.remove_external::<Vec<u8>>(
+                let _removed = self.scope.remove_external::<crate::buffer::DataBlock>(
                     ae_gc::ExternalHandle::from_raw(raw),
                     ae_gc::ExternalTypeTag::BACKING_STORE,
                 );

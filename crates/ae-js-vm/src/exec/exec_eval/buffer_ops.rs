@@ -250,7 +250,7 @@ impl<'gc> Interp<'gc> {
         index: u32,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let view = self.typed_view(cell)?;
-        let buf_id = self.scope.get(view.buffer).map_err(fail_gc)?.primitive_id;
+        let buf_id = self.scope.get(view.buffer).map_err(fail_gc)?.primitive_id();
         if buf_id == 0 {
             return Ok(Val::undef());
         }
@@ -261,28 +261,36 @@ impl<'gc> Interp<'gc> {
         let loaded = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
-            let buf_len = u64::try_from(store.len()).unwrap_or(0);
-            if idx >= exposed_elements(&view, buf_len) {
-                return Ok(Val::undef());
-            }
-            let at = usize::try_from(view.offset + idx * width as u64).unwrap_or(usize::MAX);
-            if matches!(view.kind, EL_UINT8 | EL_UINT8_CLAMPED) {
-                return Ok(store
-                    .get(at)
-                    .map_or_else(Val::undef, |&b| Val::number(f64::from(b))));
-            }
-            let end = at.saturating_add(width);
-            if end <= store.len() {
-                fixed[..width].copy_from_slice(&store[at..end]);
-                true
-            } else {
-                false
-            }
+            store.with_bytes(|bytes| {
+                let buf_len = u64::try_from(bytes.len()).unwrap_or(0);
+                if idx >= exposed_elements(&view, buf_len) {
+                    return None;
+                }
+                let at = usize::try_from(view.offset + idx * width as u64).unwrap_or(usize::MAX);
+                if matches!(view.kind, EL_UINT8 | EL_UINT8_CLAMPED) {
+                    return Some(bytes.get(at).map(|&b| Val::number(f64::from(b))));
+                }
+                let end = at.saturating_add(width);
+                if end <= bytes.len() {
+                    fixed[..width].copy_from_slice(&bytes[at..end]);
+                    Some(Some(Val::undef()))
+                } else {
+                    Some(None)
+                }
+            })
         };
-        if !loaded {
+        let Some(entry) = loaded else {
             return Ok(Val::undef());
+        };
+        let Some(marker) = entry else {
+            return Ok(Val::undef());
+        };
+        if !matches!(view.kind, EL_UINT8 | EL_UINT8_CLAMPED) {
+            let _ = marker;
+        } else {
+            return Ok(marker);
         }
         let bits = buffer::unpack_uint(&fixed[..width], true);
         if element_is_bigint(view.kind) {
@@ -332,7 +340,7 @@ impl<'gc> Interp<'gc> {
         let view = self.typed_view(cell)?;
         let (buf_id, immutable) = {
             let buf = self.scope.get(view.buffer).map_err(fail_gc)?;
-            (buf.primitive_id, buf.immutable)
+            (buf.primitive_id(), buf.immutable())
         };
         if buf_id == 0 {
             return Ok(());
@@ -344,7 +352,7 @@ impl<'gc> Interp<'gc> {
         let out_of_bounds = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
             let buf_len = u64::try_from(store.len()).unwrap_or(0);
             idx >= exposed_elements(&view, buf_len)
@@ -444,7 +452,7 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
     ) -> Result<bool, Fail<'gc>> {
         let view = self.typed_view(cell)?;
-        Ok(self.scope.get(view.buffer).map_err(fail_gc)?.immutable)
+        Ok(self.scope.get(view.buffer).map_err(fail_gc)?.immutable())
     }
 
     /// Index count for `[[OwnPropertyKeys]]`. Detached and out-of-bounds views contribute none.
@@ -639,10 +647,10 @@ impl<'gc> Interp<'gc> {
         let proto = self.data_view_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DATA_VIEW);
-            cell.proto = token.field(proto);
-            cell.number = byte_offset as f64;
-            cell.length = stored;
-            cell.target = token.field(buf);
+            cell.set_proto(token.field(proto));
+            cell.set_number(byte_offset as f64);
+            cell.set_length(stored);
+            cell.set_target(token.field(buf));
             cell
         })?;
         // Resolving the prototype from the constructor's newTarget runs user
@@ -898,11 +906,11 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| self.type_error("bad typed array kind"))?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_TYPED_ARRAY);
-            cell.proto = token.field(proto);
-            cell.primitive_id = kind;
-            cell.number = offset as f64;
-            cell.length = stored;
-            cell.target = token.field(buffer);
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(kind);
+            cell.set_number(offset as f64);
+            cell.set_length(stored);
+            cell.set_target(token.field(buffer));
             cell
         })?;
         native::apply_new_target(self, Val::from_cell(cell), new_target)
@@ -1175,7 +1183,7 @@ impl<'gc> Interp<'gc> {
         let len = bytes.len() as u64;
         let buffer = self.alloc_buffer(len, None, Some(bytes))?;
         self.scope
-            .mutate_cell(buffer, |cell, _| cell.immutable = true)
+            .mutate_cell(buffer, |cell, _| cell.set_immutable(true))
             .map_err(fail_gc)?;
         self.uint8_view_over(buffer, len)
     }
@@ -1193,11 +1201,11 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| self.type_error("bad typed array kind"))?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_TYPED_ARRAY);
-            cell.proto = token.field(proto);
-            cell.primitive_id = kind;
-            cell.number = 0.0;
-            cell.length = len as f64;
-            cell.target = token.field(buffer);
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(kind);
+            cell.set_number(0.0);
+            cell.set_length(len as f64);
+            cell.set_target(token.field(buffer));
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -1237,7 +1245,7 @@ impl<'gc> Interp<'gc> {
         // ahead of the detachment and bounds checks, so `setFromHex` and
         // `setFromBase64` throw before decoding any input
         // (immutable-arraybuffer proposal, `sec-validateuint8array`).
-        if access == Access::Write && self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+        if access == Access::Write && self.scope.get(view.buffer).map_err(fail_gc)?.immutable() {
             return Err(self.type_error("Uint8Array backing is immutable"));
         }
         self.require_attached(view.buffer)?;
@@ -1396,28 +1404,26 @@ impl<'gc> Interp<'gc> {
                 bytes
             }
         };
-        let handle = self
-            .scope
-            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
-            .map_err(fail_gc)?;
+        let handle = self.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
         let proto = self.array_buffer_proto;
         let resizable = max.is_some();
         let max_n = max.unwrap_or(0) as f64;
         let len_n = len as f64;
         let cell = match self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
-            cell.proto = token.field(proto);
-            cell.primitive_id = handle.raw();
-            cell.strict = resizable;
-            cell.number = max_n;
-            cell.length = len_n;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(handle.raw());
+            cell.set_strict(resizable);
+            cell.set_number(max_n);
+            cell.set_length(len_n);
             cell
         }) {
             Ok(cell) => cell,
             Err(fail) => {
-                let _ = self
-                    .scope
-                    .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
+                let _ = self.scope.remove_external::<crate::buffer::DataBlock>(
+                    handle,
+                    ExternalTypeTag::BACKING_STORE,
+                );
                 return Err(fail);
             }
         };
@@ -1461,7 +1467,7 @@ impl<'gc> Interp<'gc> {
         // answers it, because the accessor never touches the backing store
         // (ECMA-262 §25.1.5.2).
         let cell = self.buffer_cell(this)?;
-        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.strict))
+        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.strict()))
     }
 
     /// `get ArrayBuffer.prototype.immutable` — the brand bit installed by
@@ -1475,7 +1481,9 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("immutable called on a SharedArrayBuffer"));
         }
         let cell = self.buffer_cell(this)?;
-        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.immutable))
+        Ok(Val::bool(
+            self.scope.get(cell).map_err(fail_gc)?.immutable(),
+        ))
     }
     fn ab_detached(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.buffer_cell(this)?;
@@ -1488,7 +1496,7 @@ impl<'gc> Interp<'gc> {
         // detached validation, because the spec orders ToIndex ahead of the
         // attachment check (resizable-arraybuffer proposal, resize steps 2-5).
         let cell = self.buffer_cell(this)?;
-        let resizable = self.scope.get(cell).map_err(fail_gc)?.strict;
+        let resizable = self.scope.get(cell).map_err(fail_gc)?.strict();
         if !resizable {
             return Err(self.type_error("ArrayBuffer is not resizable"));
         }
@@ -1502,7 +1510,7 @@ impl<'gc> Interp<'gc> {
         }
         self.resize_store(info.handle, new_len)?;
         self.scope
-            .mutate_cell(info.cell, |cell, _| cell.length = new_len as f64)
+            .mutate_cell(info.cell, |cell, _| cell.set_length(new_len as f64))
             .map_err(fail_gc)?;
         Ok(Val::undef())
     }
@@ -1566,7 +1574,7 @@ impl<'gc> Interp<'gc> {
                     return Err(vm.type_error("slice species result is the same ArrayBuffer"));
                 }
                 let out_info = vm.buf_of(out_cell)?;
-                if vm.scope.get(out_cell).map_err(fail_gc)?.immutable {
+                if vm.scope.get(out_cell).map_err(fail_gc)?.immutable() {
                     return Err(vm.type_error("slice species result is immutable"));
                 }
                 if out_info.len < len {
@@ -1624,7 +1632,7 @@ impl<'gc> Interp<'gc> {
             let bytes = vm.read_span(info.handle, from, len)?;
             let cell = vm.alloc_buffer(len, None, Some(bytes))?;
             vm.scope
-                .mutate_cell(cell, |c, _| c.immutable = true)
+                .mutate_cell(cell, |c, _| c.set_immutable(true))
                 .map_err(fail_gc)?;
             Ok(Val::from_cell(cell))
         })
@@ -1645,7 +1653,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .finalization_unregister(self.buffer_registry, token);
         self.scope
-            .mutate_cell(info.cell, |cell, _| cell.primitive_id = 0)
+            .mutate_cell(info.cell, |cell, _| cell.set_primitive_id(0))
             .map_err(fail_gc)?;
         Ok(Val::null())
     }
@@ -1662,7 +1670,7 @@ impl<'gc> Interp<'gc> {
         let out = self.ab_transfer(this, length, has_length, true)?;
         if let Some(cell) = out.cell() {
             self.scope
-                .mutate_cell(cell, |c, _| c.immutable = true)
+                .mutate_cell(cell, |c, _| c.set_immutable(true))
                 .map_err(fail_gc)?;
         }
         Ok(out)
@@ -1692,7 +1700,7 @@ impl<'gc> Interp<'gc> {
             if vm.is_detached(cell)? {
                 return Err(vm.type_error("ArrayBuffer is detached"));
             }
-            if vm.scope.get(cell).map_err(fail_gc)?.immutable {
+            if vm.scope.get(cell).map_err(fail_gc)?.immutable() {
                 return Err(vm.type_error("ArrayBuffer is immutable"));
             }
             let info = vm.buf_of(cell)?;
@@ -1705,24 +1713,24 @@ impl<'gc> Interp<'gc> {
             let token = u64::from(info.handle.raw());
             vm.scope.finalization_unregister(vm.buffer_registry, token);
             vm.scope
-                .mutate_cell(info.cell, |cell, _| cell.primitive_id = 0)
+                .mutate_cell(info.cell, |cell, _| cell.set_primitive_id(0))
                 .map_err(fail_gc)?;
             let proto = vm.array_buffer_proto;
             let max_n = if keep_resizable { info.max as f64 } else { 0.0 };
             let cell = match vm.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
-                cell.proto = token.field(proto);
-                cell.primitive_id = info.handle.raw();
-                cell.strict = keep_resizable;
-                cell.number = max_n;
-                cell.length = new_len as f64;
+                cell.set_proto(token.field(proto));
+                cell.set_primitive_id(info.handle.raw());
+                cell.set_strict(keep_resizable);
+                cell.set_number(max_n);
+                cell.set_length(new_len as f64);
                 cell
             }) {
                 Ok(cell) => cell,
                 Err(fail) => {
                     let _ = vm.scope.mutate_cell(info.cell, |cell, _| {
-                        cell.primitive_id = info.handle.raw();
-                        cell.length = new_len as f64;
+                        cell.set_primitive_id(info.handle.raw());
+                        cell.set_length(new_len as f64);
                     });
                     vm.scope.finalization_register(
                         vm.buffer_registry,
@@ -1813,9 +1821,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.iter_proto;
         let iter = self.alloc_with(|token| {
             let mut cursor = JsCell::blank(KIND_ITER);
-            cursor.proto = token.field(proto);
-            cursor.target = token.field(cell);
-            cursor.primitive_id = mode;
+            cursor.set_proto(token.field(proto));
+            cursor.set_target(token.field(cell));
+            cursor.set_primitive_id(mode);
             cursor
         })?;
         Ok(Val::from_cell(iter))
@@ -1864,7 +1872,7 @@ impl<'gc> Interp<'gc> {
             // after it, and an out-of-bounds target is a TypeError rather than
             // the RangeError a plain fit failure produces
             // (ECMA-262 §23.2.3.23 steps 5-12).
-            if vm.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            if vm.scope.get(view.buffer).map_err(fail_gc)?.immutable() {
                 return Err(vm.type_error("TypedArray backing is immutable"));
             }
             let start = vm.element_offset(offset)?;
@@ -2075,7 +2083,7 @@ impl<'gc> Interp<'gc> {
             if vm.is_detached(view.buffer)? || vm.view_oob(&view)? {
                 return Err(vm.type_error("TypedArray is out of bounds"));
             }
-            if vm.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            if vm.scope.get(view.buffer).map_err(fail_gc)?.immutable() {
                 return Err(vm.type_error("TypedArray backing is immutable"));
             }
             let len = vm.exposed_count(&view)?;
@@ -2119,7 +2127,7 @@ impl<'gc> Interp<'gc> {
         // immutable backing rejects before the element loop — even for a view
         // whose reversal would move no elements
         // (immutable-arraybuffer revision of §23.2.3.24 step 2).
-        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable() {
             return Err(self.type_error("TypedArray backing is immutable"));
         }
         // Reverse mutates every element in place, so an out-of-bounds view
@@ -2495,7 +2503,7 @@ impl<'gc> Interp<'gc> {
             // even for a zero-length receiver (immutable-arraybuffer proposal,
             // ValidateTypedArray write mode).
             let probe = vm.typed_view(cell.get(vm))?;
-            if vm.scope.get(probe.buffer).map_err(fail_gc)?.immutable {
+            if vm.scope.get(probe.buffer).map_err(fail_gc)?.immutable() {
                 return Err(vm.type_error("TypedArray backing is immutable"));
             }
             let items = vm.sorted_copy(cell.get(vm), compare)?;
@@ -2646,7 +2654,7 @@ impl<'gc> Interp<'gc> {
             // the operation during validation — before any index conversion runs
             // user code (ECMA-262 §23.2.3.6, ValidateTypedArray write mode).
             let probe = vm.typed_view(cell.get(vm))?;
-            if vm.scope.get(probe.buffer).map_err(fail_gc)?.immutable {
+            if vm.scope.get(probe.buffer).map_err(fail_gc)?.immutable() {
                 return Err(vm.type_error("TypedArray backing is immutable"));
             }
             let target = vm.root_native(target);
@@ -3026,7 +3034,7 @@ impl<'gc> Interp<'gc> {
         // IsImmutableBuffer gates ahead of every other validation — even the
         // index conversion never runs for a write into an immutable backing
         // (ECMA-262 §25.3.5 SetViewValue step 3).
-        if value.is_some() && self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+        if value.is_some() && self.scope.get(view.buffer).map_err(fail_gc)?.immutable() {
             return Err(self.type_error("ArrayBuffer is immutable"));
         }
         let width = element_size(kind);
@@ -3124,7 +3132,7 @@ impl<'gc> Interp<'gc> {
     fn buf_of(&mut self, cell: Gc<'gc, JsCell>) -> Result<Buf<'gc>, Fail<'gc>> {
         let (id, resizable, max_n) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.primitive_id, object.strict, object.number)
+            (object.primitive_id(), object.strict(), object.number())
         };
         if id == 0 {
             return Err(self.type_error("ArrayBuffer is detached"));
@@ -3133,7 +3141,7 @@ impl<'gc> Interp<'gc> {
         let len = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
             u64::try_from(store.len()).unwrap_or(0)
         };
@@ -3191,11 +3199,11 @@ impl<'gc> Interp<'gc> {
     fn view_slots(&self, cell: Gc<'gc, JsCell>) -> Result<ViewSlots<'gc>, Fail<'gc>> {
         let (kind, offset_n, stored) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.primitive_id, object.number, object.length)
+            (object.primitive_id(), object.number(), object.length())
         };
         let buffer = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?;
         let offset = finite_index(offset_n).unwrap_or(0);
         Ok(ViewSlots {
@@ -3228,7 +3236,18 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn is_detached(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id == 0)
+        let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
+        if id == 0 {
+            return Ok(true);
+        }
+        let store = self
+            .scope
+            .external::<crate::buffer::DataBlock>(
+                ExternalHandle::from_raw(id),
+                ExternalTypeTag::BACKING_STORE,
+            )
+            .map_err(fail_gc)?;
+        Ok(store.is_detached())
     }
 
     fn require_attached(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
@@ -3278,15 +3297,17 @@ impl<'gc> Interp<'gc> {
         let in_range = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(info.handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(info.handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
-            let end = start.saturating_add(width);
-            if start <= store.len() && end <= store.len() {
-                fixed[..width].copy_from_slice(&store[start..end]);
-                true
-            } else {
-                false
-            }
+            store.with_bytes(|bytes| {
+                let end = start.saturating_add(width);
+                if start <= bytes.len() && end <= bytes.len() {
+                    fixed[..width].copy_from_slice(&bytes[start..end]);
+                    true
+                } else {
+                    false
+                }
+            })
         };
         if !in_range {
             return Err(self.range_error("ArrayBuffer access is out of range"));
@@ -3309,7 +3330,7 @@ impl<'gc> Interp<'gc> {
         // fixed once the buffer becomes immutable and no internal machinery
         // writes through this path afterward
         // (immutable-arraybuffer proposal, IntegerIndexedElementSet step 8).
-        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable() {
             return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
         }
         let info = self.buf_of(view.buffer)?;
@@ -3338,7 +3359,7 @@ impl<'gc> Interp<'gc> {
         let width = element_size(src.kind) as u64;
         let nbytes = count * width;
         let src_info = self.buf_of(src.buffer)?;
-        if self.scope.get(dest.buffer).map_err(fail_gc)?.immutable {
+        if self.scope.get(dest.buffer).map_err(fail_gc)?.immutable() {
             return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
         }
         let dest_info = self.buf_of(dest.buffer)?;
@@ -3360,7 +3381,7 @@ impl<'gc> Interp<'gc> {
         let width = element_size(src.kind) as u64;
         let nbytes = count * width;
         let src_info = self.buf_of(src.buffer)?;
-        if self.scope.get(dest.buffer).map_err(fail_gc)?.immutable {
+        if self.scope.get(dest.buffer).map_err(fail_gc)?.immutable() {
             return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
         }
         let dest_info = self.buf_of(dest.buffer)?;
@@ -3399,28 +3420,26 @@ impl<'gc> Interp<'gc> {
                 bytes
             }
         };
-        let handle = self
-            .scope
-            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
-            .map_err(fail_gc)?;
+        let handle = self.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
         let proto = self.shared_array_buffer_proto;
         let len_n = len as f64;
         let max_n = max.unwrap_or(len) as f64;
         let growable = max.is_some();
         let cell = match self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_SHARED_ARRAY_BUFFER);
-            cell.proto = token.field(proto);
-            cell.primitive_id = handle.raw();
-            cell.strict = growable;
-            cell.number = max_n;
-            cell.length = len_n;
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(handle.raw());
+            cell.set_strict(growable);
+            cell.set_number(max_n);
+            cell.set_length(len_n);
             cell
         }) {
             Ok(cell) => cell,
             Err(fail) => {
-                let _ = self
-                    .scope
-                    .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
+                let _ = self.scope.remove_external::<crate::buffer::DataBlock>(
+                    handle,
+                    ExternalTypeTag::BACKING_STORE,
+                );
                 return Err(fail);
             }
         };
@@ -3513,7 +3532,7 @@ impl<'gc> Interp<'gc> {
     /// changes after construction (ECMA-262 §25.2.5.4).
     fn sab_growable(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.shared_cell(this)?;
-        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.strict))
+        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.strict()))
     }
 
     /// Spec: ECMA-262 §25.2.5.3 — a copy of `[first, final)` negotiated
@@ -3586,7 +3605,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.shared_cell(this)?;
         let (growable, max_n) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.strict, object.number)
+            (object.strict(), object.number())
         };
         if !growable {
             return Err(self.type_error("SharedArrayBuffer is not growable"));
@@ -3601,7 +3620,7 @@ impl<'gc> Interp<'gc> {
         }
         self.resize_store(info.handle, len)?;
         self.scope
-            .mutate_cell(cell, |c, _| c.length = len as f64)
+            .mutate_cell(cell, |c, _| c.set_length(len as f64))
             .map_err(fail_gc)?;
         Ok(Val::undef())
     }
@@ -3632,7 +3651,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Atomics operations expect a typed array"));
         };
         let view = self.typed_view(cell)?;
-        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable() {
             return Err(self.type_error("Atomics cannot write an immutable ArrayBuffer"));
         }
         self.atomic_view_waitable(typed_array, index, false, false)
@@ -3702,7 +3721,7 @@ impl<'gc> Interp<'gc> {
         // Read-modify-write and store operations are writes first — an
         // immutable backing rejects them before any bits land
         // (immutable-arraybuffer proposal, ValidateAtomicAccess write path).
-        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable() {
             return Err(self.type_error("Atomics cannot write an immutable ArrayBuffer"));
         }
         let info = self.buf_of(view.buffer)?;
@@ -3972,14 +3991,16 @@ impl<'gc> Interp<'gc> {
         let copied = {
             let store = self
                 .scope
-                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
-            let end = start.saturating_add(len);
-            if start > store.len() || end > store.len() {
-                None
-            } else {
-                Some(store[start..end].to_vec())
-            }
+            store.with_bytes(|bytes| {
+                let end = start.saturating_add(len);
+                if start > bytes.len() || end > bytes.len() {
+                    None
+                } else {
+                    Some(bytes[start..end].to_vec())
+                }
+            })
         };
         copied.ok_or_else(|| self.range_error("ArrayBuffer access is out of range"))
     }
@@ -3994,15 +4015,17 @@ impl<'gc> Interp<'gc> {
         let wrote = {
             let store = self
                 .scope
-                .external_mut::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .external_mut::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
                 .map_err(fail_gc)?;
-            let end = start.saturating_add(bytes.len());
-            if start > store.len() || end > store.len() {
-                false
-            } else {
-                store[start..end].copy_from_slice(bytes);
-                true
-            }
+            store.with_bytes_mut(|slice| {
+                let end = start.saturating_add(bytes.len());
+                if start > slice.len() || end > slice.len() {
+                    false
+                } else {
+                    slice[start..end].copy_from_slice(bytes);
+                    true
+                }
+            })
         };
         if wrote {
             Ok(())
@@ -4028,27 +4051,29 @@ impl<'gc> Interp<'gc> {
     fn resize_store(&mut self, handle: ExternalHandle, new_len: u64) -> Result<(), Fail<'gc>> {
         let new_len = usize::try_from(new_len)
             .map_err(|_| self.range_error("Invalid array buffer length"))?;
-        let reserved = {
-            let store = self
-                .scope
-                .external_mut::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
-                .map_err(fail_gc)?;
-            if new_len > store.len() {
-                let extra = new_len - store.len();
-                store.try_reserve_exact(extra).is_ok()
-            } else {
-                true
-            }
-        };
-        if !reserved {
+        let ok = self
+            .scope
+            .external_mut::<crate::buffer::DataBlock>(handle, ExternalTypeTag::BACKING_STORE)
+            .map_err(fail_gc)?
+            .try_resize(new_len);
+        if !ok {
             return Err(self.range_error("Array buffer allocation failed"));
         }
-        let store = self
-            .scope
-            .external_mut::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
-            .map_err(fail_gc)?;
-        store.resize(new_len, 0);
-        Ok(())
+        self.scope
+            .update_external_bytes(handle, ExternalTypeTag::BACKING_STORE, new_len)
+            .map_err(fail_gc)
+    }
+
+    /// Moves a backing store out of the heap and charges its bytes to the
+    /// collector, so that dead buffers create the pressure that frees them.
+    pub(crate) fn insert_data_block(
+        &mut self,
+        block: crate::buffer::DataBlock,
+    ) -> Result<ExternalHandle, Fail<'gc>> {
+        let len = block.len();
+        self.scope
+            .insert_external_sized(ExternalTypeTag::BACKING_STORE, block, len)
+            .map_err(fail_gc)
     }
 
     fn element_offset(&mut self, offset: Val<'gc>) -> Result<u64, Fail<'gc>> {
@@ -4106,7 +4131,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn cell_u32(&self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id())
     }
 
     fn cell_kind(&self, value: Val<'gc>) -> Result<Option<u8>, Fail<'gc>> {

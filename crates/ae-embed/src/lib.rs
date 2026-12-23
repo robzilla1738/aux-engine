@@ -310,6 +310,20 @@ impl Embed {
         self.document.as_ref().map(|document| document.borrow())
     }
 
+    /// Active CSSOM rule overrides and `adoptedStyleSheets` for the primary document.
+    #[must_use]
+    pub fn cssom_state(
+        &self,
+    ) -> (
+        std::collections::HashMap<NodeSlot, String>,
+        ae_runtime::dom::AdoptedSheetMap,
+    ) {
+        self.dom_host
+            .as_ref()
+            .map(RuntimeDomHost::cssom_state)
+            .unwrap_or_default()
+    }
+
     /// Monotonic DOM/CSSOM/scroll/canvas mutation epoch reported by the active
     /// DOM host (`0` when no document is installed).
     ///

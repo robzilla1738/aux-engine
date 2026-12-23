@@ -1,3 +1,3 @@
 test(() => {
-  WebAssembly.compileStreaming();
-}, "streaming");
+  WebAssembly.promising();
+}, "jspi");

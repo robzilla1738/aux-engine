@@ -99,7 +99,7 @@ impl<'gc> Interp<'gc> {
 
         let channel_cell = self.alloc_with(|token| {
             let mut obj = JsCell::blank(KIND_ORDINARY);
-            obj.proto = token.field(channel_proto);
+            obj.set_proto(token.field(channel_proto));
             obj
         })?;
         let channel = apply_new_target(self, Val::from_cell(channel_cell), new_target)?;
@@ -157,9 +157,9 @@ impl<'gc> Interp<'gc> {
         let key = self.dom_event_target_allocate_key()?;
         let cell = self.alloc_with(|token| {
             let mut obj = JsCell::blank(KIND_DOM_EVENT_TARGET);
-            obj.proto = token.field(port_proto);
-            "MessagePort".clone_into(&mut obj.name);
-            obj.text.clone_from(&key);
+            obj.set_proto(token.field(port_proto));
+            obj.assign_name("MessagePort");
+            obj.assign_text(&key);
             obj
         })?;
         let val = Val::from_cell(cell);
@@ -190,10 +190,10 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         }
         let obj = self.scope.get(cell).map_err(fail_gc)?;
-        if obj.name != "MessagePort" {
+        if obj.name() != "MessagePort" {
             return Err(self.type_error("Illegal invocation"));
         }
-        Ok(obj.text.clone())
+        Ok(obj.text().to_owned())
     }
 
     fn port_state(&mut self, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
@@ -329,10 +329,10 @@ impl<'gc> Interp<'gc> {
             let time_stamp = vm.dom_event_next_time_stamp()?;
             let event_cell = vm.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_DOM_EVENT);
-                cell.proto = token.field(event_proto);
-                cell.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
-                cell.number = time_stamp;
-                "message".clone_into(&mut cell.text);
+                cell.set_proto(token.field(event_proto));
+                cell.set_primitive_id(FLAG_INITIALIZED | FLAG_TRUSTED);
+                cell.set_number(time_stamp);
+                cell.assign_text("message");
                 cell
             })?;
             let event = vm.root_native(Val::from_cell(event_cell));

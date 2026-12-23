@@ -512,6 +512,7 @@ pub(crate) fn layout_page_with_frames(
     let charset = DocumentCharset::collect(document, &cascade.sheets, &cascade.shadow_sheets);
     let (fonts, font_faces_installed, font_faces_skipped) = assemble_fonts(
         base.system_fonts,
+        caches.brokered_fonts.as_ref(),
         &cascade.sheets,
         &charset,
         page_loader,

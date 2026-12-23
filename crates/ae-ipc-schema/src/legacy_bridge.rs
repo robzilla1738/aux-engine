@@ -11,8 +11,9 @@ use crate::generated::types as gt;
 use crate::{
     A11yNode, ActivationResult, ActivationTarget, DamageRect, DocumentState, DomOp, DomResult,
     EditableOp, ErrorCode, FocusAction, FocusStop, FrameSeq, GeometryQuery, GeometryReport,
-    ImeKind, KernelToRenderer, KeyKind, NavId, PendingNavigation, PixelFormat, PointerKind,
-    RendererToKernel, SelectionOp, SelectionReport, ShutdownReason, TaskId, ViewId, WireError,
+    ImeKind, KernelToRenderer, KeyKind, MAX_FONT_SHM_BYTES, MAX_HTML_SHM_BYTES, NavId,
+    PendingNavigation, PixelFormat, PointerKind, RendererToKernel, SelectionOp, SelectionReport,
+    ShutdownReason, TaskId, ViewId, WireError,
 };
 
 fn req_nonzero(raw: u64) -> Result<u64, WireError> {
@@ -627,6 +628,38 @@ pub(crate) fn encode_kernel_v5(msg: &KernelToRenderer) -> Result<Vec<u8>, WireEr
             request: *request,
             op: to_dom_op(op),
         },
+        KernelToRenderer::AttachFonts { bytes } => {
+            if usize::try_from(*bytes).unwrap_or(usize::MAX) > MAX_FONT_SHM_BYTES {
+                return Err(WireError::BlobTooLong);
+            }
+            v5::LegacyKernel::AttachFonts { bytes: *bytes }
+        }
+        KernelToRenderer::LoadDocumentShm {
+            view,
+            nav,
+            task,
+            request,
+            url,
+            html_bytes,
+            scroll_x,
+            scroll_y,
+            first_frame,
+        } => {
+            if usize::try_from(*html_bytes).unwrap_or(usize::MAX) > MAX_HTML_SHM_BYTES {
+                return Err(WireError::BlobTooLong);
+            }
+            v5::LegacyKernel::LoadDocumentShm {
+                view: to_gview(*view)?,
+                nav: gt::NavId::new(nav.raw()),
+                task: to_gtask(*task)?,
+                request: *request,
+                url: url.clone(),
+                html_bytes: *html_bytes,
+                scroll_x: *scroll_x,
+                scroll_y: *scroll_y,
+                first_frame: *first_frame,
+            }
+        }
     };
     Ok(v5::encode_legacy_kernel(&wire)?.bytes)
 }
@@ -876,6 +909,38 @@ pub(crate) fn decode_kernel_v5(bytes: &[u8]) -> Result<KernelToRenderer, WireErr
             request: req_nonzero(request)?,
             op: from_dom_op(op)?,
         },
+        v5::LegacyKernel::AttachFonts { bytes } => {
+            if usize::try_from(bytes).unwrap_or(usize::MAX) > MAX_FONT_SHM_BYTES {
+                return Err(WireError::BlobTooLong);
+            }
+            KernelToRenderer::AttachFonts { bytes }
+        }
+        v5::LegacyKernel::LoadDocumentShm {
+            view,
+            nav,
+            task,
+            request,
+            url,
+            html_bytes,
+            scroll_x,
+            scroll_y,
+            first_frame,
+        } => {
+            if usize::try_from(html_bytes).unwrap_or(usize::MAX) > MAX_HTML_SHM_BYTES {
+                return Err(WireError::BlobTooLong);
+            }
+            KernelToRenderer::LoadDocumentShm {
+                view: from_gview(view)?,
+                nav: NavId::new(nav.raw()),
+                task: from_gtask(task)?,
+                request: req_nonzero(request)?,
+                url,
+                html_bytes,
+                scroll_x,
+                scroll_y,
+                first_frame,
+            }
+        }
     })
 }
 

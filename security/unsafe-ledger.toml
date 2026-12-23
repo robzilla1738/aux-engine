@@ -4,7 +4,7 @@
 # Rules:
 # 1. Every workspace crate not listed in `[[crate]]` MUST be Tier 0 (#![forbid(unsafe_code)]).
 # 2. Every Rust scope outside `crates/*/src` (`apps/*`, `crates/*/{tests,benches,examples,build.rs}`,
-#    `fuzz/`, `xtask/`) defaults to budget 0 unless explicitly listed in `[[scope]]`.
+#    `fuzz/`, `xtask/`, `tools/oracles/*`) defaults to budget 0 unless explicitly listed in `[[scope]]`.
 # 3. Only Tier 1 (contained OS/SHM/SIMD FFI) and Tier 2 (GC/JIT/sandbox core) entries
 #    may appear below.
 # 4. `max_unsafe_blocks` may ONLY decrease unless an architectural exception with
@@ -145,4 +145,13 @@ justification = "Standalone macOS Rune shell host bridge: AppKit Objective-C run
 evidence = [
   { command = "AUX_RUNE_AX_DUMP=evidence/t3-ax-tree.csv ./target/release/aux-rune", receipt = "apps/aux-rune/evidence/t3-ax-tree.csv" },
   { command = "AUX_RUNE_EVIDENCE=evidence/t3-run-1.csv ./target/release/aux-rune", receipt = "apps/aux-rune/evidence/t3-run-1.csv" },
+]
+
+[[scope]]
+path = "tools/oracles/cranelift-oracle"
+tier = 2
+max_unsafe_blocks = 3
+justification = "Standalone JS-20b differential oracle (never shipped, never on the web surface): executes machine code that ae-codegen's compile_cfg and Cranelift 0.139.0 just emitted, via one transmute of the published Cranelift code pointer and two PublishedCode::call sites, each with a SAFETY proof of the AAPCS64 signature and buffer contracts. Brought under the ledger scan when tools/oracles/* coverage was added; no budget was previously enforced on this path."
+evidence = [
+  { command = "cargo run --locked --release --manifest-path tools/oracles/cranelift-oracle/Cargo.toml -- --iters 50000 --out security/evidence/cranelift-oracle-diff.log", receipt = "security/evidence/cranelift-oracle-diff.log" },
 ]

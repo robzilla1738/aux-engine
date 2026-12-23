@@ -210,7 +210,7 @@ impl<'gc> Interp<'gc> {
     fn realm_slots_of_global(&mut self, global: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         let slots = self
             .scope
-            .read_field(global, |cell| &cell.target)
+            .read_field(global, |cell| cell.target())
             .map_err(fail_gc)?
             .ok_or_else(|| host("realm record is missing its intrinsic slots"))?;
         Ok(Val::from_cell(slots))
@@ -236,11 +236,11 @@ impl<'gc> Interp<'gc> {
         for _ in 0..64 {
             let (kind, revoked) = {
                 let guard = self.scope.get(cell).map_err(fail_gc)?;
-                (guard.kind, guard.iter_done)
+                (guard.kind(), guard.iter_done())
             };
             let realm = self
                 .scope
-                .read_field(cell, |object| &object.realm)
+                .read_field(cell, |object| object.realm())
                 .map_err(fail_gc)?;
             if kind == KIND_PROXY {
                 if revoked {
@@ -248,7 +248,7 @@ impl<'gc> Interp<'gc> {
                 }
                 let target = self
                     .scope
-                    .read_field(cell, |object| &object.target)
+                    .read_field(cell, |object| object.target())
                     .map_err(fail_gc)?
                     .ok_or_else(|| {
                         self.type_error("Cannot cross the boundary with a revoked proxy")
@@ -286,14 +286,14 @@ impl<'gc> Interp<'gc> {
         };
         let valid = {
             let guard = self.scope.get(cell).map_err(fail_gc)?;
-            guard.kind == KIND_ORDINARY && guard.primitive_id == SHADOW_REALM_BRAND
+            guard.kind() == KIND_ORDINARY && guard.primitive_id() == SHADOW_REALM_BRAND
         };
         if !valid {
             return Err(self.type_error("Receiver is not a ShadowRealm object"));
         }
         let slots = self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?
             .ok_or_else(|| self.type_error("Receiver is not a ShadowRealm object"))?;
         Ok(Val::from_cell(slots))
@@ -333,9 +333,9 @@ impl<'gc> Interp<'gc> {
         };
         let instance = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            cell.target = token.field(slots_cell);
-            cell.primitive_id = SHADOW_REALM_BRAND;
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(slots_cell));
+            cell.set_primitive_id(SHADOW_REALM_BRAND);
             cell
         })?;
         Ok(Val::from_cell(instance))
@@ -445,19 +445,19 @@ impl<'gc> Interp<'gc> {
         let inner = inner_root.get(self);
         let on_fulfilled = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(function_proto);
-            cell.native_id = crate::native::N_SHADOW_EXPORT_GETTER;
-            cell.length = 1.0;
-            cell.realm = token.field(caller_global);
-            export_name.clone_into(&mut cell.text);
+            cell.set_proto(token.field(function_proto));
+            cell.set_native_id(crate::native::N_SHADOW_EXPORT_GETTER);
+            cell.set_length(1.0);
+            cell.set_realm(token.field(caller_global));
+            cell.assign_text(&export_name);
             cell
         })?;
         let on_rejected = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(function_proto);
-            cell.native_id = crate::native::N_SHADOW_IMPORT_ERROR;
-            cell.length = 1.0;
-            cell.realm = token.field(caller_global);
+            cell.set_proto(token.field(function_proto));
+            cell.set_native_id(crate::native::N_SHADOW_IMPORT_ERROR);
+            cell.set_length(1.0);
+            cell.set_realm(token.field(caller_global));
             cell
         })?;
         // `PerformPromiseThen` with a caller-realm promise capability.
@@ -479,10 +479,10 @@ impl<'gc> Interp<'gc> {
         let Some(callee) = callee.cell else {
             return Err(host("export getter without a callee"));
         };
-        let export = self.scope.get(callee).map_err(fail_gc)?.text.clone();
+        let export = self.scope.get(callee).map_err(fail_gc)?.text().to_owned();
         let caller_global = self
             .scope
-            .read_field(callee, |cell| &cell.realm)
+            .read_field(callee, |cell| cell.realm())
             .map_err(fail_gc)?
             .ok_or_else(|| host("export getter realm is missing"))?;
         if !self.own_has(exports, &PKey::Str(export.as_str().into()))? {
@@ -535,10 +535,10 @@ impl<'gc> Interp<'gc> {
         let caller_function_proto = self.realm_function_proto(caller_global)?;
         let wrapper = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(caller_function_proto);
-            cell.native_id = crate::native::N_WRAPPED_FUNCTION;
-            cell.target = token.field(target);
-            cell.realm = token.field(caller_global);
+            cell.set_proto(token.field(caller_function_proto));
+            cell.set_native_id(crate::native::N_WRAPPED_FUNCTION);
+            cell.set_target(token.field(target));
+            cell.set_realm(token.field(caller_global));
             cell
         })?;
         let wrapper_val = Val::from_cell(wrapper);
@@ -639,11 +639,11 @@ impl<'gc> Interp<'gc> {
         let (target, caller_global) = {
             let target = self
                 .scope
-                .read_field(callee_cell, |cell| &cell.target)
+                .read_field(callee_cell, |cell| cell.target())
                 .map_err(fail_gc)?;
             let realm = self
                 .scope
-                .read_field(callee_cell, |cell| &cell.realm)
+                .read_field(callee_cell, |cell| cell.realm())
                 .map_err(fail_gc)?;
             (target, realm)
         };

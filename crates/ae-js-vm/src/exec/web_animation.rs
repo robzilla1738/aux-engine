@@ -126,7 +126,7 @@ fn set_proto<'gc>(
     object: Gc<'gc, JsCell>,
     proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
-    scope.write_field(object, |cell| &cell.proto, Some(proto))
+    scope.write_field(object, |cell| cell.proto(), Some(proto))
 }
 
 /// Dispatches the Web Animations natives.
@@ -249,7 +249,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
-        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name = self.scope.get(cell).map_err(fail_gc)?.name().to_owned();
         if name != BRAND_ANIMATION {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -261,16 +261,16 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let view = self.scope.get(cell).map_err(fail_gc)?;
-        if view.name != BRAND_ANIMATION {
+        if view.name() != BRAND_ANIMATION {
             return Ok(None);
         }
         Ok(Some(Effect {
             easing: view.keys_slice().get(2).cloned().unwrap_or_default(),
             from: view.keys_slice().first().cloned().unwrap_or_default(),
             to: view.keys_slice().get(1).cloned().unwrap_or_default(),
-            duration: view.number,
-            current_time: view.length,
-            flags: view.primitive_id,
+            duration: view.number(),
+            current_time: view.length(),
+            flags: view.primitive_id(),
         }))
     }
 
@@ -303,12 +303,12 @@ impl<'gc> Interp<'gc> {
         let proto = self.proto_named(ANIMATION_PROTO)?;
         let animation = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            BRAND_ANIMATION.clone_into(&mut cell.name);
-            cell.text = element.to_string();
-            cell.extra_mut().keys = vec![from, to, easing];
-            cell.primitive_id = property | fill;
-            cell.number = duration;
+            cell.set_proto(token.field(proto));
+            cell.assign_name(BRAND_ANIMATION);
+            cell.set_text(element.to_string());
+            cell.extra_mut().set_keys(vec![from, to, easing]);
+            cell.set_primitive_id(property | fill);
+            cell.set_number(duration);
             cell
         })?;
         let cache = self.dom_cache()?;
@@ -415,11 +415,11 @@ impl<'gc> Interp<'gc> {
     fn sync_marker_sample(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
         let cell = self.animation_cell(this)?;
         let view = self.scope.get(cell).map_err(fail_gc)?;
-        if view.primitive_id & LIST_IMAGE == 0 {
+        if view.primitive_id() & LIST_IMAGE == 0 {
             return Ok(());
         }
         let element = view
-            .text
+            .text()
             .parse::<u64>()
             .map_err(|_| host("invalid animation target"))?;
         let cache = self.dom_cache()?;
@@ -435,11 +435,11 @@ impl<'gc> Interp<'gc> {
     fn sync_display_sample(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
         let cell = self.animation_cell(this)?;
         let view = self.scope.get(cell).map_err(fail_gc)?;
-        if view.primitive_id & DISPLAY == 0 {
+        if view.primitive_id() & DISPLAY == 0 {
             return Ok(());
         }
         let element = view
-            .text
+            .text()
             .parse::<u64>()
             .map_err(|_| host("invalid animation target"))?;
         let cache = self.dom_cache()?;
@@ -475,7 +475,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.animation_cell(this)?;
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.primitive_id |= PAUSED;
+                object.set_primitive_id(object.primitive_id() | PAUSED);
             })
             .map_err(fail_gc)?;
         self.sync_samples(this)?;
@@ -486,7 +486,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.animation_cell(this)?;
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.primitive_id |= CANCELLED;
+                object.set_primitive_id(object.primitive_id() | CANCELLED);
             })
             .map_err(fail_gc)?;
         self.sync_samples(this)?;
@@ -497,7 +497,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.animation_cell(this)?;
         let (flags, time) = {
             let view = self.scope.get(cell).map_err(fail_gc)?;
-            (view.primitive_id, view.length)
+            (view.primitive_id(), view.length())
         };
         if flags & TIME_SET == 0 {
             Ok(Val::null())
@@ -515,8 +515,8 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(value) {
             self.scope
                 .mutate_cell(cell, |object, _| {
-                    object.primitive_id &= !TIME_SET;
-                    object.length = 0.0;
+                    object.set_primitive_id(object.primitive_id() & !TIME_SET);
+                    object.set_length(0.0);
                 })
                 .map_err(fail_gc)?;
             self.sync_marker_sample(this)?;
@@ -528,8 +528,8 @@ impl<'gc> Interp<'gc> {
         }
         self.scope
             .mutate_cell(cell, |object, _| {
-                object.length = time;
-                object.primitive_id |= TIME_SET;
+                object.set_length(time);
+                object.set_primitive_id(object.primitive_id() | TIME_SET);
             })
             .map_err(fail_gc)?;
         self.sync_samples(this)?;
@@ -542,7 +542,7 @@ impl<'gc> Interp<'gc> {
         };
         let (name, text) = {
             let view = self.scope.get(cell).map_err(fail_gc)?;
-            (view.name.clone(), view.text.clone())
+            (view.name().to_owned(), view.text().to_owned())
         };
         if name != BRAND_COMPUTED {
             return Err(self.type_error("Illegal invocation"));

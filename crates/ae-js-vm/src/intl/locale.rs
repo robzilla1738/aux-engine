@@ -117,8 +117,8 @@ pub(super) fn call<'gc>(
             };
             let cell = vm.alloc_with(|token| {
                 let mut cell = JsCell::blank(crate::cell::KIND_INTL);
-                cell.proto = token.field(proto_cell);
-                cell.primitive_id = SVC_LOCALE;
+                cell.set_proto(token.field(proto_cell));
+                cell.set_primitive_id(SVC_LOCALE);
                 cell
             })?;
             let object = Val::from_cell(cell);

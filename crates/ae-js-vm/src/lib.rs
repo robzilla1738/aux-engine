@@ -115,6 +115,8 @@ fn test_config() -> ae_gc::GcConfig {
 }
 
 #[cfg(test)]
+mod abrupt_call_args_tests;
+#[cfg(test)]
 mod dom_tests;
 #[cfg(test)]
 mod gc_native_root_tests;

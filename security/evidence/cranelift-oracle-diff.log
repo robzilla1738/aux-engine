@@ -1,0 +1,9 @@
+{
+  "oracle": "cranelift-0.139.0",
+  "opt_level": "none",
+  "seed": "0x20261222c0de20b0",
+  "iters": 50000,
+  "mismatches": 0,
+  "native_arm64_execs": 0,
+  "elapsed_secs": 5.651
+}

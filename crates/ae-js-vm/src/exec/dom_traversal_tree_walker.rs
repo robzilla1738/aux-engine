@@ -52,7 +52,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = wrapper.cell else {
             return Err(host("DOM wrapper is not an object"));
         };
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("DOM wrapper holds a corrupt handle"))
     }
@@ -75,7 +75,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn walker_root(&mut self, cell: ae_gc::Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
-        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
         text.parse::<u64>()
             .map_err(|_| host("TreeWalker holds a corrupt root handle"))
     }
@@ -84,7 +84,7 @@ impl<'gc> Interp<'gc> {
     fn walker_current(&mut self, cell: ae_gc::Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         match self
             .scope
-            .read_field(cell, |object| &object.target)
+            .read_field(cell, |object| object.target())
             .map_err(fail_gc)?
         {
             Some(current) => Ok(Val::from_cell(current)),
@@ -123,7 +123,7 @@ impl<'gc> Interp<'gc> {
         };
         self.scope
             .mutate_cell(cell, |object, token| {
-                object.target = token.field(wrapper_cell);
+                object.set_target(token.field(wrapper_cell));
             })
             .map_err(fail_gc)?;
         Ok(wrapper)
@@ -131,7 +131,7 @@ impl<'gc> Interp<'gc> {
 
     /// The spec `is active` reentrancy flag (WHATWG DOM §6).
     fn walker_active(&mut self, cell: ae_gc::Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_done)
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_done())
     }
 
     fn walker_set_active(
@@ -140,7 +140,7 @@ impl<'gc> Interp<'gc> {
         on: bool,
     ) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell(cell, |object, _| object.iter_done = on)
+            .mutate_cell(cell, |object, _| object.set_iter_done(on))
             .map_err(fail_gc)
     }
 
@@ -159,7 +159,7 @@ impl<'gc> Interp<'gc> {
                 "The traverser's filter is already running",
             ));
         }
-        let mask = self.scope.get(cell).map_err(fail_gc)?.length;
+        let mask = self.scope.get(cell).map_err(fail_gc)?.length();
         let node_type = self.dom_host_call(|host| host.node_type(node))?;
         let mask = value::to_uint32(mask);
         if mask & what_to_show_bit(node_type) == 0 {
@@ -220,11 +220,11 @@ impl<'gc> Interp<'gc> {
         let filter_value = filter.unwrap_or_else(Val::null);
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_TREE_WALKER);
-            cell.proto = token.field(proto);
-            cell.text = root.to_string();
-            cell.target = token.field(current_cell);
-            cell.length = f64::from(mask);
-            write_slot(token, &mut cell.extra_mut().promise_result, filter_value);
+            cell.set_proto(token.field(proto));
+            cell.set_text(root.to_string());
+            cell.set_target(token.field(current_cell));
+            cell.set_length(f64::from(mask));
+            write_slot(token, cell.extra_mut().promise_result_mut(), filter_value);
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -243,7 +243,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.walker_cell(this)?;
-        let mask = self.scope.get(cell).map_err(fail_gc)?.length;
+        let mask = self.scope.get(cell).map_err(fail_gc)?.length();
         Ok(Val::number(mask))
     }
 

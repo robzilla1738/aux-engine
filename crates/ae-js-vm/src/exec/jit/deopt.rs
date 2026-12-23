@@ -65,8 +65,9 @@ use ae_js_bytecode::compile_script;
 use ae_js_syntax::parse_script;
 
 use crate::cell::{
-    BIND_IMPORT, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_FUNCTION, KIND_ORDINARY, KIND_PROXY,
-    KIND_STRING, Key,
+    BIND_IMPORT, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_ERROR,
+    KIND_FUNCTION, KIND_GENERATOR, KIND_ITER, KIND_MAP, KIND_NUMBER, KIND_ORDINARY, KIND_PROMISE,
+    KIND_PROXY, KIND_SET, KIND_STRING, KIND_WEAKMAP, KIND_WEAKSET, Key,
 };
 use crate::exec::exec_run::{canonical_index, fail_gc, write_slot};
 use crate::exec::{
@@ -950,7 +951,7 @@ impl<'gc> EqualityOperand<'gc> {
                 let object = interp.scope.get(cell).map_err(fail_gc)?;
                 let units = object.code_units_slice();
                 if units.is_empty() {
-                    (None, &[][..], object.text.as_str())
+                    (None, &[][..], object.text())
                 } else {
                     (None, units, "")
                 }
@@ -1644,7 +1645,7 @@ impl<'gc> Interp<'gc> {
         let mut stored = false;
         self.scope
             .mutate_cell(cell, |object, token| {
-                let Some(prop) = object.props.get_mut(slot) else {
+                let Some(prop) = object.props_mut().get_mut(slot) else {
                     return;
                 };
                 // The guard resolved this slot for this name in this entry and
@@ -1987,7 +1988,10 @@ impl<'gc> Interp<'gc> {
                     return Ok(Err(BailoutReason::CalleeMismatch { source: *source }));
                 };
                 let view = self.scope.get(cell).map_err(fail_gc)?;
-                if view.kind != KIND_FUNCTION || view.native_id != 0 || view.func_id != *function {
+                if view.kind() != KIND_FUNCTION
+                    || view.native_id() != 0
+                    || view.func_id() != *function
+                {
                     return Ok(Err(BailoutReason::CalleeMismatch { source: *source }));
                 }
                 Ok(Ok((value, GuardArgs::None)))
@@ -2036,7 +2040,7 @@ impl<'gc> Interp<'gc> {
         };
         {
             let view = self.scope.get(target_cell).map_err(fail_gc)?;
-            if view.kind != KIND_FUNCTION || view.native_id == N_BOUND {
+            if view.kind() != KIND_FUNCTION || view.native_id() == N_BOUND {
                 return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
             }
         }
@@ -2051,7 +2055,7 @@ impl<'gc> Interp<'gc> {
             let (kind, sym_hit) = {
                 let view = self.scope.get(at).map_err(fail_gc)?;
                 let hit = view
-                    .props
+                    .props()
                     .iter()
                     .enumerate()
                     .find(|(_, prop)| matches!(prop.key, Key::Sym(id) if id == SYM_HAS_INSTANCE))
@@ -2063,7 +2067,7 @@ impl<'gc> Interp<'gc> {
                             prop.value.edge.raw().raw(),
                         )
                     });
-                (view.kind, hit)
+                (view.kind(), hit)
             };
             if kind == KIND_PROXY {
                 return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
@@ -2078,7 +2082,7 @@ impl<'gc> Interp<'gc> {
                         return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
                     };
                     let mview = self.scope.get(method_cell).map_err(fail_gc)?;
-                    if mview.kind != KIND_FUNCTION || mview.native_id != N_FN_HAS_INSTANCE {
+                    if mview.kind() != KIND_FUNCTION || mview.native_id() != N_FN_HAS_INSTANCE {
                         return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
                     }
                 }
@@ -2106,7 +2110,7 @@ impl<'gc> Interp<'gc> {
             let (kind, prop_hit) = {
                 let view = self.scope.get(at).map_err(fail_gc)?;
                 let hit = view
-                    .props
+                    .props()
                     .iter()
                     .enumerate()
                     .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == "prototype"))
@@ -2118,7 +2122,7 @@ impl<'gc> Interp<'gc> {
                             prop.value.edge.raw().raw(),
                         )
                     });
-                (view.kind, hit)
+                (view.kind(), hit)
             };
             if !matches!(kind, KIND_FUNCTION | KIND_ORDINARY) {
                 return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
@@ -2180,7 +2184,7 @@ impl<'gc> Interp<'gc> {
             EqualityOperand::Number(number)
         } else if let Some(cell) = value.cell {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            if object.kind == KIND_STRING && !object.derived && !object.extensible {
+            if object.kind() == KIND_STRING && !object.derived() && !object.extensible() {
                 EqualityOperand::String(cell)
             } else {
                 // Same identity as Interp::strict_eq. Rebuild from the live
@@ -2265,7 +2269,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .read_field(cell, move |object| {
                 object
-                    .props
+                    .props()
                     .get(index)
                     .map_or(&ABSENT_SLOT_EDGE, |prop| &prop.value.edge)
             })
@@ -2346,7 +2350,7 @@ impl<'gc> Interp<'gc> {
             }
             let next = self
                 .scope
-                .read_field(current, |object| &object.proto)
+                .read_field(current, |object| object.proto())
                 .map_err(fail_gc)?;
             let Some(next) = next else {
                 return Ok(Err(BailoutReason::MissingOwnProperty {
@@ -2365,10 +2369,15 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         key: &str,
     ) -> Result<Result<Val<'gc>, BailoutReason>, Fail<'gc>> {
+        if !Self::own_property_is_list_exact(self.kind(cell)?) {
+            return Ok(Err(BailoutReason::NotPlainObject {
+                key: key.to_owned(),
+            }));
+        }
         let found = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             object
-                .props
+                .props()
                 .iter()
                 .enumerate()
                 .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == key))
@@ -2405,7 +2414,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Option<Result<Val<'gc>, BailoutReason>>, Fail<'gc>> {
         if kind == KIND_ARRAY {
             if key == "length" {
-                let len = self.scope.get(cell).map_err(fail_gc)?.length;
+                let len = self.scope.get(cell).map_err(fail_gc)?.length();
                 return Ok(Some(Ok(Val::number(len))));
             }
             let Some(index) = canonical_index(key) else {
@@ -2414,7 +2423,7 @@ impl<'gc> Interp<'gc> {
             let (prop_hit, elem_hit) = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
                 let prop_hit = object
-                    .props
+                    .props()
                     .iter()
                     .enumerate()
                     .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == key))
@@ -2452,7 +2461,7 @@ impl<'gc> Interp<'gc> {
             if let Some(index) = index {
                 let env = self
                     .scope
-                    .read_field(cell, |object| &object.target)
+                    .read_field(cell, |object| object.target())
                     .map_err(fail_gc)?;
                 let mapped_name = self
                     .scope
@@ -2489,7 +2498,7 @@ impl<'gc> Interp<'gc> {
             let (prop_hit, elem_hit) = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
                 let prop_hit = object
-                    .props
+                    .props()
                     .iter()
                     .enumerate()
                     .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == key))
@@ -2524,7 +2533,57 @@ impl<'gc> Interp<'gc> {
                 key: key.to_owned(),
             })));
         }
+        if kind == KIND_FUNCTION && key == "name" {
+            // ECMA-262 §10.2.4 (`SetFunctionName`): a function's own `name`
+            // stays virtualized in the cell until a define or delete
+            // materializes it, so a property-list miss is not absence. The
+            // value is a string Tier 0 materializes; the probe reports the
+            // typed bailout instead of letting the chain walk past the
+            // function to an inherited `name`.
+            let (materialized, deleted) = {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
+                (
+                    object
+                        .props()
+                        .iter()
+                        .any(|prop| matches!(&prop.key, Key::Str(text) if text == "name")),
+                    object.fn_name_deleted(),
+                )
+            };
+            if !materialized && !deleted {
+                return Ok(Some(Err(BailoutReason::NotPlainObject {
+                    key: key.to_owned(),
+                })));
+            }
+        }
         Ok(None)
+    }
+
+    /// Whether `kind`'s `[[GetOwnProperty]]` is exactly its property list for
+    /// every key the exotic step above did not already answer. A proxy
+    /// consults its trap, a module namespace its exports, a boxed string its
+    /// `length` and indices, a RegExp its virtualized `lastIndex`, a typed
+    /// array its elements, a DOM interface its named properties — none of
+    /// those may be read as a plain list.
+    fn own_property_is_list_exact(kind: u8) -> bool {
+        matches!(
+            kind,
+            KIND_ORDINARY
+                | KIND_FUNCTION
+                | KIND_ARRAY
+                | KIND_ARGUMENTS
+                | KIND_ERROR
+                | KIND_DATE
+                | KIND_MAP
+                | KIND_SET
+                | KIND_WEAKMAP
+                | KIND_WEAKSET
+                | KIND_PROMISE
+                | KIND_ITER
+                | KIND_NUMBER
+                | KIND_BOOL
+                | KIND_GENERATOR
+        )
     }
 
     /// The live value a guard inspects, or `None` when the frame does not have
@@ -2589,7 +2648,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Err(BailoutReason::SourceUnavailable));
         };
         let view = self.scope.get(env).map_err(fail_gc)?;
-        if view.with_obj {
+        if view.with_obj() {
             return Ok(Err(BailoutReason::ObjectEnvironment { name: text }));
         }
         if view
@@ -2599,7 +2658,7 @@ impl<'gc> Interp<'gc> {
         {
             return Ok(Err(BailoutReason::BindingAlreadyDeclared { name: text }));
         }
-        if view.parent.is_null()
+        if view.parent().is_null()
             && let Some(prop) = self.prop_at(self.global, &PKey::Str(text.as_str().into()))?
             && !prop.configurable
         {
@@ -2701,7 +2760,7 @@ mod tests {
             script: false,
             field_inits: Vec::new(),
             no_arguments: false,
-            private_names: Vec::new(),
+            private_names: std::sync::Arc::new(Vec::new()),
             mapped_params: Vec::new(),
             non_simple_params: false,
         }
@@ -3525,6 +3584,85 @@ mod tests {
         match &run.outcome {
             Ok(outcome) => assert_eq!(outcome.value, "42"),
             Err(err) => return Err(format!("gc-pressure run must complete: {err:?}").into()),
+        }
+        Ok(())
+    }
+
+    /// Probes one chain from inside an interpreter epoch and reports the
+    /// guard-level outcome as text the asserts can match on.
+    fn probe_chain(realm: &mut Realm, name: &str, key: &str) -> Result<String, String> {
+        realm
+            .with_interp(|vm| {
+                let base = vm
+                    .get_str(Val::from_cell(vm.global), name)
+                    .map_err(|fail| vm.fail_to_vm(fail))?;
+                let Some(cell) = base.cell else {
+                    return Err(VmError::Host(format!("{name} is not an object")));
+                };
+                let mut cache = PropertyCache::new();
+                let probed = vm
+                    .probe_prototype_chain(&mut cache, cell, key)
+                    .map_err(|fail| vm.fail_to_vm(fail))?;
+                Ok(match probed {
+                    Ok(value) => match vm.primitive_string(value) {
+                        Ok(Some(text)) => format!("value:{text}"),
+                        _ => "value:<non-string>".to_owned(),
+                    },
+                    Err(reason) => format!("bailout:{reason}"),
+                })
+            })
+            .map_err(err_text)
+    }
+
+    /// `Function.name` stays virtualized in the cell until materialized: the
+    /// Tier 2 probe must bail out instead of reading the list miss as
+    /// absence and walking to an inherited `name` (the `tier2-fast`
+    /// `e.constructor.name == ""` miscompile).
+    #[test]
+    fn virtualized_function_name_bails_out_instead_of_walking_the_chain() -> Test {
+        let mut realm = Realm::new().map_err(err_text)?;
+        realm.eval("function userFn(){}").map_err(err_text)?;
+        // `Error`'s own `name` is still virtualized: the probe must bail, not
+        // read the list miss as absence (it walked on to an inherited empty
+        // `name` before the fix).
+        let outcome = probe_chain(&mut realm, "Error", "name")?;
+        assert!(
+            outcome.starts_with("bailout:"),
+            "Error.name must bail to Tier 0, got {outcome}"
+        );
+        // A function declaration materializes its `name`, so the list is
+        // exact and the probe serves the true value.
+        assert_eq!(probe_chain(&mut realm, "userFn", "name")?, "value:userFn");
+        // Deleted: the walk continues and the inherited materialized
+        // `%Function.prototype%.name` ("") is the correct answer — this very
+        // property is what the pre-fix probe returned for `Error.name`.
+        realm.eval("delete userFn.name;").map_err(err_text)?;
+        assert_eq!(probe_chain(&mut realm, "userFn", "name")?, "value:");
+        Ok(())
+    }
+
+    /// A prototype-chain link whose `[[GetOwnProperty]]` is not its property
+    /// list (a boxed String's `length` and indices here) must bail out, not
+    /// be scanned as a plain list and treated as missing.
+    #[test]
+    fn exotic_chain_links_bail_out_instead_of_list_scans() -> Test {
+        let mut realm = Realm::new().map_err(err_text)?;
+        // The decoy above the wrapper makes a wrong walk observable: a list
+        // scan misses the wrapper's virtualized "0" and "length" and would
+        // return the decoy instead of the wrapper's own unit.
+        realm
+            .eval(
+                "var viaString = Object.create(new String('ab'));
+                 Object.prototype[0] = 'decoy';
+                 Object.defineProperty(Object.prototype, 'length', { value: 'decoy-len', configurable: true });",
+            )
+            .map_err(err_text)?;
+        for key in ["length", "0"] {
+            let outcome = probe_chain(&mut realm, "viaString", key)?;
+            assert!(
+                outcome.starts_with("bailout:"),
+                "boxed-string link must bail for {key}, got {outcome}"
+            );
         }
         Ok(())
     }

@@ -27,9 +27,9 @@ pub(super) fn install_temporal<'gc>(
     ) -> Result<(), GcError> {
         let value = scope.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_STRING);
-            cell.extensible = false;
-            text.clone_into(&mut cell.text);
-            cell.proto = token.field(string_proto);
+            cell.set_extensible(false);
+            cell.assign_text(text);
+            cell.set_proto(token.field(string_proto));
             cell
         })?;
         def_gc_key(
@@ -52,7 +52,7 @@ pub(super) fn install_temporal<'gc>(
     ) -> Result<Gc<'gc, JsCell>, GcError> {
         let func = make_fn(scope, name, length, id, function_proto, false)?;
         scope.mutate_cell(func, |cell, token| {
-            cell.realm = token.field(global);
+            cell.set_realm(token.field(global));
         })?;
         Ok(func)
     }
@@ -72,7 +72,7 @@ pub(super) fn install_temporal<'gc>(
                 Place::Ctor => {
                     let func = ctor(scope, entry.name, entry.length, id, function_proto, proto)?;
                     scope.mutate_cell(func, |cell, token| {
-                        cell.realm = token.field(global);
+                        cell.set_realm(token.field(global));
                     })?;
                     constructor = Some(func);
                 }
@@ -135,7 +135,7 @@ pub(super) fn install_temporal<'gc>(
     )?;
 
     scope.mutate_cell(global, |cell, token| {
-        cell.home = token.field(intrinsics);
+        cell.set_home(token.field(intrinsics));
     })?;
     def_gc(scope, global, "Temporal", temporal, true, false, true)
 }

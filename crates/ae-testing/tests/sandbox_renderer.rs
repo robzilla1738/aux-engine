@@ -226,6 +226,32 @@ fn make_minimal_pdf(text: &str) -> Vec<u8> {
     pdf
 }
 
+/// `kill` returns before the process is gone (on Linux the worker dies through its
+/// PID namespace supervisor), so it may still answer for a moment, and correctly.
+/// The first decode it no longer answers must report the crash.
+fn kill_decoder_and_await_crash(
+    decoder: &mut ae_kernel::DecoderService,
+    pid: u32,
+    bmp: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()?;
+    assert!(status.success(), "kill -9 on ae-decoder failed");
+    let started = std::time::Instant::now();
+    loop {
+        match decoder.decode_image(bmp) {
+            Ok(image) => assert_eq!(image.pixels, [0x12, 0x34, 0x56, 0xFF]),
+            Err(ae_kernel::DecoderError::Crashed { .. }) => return Ok(()),
+            Err(other) => return Err(other.into()),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a killed decoder must be reported as crashed"
+        );
+    }
+}
+
 #[test]
 fn decoder_role_decodes_via_shm_and_recovers_from_crash_without_killing_tab()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -301,28 +327,7 @@ fn decoder_role_decodes_via_shm_and_recovers_from_crash_without_killing_tab()
 
     // Kill the decoder child with SIGKILL: exactly one decode fails, the tab stays
     // healthy, and the next decode automatically spawns a fresh sandboxed child.
-    let kill_status = std::process::Command::new("kill")
-        .args(["-9", &pid1.to_string()])
-        .status()?;
-    assert!(kill_status.success(), "kill -9 on ae-decoder failed");
-    // `kill` returns before the worker is gone (on Linux it dies through its
-    // PID-namespace supervisor), so decodes issued immediately may still be
-    // served. Poll until the crash is observed: exactly the promise under
-    // test is that the crash costs one decode and nothing else.
-    let crash_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match decoder.decode_image(&bmp) {
-            Err(ae_kernel::DecoderError::Crashed { .. }) => break,
-            Ok(image) => {
-                assert_eq!(image.pixels, [0x12, 0x34, 0x56, 0xFF]);
-                assert!(
-                    std::time::Instant::now() < crash_deadline,
-                    "decoder child never observed the SIGKILL"
-                );
-            }
-            Err(other) => return Err(format!("unexpected decode failure: {other}").into()),
-        }
-    }
+    kill_decoder_and_await_crash(&mut decoder, pid1, &bmp)?;
     tab.ping(0xDEC0_0002)?;
 
     let recovered = decoder.decode_image(&bmp)?;

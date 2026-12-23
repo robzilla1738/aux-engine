@@ -191,11 +191,11 @@ pub(crate) fn install<'gc>(
     )?;
 
     let crypto = ordinary(scope, crypto_proto)?;
-    scope.mutate_cell(crypto, |cell, _| cell.primitive_id = CRYPTO_BRAND)?;
+    scope.mutate_cell(crypto, |cell, _| cell.set_primitive_id(CRYPTO_BRAND))?;
     def_tag(scope, crypto, string_proto, "Crypto")?;
 
     let subtle = ordinary(scope, subtle_proto)?;
-    scope.mutate_cell(subtle, |cell, _| cell.primitive_id = SUBTLE_BRAND)?;
+    scope.mutate_cell(subtle, |cell, _| cell.set_primitive_id(SUBTLE_BRAND))?;
     def_tag(scope, subtle, string_proto, "SubtleCrypto")?;
     let digest = make_fn(scope, "digest", 2, N_SUBTLE_DIGEST, function_proto, false)?;
     def_gc(scope, subtle_proto, "digest", digest, true, true, true)?;
@@ -659,7 +659,7 @@ fn branded<'gc>(vm: &Interp<'gc>, this: Val<'gc>, brand: u32) -> Result<bool, Fa
     if vm.kind(cell)? != KIND_ORDINARY {
         return Ok(false);
     }
-    let stored = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
+    let stored = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
     Ok(stored == brand)
 }
 
@@ -959,11 +959,11 @@ fn load_hmac_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<LoadedHmac,
     let (brand, name, hash_id, usages, text) = {
         let object = vm.scope.get(cell).map_err(fail_gc)?;
         (
-            object.primitive_id,
-            object.name.clone(),
-            object.func_id,
-            object.iter_index,
-            object.text.clone(),
+            object.primitive_id(),
+            object.name().to_owned(),
+            object.func_id(),
+            object.iter_index(),
+            object.text().to_owned(),
         )
     };
     if brand != KEY_BRAND {
@@ -1607,10 +1607,10 @@ fn load_aes_key<'gc>(
     let (brand, name, usages, text) = {
         let object = vm.scope.get(cell).map_err(fail_gc)?;
         (
-            object.primitive_id,
-            object.name.clone(),
-            object.iter_index,
-            object.text.clone(),
+            object.primitive_id(),
+            object.name().to_owned(),
+            object.iter_index(),
+            object.text().to_owned(),
         )
     };
     if brand != KEY_BRAND {
@@ -2044,11 +2044,11 @@ pub(super) fn load_branded_key_id<'gc>(
     let (brand, name, func_id, usages, text) = {
         let object = vm.scope.get(cell).map_err(fail_gc)?;
         (
-            object.primitive_id,
-            object.name.clone(),
-            object.func_id,
-            object.iter_index,
-            object.text.clone(),
+            object.primitive_id(),
+            object.name().to_owned(),
+            object.func_id(),
+            object.iter_index(),
+            object.text().to_owned(),
         )
     };
     if brand != KEY_BRAND {
@@ -2074,11 +2074,11 @@ pub(super) fn install_named_key<'gc>(
     let encoded = encode_hex(bytes);
     vm.scope
         .mutate_cell(cell, |object, _| {
-            object.primitive_id = KEY_BRAND;
-            object.func_id = func_id;
-            object.iter_index = usage_bits | if extractable { EXTRACTABLE } else { 0 };
-            name.clone_into(&mut object.name);
-            object.text = encoded;
+            object.set_primitive_id(KEY_BRAND);
+            object.set_func_id(func_id);
+            object.set_iter_index(usage_bits | if extractable { EXTRACTABLE } else { 0 });
+            object.assign_name(name);
+            object.set_text(encoded);
         })
         .map_err(fail_gc)?;
     let type_name = vm.new_string(key_type)?;
@@ -2147,7 +2147,7 @@ fn ordinary<'gc>(
     proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let cell = scope.alloc(JsCell::ordinary())?;
-    scope.write_field(cell, |value| &value.proto, Some(proto))?;
+    scope.write_field(cell, |value| value.proto(), Some(proto))?;
     Ok(cell)
 }
 
@@ -2184,9 +2184,9 @@ fn def_tag<'gc>(
 ) -> Result<(), GcError> {
     let tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        text.clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
+        cell.set_extensible(false);
+        cell.assign_text(text);
+        cell.set_proto(token.field(string_proto));
         cell
     })?;
     def_gc_key(
@@ -2205,16 +2205,13 @@ pub(super) fn new_array_buffer<'gc>(
     bytes: Vec<u8>,
 ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
     let len = bytes.len() as f64;
-    let handle = vm
-        .scope
-        .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
-        .map_err(fail_gc)?;
+    let handle = vm.insert_data_block(crate::buffer::DataBlock::owned(bytes))?;
     let proto = vm.array_buffer_proto;
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
-        cell.proto = token.field(proto);
-        cell.primitive_id = handle.raw();
-        cell.length = len;
+        cell.set_proto(token.field(proto));
+        cell.set_primitive_id(handle.raw());
+        cell.set_length(len);
         cell
     })?;
     vm.scope.finalization_register(
@@ -2228,16 +2225,16 @@ pub(super) fn new_array_buffer<'gc>(
 }
 
 fn array_buffer_bytes<'gc>(vm: &Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<Vec<u8>, Fail<'gc>> {
-    let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
+    let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
     if handle == 0 {
         return Ok(Vec::new());
     }
     vm.scope
-        .external::<Vec<u8>>(
+        .external::<crate::buffer::DataBlock>(
             ExternalHandle::from_raw(handle),
             ExternalTypeTag::BACKING_STORE,
         )
-        .cloned()
+        .map(crate::buffer::DataBlock::to_vec)
         .map_err(fail_gc)
 }
 
@@ -2256,7 +2253,7 @@ pub(super) fn buffer_source<'gc>(
     let kind = vm.kind(cell)?;
     match kind {
         KIND_ARRAY_BUFFER | KIND_SHARED_ARRAY_BUFFER => {
-            let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
+            let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id();
             if handle == 0 {
                 return Err(vm.type_error(&format!("Cannot {what} a detached ArrayBuffer")));
             }
@@ -2265,23 +2262,23 @@ pub(super) fn buffer_source<'gc>(
         KIND_TYPED_ARRAY | KIND_DATA_VIEW => {
             let target = vm
                 .scope
-                .read_field(cell, |object| &object.target)
+                .read_field(cell, |object| object.target())
                 .map_err(fail_gc)?;
             let Some(buffer) = target else {
                 return Err(vm.type_error(&format!("Cannot {what} a detached view")));
             };
-            let handle = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id;
+            let handle = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id();
             if handle == 0 {
                 return Err(vm.type_error(&format!("Cannot {what} a detached view")));
             }
             let bytes = array_buffer_bytes(vm, buffer)?;
             let (offset, length) = if kind == KIND_DATA_VIEW {
                 let view = vm.scope.get(cell).map_err(fail_gc)?;
-                (view.number, view.length)
+                (view.number(), view.length())
             } else {
                 let (offset, element, count) = {
                     let view = vm.scope.get(cell).map_err(fail_gc)?;
-                    (view.number, view.primitive_id, view.length)
+                    (view.number(), view.primitive_id(), view.length())
                 };
                 let size = crate::buffer::element_size(element) as f64;
                 let count = if count.is_nan() {
@@ -2335,21 +2332,21 @@ fn integer_typed_span<'gc>(
     }
     let (offset, element, count) = {
         let view = vm.scope.get(cell).map_err(fail_gc)?;
-        (view.number, view.primitive_id, view.length)
+        (view.number(), view.primitive_id(), view.length())
     };
     if !integer_element(element) {
         return Err(vm.type_error("getRandomValues requires an integer TypedArray"));
     }
     let target = vm
         .scope
-        .read_field(cell, |object| &object.target)
+        .read_field(cell, |object| object.target())
         .map_err(fail_gc)?;
     let Some(buffer) = target else {
         return Err(vm.type_error("getRandomValues cannot fill a detached TypedArray"));
     };
     let (handle_raw, immutable) = {
         let object = vm.scope.get(buffer).map_err(fail_gc)?;
-        (object.primitive_id, object.immutable)
+        (object.primitive_id(), object.immutable())
     };
     if handle_raw == 0 {
         return Err(vm.type_error("getRandomValues cannot fill a detached TypedArray"));
@@ -2359,7 +2356,7 @@ fn integer_typed_span<'gc>(
     }
     let buf_len = vm
         .scope
-        .external::<Vec<u8>>(
+        .external::<crate::buffer::DataBlock>(
             ExternalHandle::from_raw(handle_raw),
             ExternalTypeTag::BACKING_STORE,
         )
@@ -2386,25 +2383,27 @@ fn write_bytes<'gc>(
     start: usize,
     bytes: &[u8],
 ) -> Result<(), Fail<'gc>> {
-    let handle_raw = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id;
+    let handle_raw = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id();
     if handle_raw == 0 {
         return Err(vm.type_error("getRandomValues cannot fill a detached TypedArray"));
     }
     let wrote = {
         let store = vm
             .scope
-            .external_mut::<Vec<u8>>(
+            .external_mut::<crate::buffer::DataBlock>(
                 ExternalHandle::from_raw(handle_raw),
                 ExternalTypeTag::BACKING_STORE,
             )
             .map_err(fail_gc)?;
-        let end = start.saturating_add(bytes.len());
-        if start > store.len() || end > store.len() {
-            false
-        } else {
-            store[start..end].copy_from_slice(bytes);
-            true
-        }
+        store.with_bytes_mut(|slice| {
+            let end = start.saturating_add(bytes.len());
+            if start > slice.len() || end > slice.len() {
+                false
+            } else {
+                slice[start..end].copy_from_slice(bytes);
+                true
+            }
+        })
     };
     if wrote {
         Ok(())

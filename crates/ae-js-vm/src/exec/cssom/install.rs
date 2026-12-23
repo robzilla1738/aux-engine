@@ -1034,7 +1034,7 @@ fn new_proto<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ORDINARY);
-        cell.proto = token.field(parent);
+        cell.set_proto(token.field(parent));
         cell
     })
 }
@@ -1091,7 +1091,7 @@ fn make_illegal_interface<'gc>(
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = make_fn(scope, name, 0, N_ILLEGAL_CTOR, function_proto, true)?;
     if let Some(parent) = parent {
-        scope.write_field(ctor, |c| &c.proto, Some(parent))?;
+        scope.write_field(ctor, |c| c.proto(), Some(parent))?;
     }
     def_gc(scope, ctor, "prototype", proto, false, false, false)?;
     def_gc(scope, proto, "constructor", ctor, true, false, true)?;
@@ -1989,9 +1989,9 @@ impl<'gc> Interp<'gc> {
         let proto = self.cssom_proto(PROTO_RULE_LIST)?;
         let list_cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_CSS_RULE_LIST);
-            cell.proto = token.field(proto);
-            cell.target = token.field(arr_cell);
-            cell.parent = token.field(owner);
+            cell.set_proto(token.field(proto));
+            cell.set_target(token.field(arr_cell));
+            cell.set_parent(token.field(owner));
             cell
         })?;
         Ok((list_cell, arr_cell))
@@ -2012,16 +2012,16 @@ impl<'gc> Interp<'gc> {
 
         let rule_cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_CSS_RULE);
-            cell.proto = token.field(proto);
-            cell.primitive_id = kind;
-            cell.home = token.field(sheet);
+            cell.set_proto(token.field(proto));
+            cell.set_primitive_id(kind);
+            cell.set_home(token.field(sheet));
             if let Some(p) = parent_rule {
-                cell.parent = token.field(p);
+                cell.set_parent(token.field(p));
             }
-            cell.name = header;
-            cell.text = decl_text;
+            cell.set_name(header);
+            cell.set_text(decl_text);
             if !aux.is_empty() {
-                cell.extra_mut().keys = aux;
+                cell.extra_mut().set_keys(aux);
             }
             cell
         })?;
@@ -2030,7 +2030,7 @@ impl<'gc> Interp<'gc> {
             let style_cell = self.alloc_rule_style_declaration(rule_cell)?;
             self.scope
                 .mutate_cell(rule_cell, |c, token| {
-                    c.env = token.field(style_cell);
+                    c.set_env(token.field(style_cell));
                 })
                 .map_err(fail_gc)?;
         }
@@ -2039,7 +2039,7 @@ impl<'gc> Interp<'gc> {
             let (list_cell, arr_cell) = self.alloc_rule_list(rule_cell)?;
             self.scope
                 .mutate_cell(rule_cell, |c, token| {
-                    c.target = token.field(list_cell);
+                    c.set_target(token.field(list_cell));
                 })
                 .map_err(fail_gc)?;
             for (idx, child) in children.into_iter().enumerate() {
@@ -2063,7 +2063,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         let list_cell = match self
             .scope
-            .read_field(sheet_cell, |c| &c.target)
+            .read_field(sheet_cell, |c| c.target())
             .map_err(fail_gc)?
         {
             Some(existing) => existing,
@@ -2071,7 +2071,7 @@ impl<'gc> Interp<'gc> {
                 let (new_list, _) = self.alloc_rule_list(sheet_cell)?;
                 self.scope
                     .mutate_cell(sheet_cell, |c, token| {
-                        c.target = token.field(new_list);
+                        c.set_target(token.field(new_list));
                     })
                     .map_err(fail_gc)?;
                 new_list
@@ -2081,7 +2081,7 @@ impl<'gc> Interp<'gc> {
         // Detach old rules so stale references observe `parentStyleSheet === null`.
         if let Some(old_arr) = self
             .scope
-            .read_field(list_cell, |c| &c.target)
+            .read_field(list_cell, |c| c.target())
             .map_err(fail_gc)?
         {
             let old_len = value::to_uint32(self.length_of(Val::from_cell(old_arr))?);
@@ -2099,7 +2099,7 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("CSSRuleList array missing cell"))?;
         self.scope
             .mutate_cell(list_cell, |c, token| {
-                c.target = token.field(new_arr_cell);
+                c.set_target(token.field(new_arr_cell));
             })
             .map_err(fail_gc)?;
 
@@ -2115,7 +2115,7 @@ impl<'gc> Interp<'gc> {
 
         self.scope
             .mutate_cell(sheet_cell, |c, _| {
-                css_text.clone_into(&mut c.extra_mut().flags);
+                c.extra_mut().assign_flags(css_text);
             })
             .map_err(fail_gc)?;
         Ok(())

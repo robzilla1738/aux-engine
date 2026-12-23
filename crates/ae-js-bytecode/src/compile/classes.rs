@@ -249,7 +249,7 @@ impl Compiler {
             None
         };
         if pushed_private {
-            self.private_scopes.push(scope.clone());
+            self.push_private_scope(scope.clone());
             for (_, binding) in &scope {
                 let dst = self.reg()?;
                 self.emit(Op::FreshPrivate { dst });
@@ -888,7 +888,7 @@ impl Compiler {
             self.apply_decorators(&class_decorators, ctor, None)?
         };
         if pushed_private {
-            self.private_scopes.pop();
+            self.pop_private_scope();
         }
         self.leave();
         Ok(class_value)

@@ -37,18 +37,22 @@ use crate::{ConstraintSpace, PhysicalRect, SvgSizing};
 /// attribute names cannot hold a space.
 pub const SVG_NATURAL_SIZE: &str = "natural size";
 
+// The limits bound work and memory, not nesting: they sit above what Chrome
+// finishes rendering.
+
 /// Elements one document may instantiate through `use`, markers, masks, and
-/// clip paths. Directly authored elements are not charged.
-const MAX_EXPANSIONS: usize = 1 << 19;
-/// Open elements, counting every reference on the path.
-const MAX_OPEN_ELEMENTS: usize = 4096;
-/// Open filter, mask, clip, and viewport groups. Each one is a layer the
-/// rasterizer holds at the same time.
-const MAX_OPEN_GROUPS: usize = 32;
-/// Masks whose content is itself masked.
-const MAX_OPEN_MASKS: usize = 8;
-/// `fill-box` transforms measured inside the measurement of another.
-const MAX_OPEN_MEASURES: usize = 32;
+/// clip paths. Directly authored elements are not charged. Chrome finishes a
+/// quarter million instances in seconds and not a million in ninety.
+const MAX_EXPANSIONS: usize = 1 << 20;
+/// Path commands of instantiated shapes, which bounds the memory they hold.
+const MAX_EXPANDED_COMMANDS: usize = 1 << 23;
+/// Open filter, mask, clip, and viewport groups, and masks or `feImage`
+/// references inside one another. Both recurse in the painter, which runs deep
+/// trees on their own stack; this bounds that stack.
+const MAX_OPEN_GROUPS: usize = 8192;
+/// `fill-box` transforms measured inside the measurement of another, each a
+/// recursion of the walk.
+const MAX_OPEN_MEASURES: usize = 64;
 
 /// Counters and the shared budget of one document's draw collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +63,8 @@ pub struct SvgDrawStats {
     /// Referenced elements this document may still instantiate. Pass the same
     /// value to every collection of one document.
     pub expansions: usize,
+    /// Path commands those instances may still add.
+    pub commands: usize,
 }
 
 impl Default for SvgDrawStats {
@@ -66,6 +72,7 @@ impl Default for SvgDrawStats {
         Self {
             unsupported: 0,
             expansions: MAX_EXPANSIONS,
+            commands: MAX_EXPANDED_COMMANDS,
         }
     }
 }
@@ -82,8 +89,10 @@ struct WalkCtx<'a> {
     unsupported: Cell<usize>,
     /// Remaining [`SvgDrawStats::expansions`].
     expansions: Cell<usize>,
+    /// Remaining [`SvgDrawStats::commands`].
+    commands: Cell<usize>,
     /// Ancestors of the current element, through references.
-    open: RefCell<Vec<&'a SvgNode<'a>>>,
+    open: RefCell<OpenElements>,
     open_groups: Cell<usize>,
     /// Open groups whose effects measure their content's geometry.
     open_effects: Cell<usize>,
@@ -110,19 +119,65 @@ impl<'a> WalkCtx<'a> {
         true
     }
 
+    /// Takes the geometry of one instantiated shape from the budget.
+    fn charge_commands(&self, commands: usize) -> bool {
+        let Some(left) = self.commands.get().checked_sub(commands) else {
+            self.refuse();
+            return false;
+        };
+        self.commands.set(left);
+        true
+    }
+
     /// Whether `target` is the current element or one of its ancestors, which
     /// makes a reference to it circular (SVG 2 §5.5).
     fn is_open(&self, target: &SvgNode<'a>) -> bool {
-        self.open
-            .borrow()
-            .iter()
-            .any(|node| node.is_same_element(target))
+        self.open.borrow().contains(target)
     }
 
     /// The referenced definition, unless the reference is circular.
     fn definition(&self, id: &str, name: &str) -> Option<&'a SvgNode<'a>> {
         let target = *self.defs.get(id)?;
         (target.name == name && !self.is_open(target)).then_some(target)
+    }
+}
+
+/// The elements on the current path, findable without scanning it.
+#[derive(Default)]
+struct OpenElements {
+    path: Vec<ElementKey>,
+    counts: HashMap<ElementKey, u32>,
+}
+
+/// One document element, however many copies of it exist.
+type ElementKey = (bool, u64);
+
+fn element_key(node: &SvgNode<'_>) -> ElementKey {
+    match node.source {
+        Some(source) => (true, source),
+        None => (false, std::ptr::from_ref(node).addr() as u64),
+    }
+}
+
+impl OpenElements {
+    fn push(&mut self, node: &SvgNode<'_>) {
+        let key = element_key(node);
+        self.path.push(key);
+        *self.counts.entry(key).or_default() += 1;
+    }
+
+    fn pop(&mut self) {
+        let Some(key) = self.path.pop() else { return };
+        if let Some(count) = self.counts.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&key);
+            }
+        }
+    }
+
+    fn contains(&self, node: &SvgNode<'_>) -> bool {
+        self.counts.contains_key(&element_key(node))
     }
 }
 
@@ -394,13 +449,15 @@ pub fn collect_svg_node_draws_with_stats(
         grads,
         unsupported: Cell::new(0),
         expansions: Cell::new(stats.expansions),
-        open: RefCell::new(vec![root]),
+        commands: Cell::new(stats.commands),
+        open: RefCell::new(OpenElements::default()),
         open_groups: Cell::new(0),
         open_effects: Cell::new(0),
         open_masks: Cell::new(0),
         boxes: RefCell::new(HashMap::new()),
         open_measures: Cell::new(0),
     };
+    ctx.open.borrow_mut().push(root);
     let draws = Walker::collect(
         &ctx,
         root,
@@ -414,28 +471,31 @@ pub fn collect_svg_node_draws_with_stats(
     );
     stats.unsupported += ctx.unsupported.get();
     stats.expansions = ctx.expansions.get();
+    stats.commands = ctx.commands.get();
     draws
 }
 
 /// Indexes every `id` (first in tree order wins, SVG 2 §14.3) together with
 /// the inherited `currentColor` at the definition site (CSS Color 4 §7.1).
 fn index_svg_defs<'a>(
-    node: &'a SvgNode<'a>,
-    inherited_color: Rgba,
+    root: &'a SvgNode<'a>,
+    root_color: Rgba,
     defs: &mut HashMap<&'a str, &'a SvgNode<'a>>,
     def_colors: &mut HashMap<&'a str, Rgba>,
 ) {
-    let color = svg_prop(node, "color")
-        .and_then(|raw| parse_svg_color(raw, inherited_color))
-        .unwrap_or(inherited_color);
-    if let Some(id) = node.attribute("id")
-        && !defs.contains_key(id)
-    {
-        defs.insert(id, node);
-        def_colors.insert(id, color);
-    }
-    for child in node.children {
-        index_svg_defs(child, color, defs, def_colors);
+    let mut pending = vec![(root, root_color)];
+    while let Some((node, inherited_color)) = pending.pop() {
+        let color = svg_prop(node, "color")
+            .and_then(|raw| parse_svg_color(raw, inherited_color))
+            .unwrap_or(inherited_color);
+        if let Some(id) = node.attribute("id")
+            && !defs.contains_key(id)
+        {
+            defs.insert(id, node);
+            def_colors.insert(id, color);
+        }
+        // Reversed, so that elements leave the stack in tree order.
+        pending.extend(node.children.iter().rev().map(|child| (child, color)));
     }
 }
 
@@ -554,15 +614,9 @@ impl<'a> Walker<'_, 'a> {
 
     /// Enters `node`; [`Step::CloseElement`] leaves it after the steps pushed
     /// on top of it.
-    fn open_element(&mut self, node: &'a SvgNode<'a>) -> bool {
-        let mut open = self.ctx.open.borrow_mut();
-        if open.len() >= MAX_OPEN_ELEMENTS {
-            self.ctx.refuse();
-            return false;
-        }
-        open.push(node);
+    fn open_element(&mut self, node: &'a SvgNode<'a>) {
+        self.ctx.open.borrow_mut().push(node);
         self.steps.push(Step::CloseElement);
-        true
     }
 
     /// Starts collecting into a group that [`Step::CloseGroup`] composites.
@@ -676,7 +730,8 @@ impl<'a> Walker<'_, 'a> {
         let Some(graphic) = graphic(node, &site) else {
             return;
         };
-        if !self.open_element(node) || !measured && !self.open_effects(node, &site) {
+        self.open_element(node);
+        if !measured && !self.open_effects(node, &site) {
             return;
         }
         match graphic {
@@ -825,9 +880,10 @@ impl<'a> Walker<'_, 'a> {
             self.steps.push(Step::Visit(target, placed));
             return;
         }
-        if !self.ctx.charge() || !self.open_element(target) {
+        if !self.ctx.charge() {
             return;
         }
+        self.open_element(target);
         let [width, height] = placed.size.unwrap_or_default();
         let viewport = placed.viewport;
         let symbol = Site {
@@ -855,6 +911,9 @@ impl<'a> Walker<'_, 'a> {
             } else {
                 Vec::new()
             };
+        if site.referenced && !self.ctx.charge_commands(ops.len()) {
+            return;
+        }
         let draw = svg_shape_draw(node, ops, site, self.ctx);
         // Spec: Filter Effects 1 §8.1 — the bounding box counts geometry that
         // is hidden or has no paint.
@@ -1345,7 +1404,7 @@ fn filter_image(
     else {
         return content(Vec::new());
     };
-    if ctx.open_masks.get() >= MAX_OPEN_MASKS {
+    if ctx.open_masks.get() >= MAX_OPEN_GROUPS {
         return None;
     }
     let mut tx = site.tx;
@@ -1625,9 +1684,10 @@ impl<'a> Walker<'_, 'a> {
             marker_tx[4] + shift[0],
             marker_tx[5] + shift[1],
         ];
-        if !self.ctx.charge() || !self.open_element(marker) {
+        if !self.ctx.charge() {
             return;
         }
+        self.open_element(marker);
         // Marker content never inherits from the path (SVG 2 §13.7.2).
         let marker_state = DrawState::root(state.current_color).child(marker);
         let content = Site {
@@ -1788,7 +1848,7 @@ fn resolve_svg_mask<'a>(
     site: &Site,
     ctx: &WalkCtx<'a>,
 ) -> Option<Arc<[SvgDraw]>> {
-    if ctx.open_masks.get() >= MAX_OPEN_MASKS {
+    if ctx.open_masks.get() >= MAX_OPEN_GROUPS {
         return None;
     }
     let Some(bbox) = object_bounding_box(draws, site).ok()? else {

@@ -12,7 +12,7 @@ use ae_dom::DomError;
 use ae_layout::{
     ConstraintSpace, SvgDraw, SvgDrawStats, SvgSizing, ViewBox, collect_svg_node_draws_with_stats,
 };
-use ae_layout::{SVG_CSS_PREFIX, SVG_NATURAL_SIZE, SVG_TRANSFORM_PROPERTIES};
+use ae_layout::{SVG_CSS_PREFIX, SVG_NATURAL_SIZE, SVG_TRANSFORM_PROPERTIES, run_nested};
 use ae_style::computed::PropertyValue;
 use ae_style::properties::validate_declaration_value;
 use ae_style::{Element as StyleElement, ElementState, MatchingContext, matches_complex};
@@ -21,10 +21,9 @@ use ae_xml::{XmlDocument, XmlParser};
 use super::{ImageSize, SVG_NAMESPACE_URI, Viewport};
 use crate::dom::layout_tree::LayoutTreeError;
 
-/// Element nesting the copied tree keeps; deeper elements are counted.
-const MAX_SVG_DEPTH: usize = 256;
-/// Elements the copied tree keeps; further ones are counted.
-const MAX_SVG_NODES: usize = 65_536;
+/// Elements the copied tree keeps, which bounds its memory; further ones are
+/// counted.
+const MAX_SVG_NODES: usize = 1 << 20;
 /// Bytes of text, and text nodes, one viewport outlines.
 const MAX_OUTLINED_TEXT: usize = 1 << 20;
 fn natural_size([(width, height), stored]: [(u32, u32); 2]) -> (String, String) {
@@ -177,9 +176,9 @@ impl SvgArena {
         Ok(id)
     }
 
-    /// Whether another element fits at `depth`; counts it when not.
-    fn admits(&mut self, depth: usize) -> bool {
-        let fits = depth <= MAX_SVG_DEPTH && self.nodes.len() < MAX_SVG_NODES;
+    /// Whether another element fits; counts it when not.
+    fn admits(&mut self) -> bool {
+        let fits = self.nodes.len() < MAX_SVG_NODES;
         self.omitted += usize::from(!fits);
         fits
     }
@@ -224,18 +223,35 @@ impl SvgArena {
             })
             .collect();
 
+        let nodes = &self.nodes;
         let mut draws = Vec::new();
-        build_layer(
-            &levels,
-            &self.nodes,
-            &borrowed_attrs,
-            levels.len() - 1,
-            &[],
-            &mut |root| {
-                draws =
-                    collect_svg_node_draws_with_stats(root, width, height, current_color, stats);
-            },
-        );
+        let collect = || {
+            build_layer(
+                &levels,
+                nodes,
+                &borrowed_attrs,
+                levels.len() - 1,
+                &[],
+                &mut |root| {
+                    draws = collect_svg_node_draws_with_stats(
+                        root,
+                        width,
+                        height,
+                        current_color,
+                        stats,
+                    );
+                },
+            );
+        };
+        // The walk recurses through tree levels, and through masks and filters
+        // that name one another.
+        let references = nodes
+            .iter()
+            .filter(|node| matches!(node.name.as_str(), "mask" | "filter"))
+            .count();
+        if !run_nested(levels.len() + references, collect) {
+            stats.unsupported += 1;
+        }
         draws
     }
 }
@@ -313,7 +329,7 @@ pub fn svg_intrinsic_size(bytes: &[u8]) -> Option<SvgIntrinsicSize> {
     }
     let stylesheets = collect_xml_stylesheets(&doc, root_id);
     let mut arena = SvgArena::new();
-    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena, 0)?;
+    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena)?;
     let attr_pairs: Vec<(&str, &str)> = arena.nodes[root_idx]
         .attrs
         .iter()
@@ -402,7 +418,7 @@ pub fn rasterizable_svg_image(
 
     let stylesheets = collect_xml_stylesheets(&doc, root_id);
     let mut arena = SvgArena::new();
-    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena, 0)?;
+    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena)?;
     for node in arena.nodes.iter_mut().filter(|node| node.name == "image") {
         let size = node
             .attrs
@@ -979,10 +995,34 @@ fn push_xml_subtree(
     root_id: usize,
     stylesheets: &[Arc<Stylesheet>],
     arena: &mut SvgArena,
-    depth: usize,
+) -> Option<usize> {
+    let root = push_xml_element(doc, node_id, root_id, stylesheets, arena)?;
+    // Each entry is a copied element and the children it has left, in order.
+    let mut open = vec![(root, doc.children(node_id).iter())];
+    while let Some((parent, children)) = open.last_mut() {
+        let parent = *parent;
+        let Some(&child) = children.next() else {
+            open.pop();
+            continue;
+        };
+        if let Some(index) = push_xml_element(doc, child, root_id, stylesheets, arena) {
+            arena.nodes[parent].children.push(index);
+            open.push((index, doc.children(child).iter()));
+        }
+    }
+    Some(root)
+}
+
+/// Copies one XML element without its children.
+fn push_xml_element(
+    doc: &XmlDocument,
+    node_id: usize,
+    root_id: usize,
+    stylesheets: &[Arc<Stylesheet>],
+    arena: &mut SvgArena,
 ) -> Option<usize> {
     let el = doc.element(node_id)?;
-    if !arena.admits(depth) {
+    if !arena.admits() {
         return None;
     }
     let mut attrs = Vec::new();
@@ -1045,17 +1085,7 @@ fn push_xml_subtree(
         };
         attrs.push((key, attr.value.clone()));
     }
-    let arena_idx = arena.push(el.name.local.as_str(), attrs);
-    let mut children = Vec::new();
-    for &child in doc.children(node_id) {
-        if let Some(child_idx) =
-            push_xml_subtree(doc, child, root_id, stylesheets, arena, depth + 1)
-        {
-            children.push(child_idx);
-        }
-    }
-    arena.nodes[arena_idx].children = children;
-    Some(arena_idx)
+    Some(arena.push(el.name.local.as_str(), attrs))
 }
 
 fn resolve_xml_svg_size(attrs: &[(String, String)]) -> Option<(u32, u32)> {
@@ -1141,14 +1171,13 @@ impl VectorContext {
             &mut def_children,
             &mut internal_ids,
             &mut external_refs,
-            0,
         )?;
         let mut imported = HashSet::new();
         for id in external_refs {
             if !internal_ids.contains(id.as_str())
                 && imported.insert(id.clone())
                 && let Some(&target) = view.ids.get(&(view.scope, id.as_str()))
-                && let Some(idx) = clone_dom_subtree(view, target, &mut arena, 0, false)?
+                && let Some(idx) = clone_dom_subtree(view, target, &mut arena, false)?
             {
                 def_children.push(idx);
             }
@@ -1196,7 +1225,7 @@ impl VectorContext {
         fills: &mut Vec<SvgDraw>,
         stats: &mut SvgDrawStats,
     ) -> Result<(), LayoutTreeError> {
-        let Some(subtree_idx) = clone_dom_subtree(view, node, &mut self.arena, 0, false)? else {
+        let Some(subtree_idx) = clone_dom_subtree(view, node, &mut self.arena, false)? else {
             return Ok(());
         };
         Ok(self.emit_wrapped(view, root, node, subtree_idx, fills, stats)?)
@@ -1212,11 +1241,9 @@ impl VectorContext {
         stats: &mut SvgDrawStats,
     ) -> Result<(), DomError> {
         let mut child_idx = emitted_idx;
-        let mut depth = 0;
         let mut cursor = view.document.parent(node)?;
         while let Some(parent) = cursor.filter(|parent| *parent != root) {
-            depth += 1;
-            if !self.arena.admits(depth) {
+            if !self.arena.admits() {
                 return Ok(());
             }
             let parent_idx = self.arena.push_element(view, parent)?;
@@ -1258,61 +1285,48 @@ impl VectorContext {
 
 fn collect_local_defs(
     view: &Viewport<'_>,
-    node: NodeSlot,
+    root: NodeSlot,
     arena: &mut SvgArena,
     def_children: &mut Vec<usize>,
     internal_ids: &mut HashSet<String>,
     external_refs: &mut Vec<String>,
-    depth: usize,
 ) -> Result<(), LayoutTreeError> {
-    if !arena.admits(depth) {
-        return Ok(());
-    }
-    let mut child = view.document.first_child(node)?;
-    while let Some(slot) = child {
-        child = view.document.next_sibling(slot)?;
+    // Tree order: each entry is the next sibling to visit at one level.
+    let mut pending = vec![view.document.first_child(root)?];
+    while let Some(next) = pending.pop() {
+        let Some(slot) = next else { continue };
+        pending.push(view.document.next_sibling(slot)?);
         if view.document.node_type(slot)? != 1
             || view.document.element_namespace_uri(slot)? != Some(SVG_NAMESPACE_URI)
         {
             continue;
         }
         let name = view.document.element_local_name(slot)?;
-        if let Some(id) = view
+        let id = view
             .document
             .attribute(slot, "id")?
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        if let Some(id) = id {
             internal_ids.insert(id.to_owned());
         }
         collect_node_id_refs(view, slot, external_refs)?;
-        let is_def = matches!(
-            name,
-            "defs"
-                | "symbol"
-                | "linearGradient"
-                | "radialGradient"
-                | "mask"
-                | "clipPath"
-                | "marker"
-                | "pattern"
-                | "filter"
-        ) || view
-            .document
-            .attribute(slot, "id")?
-            .is_some_and(|s| !s.is_empty());
-        if is_def && let Some(idx) = clone_dom_subtree(view, slot, arena, depth + 1, false)? {
-            def_children.push(idx);
-        }
+        let is_def = id.is_some()
+            || matches!(
+                name,
+                "defs"
+                    | "symbol"
+                    | "linearGradient"
+                    | "radialGradient"
+                    | "mask"
+                    | "clipPath"
+                    | "marker"
+                    | "pattern"
+                    | "filter"
+            );
         if !is_def {
-            collect_local_defs(
-                view,
-                slot,
-                arena,
-                def_children,
-                internal_ids,
-                external_refs,
-                depth + 1,
-            )?;
+            pending.push(view.document.first_child(slot)?);
+        } else if let Some(idx) = clone_dom_subtree(view, slot, arena, false)? {
+            def_children.push(idx);
         }
     }
     Ok(())
@@ -1353,31 +1367,75 @@ fn clone_dom_subtree(
     view: &Viewport<'_>,
     node: NodeSlot,
     arena: &mut SvgArena,
-    depth: usize,
     in_clip_path: bool,
 ) -> Result<Option<usize>, LayoutTreeError> {
+    let Some(root) = clone_dom_element(view, node, arena, in_clip_path)? else {
+        return Ok(None);
+    };
+    // Each entry is a copied element, its next child, and whether it is a
+    // `clipPath`.
+    let mut open = Vec::new();
+    open.extend(root.walk(view, node)?);
+    while let Some((parent, next, clip_path)) = open.pop() {
+        let Some(child) = next else { continue };
+        open.push((parent, view.document.next_sibling(child)?, clip_path));
+        if let Some(copy) = clone_dom_element(view, child, arena, clip_path)? {
+            arena.nodes[parent].children.push(copy.index);
+            open.extend(copy.walk(view, child)?);
+        }
+    }
+    Ok(Some(root.index))
+}
+
+/// A copied element and whether its children still need copying.
+#[derive(Clone, Copy)]
+struct Copied {
+    index: usize,
+    /// `None` for a `<text>`, which is copied whole.
+    clip_path: Option<bool>,
+}
+
+impl Copied {
+    /// The traversal entry for the children of `node`.
+    fn walk(
+        self,
+        view: &Viewport<'_>,
+        node: NodeSlot,
+    ) -> Result<Option<(usize, Option<NodeSlot>, bool)>, DomError> {
+        let Some(clip_path) = self.clip_path else {
+            return Ok(None);
+        };
+        Ok(Some((
+            self.index,
+            view.document.first_child(node)?,
+            clip_path,
+        )))
+    }
+}
+
+fn clone_dom_element(
+    view: &Viewport<'_>,
+    node: NodeSlot,
+    arena: &mut SvgArena,
+    in_clip_path: bool,
+) -> Result<Option<Copied>, LayoutTreeError> {
     if view.document.node_type(node)? != 1
         || view.document.element_namespace_uri(node)? != Some(SVG_NAMESPACE_URI)
-        || !arena.admits(depth)
+        || !arena.admits()
     {
         return Ok(None);
     }
     let name = view.document.element_local_name(node)?;
     if name == "text" {
-        return clone_text(view, node, arena, in_clip_path);
+        let copy = clone_text(view, node, arena, in_clip_path)?;
+        return Ok(copy.map(|index| Copied {
+            index,
+            clip_path: None,
+        }));
     }
-    let clip_path = name == "clipPath";
-    let idx = arena.push_element(view, node)?;
-    let mut children = Vec::new();
-    let mut child = view.document.first_child(node)?;
-    while let Some(slot) = child {
-        child = view.document.next_sibling(slot)?;
-        if let Some(child_idx) = clone_dom_subtree(view, slot, arena, depth + 1, clip_path)? {
-            children.push(child_idx);
-        }
-    }
-    arena.nodes[idx].children = children;
-    Ok(Some(idx))
+    let clip_path = Some(name == "clipPath");
+    let index = arena.push_element(view, node)?;
+    Ok(Some(Copied { index, clip_path }))
 }
 
 /// Copies a `<text>` as paths of its glyph outlines, which take paint,

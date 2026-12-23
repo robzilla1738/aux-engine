@@ -764,3 +764,47 @@ fn fe_image_draws_image_and_element_references() -> TestResult {
     sample(&image, 52, 5, [255, 255, 255])?;
     sample(&image, 65, 5, [255, 255, 255])
 }
+
+/// Chrome finishes 2000 nested effect groups and 300 nested masks.
+#[test]
+fn deeply_nested_effects_and_masks_are_drawn() -> TestResult {
+    let nested = |open: &str, defs: &str, depth: usize| {
+        format!(
+            r#"<svg width="40" height="40">{defs}{}<rect x="10" y="10" width="10" height="10"
+              fill="green"/>{}</svg>"#,
+            open.repeat(depth),
+            "</g>".repeat(depth)
+        )
+    };
+    let mut masks =
+        String::from(r#"<mask id="m0"><rect width="40" height="40" fill="white"/></mask>"#);
+    for level in 1..300 {
+        let below = level - 1;
+        write!(
+            masks,
+            r#"<mask id="m{level}"><rect width="40" height="40" fill="white" mask="url(#m{below})"/></mask>"#
+        )?;
+    }
+    for body in [
+        nested("<g>", "", 2000),
+        nested(
+            r#"<g filter="url(#f)">"#,
+            r#"<filter id="f" x="0" y="0" width="1" height="1"><feOffset/></filter>"#,
+            2000,
+        ),
+        nested(
+            r#"<g clip-path="url(#c)">"#,
+            r#"<clipPath id="c"><circle cx="15" cy="15" r="15"/></clipPath>"#,
+            2000,
+        ),
+        format!(
+            r#"<svg width="40" height="40">{masks}<rect x="10" y="10" width="10" height="10"
+              fill="green" mask="url(#m299)"/></svg>"#
+        ),
+    ] {
+        let image = render(&body)?;
+        sample(&image, 15, 15, [0, 128, 0])?;
+        sample(&image, 30, 30, [255, 255, 255])?;
+    }
+    Ok(())
+}

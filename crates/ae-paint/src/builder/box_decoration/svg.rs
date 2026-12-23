@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use ae_css::color::Rgba;
 use ae_layout::{
-    SvgDraw, SvgFillRule, SvgGroupDraw, SvgImageDraw, SvgLineCap, SvgLineJoin, SvgPaint,
-    SvgPathDraw, SvgPathOp, SvgRadialGradient, SvgSpread, SvgStroke,
+    SvgDraw, SvgFillRule, SvgFilterKind, SvgGroupDraw, SvgImageDraw, SvgLineCap, SvgLineJoin,
+    SvgPaint, SvgPathDraw, SvgPathOp, SvgRadialGradient, SvgSpread, SvgStroke, run_nested,
 };
 use ae_raster::scene::Image;
 use ae_raster::{
@@ -23,10 +23,14 @@ pub(super) const MAX_SURFACE_PIXELS: usize = 16 * 1024 * 1024;
 
 /// Pixel budget for the filters of one standalone SVG image. Filtered groups
 /// stay in memory until the image is rasterized.
-const MAX_IMAGE_FILTER_PIXELS: usize = 4 * MAX_SURFACE_PIXELS;
+const MAX_IMAGE_FILTER_PIXELS: usize = MAX_PAGE_FILTER_PIXELS;
+/// Filter pixels one page's display list holds as tiles, at four bytes each.
+pub(super) const MAX_PAGE_FILTER_PIXELS: usize = 16 * MAX_SURFACE_PIXELS;
+/// Pixels the nested layers of one viewport may hold at the same time.
+const MAX_NESTED_LAYER_PIXELS: f64 = (1u32 << 29) as f64;
 
 /// Resolves an `<image>` reference to decoded pixels.
-pub(super) type ImageLookup<'a> = &'a dyn Fn(&SvgImageDraw) -> Option<Arc<Image>>;
+pub(super) type ImageLookup<'a> = &'a (dyn Fn(&SvgImageDraw) -> Option<Arc<Image>> + Sync);
 
 /// Where SVG viewport coordinates land in the target.
 #[derive(Clone, Copy)]
@@ -62,7 +66,57 @@ pub(super) struct SvgPainter<'a> {
     pub(super) diagnostics: &'a mut BuildDiagnostics,
 }
 
+/// How deeply groups, their masks, and their `feImage` content nest.
+fn nesting(draws: &[SvgDraw]) -> usize {
+    let mut deepest = 0;
+    let mut pending = vec![(draws, 0)];
+    while let Some((draws, depth)) = pending.pop() {
+        deepest = deepest.max(depth);
+        for draw in draws {
+            let SvgDraw::Group(group) = draw else {
+                continue;
+            };
+            pending.push((&group.draws, depth + 1));
+            // Each mask wraps the group in one more layer.
+            let masked = depth + group.masks.len();
+            pending.extend(group.masks.iter().map(|mask| (&mask[..], masked + 1)));
+            let primitives = group.filter.iter().flat_map(|graph| &graph.primitives);
+            pending.extend(primitives.filter_map(|primitive| match &primitive.kind {
+                SvgFilterKind::Image { content } => Some((&content.0[..], depth + 1)),
+                _ => None,
+            }));
+            deepest = deepest.max(masked);
+        }
+    }
+    deepest
+}
+
+/// Whether `depth` layers of `area` stay within the memory they may hold.
+fn layers_fit(depth: usize, area: BoxRect) -> bool {
+    let pixels = (area.x1 - area.x0).max(0.0) * (area.y1 - area.y0).max(0.0);
+    #[allow(clippy::cast_precision_loss)]
+    let held = pixels * depth as f64;
+    held <= MAX_NESTED_LAYER_PIXELS
+}
+
 impl SvgPainter<'_> {
+    /// [`Self::collect`] on a stack deep enough for the nesting in `draws`.
+    pub(super) fn collect_nested(
+        &mut self,
+        frame: Frame,
+        draws: &[SvgDraw],
+        kinds: &mut Vec<DisplayItemKind>,
+    ) -> bool {
+        let mut overflows = false;
+        let depth = nesting(draws);
+        if !layers_fit(depth, frame.visible)
+            || !run_nested(depth, || overflows = self.collect(frame, draws, kinds))
+        {
+            self.diagnostics.unsupported_svg_surfaces += 1;
+        }
+        overflows
+    }
+
     /// Appends the kinds of `draws` in paint order and reports whether any of
     /// them can paint outside the visible area.
     pub(super) fn collect(
@@ -501,7 +555,7 @@ pub fn rasterize_svg_draws_with_images(
     width: u32,
     height: u32,
     draws: &[SvgDraw],
-    images: &dyn Fn(&SvgImageDraw) -> Option<Arc<Image>>,
+    images: &(dyn Fn(&SvgImageDraw) -> Option<Arc<Image>> + Sync),
     filter_pixels: &mut usize,
 ) -> Option<Image> {
     let pixels = usize::try_from(width)
@@ -526,9 +580,18 @@ pub fn rasterize_svg_draws_with_images(
         x1: f64::from(width),
         y1: f64::from(height),
     });
-    painter.collect(frame, draws, &mut kinds);
+    let depth = nesting(draws);
+    if !layers_fit(depth, frame.visible) {
+        return None;
+    }
+    // Lowering and rasterizing recurse over the layers too.
+    let mut image = None;
+    run_nested(depth, || {
+        painter.collect(frame, draws, &mut kinds);
+        image = rasterize_kinds(width, height, &kinds);
+    });
     *filter_pixels = diagnostics.svg_surface_pixels;
-    rasterize_kinds(width, height, &kinds)
+    image
 }
 
 /// Rasterizes display item kinds over transparent black.
@@ -991,6 +1054,47 @@ fn emit_poly_ring(ring: &[[f64; 2]], builder: &mut PathBuilder) -> Option<()> {
 mod tests {
     use super::*;
     use ae_layout::{SvgNode, collect_svg_node_draws};
+
+    #[test]
+    fn filtered_groups_share_the_filter_pixel_budget() -> Result<(), String> {
+        let flood = [SvgNode::new("feFlood", &[("flood-color", "green")], &[])];
+        let nodes = [
+            SvgNode::new(
+                "filter",
+                &[
+                    ("id", "f"),
+                    ("x", "0"),
+                    ("y", "0"),
+                    ("width", "1"),
+                    ("height", "1"),
+                ],
+                &flood,
+            ),
+            SvgNode::new(
+                "rect",
+                &[("width", "10"), ("height", "10"), ("filter", "url(#f)")],
+                &[],
+            ),
+        ];
+        let svg = SvgNode::new("svg", &[], &nodes);
+        let draws = collect_svg_node_draws(&svg, 10.0, 10.0, Rgba::BLACK);
+        // Each draw of the 100 pixel region charges the counter it is given.
+        for (spent, alpha, after) in [
+            (0, 255, 100),
+            (MAX_IMAGE_FILTER_PIXELS - 100, 255, MAX_IMAGE_FILTER_PIXELS),
+            (
+                MAX_IMAGE_FILTER_PIXELS - 99,
+                0,
+                MAX_IMAGE_FILTER_PIXELS - 99,
+            ),
+        ] {
+            let mut used = spent;
+            let image = rasterize_svg_draws_with_images(10, 10, &draws, &|_| None, &mut used)
+                .ok_or("raster")?;
+            assert_eq!((image.pixels[3], used), (alpha, after), "{spent}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn rasterize_svg_alpha_mask_modulates_content_alpha() -> Result<(), String> {

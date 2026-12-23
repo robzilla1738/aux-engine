@@ -350,10 +350,10 @@ pub(in crate::builder) fn emit_svg(
         let ae_layout::SvgDraw::Text(run) = draw else {
             overflows |= svg::SvgPainter {
                 images: &lookup,
-                surface_limit: svg::MAX_SURFACE_PIXELS,
+                surface_limit: svg::MAX_PAGE_FILTER_PIXELS,
                 diagnostics,
             }
-            .collect(
+            .collect_nested(
                 svg::Frame::viewport(viewport),
                 std::slice::from_ref(draw),
                 &mut kinds,

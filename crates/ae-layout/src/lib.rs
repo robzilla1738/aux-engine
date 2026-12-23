@@ -33,6 +33,7 @@ mod reuse;
 pub mod ruby;
 mod shape;
 mod shape_image;
+mod stack;
 mod svg;
 mod svg_filter;
 mod svg_path;
@@ -54,6 +55,7 @@ pub use exclusion::{Clear, ExclusionSpace, FloatSide};
 pub use fragment::{Fragment, FragmentKind, FragmentTree, PhysicalRect, PositionedGlyph};
 pub use reuse::LayoutReuse;
 pub use shape_image::{ShapeImage, ShapeImageMap};
+pub use stack::run_nested;
 pub use svg::{
     SvgAlign, SvgAlignX, SvgAlignY, SvgDraw, SvgLength, SvgLinearGradient, SvgMeetOrSlice, SvgNode,
     SvgPaint, SvgPreserveAspectRatio, SvgSizing, SvgSpread, SvgTextRun, SvgUsedSize, ViewBox,

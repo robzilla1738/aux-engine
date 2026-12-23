@@ -270,18 +270,12 @@ impl Viewport<'_> {
             // Spec: SVG 2 §5.8 — `switch` renders its first direct child
             // whose conditional processing attributes evaluate to true.
             "switch" => {
-                // Resolve nested `switch` chains iteratively so an adversarial
-                // document cannot grow the stack.
+                // Nested `switch` chains resolve in a loop; each step goes one
+                // level down, so it ends.
                 let mut chosen = self.switch_child(node)?;
-                let mut hops = 0;
                 while let Some(target) = chosen
                     && self.document.element_local_name(target)? == "switch"
                 {
-                    hops += 1;
-                    if hops > 32 {
-                        chosen = None;
-                        break;
-                    }
                     chosen = self.switch_child(target)?;
                 }
                 if let Some(target) = chosen {

@@ -18,6 +18,7 @@ mod coretext;
 mod discovery;
 mod error;
 mod face;
+mod glyphs;
 mod linebreak;
 mod shape;
 mod transform;
@@ -36,6 +37,7 @@ pub use face::{
     Face, FontQuery, FontSet, GenericFamily, GlyphOutline, OutlineCommand, OutlineSink, Variation,
     builtin_face, decode_woff1_with, parse_variation_settings,
 };
+pub use glyphs::ClusterGlyphs;
 pub use linebreak::{
     AutospaceOptions, BreakPoint, EmphasisSkip, LineBreakRule, WordBreak, WrapOptions,
     auto_hyphenate_points, autospace_between_em, is_soft_hyphen, line_break_opportunities,

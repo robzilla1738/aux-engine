@@ -311,6 +311,196 @@ impl BulkLedger {
     }
 }
 
+/// Drives the bulk ledger with arbitrary message sequences for libFuzzer.
+///
+/// Every answer is either a decoded renderer message or a synthetic streamed
+/// answer built from the input. Protocol violations release the ledger, as a
+/// terminated renderer would, and accounting invariants are checked after
+/// each step.
+#[cfg(feature = "fuzzing")]
+#[allow(clippy::too_many_lines)]
+pub fn fuzz_bulk_ledger(data: &[u8]) {
+    let Some(view) = ViewId::new(1) else {
+        return;
+    };
+    let nav = ae_ipc_schema::NavId::new(1);
+    let Some(task) = TaskId::new(1) else {
+        return;
+    };
+    let mut ledger = BulkLedger::default();
+    let mut requests: std::collections::VecDeque<u64> = (1..=4).collect();
+    for request in 1..=4u64 {
+        let msg = KernelToRenderer::Eval {
+            view,
+            nav,
+            task,
+            request,
+            expr: String::new(),
+        };
+        ledger.sent(&msg, None);
+    }
+    let mut cursor = 0usize;
+    let next = |cursor: &mut usize| -> u8 {
+        let byte = data.get(*cursor).copied().unwrap_or(0);
+        *cursor = cursor.saturating_add(1);
+        byte
+    };
+    let steps = 1 + usize::from(next(&mut cursor) % 64);
+    let mut active_request: Option<u64> = None;
+    let mut serial = 5u64;
+    for _ in 0..steps {
+        let op = next(&mut cursor) % 10;
+        match op {
+            0 | 1 => {
+                let request = serial;
+                serial = serial.saturating_add(1);
+                let msg = KernelToRenderer::Eval {
+                    view,
+                    nav,
+                    task,
+                    request,
+                    expr: String::new(),
+                };
+                let _ = ledger.admit(usize::from(next(&mut cursor)));
+                ledger.sent(&msg, None);
+                requests.push_back(request);
+            }
+            2 => {
+                let request = requests.pop_front().unwrap_or(1);
+                let reply = RendererToKernel::EvalDone {
+                    view,
+                    nav,
+                    task,
+                    request,
+                    dom_mutations: 0,
+                    painted: false,
+                    value: String::new(),
+                };
+                let wire =
+                    ae_ipc_schema::encode_renderer_message(&reply).map_or(0, |bytes| bytes.len());
+                if ledger.receive(reply, wire).is_err() {
+                    ledger.release();
+                }
+            }
+            3 => {
+                let request = requests.front().copied().unwrap_or(1);
+                let bytes = u32::from_le_bytes([
+                    next(&mut cursor),
+                    next(&mut cursor),
+                    next(&mut cursor),
+                    next(&mut cursor),
+                ]);
+                active_request = Some(request);
+                if ledger
+                    .receive(RendererToKernel::BulkBegin { request, bytes }, 0)
+                    .is_err()
+                {
+                    ledger.release();
+                    active_request = None;
+                }
+            }
+            4 | 5 => {
+                let request = active_request.unwrap_or_else(|| next(&mut cursor) as u64 + 1);
+                let take = 1 + usize::from(next(&mut cursor) % 64);
+                let mut bytes = Vec::with_capacity(take);
+                for _ in 0..take {
+                    bytes.push(next(&mut cursor));
+                }
+                let wire = bytes.len();
+                match ledger.receive(RendererToKernel::BulkChunk { request, bytes }, wire) {
+                    Ok(Some(_)) => active_request = None,
+                    Ok(None) => {}
+                    Err(_) => {
+                        ledger.release();
+                        active_request = None;
+                    }
+                }
+            }
+            6 => {
+                let raw = u64::from(next(&mut cursor) % 4) + 1;
+                if let Some(task) = TaskId::new(raw) {
+                    ledger.cancel(task);
+                }
+            }
+            7 => {
+                let raw = u64::from(next(&mut cursor) % 4) + 1;
+                if let Some(view) = ViewId::new(raw) {
+                    ledger.forget_view(view);
+                }
+            }
+            8 => {
+                ledger.expire(Instant::now() + Duration::from_secs(1));
+                if next(&mut cursor) % 2 == 0 {
+                    ledger.release();
+                }
+            }
+            _ => {
+                if let Some(request) = requests.pop_front() {
+                    let start = cursor.min(data.len());
+                    let value: String = String::from_utf8_lossy(&data[start..])
+                        .chars()
+                        .take(64)
+                        .collect();
+                    let reply = RendererToKernel::EvalDone {
+                        view,
+                        nav,
+                        task,
+                        request,
+                        dom_mutations: 0,
+                        painted: false,
+                        value,
+                    };
+                    if let Ok(encoded) = ae_ipc_schema::encode_renderer_message(&reply) {
+                        let total = u32::try_from(encoded.len()).unwrap_or(u32::MAX);
+                        let opened = ledger.receive(
+                            RendererToKernel::BulkBegin {
+                                request,
+                                bytes: total,
+                            },
+                            0,
+                        );
+                        if opened.is_err() {
+                            ledger.release();
+                        } else {
+                            let split = 1 + usize::from(next(&mut cursor) % 32);
+                            for chunk in encoded.chunks(split) {
+                                let len = chunk.len();
+                                if ledger
+                                    .receive(
+                                        RendererToKernel::BulkChunk {
+                                            request,
+                                            bytes: chunk.to_vec(),
+                                        },
+                                        len,
+                                    )
+                                    .is_err()
+                                {
+                                    ledger.release();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let accounted = ledger
+            .unanswered
+            .values()
+            .chain(ledger.abandoned.values())
+            .map(|entry| entry.shared_bytes)
+            .sum::<usize>();
+        assert_eq!(accounted, ledger.shared_bytes);
+        if let Some(stream) = &ledger.stream {
+            assert!(stream.received <= stream.total);
+            if let Some(bytes) = &stream.bytes {
+                assert_eq!(bytes.len(), stream.received);
+            }
+        }
+    }
+    ledger.release();
+}
+
 /// Tells whoever waits that the answer to `request` was drained.
 fn dropped_answer(request: u64, task: Option<TaskId>) -> RendererToKernel {
     match task {

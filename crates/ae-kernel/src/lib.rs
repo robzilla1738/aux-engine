@@ -51,6 +51,8 @@ pub use browser::{
     BrowserKernel, BrowserKernelStats, KernelServices, MemoryPressure, SparePolicy, TabId, TabInfo,
     TabRegistration,
 };
+#[cfg(feature = "fuzzing")]
+pub use bulk::fuzz_bulk_ledger;
 pub use decoder::{
     DEFAULT_DECODER_OUTPUT_BYTES, DecodedImage, DecodedPdfPage, DecoderError, DecoderErrorCode,
     DecoderRequest, DecoderResponse, DecoderRole, DecoderService, DecoderStats, FontInfo,

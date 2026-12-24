@@ -10,6 +10,7 @@
 //! property for cancellation pumping: it never consumes half a frame, and it
 //! needs no `MSG_PEEK` (not stable on `std`).
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Write};
@@ -102,6 +103,35 @@ impl From<WireError> for IpcError {
     }
 }
 
+/// Read timeout last applied to a stream, when known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadTimeout {
+    /// No timeout has been applied yet, or the last attempt was skipped because
+    /// the peer had already closed.
+    Unknown,
+    /// The stream is blocking.
+    Blocking,
+    /// The stream waits at most this long.
+    Deadline(Duration),
+}
+
+impl ReadTimeout {
+    const fn for_deadline(deadline: Option<Duration>) -> Self {
+        match deadline {
+            Some(duration) => Self::Deadline(duration),
+            None => Self::Blocking,
+        }
+    }
+
+    fn matches(self, deadline: Option<Duration>) -> bool {
+        match (self, deadline) {
+            (Self::Blocking, None) => true,
+            (Self::Deadline(current), Some(deadline)) => current == deadline,
+            _ => false,
+        }
+    }
+}
+
 /// Framed byte transport with a retained partial frame.
 #[derive(Debug)]
 struct Wire {
@@ -115,6 +145,8 @@ struct Wire {
     /// Offset of the first byte of the next frame header. Everything before it
     /// has already been returned to the caller.
     consumed: usize,
+    /// Last read timeout applied to `stream`.
+    read_timeout: Cell<ReadTimeout>,
 }
 
 impl Wire {
@@ -125,18 +157,37 @@ impl Wire {
             keeps_fds,
             buffered: Vec::new(),
             consumed: 0,
+            read_timeout: Cell::new(ReadTimeout::Unknown),
         }
     }
 
     fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
-        self.stream.set_read_timeout(deadline)?;
-        self.stream.set_write_timeout(deadline)?;
-        Ok(())
+        self.set_read_deadline(deadline)?;
+        match self.stream.set_write_timeout(deadline) {
+            Ok(()) => Ok(()),
+            // See `set_read_deadline`: a closed peer rejects SO_SNDTIMEO with
+            // EINVAL on macOS, and writes to it cannot block.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn set_read_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
-        self.stream.set_read_timeout(deadline)?;
-        Ok(())
+        if self.read_timeout.get().matches(deadline) {
+            return Ok(());
+        }
+        match self.stream.set_read_timeout(deadline) {
+            Ok(()) => {
+                self.read_timeout.set(ReadTimeout::for_deadline(deadline));
+                Ok(())
+            }
+            // On macOS, setting SO_RCVTIMEO on a connected Unix stream whose
+            // peer has closed fails with EINVAL for any duration. The socket
+            // cannot block once the peer is gone; keep the previous timeout
+            // state and let the read return buffered bytes or EOF.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn push_fd(&mut self, raw: std::os::fd::RawFd) {
@@ -245,7 +296,7 @@ impl Wire {
 
     /// Reads one frame, accumulating across calls. `deadline` of `None` blocks.
     fn read_frame(&mut self, deadline: Option<Duration>) -> Result<Vec<u8>, IpcError> {
-        self.set_read_deadline(deadline)?;
+        let mut deadline_applied = false;
         loop {
             if self.has_complete_frame() {
                 let Some(len) = self.pending_length()? else {
@@ -268,6 +319,10 @@ impl Wire {
                 }
                 self.consumed = 0;
                 return Ok(frame);
+            }
+            if !deadline_applied {
+                self.set_read_deadline(deadline)?;
+                deadline_applied = true;
             }
             if self.buffered.len().saturating_sub(self.consumed) > MAX_MESSAGE_BYTES + 4 {
                 return Err(IpcError::Wire(WireError::FrameTooLarge));
@@ -788,6 +843,82 @@ mod tests {
             kernel.recv_within(Duration::from_millis(30)),
             Err(IpcError::Closed)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn frames_sent_before_peer_close_are_read_before_closure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, mut renderer) = channel_pair()?;
+        let first = encode_renderer_message(&RendererToKernel::Pong { nonce: 1 })?;
+        let second = encode_renderer_message(&RendererToKernel::Pong { nonce: 2 })?;
+        renderer.send(&RendererToKernel::Pong { nonce: 1 })?;
+        renderer.send(&RendererToKernel::Pong { nonce: 2 })?;
+        drop(renderer);
+        assert_eq!(kernel.recv_raw()?, first);
+        assert_eq!(kernel.recv_raw()?, second);
+        assert!(matches!(kernel.recv_raw(), Err(IpcError::Closed)));
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_reads_frames_sent_before_peer_close() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send(&RendererToKernel::Pong { nonce: 3 })?;
+        drop(renderer);
+        assert_eq!(
+            kernel.recv_raw_within(Duration::from_millis(100))?,
+            encode_renderer_message(&RendererToKernel::Pong { nonce: 3 })?
+        );
+        assert!(matches!(
+            kernel.recv_raw_within(Duration::from_millis(200)),
+            Err(IpcError::Closed)
+        ));
+
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send(&RendererToKernel::Pong { nonce: 4 })?;
+        drop(renderer);
+        assert_eq!(
+            kernel.recv_within(Duration::from_secs(1))?,
+            RendererToKernel::Pong { nonce: 4 }
+        );
+        assert!(matches!(
+            kernel.recv_within(Duration::from_millis(5)),
+            Err(IpcError::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn recv_long_reads_message_sent_before_peer_close() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send_long(b"framed", 64)?;
+        drop(renderer);
+        assert_eq!(
+            kernel.recv_long(64, Some(Duration::from_millis(100)))?,
+            b"framed"
+        );
+        assert!(matches!(
+            kernel.recv_long(64, Some(Duration::from_millis(100))),
+            Err(IpcError::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_changes_between_reads_are_applied() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, mut renderer) = channel_pair()?;
+        kernel.set_deadline(Some(Duration::from_millis(50)))?;
+        kernel.set_deadline(Some(Duration::from_millis(10)))?;
+        let sender = std::thread::spawn(move || -> Result<(), IpcError> {
+            std::thread::sleep(Duration::from_millis(30));
+            renderer.send(&RendererToKernel::Pong { nonce: 5 })
+        });
+        assert_eq!(
+            kernel.recv_raw_within(Duration::from_millis(50))?,
+            encode_renderer_message(&RendererToKernel::Pong { nonce: 5 })?
+        );
+        sender.join().map_err(|_| "sender panicked")??;
         Ok(())
     }
 

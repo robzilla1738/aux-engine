@@ -31,11 +31,11 @@ use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentTree};
 use ae_paint::{
-    AnimatedPropertyHandles, ClipNodeId, DecorationGeometry, DecorationMetrics, DisplayItemKind,
-    DisplayList, DisplayListBuilder, EffectNodeId, FilterEffect, FontFaceId, HitTestRegion,
-    HitTestScene, ImagePaintStore, PaintError, PaintPropertyTrees, ScrollContainerInfo,
-    TextProvider, fragment_slot, lower_display_list_with_text_scaled,
-    resolve_animated_property_values,
+    AnimatedPropertyHandles, ClipNodeId, DecorationCache, DecorationGeometry, DecorationMetrics,
+    DisplayItemKind, DisplayList, DisplayListBuilder, EffectNodeId, FilterEffect, FontFaceId,
+    HitTestRegion, HitTestScene, ImagePaintStore, PaintError, PaintPropertyTrees,
+    ScrollContainerInfo, TextProvider, fragment_slot, lower_display_list_sharing_lines,
+    lower_display_list_with_text_scaled, resolve_animated_property_values,
 };
 use ae_raster::{
     AffineTransform, DisplayCommand, DisplayScene, FaceId, FastCpuRasterizer, FillRule, GlyphAtlas,
@@ -1262,6 +1262,8 @@ struct RetainedPaintScene {
     canvas_nodes: HashMap<NodeSlot, RetainedCanvasNode>,
     sprite_cache: Option<CachedCompositorSprite>,
     stale_unit_chunks: Vec<usize>,
+    /// Decoration lines the chunks share, however often one is lowered again.
+    decoration_cache: DecorationCache,
 }
 
 struct CachedViewport {
@@ -1551,8 +1553,10 @@ fn lower_fragment_tree_to_units(
     let has_canvases = !image_store.canvas.is_empty();
     let retain_chunks = !animated_candidates.is_empty() || has_canvases;
 
-    let (paint_styles, _keying) = paint_scene::paint_styles(fragment_tree, styles, document);
+    let (paint_styles, _keying, decorators) =
+        paint_scene::paint_styles(fragment_tree, styles, document);
     let mut builder = DisplayListBuilder::with_images(fragment_tree, &paint_styles, image_store);
+    builder.set_text_decorators(decorators);
     if !force_nodes.is_empty() {
         builder.set_force_property_nodes(force_nodes);
     }
@@ -1628,6 +1632,7 @@ fn build_retained_paint_scene(
     glyph_text: &mut ShellGlyphText,
 ) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>), String> {
     let chunk_ranges = partition_display_list_chunks(&display_list, &properties)?;
+    let mut decoration_cache = DecorationCache::default();
     let mut chunks = Vec::with_capacity(chunk_ranges.len());
     let mut item_to_chunk = vec![0usize; display_list.items.len()];
     for (chunk_idx, (item_start, item_end)) in chunk_ranges.into_iter().enumerate() {
@@ -1642,6 +1647,7 @@ fn build_retained_paint_scene(
             dpr,
             background,
             glyph_text,
+            &mut decoration_cache,
         )?;
         chunks.push(LoweredChunk {
             item_start,
@@ -1698,6 +1704,7 @@ fn build_retained_paint_scene(
         canvas_nodes,
         sprite_cache: None,
         stale_unit_chunks: Vec::new(),
+        decoration_cache,
     };
     Ok((doc_units, Some(retained)))
 }
@@ -1953,6 +1960,7 @@ fn partition_display_list_chunks(
     Ok(ranges)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_item_slice_to_units(
     items: &[ae_paint::DisplayItem],
     properties: &PaintPropertyTrees,
@@ -1961,11 +1969,12 @@ fn lower_item_slice_to_units(
     dpr: f64,
     background: LinearColor,
     glyph_text: &mut ShellGlyphText,
+    decoration_cache: &mut DecorationCache,
 ) -> Result<Vec<SceneUnit>, String> {
     let slice_list = DisplayList {
         items: items.to_vec(),
     };
-    let lowered = lower_display_list_with_text_scaled(
+    let lowered = lower_display_list_sharing_lines(
         css_w,
         css_h,
         dpr,
@@ -1973,6 +1982,7 @@ fn lower_item_slice_to_units(
         &slice_list,
         properties,
         glyph_text,
+        decoration_cache,
     )
     .map_err(|err| err.to_string())?;
     let mut optimized_cmds = Vec::with_capacity(lowered.commands.len());
@@ -2471,6 +2481,7 @@ fn build_sprite_surface_for_chunk(
         dpr,
         background,
         glyph_text,
+        &mut retained.decoration_cache,
     );
 
     // Always restore the current frame's transform & opacity before checking errors.
@@ -3032,6 +3043,7 @@ fn relower_dirty_chunks(
             dpr,
             background,
             glyph_text,
+            &mut retained.decoration_cache,
         )?;
         let old_units = std::mem::replace(&mut chunk.units, replacement);
         diffs.push(DirtyChunkDiff {
@@ -3951,7 +3963,16 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
                 DisplayCommand::EndAlphaMask => {
                     depth = depth.saturating_sub(1);
                 }
-                other => {
+                other @ (DisplayCommand::SolidRect { .. }
+                | DisplayCommand::TextLines { .. }
+                | DisplayCommand::LinearGradientRect { .. }
+                | DisplayCommand::FillPath { .. }
+                | DisplayCommand::FillGradient { .. }
+                | DisplayCommand::BackdropFilter { .. }
+                | DisplayCommand::GlyphRun { .. }
+                | DisplayCommand::Image { .. }
+                | DisplayCommand::RepeatedImage { .. }
+                | DisplayCommand::ProjectedImage { .. }) => {
                     if matches!(other, DisplayCommand::BackdropFilter { .. }) {
                         has_backdrop_filter = true;
                         backdrop_pad_px = backdrop_pad_px.max(command_blur_pad(other));
@@ -4009,12 +4030,28 @@ fn command_blur_pad(cmd: &DisplayCommand) -> u32 {
         DisplayCommand::EndLayer { filter, .. } | DisplayCommand::EndBlendLayer { filter, .. } => {
             filter_blur_pad(*filter)
         }
-        _ => 0,
+        DisplayCommand::SolidRect { .. }
+        | DisplayCommand::TextLines { .. }
+        | DisplayCommand::LinearGradientRect { .. }
+        | DisplayCommand::FillPath { .. }
+        | DisplayCommand::FillGradient { .. }
+        | DisplayCommand::GlyphRun { .. }
+        | DisplayCommand::Image { .. }
+        | DisplayCommand::RepeatedImage { .. }
+        | DisplayCommand::ProjectedImage { .. }
+        | DisplayCommand::BeginLayer
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::EndClipLayer { .. }
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => 0,
     }
 }
 
 fn command_bounds(cmd: &DisplayCommand) -> Option<Rect> {
     match cmd {
+        DisplayCommand::TextLines { lines, span, clip } => lines
+            .bounds(span)
+            .and_then(|r| intersect_opt_rect(r, *clip)),
         DisplayCommand::SolidRect { rect, clip, .. }
         | DisplayCommand::LinearGradientRect { rect, clip, .. }
         | DisplayCommand::BackdropFilter { rect, clip, .. }
@@ -4084,6 +4121,9 @@ fn shift_rect_by(r: Rect, dx: f32, dy: f32) -> Rect {
     }
 }
 
+/// Moves one command by a device-pixel offset. The match names every command,
+/// so a new one cannot keep its document coordinates by omission.
+#[allow(clippy::too_many_lines)]
 fn translate_command(cmd: &DisplayCommand, dx: f32, dy: f32) -> DisplayCommand {
     if dx == 0.0 && dy == 0.0 {
         return cmd.clone();
@@ -4139,18 +4179,11 @@ fn translate_command(cmd: &DisplayCommand, dx: f32, dy: f32) -> DisplayCommand {
             space: *space,
             clip: shift_clip(*clip),
         },
-        _ => translate_layer_or_media_command(cmd, dx, dy, shift),
-    }
-}
-
-fn translate_layer_or_media_command(
-    cmd: &DisplayCommand,
-    dx: f32,
-    dy: f32,
-    shift: AffineTransform,
-) -> DisplayCommand {
-    let shift_clip = |clip: Option<Rect>| clip.map(|r| shift_rect_by(r, dx, dy));
-    match cmd {
+        DisplayCommand::TextLines { lines, span, clip } => DisplayCommand::TextLines {
+            lines: Arc::clone(lines),
+            span: span.translated(dx, dy),
+            clip: shift_clip(*clip),
+        },
         DisplayCommand::BackdropFilter {
             rect,
             mask,
@@ -4224,7 +4257,12 @@ fn translate_layer_or_media_command(
             fill_rule: *fill_rule,
             clip: shift_clip(*clip),
         },
-        _ => cmd.clone(),
+        DisplayCommand::BeginLayer
+        | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::EndBlendLayer { .. }
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => cmd.clone(),
     }
 }
 
@@ -5272,6 +5310,89 @@ mod tests {
             "typing into input must only repaint a small dirty region, painted {} px",
             renderer.last_stats().dirty_pixels
         );
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1: the viewport path propagates an
+    /// ancestor's underline like the reference render, which `ae-page` checks.
+    #[test]
+    fn propagated_underline_matches_reference_pixels() -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = Document::new()?;
+        doc.set_document_html(
+            "<!doctype html><body><u><span style=\"background: red\">MMMM</span></u></body>",
+        )?;
+        let mut opts = RenderOptions::new(120.0);
+        opts.viewport_height = 60.0;
+        opts.system_fonts = false;
+        let frame = ViewportRenderer::new().render_document_view(&doc, &opts)?;
+        let want = render_live_document_view(&doc, &opts)?;
+        for y in 0..want.image.height {
+            for x in 0..want.image.width {
+                assert_eq!(
+                    frame.image.pixel(x, y),
+                    want.image.pixel(x, y),
+                    "({x}, {y})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2 and §5.1. A line a child repeats over its
+    /// parent's keeps its place through a scroll and through a repaint of
+    /// something else, matching a fresh render pixel for pixel.
+    #[test]
+    fn repeated_underline_survives_scroll_and_repaint() -> Result<(), Box<dyn std::error::Error>> {
+        const WRAPPERS: [(&str, &str, &str); 2] = [
+            ("nested", "<u><u>", "</u></u>"),
+            (
+                "link",
+                "<a href=#><span style=\"text-decoration: underline\">",
+                "</span></a>",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (flow, block) in [
+            ("horizontal", "margin: 0 0 0 30px"),
+            (
+                "vertical",
+                "writing-mode: vertical-rl; height: 90px; margin: 0 0 0 30px",
+            ),
+        ] {
+            for line in ["solid", "double", "dotted", "dashed", "wavy"] {
+                for (wrapper, open, close) in WRAPPERS {
+                    let mut doc = Document::new()?;
+                    doc.set_document_html(&format!(
+                        "<!doctype html><style>a, u, span {{ text-decoration-style: {line} }}</style>\
+                         <body style=\"margin: 0; font: 20px/30px sans-serif\">\
+                         <div style=\"height: 60px\"></div>\
+                         <p style=\"{block}\">{open}MMMM MMMM{close}</p>\
+                         <div id=t style=\"height: 30px; width: 60px; margin-left: 40px; \
+                         background: red\"></div><div style=\"height: 1000px\">tail</div>"
+                    ))?;
+                    let mut opts = RenderOptions::new(300.0);
+                    opts.viewport_height = 120.0;
+                    opts.system_fonts = false;
+                    let mut renderer = ViewportRenderer::new();
+                    for (step, scroll) in [0, 0, 40, 55, 0].into_iter().enumerate() {
+                        opts.scroll = Some((0, scroll));
+                        doc.set_scroll_offset(0, scroll);
+                        if step == 1 {
+                            let other = doc.get_element_by_id("t")?.ok_or("missing #t")?;
+                            doc.set_attribute(other, "style", "background: blue")?;
+                        }
+                        let got = renderer.render_document_view(&doc, &opts)?;
+                        let want = render_live_document_view(&doc, &opts)?;
+                        if got.image != want.image {
+                            failures.push(format!(
+                                "{flow} {line} {wrapper}: step {step}, scroll {scroll}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
         Ok(())
     }
 

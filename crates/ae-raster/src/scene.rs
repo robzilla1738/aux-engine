@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::RasterError;
 use crate::color::{ColorSpace, LinearColor};
+use crate::decoration::{LineSet, LineSpan};
 use crate::geometry::Rect;
 use crate::glyph::GlyphMask;
 use crate::path::{FillRule, Path};
@@ -249,6 +250,19 @@ pub enum DisplayCommand {
         rect: Rect,
         /// Linear-light straight-alpha color.
         color: LinearColor,
+        /// Optional axis-aligned clip rectangle.
+        clip: Option<Rect>,
+    },
+    /// The decoration lines across one run of text: one command however many
+    /// lines and dashes there are. A rasterizer expands the part it is drawing
+    /// with [`LineSet::draw`] and keeps nothing.
+    ///
+    /// Spec: CSS Text Decoration 4 §5.1.
+    TextLines {
+        /// The lines, shared by the runs they cross.
+        lines: Arc<LineSet>,
+        /// Where they lie across this run.
+        span: LineSpan,
         /// Optional axis-aligned clip rectangle.
         clip: Option<Rect>,
     },
@@ -546,6 +560,7 @@ impl DisplayCommand {
     pub const fn clip(&self) -> Option<Rect> {
         match self {
             Self::SolidRect { clip, .. }
+            | Self::TextLines { clip, .. }
             | Self::LinearGradientRect { clip, .. }
             | Self::FillPath { clip, .. }
             | Self::FillGradient { clip, .. }
@@ -630,6 +645,16 @@ fn validate_command(command: &DisplayCommand) -> Result<(), RasterError> {
             validate_rect(*rect, "solid rect")?;
             if let Some(clip) = clip {
                 validate_rect(*clip, "solid rect clip")?;
+            }
+        }
+        DisplayCommand::TextLines { span, clip, .. } => {
+            if !span.is_finite() {
+                return Err(RasterError::Validation(
+                    "decoration line placement must be finite".into(),
+                ));
+            }
+            if let Some(clip) = clip {
+                validate_rect(*clip, "decoration line clip")?;
             }
         }
         DisplayCommand::LinearGradientRect {
@@ -932,7 +957,18 @@ fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> 
                     "alpha mask layer ended before it began".into(),
                 ));
             }
-            _ => {}
+            // The guarded arms above matched the unbalanced ends.
+            DisplayCommand::EndClipLayer { .. }
+            | DisplayCommand::EndAlphaMask
+            | DisplayCommand::SolidRect { .. }
+            | DisplayCommand::TextLines { .. }
+            | DisplayCommand::LinearGradientRect { .. }
+            | DisplayCommand::FillPath { .. }
+            | DisplayCommand::FillGradient { .. }
+            | DisplayCommand::BackdropFilter { .. }
+            | DisplayCommand::GlyphRun { .. }
+            | DisplayCommand::Image { .. }
+            | DisplayCommand::RepeatedImage { .. } => {}
         }
     }
     if stack.is_empty() {

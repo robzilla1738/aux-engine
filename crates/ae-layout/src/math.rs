@@ -56,7 +56,9 @@ use ae_text::{FontSet, shape_text_with_settings};
 
 use crate::block::{BoxEnv, FlowState};
 use crate::error::LayoutError;
-use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate};
+use crate::fragment::{
+    FaceIndex, Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate,
+};
 use crate::tree::{ElementNode, Node};
 use crate::used::{Display, Inherited, SpecifiedPx, resolve, resolve_specified};
 
@@ -506,7 +508,7 @@ fn layout_text(
                 y: -glyph.y_offset,
                 advance: glyph.advance,
                 missing: glyph.missing,
-                face_index: Some(cluster.face_index),
+                face_index: FaceIndex::new(cluster.face_index),
             });
         }
         pen += cluster.advance;

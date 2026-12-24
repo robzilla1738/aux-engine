@@ -32,8 +32,9 @@ use crate::color::{
     LinearColor, PremulLinearColor, SRGB_LUT_LEN, srgb_decode_lut, srgb_encode_sqrt_lut,
     srgb_quantize_tables,
 };
+use crate::decoration::{LineGeometry, LinePaint};
 use crate::geometry::{Rect, exact_u32_to_f32};
-use crate::path::{LineSegment, Path};
+use crate::path::{FillRule, LineSegment, Path};
 use crate::scene::{DisplayCommand, DisplayScene, Image, LayerFilter, pixel_byte_len};
 
 /// Default square tile edge in device pixels (`64×64` fits L1/L2 cache).
@@ -348,19 +349,28 @@ enum CompactBand<'a> {
 }
 
 fn has_cross_tile_effect(commands: &[DisplayCommand]) -> bool {
-    commands.iter().any(|cmd| {
-        matches!(
-            cmd,
-            DisplayCommand::BackdropFilter { .. }
-                | DisplayCommand::EndLayer {
-                    filter: LayerFilter::Blur { .. } | LayerFilter::DropShadow { .. },
-                    ..
-                }
-                | DisplayCommand::EndBlendLayer {
-                    filter: LayerFilter::Blur { .. } | LayerFilter::DropShadow { .. },
-                    ..
-                }
-        )
+    commands.iter().any(|cmd| match cmd {
+        DisplayCommand::BackdropFilter { .. } => true,
+        DisplayCommand::EndLayer { filter, .. } | DisplayCommand::EndBlendLayer { filter, .. } => {
+            matches!(
+                filter,
+                LayerFilter::Blur { .. } | LayerFilter::DropShadow { .. }
+            )
+        }
+        DisplayCommand::SolidRect { .. }
+        | DisplayCommand::TextLines { .. }
+        | DisplayCommand::LinearGradientRect { .. }
+        | DisplayCommand::FillPath { .. }
+        | DisplayCommand::FillGradient { .. }
+        | DisplayCommand::GlyphRun { .. }
+        | DisplayCommand::Image { .. }
+        | DisplayCommand::RepeatedImage { .. }
+        | DisplayCommand::ProjectedImage { .. }
+        | DisplayCommand::BeginLayer
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::EndClipLayer { .. }
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => false,
     })
 }
 
@@ -614,6 +624,21 @@ fn segments_pixel_bounds(
     PixelBounds::new(x0, y0, x1, y1)
 }
 
+/// Whether no path shares a pixel with the next, for paths in line order.
+fn pieces_apart(paths: &[Path]) -> bool {
+    paths.windows(2).all(
+        |pair| match (pair[0].control_bounds(), pair[1].control_bounds()) {
+            (Some(a), Some(b)) => {
+                a.x1.ceil() <= b.x0.floor()
+                    || b.x1.ceil() <= a.x0.floor()
+                    || a.y1.ceil() <= b.y0.floor()
+                    || b.y1.ceil() <= a.y0.floor()
+            }
+            _ => true,
+        },
+    )
+}
+
 fn bin_range_into_tiles(
     tile_bins: &mut [Vec<usize>],
     tile_cols: usize,
@@ -643,6 +668,8 @@ struct TileWorker<'a> {
     blender: SrgbBlender,
     reusable_tile: Vec<PremulLinearColor>,
     occlusion: Occlusion,
+    /// The row a repeated decoration layer started from.
+    row_before: Vec<PremulLinearColor>,
 }
 
 impl<'a> TileWorker<'a> {
@@ -662,6 +689,7 @@ impl<'a> TileWorker<'a> {
             blender: SrgbBlender::new(),
             occlusion: Occlusion::default(),
             reusable_tile: Vec::with_capacity(cap),
+            row_before: Vec::new(),
         }
     }
 
@@ -919,6 +947,130 @@ impl<'a> TileWorker<'a> {
         composite_top_layer(stack, opacity, filter, blend_mode, &mut self.blender)
     }
 
+    /// Composites each paint over the geometry of one set of decoration lines.
+    fn paint_lines(
+        &mut self,
+        fb: &mut LayerSurface,
+        (width, height): (u32, u32),
+        geometry: &LineGeometry,
+        paints: &[LinePaint],
+        clip: Option<Rect>,
+    ) -> Result<(), RasterError> {
+        let paths = match geometry {
+            LineGeometry::Rects(rects) => {
+                for paint in paints {
+                    for _ in 0..paint.count {
+                        for &rect in rects {
+                            draw_solid_rect_fast(
+                                fb,
+                                width,
+                                height,
+                                rect,
+                                paint.color,
+                                clip,
+                                self.enc_lut,
+                                self.dec_lut,
+                                self.opts.simd,
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            LineGeometry::Paths(paths) => paths,
+        };
+        // Coverage is computed once and reused for every paint where the order
+        // of pieces cannot matter: one layer, or pieces that share no pixel.
+        let layered = paints.len() > 1 || paints.iter().any(|paint| paint.count > 1);
+        let separable = !layered || pieces_apart(paths);
+        let flat = paths
+            .iter()
+            .map(|path| FlatPath::new(path, self.opts.analytic_aa))
+            .collect::<Result<Vec<_>, _>>()?;
+        if separable {
+            for path in &flat {
+                self.fill_line_path(fb, (width, height), path, paints, clip)?;
+            }
+        } else {
+            for paint in paints {
+                for _ in 0..paint.count {
+                    for path in &flat {
+                        let once = LinePaint { count: 1, ..*paint };
+                        self.fill_line_path(fb, (width, height), path, &[once], clip)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills one path with each paint in turn.
+    fn fill_line_path(
+        &mut self,
+        fb: &mut LayerSurface,
+        (width, height): (u32, u32),
+        path: &FlatPath,
+        paints: &[LinePaint],
+        clip: Option<Rect>,
+    ) -> Result<(), RasterError> {
+        let backend = self.opts.simd;
+        let path = match path {
+            FlatPath::Analytic(path) => path,
+            FlatPath::Supersampled(segments) => {
+                for paint in paints {
+                    for _ in 0..paint.count {
+                        rasterize_path(
+                            fb,
+                            width,
+                            height,
+                            segments,
+                            FillRule::NonZero,
+                            paint.color,
+                            clip,
+                            &mut self.blender,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+        };
+        let origin_x = fb.ox;
+        let origin_y = fb.oy;
+        let fb_w = fb.width as usize;
+        let region = fb.bounds();
+        let (enc_lut, dec_lut) = (self.enc_lut, self.dec_lut);
+        let before = &mut self.row_before;
+        visit_analytic_rows(
+            path,
+            FillRule::NonZero,
+            clip,
+            width,
+            height,
+            region,
+            &mut self.scratch,
+            |y, x0, cov| {
+                let row_start = ((y - origin_y) as usize) * fb_w + ((x0 - origin_x) as usize);
+                let row = &mut fb.pixels[row_start..row_start + cov.len()];
+                for paint in paints {
+                    let premul = PremulLinearColor::from_straight(paint.color);
+                    for nth in 0..paint.count {
+                        // Once a layer changes nothing, the rest cannot either.
+                        let repeats = nth + 1 < paint.count;
+                        if repeats {
+                            before.clear();
+                            before.extend_from_slice(row);
+                        }
+                        blend_uniform_srgb_cov_row(row, premul, cov, enc_lut, dec_lut, backend);
+                        if repeats && before.as_slice() == &row[..] {
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
     #[allow(clippy::too_many_lines)]
     fn draw_tile_command(
         &mut self,
@@ -942,6 +1094,14 @@ impl<'a> TileWorker<'a> {
                     self.dec_lut,
                     backend,
                 );
+            }
+            DisplayCommand::TextLines { lines, span, clip } => {
+                let Some(region) = fb.bounds() else {
+                    return Ok(());
+                };
+                lines.draw(span, *clip, region.to_rect(), |geometry, paints| {
+                    self.paint_lines(fb, (width, height), geometry, paints, *clip)
+                })?;
             }
             DisplayCommand::LinearGradientRect {
                 rect,

@@ -19,10 +19,13 @@ mod simd;
 mod tests;
 #[cfg(test)]
 mod tests_fast;
+#[cfg(test)]
+mod tests_lines;
 mod tile;
 
 use crate::RasterError;
 use crate::color::{ColorSpace, LinearColor, PremulLinearColor, srgb_decode, srgb_encode};
+use crate::decoration::{LineGeometry, LinePaint};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, Path};
 use crate::scene::{DisplayCommand, DisplayScene, Image};
@@ -318,10 +321,64 @@ fn quantize_pixels_rgba8(source: &[PremulLinearColor]) -> Vec<u8> {
     }
     pixels
 }
+/// Composites each paint over the geometry of one set of decoration lines.
+fn draw_lines(
+    framebuffer: &mut LayerSurface,
+    (width, height): (u32, u32),
+    geometry: &LineGeometry,
+    paints: &[LinePaint],
+    clip: Option<Rect>,
+    blender: &mut SrgbBlender,
+) -> Result<(), RasterError> {
+    match geometry {
+        LineGeometry::Rects(rects) => {
+            for paint in paints {
+                for _ in 0..paint.count {
+                    for &rect in rects {
+                        draw_solid_rect(
+                            framebuffer,
+                            width,
+                            height,
+                            rect,
+                            paint.color,
+                            clip,
+                            blender,
+                        );
+                    }
+                }
+            }
+        }
+        LineGeometry::Paths(paths) => {
+            let flat = paths
+                .iter()
+                .map(|path| path.flatten(REFERENCE_FLATTEN_TOLERANCE))
+                .collect::<Result<Vec<_>, _>>()?;
+            for paint in paints {
+                for _ in 0..paint.count {
+                    for segments in &flat {
+                        rasterize_path(
+                            framebuffer,
+                            width,
+                            height,
+                            segments,
+                            FillRule::NonZero,
+                            paint.color,
+                            clip,
+                            blender,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Draws one display-list command into the working framebuffer.
 ///
 /// Split from [`CpuRasterizer::rasterize`] so the top-level loop stays a
 /// readable dispatch instead of one long function.
+#[allow(clippy::too_many_lines)]
 fn draw_command(
     framebuffer: &mut LayerSurface,
     width: u32,
@@ -332,6 +389,21 @@ fn draw_command(
     match command {
         DisplayCommand::SolidRect { rect, color, clip } => {
             draw_solid_rect(framebuffer, width, height, *rect, *color, *clip, blender);
+        }
+        DisplayCommand::TextLines { lines, span, clip } => {
+            let Some(region) = framebuffer.bounds() else {
+                return Ok(());
+            };
+            lines.draw(span, *clip, region.to_rect(), |geometry, paints| {
+                draw_lines(
+                    framebuffer,
+                    (width, height),
+                    geometry,
+                    paints,
+                    *clip,
+                    blender,
+                )
+            })?;
         }
         DisplayCommand::LinearGradientRect {
             rect,
@@ -402,37 +474,11 @@ fn draw_command(
         } => {
             rasterize_glyph_run(framebuffer, width, height, glyphs, *color, *clip, blender)?;
         }
-        DisplayCommand::Image { .. } | DisplayCommand::RepeatedImage { .. } => {
-            draw_image_command(framebuffer, width, height, command, blender)?;
-        }
         DisplayCommand::ProjectedImage { .. } => {
             if let Some(projected) = projected::Projected::of(command) {
                 projected.draw(framebuffer, width, height, blender, None)?;
             }
         }
-        DisplayCommand::BeginLayer
-        | DisplayCommand::EndLayer { .. }
-        | DisplayCommand::EndBlendLayer { .. }
-        | DisplayCommand::BeginClipLayer
-        | DisplayCommand::EndClipLayer { .. }
-        | DisplayCommand::BeginAlphaMask
-        | DisplayCommand::EndAlphaMask => {
-            return Err(RasterError::Validation(
-                "opacity and clip layers are applied around drawing commands".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn draw_image_command(
-    framebuffer: &mut LayerSurface,
-    width: u32,
-    height: u32,
-    command: &DisplayCommand,
-    blender: &mut SrgbBlender,
-) -> Result<(), RasterError> {
-    match command {
         DisplayCommand::Image {
             rect,
             image,
@@ -448,7 +494,7 @@ fn draw_image_command(
             *opacity,
             *clip,
             blender,
-        ),
+        )?,
         DisplayCommand::RepeatedImage {
             rect,
             tile,
@@ -465,9 +511,20 @@ fn draw_image_command(
             *opacity,
             *clip,
             blender,
-        ),
-        _ => Ok(()),
+        )?,
+        DisplayCommand::BeginLayer
+        | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::EndBlendLayer { .. }
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::EndClipLayer { .. }
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => {
+            return Err(RasterError::Validation(
+                "opacity and clip layers are applied around drawing commands".into(),
+            ));
+        }
     }
+    Ok(())
 }
 
 fn draw_linear_gradient_rect(

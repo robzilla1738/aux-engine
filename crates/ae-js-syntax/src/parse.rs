@@ -2005,54 +2005,76 @@ impl<'a> Parser<'a> {
     fn parse_assign(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
         if self.cur.kind == Tok::Spread {
-            self.advance()?;
-            let inner = self.parse_assign(depth + 1, allow_in)?;
-            return Ok(Expr::Spread(Box::new(inner)));
+            return self.parse_spread(depth, allow_in);
         }
-        // Spec: ECMA-262 §27.3 `YieldExpression`. Valid only inside generator
-        // bodies; the operand is an assignment expression, `yield*` delegates,
-        // and a line break after `yield` ends the expression operand-less.
         if self.in_generator && matches!(self.cur.kind, Tok::Kw(Kw::Yield)) {
-            self.advance()?;
-            if self.cur.kind == Tok::Star && !self.cur.newline_before {
-                self.advance()?;
-                let value = self.parse_assign(depth + 1, allow_in)?;
-                return Ok(Expr::Yield {
-                    delegate: true,
-                    value: Some(Box::new(value)),
-                });
-            }
-            let operandless = self.cur.newline_before
-                || matches!(
-                    self.cur.kind,
-                    Tok::RParen
-                        | Tok::RBrack
-                        | Tok::RBrace
-                        | Tok::Comma
-                        | Tok::Semi
-                        | Tok::Colon
-                        | Tok::Eof
-                );
-            if operandless {
-                return Ok(Expr::Yield {
-                    delegate: false,
-                    value: None,
-                });
-            }
-            let value = self.parse_assign(depth + 1, allow_in)?;
-            return Ok(Expr::Yield {
-                delegate: false,
-                value: Some(Box::new(value)),
-            });
+            return self.parse_yield(depth, allow_in);
         }
         let saved_arrow = self.allow_arrow;
         self.allow_arrow = true;
         let left = self.parse_cond(depth + 1, allow_in);
         self.allow_arrow = saved_arrow;
         let left = left?;
-        let Some(op) = assign_op(&self.cur.kind) else {
-            return Ok(left);
-        };
+        match assign_op(&self.cur.kind) {
+            Some(op) => self.finish_assign(depth, allow_in, op, left),
+            None => Ok(left),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_spread(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.advance()?;
+        let inner = self.parse_assign(depth + 1, allow_in)?;
+        Ok(Expr::Spread(Box::new(inner)))
+    }
+
+    /// Spec: ECMA-262 §27.3 `YieldExpression`. Valid only inside generator
+    /// bodies; the operand is an assignment expression, `yield*` delegates,
+    /// and a line break after `yield` ends the expression operand-less.
+    #[inline(never)]
+    fn parse_yield(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.advance()?;
+        if self.cur.kind == Tok::Star && !self.cur.newline_before {
+            self.advance()?;
+            let value = self.parse_assign(depth + 1, allow_in)?;
+            return Ok(Expr::Yield {
+                delegate: true,
+                value: Some(Box::new(value)),
+            });
+        }
+        let operandless = self.cur.newline_before
+            || matches!(
+                self.cur.kind,
+                Tok::RParen
+                    | Tok::RBrack
+                    | Tok::RBrace
+                    | Tok::Comma
+                    | Tok::Semi
+                    | Tok::Colon
+                    | Tok::Eof
+            );
+        if operandless {
+            return Ok(Expr::Yield {
+                delegate: false,
+                value: None,
+            });
+        }
+        let value = self.parse_assign(depth + 1, allow_in)?;
+        Ok(Expr::Yield {
+            delegate: false,
+            value: Some(Box::new(value)),
+        })
+    }
+
+    /// Parses the operator and right side of an assignment to `left`.
+    #[inline(never)]
+    fn finish_assign(
+        &mut self,
+        depth: u32,
+        allow_in: bool,
+        op: AssignOp,
+        left: Expr,
+    ) -> Result<Expr, SyntaxError> {
         self.advance()?;
         // ECMA-262 §13.15.1 static semantics: the left side must be a valid
         // assignment target. Plain `=` additionally accepts the array/object
@@ -2080,10 +2102,15 @@ impl<'a> Parser<'a> {
 
     fn parse_cond(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
-        let test = self.parse_or(depth + 1, allow_in)?;
+        let test = self.parse_binary(depth + 1, allow_in, Tightness::LogicalOr)?;
         if !self.bump_if(Tok::Question)? {
             return Ok(test);
         }
+        self.finish_cond(depth, allow_in, test)
+    }
+
+    #[inline(never)]
+    fn finish_cond(&mut self, depth: u32, allow_in: bool, test: Expr) -> Result<Expr, SyntaxError> {
         let consequent = self.parse_assign(depth + 1, true)?;
         self.expect(Tok::Colon, "':'")?;
         let alternate = self.parse_assign(depth + 1, allow_in)?;
@@ -2094,170 +2121,37 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_or(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_nullish, |tok| match tok {
-            Tok::OrOr => Some(BinOp::Or),
-            _ => None,
-        })
-    }
-
-    fn parse_nullish(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_and, |tok| match tok {
-            Tok::Qq => Some(BinOp::Nullish),
-            _ => None,
-        })
-    }
-
-    fn parse_and(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_bitor, |tok| match tok {
-            Tok::AndAnd => Some(BinOp::And),
-            _ => None,
-        })
-    }
-
-    fn parse_bitor(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_bitxor, |tok| match tok {
-            Tok::Pipe => Some(BinOp::BitOr),
-            _ => None,
-        })
-    }
-
-    fn parse_bitxor(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_bitand, |tok| match tok {
-            Tok::Caret => Some(BinOp::BitXor),
-            _ => None,
-        })
-    }
-
-    fn parse_bitand(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_eq, |tok| match tok {
-            Tok::Amp => Some(BinOp::BitAnd),
-            _ => None,
-        })
-    }
-
-    fn parse_eq(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_rel, |tok| match tok {
-            Tok::EqEq => Some(BinOp::Eq),
-            Tok::Ne => Some(BinOp::Ne),
-            Tok::EqEqEq => Some(BinOp::Seq),
-            Tok::NeEq => Some(BinOp::Sne),
-            _ => None,
-        })
-    }
-
-    fn parse_rel(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        // `PrivateIdentifier in ShiftExpression` is its own production.
-        // A private name is not a primary, so it cannot be the right operand
-        // (`#f in #f in this` is a syntax error; `#f in this in this` is not).
-        let outer = self.take_chain();
-        let mut left = if allow_in && matches!(self.cur.kind, Tok::PrivateIdent(_)) {
-            let Tok::PrivateIdent(name) = self.cur.kind.clone() else {
-                return Err(self.err("private name is only valid on the left of 'in'"));
-            };
-            self.advance()?;
-            if !matches!(self.cur.kind, Tok::Kw(Kw::In)) {
-                return Err(self.err("private name is only valid on the left of 'in'"));
-            }
-            self.allow_arrow = false;
-            self.advance()?;
-            let right = self.parse_shift(depth + 1, allow_in)?;
-            Expr::Binary {
-                op: BinOp::In,
-                left: Box::new(Expr::PrivateName(name)),
-                right: Box::new(right),
-            }
-        } else {
-            self.parse_shift(depth + 1, allow_in)?
-        };
-        loop {
-            let op = match &self.cur.kind {
-                Tok::Lt => BinOp::Lt,
-                Tok::Gt => BinOp::Gt,
-                Tok::Lte => BinOp::Lte,
-                Tok::Gte => BinOp::Gte,
-                Tok::Kw(Kw::Instanceof) => BinOp::Instanceof,
-                Tok::Kw(Kw::In) if allow_in => BinOp::In,
-                _ => break,
-            };
-            self.allow_arrow = false;
-            self.advance()?;
-            let right = self.parse_shift(depth + 1, allow_in)?;
-            self.grow_chain()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        self.chain = self.chain.max(outer);
-        Ok(left)
-    }
-
-    fn parse_shift(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_add, |tok| match tok {
-            Tok::Shl => Some(BinOp::Shl),
-            Tok::Shr => Some(BinOp::Shr),
-            Tok::UShr => Some(BinOp::UShr),
-            _ => None,
-        })
-    }
-
-    fn parse_add(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_mul, |tok| match tok {
-            Tok::Plus => Some(BinOp::Add),
-            Tok::Minus => Some(BinOp::Sub),
-            _ => None,
-        })
-    }
-
-    fn parse_mul(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.bin_loop(depth, allow_in, Self::parse_pow, |tok| match tok {
-            Tok::Star => Some(BinOp::Mul),
-            Tok::Slash => Some(BinOp::Div),
-            Tok::Percent => Some(BinOp::Rem),
-            _ => None,
-        })
-    }
-
-    // `in` sits below `**`, so this flag exists only to match the bin_loop callback.
-    #[allow(clippy::only_used_in_recursion)]
-    fn parse_pow(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        self.depth(depth)?;
-        let left = self.parse_unary(depth + 1)?;
-        if self.cur.kind == Tok::StarStar {
-            // ECMA-262 §13.8.1: the exponentiation grammar admits only an
-            // UpdateExpression on the left — a unary `-x ** 2` / `delete x ** 2`
-            // is an early error rather than a precedence reading.
-            if matches!(left, Expr::Unary { .. }) {
-                return Err(self.err("unary expression is not allowed on the left of '**'"));
-            }
-            self.allow_arrow = false;
-            self.advance()?;
-            let right = self.parse_pow(depth + 1, allow_in)?;
-            return Ok(Expr::Binary {
-                op: BinOp::Pow,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-        Ok(left)
-    }
-
-    fn bin_loop(
+    /// Parses binary operators that bind at least as tightly as `weakest`.
+    ///
+    /// One loop serves every level of ECMA-262 §13.6 to §13.13, so an operand
+    /// costs one stack frame however many levels it sits under.
+    fn parse_binary(
         &mut self,
         depth: u32,
         allow_in: bool,
-        mut lower: impl FnMut(&mut Self, u32, bool) -> Result<Expr, SyntaxError>,
-        map: impl Fn(&Tok) -> Option<BinOp>,
+        weakest: Tightness,
     ) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
         let outer = self.take_chain();
-        let mut left = lower(self, depth + 1, allow_in)?;
-        while let Some(op) = map(&self.cur.kind) {
+        // `PrivateIdentifier in ShiftExpression` is its own production of
+        // RelationalExpression. A private name is not a primary, so it cannot
+        // be the right operand (`#f in #f in this` is a syntax error;
+        // `#f in this in this` is not).
+        let mut left = if weakest <= Tightness::Relational
+            && allow_in
+            && matches!(self.cur.kind, Tok::PrivateIdent(_))
+        {
+            self.parse_private_in(depth, allow_in)?
+        } else {
+            self.parse_pow(depth + 1)?
+        };
+        while let Some((binding, op)) = binary_operator(&self.cur.kind, allow_in) {
+            if binding < weakest {
+                break;
+            }
             self.allow_arrow = false;
             self.advance()?;
-            let right = lower(self, depth + 1, allow_in)?;
+            let right = self.parse_binary(depth + 1, allow_in, binding.tighter())?;
             check_logical_mix(op, &left, &right).map_err(|message| self.err(message))?;
             self.grow_chain()?;
             left = Expr::Binary {
@@ -2270,8 +2164,71 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    #[inline(never)]
+    fn parse_private_in(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        let Tok::PrivateIdent(name) = self.cur.kind.clone() else {
+            return Err(self.err("private name is only valid on the left of 'in'"));
+        };
+        self.advance()?;
+        if !matches!(self.cur.kind, Tok::Kw(Kw::In)) {
+            return Err(self.err("private name is only valid on the left of 'in'"));
+        }
+        self.allow_arrow = false;
+        self.advance()?;
+        let right = self.parse_binary(depth + 1, allow_in, Tightness::Shift)?;
+        self.grow_chain()?;
+        Ok(Expr::Binary {
+            op: BinOp::In,
+            left: Box::new(Expr::PrivateName(name)),
+            right: Box::new(right),
+        })
+    }
+
+    fn parse_pow(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        let left = self.parse_unary(depth + 1)?;
+        if self.cur.kind == Tok::StarStar {
+            // ECMA-262 §13.8.1: the exponentiation grammar admits only an
+            // UpdateExpression on the left — a unary `-x ** 2` / `delete x ** 2`
+            // is an early error rather than a precedence reading.
+            if matches!(left, Expr::Unary { .. }) {
+                return Err(self.err("unary expression is not allowed on the left of '**'"));
+            }
+            self.allow_arrow = false;
+            self.advance()?;
+            let right = self.parse_pow(depth + 1)?;
+            return Ok(Expr::Binary {
+                op: BinOp::Pow,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+        }
+        Ok(left)
+    }
+
     fn parse_unary(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
+        if self.at_prefix_operator() {
+            return self.parse_prefix(depth);
+        }
+        if self.at_kw(Kw::New) {
+            return self.parse_new(depth + 1);
+        }
+        let primary = self.parse_primary(depth + 1)?;
+        self.parse_postfix(depth + 1, primary, false)
+    }
+
+    /// Whether the current token starts a `UnaryExpression`,
+    /// `UpdateExpression` or `AwaitExpression` with a prefix operator.
+    fn at_prefix_operator(&self) -> bool {
+        matches!(self.cur.kind, Tok::Inc | Tok::Dec)
+            || unary_operator(&self.cur.kind).is_some()
+            || self.await_operator_token()
+    }
+
+    /// The `++`, `--`, unary and `await` forms.
+    #[inline(never)]
+    fn parse_prefix(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         // Prefix update expressions have no newline restriction — the
         // no-LineTerminator rule applies only to postfix ++/-- (ECMA-262
         // §13.4.1.1). Gating the prefix path on newline_before broke every
@@ -2292,17 +2249,7 @@ impl<'a> Parser<'a> {
                 argument: Box::new(argument),
             });
         }
-        let op = match self.cur.kind {
-            Tok::Plus => Some(UnaryOp::Plus),
-            Tok::Minus => Some(UnaryOp::Minus),
-            Tok::Bang => Some(UnaryOp::Not),
-            Tok::Tilde => Some(UnaryOp::BitNot),
-            Tok::Kw(Kw::Typeof) => Some(UnaryOp::Typeof),
-            Tok::Kw(Kw::Void) => Some(UnaryOp::Void),
-            Tok::Kw(Kw::Delete) => Some(UnaryOp::Delete),
-            _ => None,
-        };
-        if let Some(op) = op {
+        if let Some(op) = unary_operator(&self.cur.kind) {
             self.allow_arrow = false;
             self.advance()?;
             let argument = self.parse_unary(depth + 1)?;
@@ -2316,17 +2263,10 @@ impl<'a> Parser<'a> {
                 argument: Box::new(argument),
             });
         }
-        if self.await_operator_token() {
-            self.allow_arrow = false;
-            self.advance()?;
-            let argument = self.parse_unary(depth + 1)?;
-            return Ok(Expr::Await(Box::new(argument)));
-        }
-        if self.at_kw(Kw::New) {
-            return self.parse_new(depth + 1);
-        }
-        let primary = self.parse_primary(depth + 1)?;
-        self.parse_postfix(depth + 1, primary, false)
+        self.allow_arrow = false;
+        self.advance()?;
+        let argument = self.parse_unary(depth + 1)?;
+        Ok(Expr::Await(Box::new(argument)))
     }
 
     fn parse_import_call(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
@@ -2435,108 +2375,130 @@ impl<'a> Parser<'a> {
         // TemplateLiteral outright (ECMA-262 §13.3 early errors).
         let mut chain_optional = false;
         loop {
-            if self.cur.kind == Tok::QDot {
-                chain_optional = true;
-                self.advance()?;
-                if self.cur.kind == Tok::LParen {
-                    let arguments = self.parse_args(depth + 1)?;
-                    self.grow_chain()?;
-                    expr = Expr::Call {
-                        callee: Box::new(expr),
-                        arguments,
-                        optional: true,
-                    };
-                    continue;
+            expr = match self.cur.kind {
+                Tok::QDot => {
+                    chain_optional = true;
+                    self.parse_optional_link(depth, expr)?
                 }
-                if self.cur.kind == Tok::LBrack {
-                    self.advance()?;
-                    let property = self.parse_expression(depth + 1, true)?;
-                    self.expect(Tok::RBrack, "']'")?;
-                    self.grow_chain()?;
-                    expr = Expr::Member {
-                        object: Box::new(expr),
-                        property: Box::new(property),
-                        computed: true,
-                        optional: true,
-                    };
-                    continue;
+                Tok::Dot => self.parse_named_member(expr, false)?,
+                Tok::LBrack => self.parse_computed_member(depth, expr, false)?,
+                Tok::LParen if !stop_call => self.parse_call(depth, expr, false)?,
+                Tok::Inc | Tok::Dec if !self.cur.newline_before => {
+                    self.parse_postfix_update(expr)?
                 }
-                let property = self.property_name()?;
-                // SuperProperty is `super.IdentifierName` or `super[expr]`.
-                // `super.#x` is not in the grammar (ECMA-262 §13.3.7).
-                self.reject_super_private(&expr, &property)?;
-                self.grow_chain()?;
-                expr = Expr::Member {
-                    object: Box::new(expr),
-                    property: Box::new(property),
-                    computed: false,
-                    optional: true,
-                };
-            } else if self.cur.kind == Tok::Dot {
-                self.advance()?;
-                let property = self.property_name()?;
-                self.reject_super_private(&expr, &property)?;
-                self.grow_chain()?;
-                expr = Expr::Member {
-                    object: Box::new(expr),
-                    property: Box::new(property),
-                    computed: false,
-                    optional: false,
-                };
-            } else if self.cur.kind == Tok::LBrack {
-                self.advance()?;
-                let property = self.parse_expression(depth + 1, true)?;
-                self.expect(Tok::RBrack, "']'")?;
-                self.grow_chain()?;
-                expr = Expr::Member {
-                    object: Box::new(expr),
-                    property: Box::new(property),
-                    computed: true,
-                    optional: false,
-                };
-            } else if self.cur.kind == Tok::LParen {
-                if stop_call {
-                    break;
-                }
-                let arguments = self.parse_args(depth + 1)?;
-                self.grow_chain()?;
-                expr = Expr::Call {
-                    callee: Box::new(expr),
-                    arguments,
-                    optional: false,
-                };
-            } else if matches!(self.cur.kind, Tok::Inc | Tok::Dec) && !self.cur.newline_before {
-                let op = if self.cur.kind == Tok::Inc {
-                    UpdateOp::Inc
-                } else {
-                    UpdateOp::Dec
-                };
-                self.advance()?;
-                self.check_simple_target(&expr)?;
-                self.grow_chain()?;
-                expr = Expr::Update {
-                    op,
-                    prefix: false,
-                    argument: Box::new(expr),
-                };
-            } else if let Tok::Template { cooked, raw, tail } = self.cur.kind.clone() {
-                if chain_optional {
+                Tok::Template { .. } if chain_optional => {
                     return Err(self.err("template literal cannot tag an optional chain"));
                 }
-                // Spec: ECMA-262 §13.3.11 — a template literal directly after a
-                // member or call expression is a tagged-template call. No line
-                // terminator restriction applies.
-                let parts = self.parse_template_parts(depth + 1, cooked, raw, tail)?;
-                self.grow_chain()?;
-                expr = Expr::TaggedTemplate {
-                    tag: Box::new(expr),
-                    parts,
-                };
-            } else {
-                break;
-            }
+                Tok::Template { .. } => self.parse_tagged_template(depth, expr)?,
+                _ => return Ok(expr),
+            };
         }
-        Ok(expr)
+    }
+
+    /// The link that follows `?.`: a call, a computed member or a name.
+    #[inline(never)]
+    fn parse_optional_link(&mut self, depth: u32, object: Expr) -> Result<Expr, SyntaxError> {
+        // `advance` here consumes the `?.`; the member parsers below start on
+        // the token that follows it.
+        self.advance()?;
+        match self.cur.kind {
+            Tok::LParen => self.parse_call(depth, object, true),
+            Tok::LBrack => self.parse_computed_member(depth, object, true),
+            _ => self.finish_named_member(object, true),
+        }
+    }
+
+    /// `.name` after `object`.
+    #[inline(never)]
+    fn parse_named_member(&mut self, object: Expr, optional: bool) -> Result<Expr, SyntaxError> {
+        self.advance()?;
+        self.finish_named_member(object, optional)
+    }
+
+    #[inline(never)]
+    fn finish_named_member(&mut self, object: Expr, optional: bool) -> Result<Expr, SyntaxError> {
+        let property = self.property_name()?;
+        // SuperProperty is `super.IdentifierName` or `super[expr]`.
+        // `super.#x` is not in the grammar (ECMA-262 §13.3.7).
+        self.reject_super_private(&object, &property)?;
+        self.grow_chain()?;
+        Ok(Expr::Member {
+            object: Box::new(object),
+            property: Box::new(property),
+            computed: false,
+            optional,
+        })
+    }
+
+    /// `[expression]` after `object`.
+    #[inline(never)]
+    fn parse_computed_member(
+        &mut self,
+        depth: u32,
+        object: Expr,
+        optional: bool,
+    ) -> Result<Expr, SyntaxError> {
+        self.advance()?;
+        let property = self.parse_expression(depth + 1, true)?;
+        self.expect(Tok::RBrack, "']'")?;
+        self.grow_chain()?;
+        Ok(Expr::Member {
+            object: Box::new(object),
+            property: Box::new(property),
+            computed: true,
+            optional,
+        })
+    }
+
+    /// An argument list applied to `callee`.
+    #[inline(never)]
+    fn parse_call(
+        &mut self,
+        depth: u32,
+        callee: Expr,
+        optional: bool,
+    ) -> Result<Expr, SyntaxError> {
+        let arguments = self.parse_args(depth + 1)?;
+        self.grow_chain()?;
+        Ok(Expr::Call {
+            callee: Box::new(callee),
+            arguments,
+            optional,
+        })
+    }
+
+    /// Postfix `++` or `--` on `argument`.
+    #[inline(never)]
+    fn parse_postfix_update(&mut self, argument: Expr) -> Result<Expr, SyntaxError> {
+        let op = if self.cur.kind == Tok::Inc {
+            UpdateOp::Inc
+        } else {
+            UpdateOp::Dec
+        };
+        self.advance()?;
+        self.check_simple_target(&argument)?;
+        self.grow_chain()?;
+        Ok(Expr::Update {
+            op,
+            prefix: false,
+            argument: Box::new(argument),
+        })
+    }
+
+    /// Spec: ECMA-262 §13.3.11 — a template literal directly after a member or
+    /// call expression is a tagged-template call. No line terminator
+    /// restriction applies.
+    #[inline(never)]
+    fn parse_tagged_template(&mut self, depth: u32, tag: Expr) -> Result<Expr, SyntaxError> {
+        let Tok::Template { cooked, raw, tail } = self.cur.kind.clone() else {
+            return Err(self.err("expected template literal"));
+        };
+        let parts = self.parse_template_parts(depth + 1, cooked, raw, tail)?;
+        self.grow_chain()?;
+        Ok(Expr::TaggedTemplate {
+            tag: Box::new(tag),
+            parts,
+        })
     }
 
     fn property_name(&mut self) -> Result<Expr, SyntaxError> {
@@ -2606,8 +2568,40 @@ impl<'a> Parser<'a> {
 
     fn parse_primary(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
+        // The bracketed forms are what source nests deepest, so a level of
+        // them does not pay for the locals of every other primary.
+        match self.cur.kind {
+            Tok::LParen => self.parse_paren(depth + 1, None),
+            Tok::LBrack => self.parse_array(depth + 1),
+            Tok::LBrace => self.parse_object(depth + 1),
+            Tok::Kw(Kw::Function) => self.parse_function_expression(depth),
+            _ => self.parse_word_or_literal(depth),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_function_expression(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        let start = self.cur.offset;
+        self.advance()?;
+        let is_generator = self.cur.kind == Tok::Star;
+        if is_generator {
+            self.advance()?;
+        }
+        Ok(Expr::Function(self.parse_function(
+            depth + 1,
+            true,
+            false,
+            false,
+            false,
+            is_generator,
+            start,
+        )?))
+    }
+
+    #[inline(never)]
+    fn parse_word_or_literal(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         match self.cur.kind.clone() {
-            // PrivateIdentifier is not a PrimaryExpression. `parse_rel`
+            // PrivateIdentifier is not a PrimaryExpression. `parse_binary`
             // accepts it only as the left operand of `in`.
             Tok::Kw(Kw::Import) => self.parse_import_call(depth),
             Tok::PrivateIdent(_) => Err(self.err("private name is only valid on the left of 'in'")),
@@ -2721,23 +2715,6 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(Expr::Bool(false))
             }
-            Tok::Kw(Kw::Function) => {
-                let start = self.cur.offset;
-                self.advance()?;
-                let is_generator = self.cur.kind == Tok::Star;
-                if is_generator {
-                    self.advance()?;
-                }
-                Ok(Expr::Function(self.parse_function(
-                    depth + 1,
-                    true,
-                    false,
-                    false,
-                    false,
-                    is_generator,
-                    start,
-                )?))
-            }
             Tok::Kw(Kw::Class) => {
                 let start = self.cur.offset;
                 self.advance()?;
@@ -2800,9 +2777,6 @@ impl<'a> Parser<'a> {
             Tok::Template { cooked, raw, tail } => {
                 self.parse_template(depth + 1, cooked, raw, tail)
             }
-            Tok::LParen => self.parse_paren(depth + 1, None),
-            Tok::LBrack => self.parse_array(depth + 1),
-            Tok::LBrace => self.parse_object(depth + 1),
             Tok::EscapedKw(name) if escaped_kw_ident_valid(&name) => {
                 // Escape-written contextual keywords carry the same sloppy
                 // identifier validity as their plain spellings (ECMA-262
@@ -2948,6 +2922,20 @@ impl<'a> Parser<'a> {
             break;
         }
         self.expect(Tok::RParen, "')'")?;
+        self.finish_paren(depth, items, rest, is_async, start)
+    }
+
+    /// Reads a parenthesized list as arrow parameters when `=>` follows, and
+    /// as an expression otherwise.
+    #[inline(never)]
+    fn finish_paren(
+        &mut self,
+        depth: u32,
+        items: Vec<Expr>,
+        rest: Option<Box<Binding>>,
+        is_async: bool,
+        start: usize,
+    ) -> Result<Expr, SyntaxError> {
         if self.allow_arrow && self.cur.kind == Tok::Arrow && !self.cur.newline_before {
             self.advance()?;
             let mut params = Vec::new();
@@ -3140,6 +3128,30 @@ impl<'a> Parser<'a> {
         // First token of the property definition: `async`, `*`, `get`, `set`,
         // or the key itself. A method's [[SourceText]] starts here.
         let start = self.cur.offset;
+        if let Some(method) = self.parse_obj_modified_method(depth, start)? {
+            return Ok(method);
+        }
+        let head = self.obj_prop_head(start);
+        let (key, method_name) = self.parse_obj_lit_key(depth)?;
+        if self.bump_if(Tok::Colon)? {
+            let value = self.parse_assign(depth + 1, true)?;
+            return Ok(ObjProp::Value {
+                key,
+                value,
+                shorthand: false,
+            });
+        }
+        self.finish_obj_prop(depth, head, key, method_name)
+    }
+
+    /// The `async` and `*` method forms, or `None` when the property is
+    /// spelled without a modifier.
+    #[inline(never)]
+    fn parse_obj_modified_method(
+        &mut self,
+        depth: u32,
+        start: usize,
+    ) -> Result<Option<ObjProp>, SyntaxError> {
         if self.cur_is_exact("async") {
             let mark = self.mark();
             self.advance()?;
@@ -3157,22 +3169,22 @@ impl<'a> Parser<'a> {
                     if self.cur.kind == Tok::LParen {
                         let func =
                             self.parse_method_body(depth + 1, gen_name, true, true, start)?;
-                        return Ok(ObjProp::Method {
+                        return Ok(Some(ObjProp::Method {
                             key: gen_key,
                             func,
                             kind: MethodKind::Method,
-                        });
+                        }));
                     }
                     return Err(self.err("async generator method must be a method"));
                 }
                 let (async_key, async_name) = self.parse_obj_lit_key(depth)?;
                 if self.cur.kind == Tok::LParen {
                     let func = self.parse_method_body(depth + 1, async_name, true, false, start)?;
-                    return Ok(ObjProp::Method {
+                    return Ok(Some(ObjProp::Method {
                         key: async_key,
                         func,
                         kind: MethodKind::Method,
-                    });
+                    }));
                 }
             }
             self.rewind(mark);
@@ -3182,14 +3194,19 @@ impl<'a> Parser<'a> {
             let (gen_key, gen_name) = self.parse_obj_lit_key(depth)?;
             if self.cur.kind == Tok::LParen {
                 let func = self.parse_method_body(depth + 1, gen_name, false, true, start)?;
-                return Ok(ObjProp::Method {
+                return Ok(Some(ObjProp::Method {
                     key: gen_key,
                     func,
                     kind: MethodKind::Method,
-                });
+                }));
             }
             return Err(self.err("generator method must be a method"));
         }
+        Ok(None)
+    }
+
+    /// What the key token allows after it, read before the key is consumed.
+    fn obj_prop_head(&self, start: usize) -> PropHead {
         // An escaped-keyword key can never be shorthand: shorthand properties
         // are identifier references, where escaped reserved words are invalid
         // (ECMA-262 §12.1.1). Flag it so the shorthand fallback rejects.
@@ -3204,7 +3221,29 @@ impl<'a> Parser<'a> {
         // spelling makes the accessor shape a syntax error (ECMA-262 §5.1.5).
         let getset_exact = (self.cur_is("get") && self.cur_is_exact("get"))
             || (self.cur_is("set") && self.cur_is_exact("set"));
-        let (key, method_name) = self.parse_obj_lit_key(depth)?;
+        PropHead {
+            start,
+            escaped_key,
+            hard_reserved_key,
+            getset_exact,
+        }
+    }
+
+    /// Every property that does not continue with `:`.
+    #[inline(never)]
+    fn finish_obj_prop(
+        &mut self,
+        depth: u32,
+        head: PropHead,
+        key: PropKey,
+        method_name: Option<String>,
+    ) -> Result<ObjProp, SyntaxError> {
+        let PropHead {
+            start,
+            escaped_key,
+            hard_reserved_key,
+            getset_exact,
+        } = head;
         if self.cur.kind == Tok::LParen {
             let func = self.parse_method_body(depth + 1, method_name, false, false, start)?;
             return Ok(ObjProp::Method {
@@ -3241,14 +3280,6 @@ impl<'a> Parser<'a> {
                     kind,
                 });
             }
-        }
-        if self.bump_if(Tok::Colon)? {
-            let value = self.parse_assign(depth + 1, true)?;
-            return Ok(ObjProp::Value {
-                key,
-                value,
-                shorthand: false,
-            });
         }
         if let PropKey::Ident(name) = key {
             if escaped_key {
@@ -4414,6 +4445,96 @@ fn assign_op(tok: &Tok) -> Option<AssignOp> {
         Tok::AndAndEq => AssignOp::LogicalAnd,
         Tok::OrOrEq => AssignOp::LogicalOr,
         Tok::QqEq => AssignOp::LogicalNullish,
+        _ => return None,
+    })
+}
+
+/// Facts about a property's first token that decide what may follow its key.
+struct PropHead {
+    start: usize,
+    escaped_key: bool,
+    hard_reserved_key: bool,
+    getset_exact: bool,
+}
+
+/// The prefix operator `tok` spells, apart from `++`, `--` and `await`.
+fn unary_operator(tok: &Tok) -> Option<UnaryOp> {
+    Some(match tok {
+        Tok::Plus => UnaryOp::Plus,
+        Tok::Minus => UnaryOp::Minus,
+        Tok::Bang => UnaryOp::Not,
+        Tok::Tilde => UnaryOp::BitNot,
+        Tok::Kw(Kw::Typeof) => UnaryOp::Typeof,
+        Tok::Kw(Kw::Void) => UnaryOp::Void,
+        Tok::Kw(Kw::Delete) => UnaryOp::Delete,
+        _ => return None,
+    })
+}
+
+/// How tightly a binary operator binds, loosest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tightness {
+    LogicalOr,
+    Nullish,
+    LogicalAnd,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Equality,
+    Relational,
+    Shift,
+    Additive,
+    Multiplicative,
+    /// Tighter than every operator in the table: only an operand.
+    Operand,
+}
+
+impl Tightness {
+    /// What the right operand of a left-associative operator may bind.
+    const fn tighter(self) -> Self {
+        match self {
+            Self::LogicalOr => Self::Nullish,
+            Self::Nullish => Self::LogicalAnd,
+            Self::LogicalAnd => Self::BitOr,
+            Self::BitOr => Self::BitXor,
+            Self::BitXor => Self::BitAnd,
+            Self::BitAnd => Self::Equality,
+            Self::Equality => Self::Relational,
+            Self::Relational => Self::Shift,
+            Self::Shift => Self::Additive,
+            Self::Additive => Self::Multiplicative,
+            Self::Multiplicative | Self::Operand => Self::Operand,
+        }
+    }
+}
+
+/// The binary operator `tok` spells, apart from `**`.
+fn binary_operator(tok: &Tok, allow_in: bool) -> Option<(Tightness, BinOp)> {
+    Some(match tok {
+        Tok::OrOr => (Tightness::LogicalOr, BinOp::Or),
+        Tok::Qq => (Tightness::Nullish, BinOp::Nullish),
+        Tok::AndAnd => (Tightness::LogicalAnd, BinOp::And),
+        Tok::Pipe => (Tightness::BitOr, BinOp::BitOr),
+        Tok::Caret => (Tightness::BitXor, BinOp::BitXor),
+        Tok::Amp => (Tightness::BitAnd, BinOp::BitAnd),
+        Tok::EqEq => (Tightness::Equality, BinOp::Eq),
+        Tok::Ne => (Tightness::Equality, BinOp::Ne),
+        Tok::EqEqEq => (Tightness::Equality, BinOp::Seq),
+        Tok::NeEq => (Tightness::Equality, BinOp::Sne),
+        Tok::Lt => (Tightness::Relational, BinOp::Lt),
+        Tok::Gt => (Tightness::Relational, BinOp::Gt),
+        Tok::Lte => (Tightness::Relational, BinOp::Lte),
+        Tok::Gte => (Tightness::Relational, BinOp::Gte),
+        Tok::Kw(Kw::Instanceof) => (Tightness::Relational, BinOp::Instanceof),
+        Tok::Kw(Kw::In) if allow_in => (Tightness::Relational, BinOp::In),
+        Tok::Shl => (Tightness::Shift, BinOp::Shl),
+        Tok::Shr => (Tightness::Shift, BinOp::Shr),
+        Tok::UShr => (Tightness::Shift, BinOp::UShr),
+        Tok::Plus => (Tightness::Additive, BinOp::Add),
+        Tok::Minus => (Tightness::Additive, BinOp::Sub),
+        Tok::Star => (Tightness::Multiplicative, BinOp::Mul),
+        Tok::Slash => (Tightness::Multiplicative, BinOp::Div),
+        Tok::Percent => (Tightness::Multiplicative, BinOp::Rem),
         _ => return None,
     })
 }

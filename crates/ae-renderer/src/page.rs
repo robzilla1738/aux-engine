@@ -2156,6 +2156,105 @@ pub(crate) const fn stride(width: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    fn loaded(html: &str) -> Result<(super::Page, Vec<u8>), Box<dyn std::error::Error>> {
+        use super::{NavId, Page, ViewId};
+
+        let (page, report) = Page::load(
+            ViewId::new(1).ok_or("view id")?,
+            NavId::new(1),
+            "https://example.test/",
+            html,
+            800,
+            600,
+            1000,
+            (0, 0),
+            1,
+            None,
+            |_| {},
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((page, report.image.pixels))
+    }
+
+    /// The frame the window holds is the ring's, which a repaint changes only
+    /// where it reports damage. Paragraphs a script adds to a painted page
+    /// must reach it whole, as the same page written in markup paints.
+    #[test]
+    fn script_built_paragraphs_reach_the_window_like_parsed_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let style = "<style>p{line-height:1.5}</style>";
+        let words = "w0123abc ".repeat(60);
+        let (_, want) = loaded(&format!(
+            "<!DOCTYPE html>{style}<body><article><div><p>{words}</p><p>{words}</p></div>\
+             <h1>title</h1><p>END MARKER</p></article></body>"
+        ))?;
+        let (mut page, first) = loaded(&format!(
+            "<!DOCTYPE html>{style}<body><article id=\"c\"><h1>title</h1><p>END MARKER</p>\
+             </article><script>var c = document.getElementById('c'); \
+             var d = document.createElement('div'); c.insertBefore(d, c.firstChild);</script></body>"
+        ))?;
+        page.ring = Some(ae_ipc::shm::Ring::create("ae-paint-test", first.len())?);
+        let shown = super::Image {
+            width: 800,
+            height: 600,
+            pixels: first,
+            damage: ae_ipc_schema::DamageRect::full(800, 600),
+        };
+        page.publish(&shown, 1, super::NavId::new(1))
+            .map_err(|error| error.to_string())?;
+        page.mutate(&format!(
+            "for (var i = 0; i < 2; i++) {{ var p = document.createElement('p'); \
+             p.appendChild(document.createTextNode('{words}')); d.appendChild(p); }} 'done'"
+        ))
+        .map_err(|error| error.to_string())?;
+        let grown = page.render().map_err(|error| error.to_string())?;
+        page.publish(&grown, 2, super::NavId::new(1))
+            .map_err(|error| error.to_string())?;
+        let slot = &page.ring.as_ref().ok_or("ring")?.slot()[..want.len()];
+        let rows = |pixels: &[u8]| {
+            pixels
+                .chunks(800 * 4)
+                .enumerate()
+                .filter(|(_, row)| row.iter().any(|&byte| byte != 255))
+                .map(|(y, _)| y)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(slot), rows(&want), "inked rows");
+        assert!(slot == want, "same rows, different pixels");
+        Ok(())
+    }
+
+    /// Spec: SPEC §6 frame transport: the damage a frame reports covers every
+    /// pixel that changed, however many separate bands there are.
+    #[test]
+    fn damage_covers_every_changed_row() {
+        let (width, height, stride) = (8_u32, 64_u32, 32_usize);
+        let before = vec![0_u8; stride * 64];
+        let mut after = before.clone();
+        // Twenty separate one-row bands, more than a frame can list.
+        for row in 0..20 {
+            after[row * 3 * stride + (row % 5) * 4] = 1;
+        }
+        let damage = super::damage_between(&before, &after, width, height, stride);
+        assert!(damage.len() <= ae_ipc::shm::MAX_DAMAGE);
+        for (at, _) in before
+            .iter()
+            .zip(&after)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+        {
+            let (x, y) = ((at % stride) / 4, at / stride);
+            assert!(
+                damage.iter().any(|rect| {
+                    (rect.x..rect.x + rect.width).contains(&u32::try_from(x).unwrap_or(u32::MAX))
+                        && (rect.y..rect.y + rect.height)
+                            .contains(&u32::try_from(y).unwrap_or(u32::MAX))
+                }),
+                "pixel {x},{y} changed outside the damage {damage:?}"
+            );
+        }
+    }
+
     #[test]
     fn tick_paints_only_when_callbacks_or_dom_state_change()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2365,59 +2464,33 @@ fn damage_between(
     stride: usize,
 ) -> Vec<ae_ipc::shm::Rect> {
     let mut rects: Vec<ae_ipc::shm::Rect> = Vec::new();
-    let mut run: Option<(u32, u32, u32, u32)> = None; // x0, x1, y0, y1
+    let row = width.saturating_mul(4) as usize;
     for y in 0..height {
         let at = usize::try_from(y).unwrap_or(0) * stride;
-        let row = width.saturating_mul(4) as usize;
         let (Some(before), Some(after)) = (previous.get(at..at + row), current.get(at..at + row))
         else {
             break;
         };
         let first = before.iter().zip(after).position(|(a, b)| a != b);
         let last = before.iter().zip(after).rposition(|(a, b)| a != b);
-        match (first, last) {
-            (Some(first), Some(last)) => {
-                #[allow(clippy::cast_possible_truncation)]
-                let (x0, x1) = ((first / 4) as u32, (last / 4 + 1) as u32);
-                run = match run {
-                    Some((rx0, rx1, ry0, ry1)) if rx0 == x0 && rx1 == x1 && ry1 + 1 == y => {
-                        Some((rx0, rx1, ry0, y))
-                    }
-                    Some((rx0, rx1, ry0, ry1)) => {
-                        rects.push(ae_ipc::shm::Rect {
-                            x: rx0,
-                            y: ry0,
-                            width: rx1 - rx0,
-                            height: ry1 - ry0 + 1,
-                        });
-                        Some((x0, x1, y, y))
-                    }
-                    None => Some((x0, x1, y, y)),
-                };
+        let (Some(first), Some(last)) = (first, last) else {
+            continue;
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let (x, width) = ((first / 4) as u32, (last / 4 - first / 4 + 1) as u32);
+        match rects.last_mut() {
+            Some(band) if band.x == x && band.width == width && band.y + band.height == y => {
+                band.height += 1;
             }
-            _ => {
-                if let Some((rx0, rx1, ry0, ry1)) = run.take() {
-                    rects.push(ae_ipc::shm::Rect {
-                        x: rx0,
-                        y: ry0,
-                        width: rx1 - rx0,
-                        height: ry1 - ry0 + 1,
-                    });
-                }
-            }
-        }
-        if rects.len() >= ae_ipc::shm::MAX_DAMAGE {
-            return union_of(&rects);
+            _ => rects.push(ae_ipc::shm::Rect {
+                x,
+                y,
+                width,
+                height: 1,
+            }),
         }
     }
-    if let Some((rx0, rx1, ry0, ry1)) = run {
-        rects.push(ae_ipc::shm::Rect {
-            x: rx0,
-            y: ry0,
-            width: rx1 - rx0,
-            height: ry1 - ry0 + 1,
-        });
-    }
+    // Only now, with every row read, may too many bands become their union.
     if rects.len() > ae_ipc::shm::MAX_DAMAGE {
         return union_of(&rects);
     }

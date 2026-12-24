@@ -20,13 +20,15 @@ mod pass;
 pub mod properties;
 mod surface_3d;
 
+pub use builder::decorators::{DecoratedRun, TextDecorators};
 pub use builder::effects::{
     AnimatedLocalTransform, AnimatedPropertyHandles, resolve_animated_property_values,
 };
 pub use builder::text::{
-    DecorationMetric, FontFaceId, FontPaletteMode, FontSynthesisFlags, GlyphRun, ShapedGlyph,
-    TextDecoration, TextDecorationLine, TextDecorationStyle, TextDiagnostics, TextEmphasis,
-    TextEmphasisFill, TextEmphasisMark, TextEmphasisShape, TextShadow,
+    DecorationMetric, FontFaceId, FontPaletteMode, FontSynthesisFlags, GlyphRun, LineOrientation,
+    PropagatedDecorations, ShapedGlyph, TextDecoration, TextDecorationLine, TextDecorationStyle,
+    TextDiagnostics, TextEmphasis, TextEmphasisFill, TextEmphasisMark, TextEmphasisShape,
+    TextShadow,
 };
 pub use builder::{
     BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,
@@ -39,8 +41,9 @@ pub use display::{
     region_visual_rect,
 };
 pub use lower::{
-    DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,
-    lower_display_list_with_text, lower_display_list_with_text_scaled,
+    DecorationCache, DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,
+    lower_display_list_sharing_lines, lower_display_list_with_text,
+    lower_display_list_with_text_scaled,
 };
 pub use properties::{
     ClipNode, ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect,

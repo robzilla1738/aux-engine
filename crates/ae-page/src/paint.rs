@@ -278,7 +278,8 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
     let (width, height) = canvas_size(layout_root, scrollable_height, base, scroll)?;
 
     let paint_span = phase_trace::span(Phase::Paint);
-    let (paint_styles, keying) = paint_scene::paint_styles(&laid.fragment_tree, &styles, document);
+    let (paint_styles, keying, decorators) =
+        paint_scene::paint_styles(&laid.fragment_tree, &styles, document);
     let mut builder =
         DisplayListBuilder::with_images(&laid.fragment_tree, &paint_styles, &image_store.paint);
     paint_scene::set_canvas_background(
@@ -293,6 +294,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         paint_scene::configure_builder(&mut builder, document, &styles, &laid.fragment_tree)
     })
     .map_err(RenderError::Html)?;
+    builder.set_text_decorators(decorators);
     let display_list = builder.build();
     let palette_rules = crate::color_glyph::collect_palette_rules(&cascade.sheets);
     let mut local_text;

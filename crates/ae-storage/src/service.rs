@@ -197,6 +197,9 @@ pub struct StorageService {
     /// Keys the database server had open when it was last taken out for a
     /// step; a commit made during that step still sees them as in use.
     idb_in_use: std::collections::BTreeSet<StorageBucketKey>,
+    /// How many strict commits synchronized the registry.
+    #[cfg(test)]
+    registry_syncs: u64,
 }
 
 impl StorageService {
@@ -211,6 +214,8 @@ impl StorageService {
             buckets: BTreeMap::new(),
             idb: IdbServer::default(),
             idb_in_use: std::collections::BTreeSet::new(),
+            #[cfg(test)]
+            registry_syncs: 0,
         }
     }
 
@@ -247,6 +252,8 @@ impl StorageService {
             buckets: BTreeMap::new(),
             idb: IdbServer::default(),
             idb_in_use: std::collections::BTreeSet::new(),
+            #[cfg(test)]
+            registry_syncs: 0,
         };
         service.load_registry()?;
         Ok(service)
@@ -497,6 +504,10 @@ impl StorageService {
         self.save_bucket_meta(key, &meta_snapshot)?;
         if strict && let Some(registry) = self.registry.as_mut() {
             registry.sync()?;
+            #[cfg(test)]
+            {
+                self.registry_syncs = self.registry_syncs.saturating_add(1);
+            }
         }
         Ok(rev)
     }
@@ -1195,6 +1206,85 @@ mod tests {
             reopened.try_snapshot(&bucket),
             Err(StorageError::Corrupt)
         ));
+        Ok(())
+    }
+    #[test]
+    fn a_strict_database_transaction_syncs_the_registry() -> Result<(), StorageError> {
+        use crate::idb::{Command, Durability, Mode, Op};
+
+        let dir = TempDir::new("strict-db");
+        let mut svc = StorageService::open(&dir.0, 1024 * 1024)?;
+        let key = key(1, "a.example", "https://a.example", "default")?;
+        let db_name: Vec<u16> = "db".encode_utf16().collect();
+        let store_name: Vec<u16> = "s".encode_utf16().collect();
+        let (events, _) = svc.idb_step(
+            &key,
+            1,
+            vec![Command::Open {
+                request: 1,
+                connection: 2,
+                upgrade: 3,
+                name: db_name,
+                version: Some(1),
+            }],
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::idb::Event::UpgradeNeeded { .. }))
+        );
+        let (events, _) = svc.idb_step(
+            &key,
+            1,
+            vec![
+                Command::Request {
+                    txn: 3,
+                    request: 0,
+                    op: Op::CreateStore {
+                        name: store_name.clone(),
+                        key_path: None,
+                        auto_increment: false,
+                    },
+                },
+                Command::Commit { txn: 3 },
+            ],
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::idb::Event::Opened { .. }))
+        );
+        let before = svc.registry_syncs;
+        let (events, _) = svc.idb_step(
+            &key,
+            1,
+            vec![
+                Command::Begin {
+                    txn: 4,
+                    connection: 2,
+                    scope: vec![store_name.clone()],
+                    mode: Mode::ReadWrite,
+                    durability: Durability::Strict,
+                },
+                Command::Request {
+                    txn: 4,
+                    request: 5,
+                    op: Op::Put {
+                        store: store_name,
+                        value: Vec::new(),
+                        key: Some(crate::IdbKey::number(1.0)?.encode()?),
+                        overwrite: true,
+                    },
+                },
+                Command::Commit { txn: 4 },
+            ],
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::idb::Event::Committed { txn: 4 }))
+        );
+        assert!(svc.registry_syncs > before);
         Ok(())
     }
 }

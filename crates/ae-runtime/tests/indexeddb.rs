@@ -303,3 +303,64 @@ fn indexed_db_blocks_opaque_origin_with_security_error() -> TestResult {
     assert_eq!(err_name, "SecurityError");
     Ok(())
 }
+
+const THROWING_LISTENERS: &str = r"
+    var log = [];
+    var open = indexedDB.open('throw', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('s');
+    open.onsuccess = () => {
+        var db = open.result;
+        var t = db.transaction('s', 'readwrite');
+        t.onabort = () => log.push('abort:' + (t.error && t.error.name));
+        t.oncomplete = () => log.push('complete');
+        t.objectStore('s').put(1, 'k').onsuccess = () => { throw new Error('listener'); };
+    };
+";
+
+#[test]
+fn a_throwing_request_listener_aborts_the_transaction() -> TestResult {
+    let storage = storage();
+    let mut page = page_of(&storage)?;
+    page.eval(THROWING_LISTENERS)?;
+    settle(&mut page)?;
+    assert_eq!(page.eval("log.join()")?.value, "abort:AbortError");
+    let mut reader = page_of(&storage)?;
+    reader.eval(
+        "var out = ''; var r = indexedDB.open('throw'); \
+         r.onsuccess = () => { var c = r.result.transaction('s').objectStore('s').count(); \
+           c.onsuccess = () => { out = String(c.result); }; };",
+    )?;
+    settle(&mut reader)?;
+    assert_eq!(reader.eval("out")?.value, "0");
+    Ok(())
+}
+
+const THROWING_UPGRADE: &str = r"
+    var log = [];
+    var req = indexedDB.open('badupgrade', 1);
+    req.onupgradeneeded = () => {
+        req.result.createObjectStore('s');
+        throw new Error('upgrade');
+    };
+    req.onerror = () => { log.push('error:' + req.error.name); };
+";
+
+#[test]
+fn a_throwing_upgrade_listener_aborts_the_upgrade() -> TestResult {
+    let mut page = idb_page()?;
+    page.eval(THROWING_UPGRADE)?;
+    settle(&mut page)?;
+    assert_eq!(page.eval("log.join()")?.value, "error:AbortError");
+    let out = page.eval(
+        r"(() => {
+            var made = false, again = indexedDB.open('badupgrade', 1);
+            again.onupgradeneeded = () => { made = true; again.result.createObjectStore('s'); };
+            again.onsuccess = () => { window.__again = made; };
+            return 'started';
+        })()",
+    )?;
+    assert_eq!(out.value, "started");
+    settle(&mut page)?;
+    assert_eq!(page.eval("window.__again")?.value, "true");
+    Ok(())
+}

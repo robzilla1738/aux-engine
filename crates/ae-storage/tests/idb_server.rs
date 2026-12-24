@@ -1175,3 +1175,76 @@ fn deleting_a_database_reclaims_its_blob_files() -> TestResult {
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
+
+#[test]
+fn overwriting_a_record_replaces_its_index_entries() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(
+        &mut service,
+        "app",
+        1,
+        vec![
+            store("items", None, false)?,
+            index("items", "byName", "name", false, false)?,
+        ],
+    )?;
+    let tx = page.begin(&mut service, db, &["items"], Mode::ReadWrite);
+    let first = object(&[("name", Js::Str("old"))])?;
+    let second = object(&[("name", Js::Str("new"))])?;
+    assert!(
+        page.run(
+            &mut service,
+            tx,
+            put("items", first, Some(number(1.0)?), true)
+        )?
+        .is_ok()
+    );
+    assert!(
+        page.run(
+            &mut service,
+            tx,
+            put("items", second, Some(number(1.0)?), true)
+        )?
+        .is_ok()
+    );
+    let by_old = Op::GetAll {
+        source: source("items", Some("byName")),
+        range: IdbKeyRange::only(text("old")?),
+        limit: None,
+        direction: Direction::Next,
+        want: Want::Keys,
+    };
+    let by_new = Op::GetAll {
+        source: source("items", Some("byName")),
+        range: IdbKeyRange::only(text("new")?),
+        limit: None,
+        direction: Direction::Next,
+        want: Want::Keys,
+    };
+    assert_eq!(
+        page.run(&mut service, tx, by_old)?,
+        Ok(Output::Keys(Vec::new()))
+    );
+    assert_eq!(
+        page.run(&mut service, tx, by_new)?,
+        Ok(Output::Keys(vec![number(1.0)?]))
+    );
+    page.commit(&mut service, tx)
+}
+
+#[test]
+fn a_readonly_transaction_rejects_writes() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(&mut service, "app", 1, vec![store("s", None, false)?])?;
+    let tx = page.begin(&mut service, db, &["s"], Mode::ReadOnly);
+    let result = page.run(
+        &mut service,
+        tx,
+        put("s", object(&[])?, Some(number(1.0)?), true),
+    )?;
+    assert_eq!(result, Err(ErrorKind::ReadOnly));
+    page.send(&mut service, vec![Command::Abort { txn: tx }]);
+    Ok(())
+}

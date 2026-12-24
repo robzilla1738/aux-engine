@@ -281,3 +281,89 @@ fn failures(commands: &[Command]) -> Vec<Event> {
     }
     events
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ae_base::StoragePartitionId;
+
+    struct FakeLink {
+        replies: Option<Vec<Vec<u8>>>,
+        generation: u64,
+    }
+
+    impl DatabaseLink for FakeLink {
+        fn exchange(
+            &mut self,
+            _key: &StorageBucketKey,
+            _page: u64,
+            _commands: Vec<u8>,
+        ) -> Option<Vec<Vec<u8>>> {
+            self.replies.clone()
+        }
+
+        fn generation(&self) -> u64 {
+            self.generation
+        }
+    }
+
+    fn key() -> StorageBucketKey {
+        StorageBucketKey {
+            partition: StoragePartitionId::new(1),
+            top_level_site: "https://example.test".to_owned(),
+            origin: "https://example.test".to_owned(),
+            bucket: "default".to_owned(),
+        }
+    }
+
+    fn empty_batch() -> Vec<Vec<u8>> {
+        vec![idb_wire::encode_events(&[])]
+    }
+
+    #[test]
+    fn a_restarted_storage_process_is_reported_once() {
+        let link = Arc::new(Mutex::new(FakeLink {
+            replies: Some(empty_batch()),
+            generation: 0,
+        }));
+        let mut thread = DatabaseThread::default();
+        let key = key();
+        let list = |request| Command::ListDatabases { request };
+        thread.send(&link, &key, 1, vec![list(1)]);
+        let _ = thread.receive(&link, &key, 1, Duration::from_millis(200));
+        link.lock().unwrap().generation = 1;
+        thread.send(&link, &key, 1, vec![list(2)]);
+        let events = thread.receive(&link, &key, 1, Duration::from_millis(200));
+        assert!(events.contains(&Event::Lost), "{events:?}");
+    }
+
+    #[test]
+    fn a_failed_exchange_reports_each_request_as_failed() {
+        let link = Arc::new(Mutex::new(FakeLink {
+            replies: None,
+            generation: 0,
+        }));
+        let mut thread = DatabaseThread::default();
+        let key = key();
+        thread.send(
+            &link,
+            &key,
+            7,
+            vec![Command::Begin {
+                txn: 3,
+                connection: 1,
+                scope: vec![vec![b's' as u16]],
+                mode: ae_storage::idb::Mode::ReadWrite,
+                durability: ae_storage::idb::Durability::Default,
+            }],
+        );
+        let events = thread.receive(&link, &key, 7, Duration::from_millis(200));
+        assert!(
+            events.contains(&Event::Aborted {
+                txn: 3,
+                error: Some(ErrorKind::Unknown)
+            }),
+            "{events:?}"
+        );
+    }
+}

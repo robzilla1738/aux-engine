@@ -34,7 +34,7 @@ use crate::WireError;
 /// Wire identifier for `LegacyV5`.
 pub const INTERFACE_ID: u16 = 13;
 /// Frozen wire version for `LegacyV5`.
-pub const INTERFACE_VERSION: u16 = 5;
+pub const INTERFACE_VERSION: u16 = 6;
 
 /// Bound constant `MAX_STRING_BYTES`.
 pub const MAX_STRING_BYTES: usize = 4096;
@@ -3019,7 +3019,7 @@ pub fn trace_legacy_kernel(bytes: &[u8], handles: &[RawHandle]) -> Result<String
             format!("{}", first_frame)
         ),
     };
-    Ok(format!("LegacyV5.v5 LegacyKernel::{body}"))
+    Ok(format!("LegacyV5.v6 LegacyKernel::{body}"))
 }
 
 /// Messages for `LegacyRenderer`.
@@ -4355,7 +4355,7 @@ pub fn trace_legacy_renderer(bytes: &[u8], handles: &[RawHandle]) -> Result<Stri
             result.trace()
         ),
     };
-    Ok(format!("LegacyV5.v5 LegacyRenderer::{body}"))
+    Ok(format!("LegacyV5.v6 LegacyRenderer::{body}"))
 }
 
 #[cfg(test)]

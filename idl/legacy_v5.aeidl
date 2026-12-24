@@ -4,7 +4,7 @@ import types;
 ///
 /// New callers should use the capability-based `Control`, `Frame`, `Loader`, `Input`, and `A11y`
 /// interfaces, which remove every fixed cap listed in §4.5.
-interface LegacyV5 @id(13) @version(5) @legacy_header {
+interface LegacyV5 @id(13) @version(6) @legacy_header {
     const MAX_STRING_BYTES = 4096;
     const MAX_HTML_BYTES = 262144;
     const MAX_HTML_SHM_BYTES = 33554432;

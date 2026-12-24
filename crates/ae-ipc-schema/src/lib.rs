@@ -22,6 +22,11 @@
 //! [`WireError::UnsupportedVersion`], so a half-negotiated session cannot
 //! silently interpret mismatched payloads.
 //!
+//! The version is therefore raised whenever the layout of an existing payload
+//! changes. Version 6 adds the `Clicked` tag to `ActivationTarget` in
+//! `DomOp::Activate`, so a v5 peer refuses the handshake instead of failing on
+//! the first click.
+//!
 //! # Bounds
 //!
 //! Control frames are capped at [`MAX_MESSAGE_BYTES`]; strings, document
@@ -46,10 +51,10 @@ mod legacy_bridge;
 pub const PROTOCOL_LEGACY_VERSION: u16 = 1;
 
 /// Lowest protocol version this revision can speak.
-pub const PROTOCOL_MIN_VERSION: u16 = 5;
+pub const PROTOCOL_MIN_VERSION: u16 = 6;
 
 /// Highest protocol version this revision can speak.
-pub const PROTOCOL_MAX_VERSION: u16 = 5;
+pub const PROTOCOL_MAX_VERSION: u16 = 6;
 
 /// Version written into every outbound frame header.
 pub const PROTOCOL_VERSION: u16 = PROTOCOL_MAX_VERSION;

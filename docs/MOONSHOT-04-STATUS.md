@@ -143,6 +143,9 @@ own commits. Detailed receipts are in `evidence/moonshot04/`.
   documented `with_root_document` compatibility seam); 8 shadow-mirror
   `.embed_mut()` sites remain and are listed in
   `evidence/moonshot04/host-2-2026-12-21.md`.
+- Protocol v6 adds the `ActivationTarget::Clicked` tag to `DomOp::Activate`:
+  a v5 peer refuses the handshake instead of failing on the first trusted
+  click. A stale v5 renderer can no longer negotiate with a v6 kernel.
 - Fixed host-lane Clippy (`a0df62732`, `89296fd1d`) and removed the broker's
   unconditional `setTimeout(sweep, 0)` which left a fake pending timer on every
   brokered document (`13043eb0f`); child-authoritative wake/tick tests pass.

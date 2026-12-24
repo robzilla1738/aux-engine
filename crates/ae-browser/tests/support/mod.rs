@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -139,6 +140,7 @@ pub(crate) struct Response {
     content_type: &'static str,
     headers: Vec<(&'static str, String)>,
     body: Vec<u8>,
+    hold: Option<Arc<AtomicUsize>>,
 }
 
 impl Response {
@@ -148,6 +150,7 @@ impl Response {
             content_type,
             headers: Vec::new(),
             body: body.as_bytes().to_vec(),
+            hold: None,
         }
     }
 
@@ -163,6 +166,7 @@ impl Response {
             content_type: "image/bmp",
             headers: Vec::new(),
             body: bmp(40, 40, &pixels),
+            hold: None,
         }
     }
 
@@ -172,6 +176,7 @@ impl Response {
             content_type: "text/plain",
             headers: vec![("Location", location.to_owned())],
             body: Vec::new(),
+            hold: None,
         }
     }
 
@@ -181,11 +186,18 @@ impl Response {
             content_type: "text/plain",
             headers: Vec::new(),
             body: Vec::new(),
+            hold: None,
         }
     }
 
     pub(crate) fn header(mut self, name: &'static str, value: &str) -> Self {
         self.headers.push((name, value.to_owned()));
+        self
+    }
+
+    /// Sends headers without a body end, counting when the client hangs up.
+    pub(crate) fn held(mut self, gone: Arc<AtomicUsize>) -> Self {
+        self.hold = Some(gone);
         self
     }
 
@@ -267,19 +279,28 @@ impl Server {
                         cookies.push(path.clone());
                     }
                     let response = answer(&path);
+                    let holds_body = response.hold.is_some();
                     let mut head = format!(
-                        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                        response.status,
-                        response.content_type,
-                        response.body.len()
+                        "HTTP/1.1 {}\r\nContent-Type: {}\r\nConnection: close\r\n",
+                        response.status, response.content_type,
                     );
+                    if !holds_body {
+                        let _ = write!(head, "Content-Length: {}\r\n", response.body.len());
+                    }
                     for (name, value) in &response.headers {
                         // Writing to a string cannot fail.
                         let _ = write!(head, "{name}: {value}\r\n");
                     }
                     head.push_str("\r\n");
                     let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&response.body);
+                    if let Some(gone) = response.hold {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                        if stream.read(&mut [0; 64]).unwrap_or(0) == 0 {
+                            gone.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        let _ = stream.write_all(&response.body);
+                    }
                 });
             }
         });

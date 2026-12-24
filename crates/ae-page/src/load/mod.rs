@@ -511,16 +511,17 @@ fn collect_script_hrefs(
         if !is_module && document.attribute(node, "nomodule")?.is_some() {
             return Ok(());
         }
-        let nonce = document.attribute(node, "nonce")?;
+        let nonce = document.cryptographic_nonce(node)?;
+        let nonce = (!nonce.is_empty()).then_some(nonce);
         if let Some(src) = document.attribute(node, "src")? {
             let trimmed = src.trim();
-            if !trimmed.is_empty() && loader.permits_script_element(trimmed, nonce) {
+            if !trimmed.is_empty() && loader.permits_script_element(trimmed, nonce.as_deref()) {
                 let hrefs = if is_module { &mut *modules } else { &mut *out };
                 hrefs.push(trimmed.to_owned());
             }
         } else if is_module {
             let source = document.text_content(node)?;
-            if loader.permits_inline_script(nonce, &source) {
+            if loader.permits_inline_script(nonce.as_deref(), &source) {
                 modules.extend(
                     progressive::extract_static_module_specifiers(&source)
                         .into_iter()
@@ -577,6 +578,8 @@ pub(crate) fn collect_link_hrefs(
         {
             return Ok(());
         }
+        let nonce = document.cryptographic_nonce(node)?;
+        let nonce = (!nonce.is_empty()).then_some(nonce);
         let rel = document.attribute(node, "rel")?.unwrap_or_default();
         let is_stylesheet = rel
             .split_ascii_whitespace()
@@ -603,7 +606,7 @@ pub(crate) fn collect_link_hrefs(
                 && !href.trim().is_empty()
                 && preloads
                     .loader
-                    .permits_script_element(href, document.attribute(node, "nonce")?)
+                    .permits_script_element(href, nonce.as_deref())
             {
                 preloads.loader.expect(ResourceUse::Script, href);
                 preloads.modules.push(href.to_owned());
@@ -628,7 +631,7 @@ pub(crate) fn collect_link_hrefs(
                 && (!matches!(as_attr.as_deref(), None | Some("" | "script"))
                     || preloads
                         .loader
-                        .permits_script_element(href, document.attribute(node, "nonce")?))
+                        .permits_script_element(href, nonce.as_deref()))
             {
                 let named = match as_attr.as_deref() {
                     Some("script") => Some(ResourceUse::Script),

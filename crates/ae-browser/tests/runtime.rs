@@ -5,6 +5,7 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -1195,6 +1196,66 @@ fn a_panicking_delegate_does_not_stop_later_callbacks() -> TestResult {
             .any(|event| event.contains("Finished")),
         "notices continued after the panicking callback"
     );
+    Ok(())
+}
+
+fn wait_for(limit: Duration, what: &str, condition: impl Fn() -> bool) -> TestResult {
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[test]
+fn leaving_a_document_revokes_its_loader_endpoint() -> TestResult {
+    let first_gone = Arc::new(AtomicUsize::new(0));
+    let second_gone = Arc::new(AtomicUsize::new(0));
+    let (fg, sg) = (Arc::clone(&first_gone), Arc::clone(&second_gone));
+    let server = Server::start(move |path| match path {
+        "/first" => Response::html(
+            "<!doctype html><title>first</title><body><script>\
+             setTimeout(() => { const i = document.createElement('img'); \
+             i.src = '/held'; document.body.appendChild(i); }, 0);</script></body>",
+        ),
+        "/held" => Response::new("text/plain", "").held(Arc::clone(&fg)),
+        "/second" => Response::html(
+            "<!doctype html><title>second</title><body><script>\
+             setTimeout(() => { const i = document.createElement('img'); \
+             i.src = '/held2'; document.body.appendChild(i); }, 0);</script></body>",
+        ),
+        "/held2" => Response::new("text/plain", "").held(Arc::clone(&sg)),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/first"))?;
+    wait_for(Duration::from_secs(10), "/held request", || {
+        server.saw("/held")
+    })?;
+
+    navigate(&view, "data:text/html,<title>replaced</title>")?;
+    wait_for(
+        Duration::from_secs(10),
+        "the replaced document's endpoint",
+        || first_gone.load(Ordering::Relaxed) > 0,
+    )?;
+
+    navigate(&view, &server.url("/second"))?;
+    wait_for(Duration::from_secs(10), "/held2 request", || {
+        server.saw("/held2")
+    })?;
+    within(Duration::from_secs(10), move || {
+        let _ = view.close();
+    })?;
+    wait_for(
+        Duration::from_secs(10),
+        "the closed view's endpoint",
+        || second_gone.load(Ordering::Relaxed) > 0,
+    )?;
     Ok(())
 }
 

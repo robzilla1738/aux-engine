@@ -435,16 +435,7 @@ pub fn verify_cors_preflight(
         .collect();
     let method_ok = is_cors_safelisted_method(method)
         || (!with_credentials && allowed_methods.iter().any(|m| m == "*"))
-        || allowed_methods.iter().any(|m| {
-            if matches!(
-                method,
-                "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT"
-            ) {
-                m.eq_ignore_ascii_case(method)
-            } else {
-                m == method
-            }
-        });
+        || allowed_methods.iter().any(|m| m == method);
     if !method_ok {
         return false;
     }
@@ -513,4 +504,76 @@ fn filter_response_headers(
         })
         .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_cors_preflight;
+
+    fn preflight(allow_methods: &str) -> Vec<(String, String)> {
+        vec![
+            ("access-control-allow-origin".to_owned(), "*".to_owned()),
+            (
+                "access-control-allow-methods".to_owned(),
+                allow_methods.to_owned(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn preflight_methods_match_by_exact_case() {
+        for (method, lower) in [("DELETE", "delete"), ("PUT", "put")] {
+            assert!(
+                !verify_cors_preflight(
+                    200,
+                    false,
+                    &preflight(lower),
+                    "https://a.test",
+                    false,
+                    method,
+                    &[],
+                ),
+                "{method} must not match lower-case {lower}"
+            );
+            assert!(
+                verify_cors_preflight(
+                    200,
+                    false,
+                    &preflight(method),
+                    "https://a.test",
+                    false,
+                    method,
+                    &[],
+                ),
+                "{method} matches its own spelling"
+            );
+        }
+        assert!(!verify_cors_preflight(
+            200,
+            false,
+            &preflight("propfind"),
+            "https://a.test",
+            false,
+            "PROPFIND",
+            &[],
+        ));
+        assert!(verify_cors_preflight(
+            200,
+            false,
+            &preflight("*"),
+            "https://a.test",
+            false,
+            "PROPFIND",
+            &[],
+        ));
+        assert!(!verify_cors_preflight(
+            200,
+            false,
+            &preflight("*"),
+            "https://a.test",
+            true,
+            "PROPFIND",
+            &[],
+        ));
+    }
 }

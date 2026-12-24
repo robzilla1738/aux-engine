@@ -4,6 +4,7 @@
 //!
 //! Spec: Aux Engine SPEC §21 (`HOST-11b`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -11,12 +12,21 @@ use std::path::Path;
 ///
 /// Checks `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, and
 /// `[target.*.dependencies]` / `[target.*.dev-dependencies]` /
-/// `[target.*.build-dependencies]`.
+/// `[target.*.build-dependencies]`, resolving `workspace = true` names through
+/// the root workspace's `[workspace.dependencies]` and the app manifest's own.
 pub fn audit_app_boundaries(root: &Path) -> Result<Vec<String>, String> {
     let apps_dir = root.join("apps");
     if !apps_dir.exists() {
         return Ok(Vec::new());
     }
+    let root_manifest = root.join("Cargo.toml");
+    let root_workspace = if root_manifest.is_file() {
+        let text = fs::read_to_string(&root_manifest)
+            .map_err(|err| format!("read {}: {err}", root_manifest.display()))?;
+        workspace_packages(&parse_manifest(&text).1)
+    } else {
+        BTreeMap::new()
+    };
     let mut entries: Vec<_> = fs::read_dir(&apps_dir)
         .map_err(|err| format!("read {}: {err}", apps_dir.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -32,7 +42,7 @@ pub fn audit_app_boundaries(root: &Path) -> Result<Vec<String>, String> {
         let text =
             fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
         let app_name = entry.file_name().to_string_lossy().into_owned();
-        for (line_no, dep) in forbidden_ae_deps(&text) {
+        for (line_no, dep) in forbidden_ae_deps_with(&text, &root_workspace) {
             violations.push(format!(
                 "apps/{app_name}/Cargo.toml:{line_no}: forbidden engine dependency '{dep}' (apps may depend only on 'ae-embed')"
             ));
@@ -41,94 +51,162 @@ pub fn audit_app_boundaries(root: &Path) -> Result<Vec<String>, String> {
     Ok(violations)
 }
 
-/// What the manifest lines after a table header belong to.
-enum Table {
-    /// Not a dependency table.
-    Other,
-    /// `[dependencies]` and its kin, one dependency per key.
-    Dependencies,
-    /// `[dependencies.name]`: one dependency, renamed by a `package` key.
-    Dependency {
-        line: usize,
-        name: String,
-        package: Option<String>,
-    },
+#[derive(Debug)]
+struct Dep {
+    line: usize,
+    key: String,
+    package: Option<String>,
+    workspace: bool,
 }
 
-/// Parses dependency table entries and returns `(1-based line, crate_name)` for
-/// every `ae-*` crate other than `ae-embed`, however the manifest spells it.
-fn forbidden_ae_deps(manifest: &str) -> Vec<(usize, String)> {
-    let mut table = Table::Other;
-    let mut found = Vec::new();
-    for (idx, raw_line) in manifest.lines().enumerate() {
-        let line = without_comment(raw_line).trim();
-        if let Some(header) = line
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-        {
-            close(&table, &mut found);
-            table = open_table(header.trim(), idx + 1);
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let (key, value) = (key_segments(key), value.trim());
-        match &mut table {
-            Table::Other => {}
-            Table::Dependency { package, .. } => {
-                if key == ["package"] {
-                    *package = Some(unquoted(value).to_owned());
-                }
-            }
-            Table::Dependencies => {
-                let Some(name) = key.first() else { continue };
-                // `name = { package = "x" }`, `name.package = "x"`, or `name`.
-                let renamed = if key.get(1).is_some_and(|part| part == "package") {
-                    Some(unquoted(value))
-                } else {
-                    inline_package(value)
-                };
-                found.push((idx + 1, renamed.unwrap_or(name).to_owned()));
-            }
-        }
-    }
-    close(&table, &mut found);
-    let mut seen = std::collections::BTreeSet::new();
-    found.retain(|(_, name)| {
-        name.starts_with("ae-") && name != "ae-embed" && seen.insert(name.clone())
-    });
-    found
-}
-
-fn open_table(header: &str, line: usize) -> Table {
-    let segments = key_segments(header);
-    let holds_dependencies = |segment: &String| {
+/// Which dependency table a key path belongs to, with the remaining path
+/// segments that name the dependency and its fields.
+fn dependency_path(segments: &[String]) -> Option<(bool, &[String])> {
+    let is_dependency_table = |segment: &String| {
         matches!(
             segment.as_str(),
             "dependencies" | "dev-dependencies" | "build-dependencies"
         )
     };
-    match segments.as_slice() {
-        [.., last] if holds_dependencies(last) => Table::Dependencies,
-        [.., parent, name] if holds_dependencies(parent) => Table::Dependency {
-            line,
-            name: name.clone(),
-            package: None,
-        },
-        _ => Table::Other,
+    match segments.first()?.as_str() {
+        "dependencies" | "dev-dependencies" | "build-dependencies" => Some((false, &segments[1..])),
+        "workspace" if segments.get(1).is_some_and(|s| s == "dependencies") => {
+            Some((true, &segments[2..]))
+        }
+        "target" if segments.len() >= 3 && is_dependency_table(&segments[2]) => {
+            Some((false, &segments[3..]))
+        }
+        _ => None,
     }
 }
 
-fn close(table: &Table, found: &mut Vec<(usize, String)>) {
-    if let Table::Dependency {
-        line,
-        name,
-        package,
-    } = table
-    {
-        found.push((*line, package.as_ref().unwrap_or(name).clone()));
+fn dependency_entry<'a>(entries: &'a mut Vec<Dep>, key: &str, line: usize) -> &'a mut Dep {
+    if let Some(at) = entries.iter().position(|entry| entry.key == key) {
+        return &mut entries[at];
     }
+    let index = entries.len();
+    entries.push(Dep {
+        line,
+        key: key.to_owned(),
+        package: None,
+        workspace: false,
+    });
+    &mut entries[index]
+}
+
+/// Dependency entries and whether the manifest declares a workspace of its own.
+fn parse_manifest(manifest: &str) -> (Vec<Dep>, Vec<Dep>, bool) {
+    let mut table: Vec<String> = Vec::new();
+    let mut deps = Vec::new();
+    let mut workspace_deps = Vec::new();
+    let mut owns_workspace = false;
+    for (idx, raw_line) in manifest.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = without_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            table = key_segments(header.trim());
+            if table.first().is_some_and(|first| first == "workspace") {
+                owns_workspace = true;
+            }
+            if let Some((workspace, rest)) = dependency_path(&table)
+                && rest.len() == 1
+            {
+                let entries = if workspace {
+                    &mut workspace_deps
+                } else {
+                    &mut deps
+                };
+                let _ = dependency_entry(entries, &rest[0], line_no);
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let mut path = table.clone();
+        path.extend(key_segments(key));
+        let Some((workspace, rest)) = dependency_path(&path) else {
+            continue;
+        };
+        let Some(key_name) = rest.first() else {
+            continue;
+        };
+        let entries = if workspace {
+            &mut workspace_deps
+        } else {
+            &mut deps
+        };
+        let entry = dependency_entry(entries, key_name, line_no);
+        match rest.get(1).map(String::as_str) {
+            None => {
+                if let Some(package) = inline_field(value, "package") {
+                    entry.package = Some(package.to_owned());
+                }
+                if inline_field(value, "workspace") == Some("true") {
+                    entry.workspace = true;
+                }
+            }
+            Some("package") => entry.package = Some(unquoted(value).to_owned()),
+            Some("workspace") => entry.workspace = unquoted(value) == "true",
+            Some(_) => {}
+        }
+    }
+    (deps, workspace_deps, owns_workspace)
+}
+
+fn workspace_packages(workspace_deps: &[Dep]) -> BTreeMap<String, String> {
+    workspace_deps
+        .iter()
+        .map(|dep| {
+            let package = dep.package.clone().unwrap_or_else(|| dep.key.clone());
+            (dep.key.clone(), package)
+        })
+        .collect()
+}
+
+/// Parses dependency tables and returns `(1-based line, crate_name)` for every
+/// `ae-*` crate other than `ae-embed`, however the manifest spells it.
+#[cfg(test)]
+fn forbidden_ae_deps(manifest: &str) -> Vec<(usize, String)> {
+    forbidden_ae_deps_with(manifest, &BTreeMap::new())
+}
+
+fn forbidden_ae_deps_with(
+    manifest: &str,
+    root_workspace: &BTreeMap<String, String>,
+) -> Vec<(usize, String)> {
+    let (deps, app_workspace_deps, owns_workspace) = parse_manifest(manifest);
+    let aliases = if owns_workspace {
+        workspace_packages(&app_workspace_deps)
+    } else {
+        root_workspace.clone()
+    };
+    let mut found: Vec<(usize, String)> = deps
+        .into_iter()
+        .map(|dep| {
+            let name = dep
+                .package
+                .or_else(|| {
+                    dep.workspace
+                        .then(|| aliases.get(&dep.key).cloned())
+                        .flatten()
+                })
+                .unwrap_or_else(|| dep.key.clone());
+            (dep.line, name)
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    found.retain(|(_, name)| {
+        name.starts_with("ae-") && name != "ae-embed" && seen.insert(name.clone())
+    });
+    found
 }
 
 /// `line` up to the comment that ends it, if one does.
@@ -170,12 +248,12 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches(['"', '\''])
 }
 
-/// The `package` of an inline table such as `{ package = "x", path = "y" }`.
-fn inline_package(value: &str) -> Option<&str> {
+/// A scalar field of an inline table such as `{ package = "x", path = "y" }`.
+fn inline_field<'a>(value: &'a str, wanted: &str) -> Option<&'a str> {
     let fields = value.strip_prefix('{')?.trim_end_matches('}');
     fields.split(',').find_map(|field| {
         let (key, value) = field.split_once('=')?;
-        (key.trim() == "package").then(|| unquoted(value))
+        (key.trim() == wanted).then(|| unquoted(value))
     })
 }
 
@@ -245,5 +323,62 @@ ae-css = []
             names,
             ["ae-kernel", "ae-js-vm", "ae-gc", "ae-net", "ae-page"]
         );
+    }
+
+    #[test]
+    fn app_resolves_workspace_renames_from_the_root_manifest() -> Result<(), String> {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|err| err.to_string())?
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("xtask-boundary-root-{unique}"));
+        let app = temp.join("apps/bad-app");
+        fs::create_dir_all(&app).map_err(|err| err.to_string())?;
+        fs::write(
+            temp.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"apps/bad-app\"]\n[workspace.dependencies]\nengine = { package = \"ae-kernel\", path = \"crates/ae-kernel\" }\nembed = { package = \"ae-embed\", path = \"crates/ae-embed\" }\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"bad\"\n[dependencies]\nengine = { workspace = true }\nembed = { workspace = true }\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let violations = audit_app_boundaries(&temp)?;
+        let _ = fs::remove_dir_all(&temp);
+        assert_eq!(violations.len(), 1, "violations: {violations:?}");
+        assert!(violations[0].contains("ae-kernel"), "{violations:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn dotted_root_keys_and_workspace_renames_are_the_crate_they_name() {
+        let dotted = r#"
+dependencies.ae-kernel = { path = "../../crates/ae-kernel" }
+dependencies.renamed.package = "ae-js-vm"
+dev-dependencies.ae-embed = { path = "../../crates/ae-embed" }
+"#;
+        let names: Vec<_> = forbidden_ae_deps(dotted)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(names, ["ae-kernel", "ae-js-vm"]);
+
+        let workspace = r#"
+[workspace.dependencies]
+kernel = { package = "ae-kernel", path = "../../crates/ae-kernel" }
+net.package = "ae-net"
+embed = { package = "ae-embed", path = "../../crates/ae-embed" }
+
+[dependencies]
+kernel = { workspace = true }
+net.workspace = true
+embed = { workspace = true }
+"#;
+        let names: Vec<_> = forbidden_ae_deps(workspace)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(names, ["ae-kernel", "ae-net"]);
     }
 }

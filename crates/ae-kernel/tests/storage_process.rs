@@ -3,6 +3,7 @@
 //! Integration tests for the sandboxed `ae-storage-proc` process (STO-05).
 
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_ipc_schema::generated::storage::{
     ClientToStorage, Durability, KvEntry, StorageErrorCode, StorageReqId, StorageToClient,
-    StoreKind, TxId, WriteOp,
+    StoreKind, TxId, WriteOp, encode_storage_to_client,
 };
+use ae_kernel::KernelError;
 use ae_kernel::storage_proc::{StorageProcessClient, StorageScopeHeader, encode_utf16_le};
 use ae_sandbox::{SandboxProfile, apply_current_process_sandbox};
 
@@ -526,5 +528,77 @@ fn a_storage_child_that_stops_answering_fails_the_call_and_is_replaced() -> Resu
     assert!(matches!(reply, StorageToClient::Value { .. }), "{reply:?}");
     assert_ne!(client.child_pid(), stuck);
     client.shutdown();
+    Ok(())
+}
+
+fn octal_escapes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    for byte in bytes {
+        let _ = write!(out, "\\0{byte:03o}");
+    }
+    out
+}
+
+#[test]
+fn a_storage_child_that_will_not_release_its_socket_refuses_a_successor() -> Result<(), String> {
+    let dir = TempDir::new("refuse-successor");
+    let program = dir.0.join("fake-storage");
+    let starts = dir.0.join("starts");
+    let holder = dir.0.join("holder");
+    let profile = dir.0.join("profile");
+    let ack = encode_storage_to_client(StorageToClient::Ack {
+        req_id: req(1)?,
+        commit_seq: 0,
+    })
+    .map_err(|err| format!("encode readiness: {err:?}"))?;
+    let mut frame = Vec::with_capacity(4 + ack.bytes.len());
+    frame.extend_from_slice(&0_u32.to_le_bytes());
+    frame.extend_from_slice(&ack.bytes);
+    let frame_len = u32::try_from(frame.len()).map_err(|err| err.to_string())?;
+    let mut wire = frame_len.to_le_bytes().to_vec();
+    wire.extend_from_slice(&frame);
+    let ready = octal_escapes(&wire);
+    std::fs::create_dir_all(&dir.0).map_err(|err| err.to_string())?;
+    let script = format!(
+        "#!/bin/sh\necho $$ >> '{}'\n( /bin/sleep 30 ) &\necho $! > '{}'\nprintf '%b' '{}' >&3\nexec /bin/sleep 30\n",
+        starts.display(),
+        holder.display(),
+        ready
+    );
+    std::fs::write(&program, script).map_err(|err| err.to_string())?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+        .map_err(|err| err.to_string())?;
+    let mut client = StorageProcessClient::spawn(&program, &profile, 4 * 1024 * 1024)
+        .map_err(|err| err.to_string())?
+        .with_call_timeout(Duration::from_millis(150));
+    let scope = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("refuse.example")?,
+        "https://refuse.example",
+        "default",
+    )
+    .map_err(|err| err.to_string())?;
+    let outcome = client.call(&scope, ClientToStorage::Persist { req_id: req(2)? });
+    let Err(err) = outcome else {
+        return Err("a fake storage child that never answers was treated as replying".to_owned());
+    };
+    let refused = matches!(
+        &err,
+        KernelError::ProtocolViolation(message) if message.contains("replacement deadline")
+    );
+    assert!(refused, "unexpected error: {err:?}");
+    assert_eq!(client.restart_count(), 0, "a successor was counted");
+    let launches = std::fs::read_to_string(&starts)
+        .map_err(|err| err.to_string())?
+        .lines()
+        .count();
+    assert_eq!(launches, 1, "a second storage child was spawned");
+    let keeper = std::fs::read_to_string(&holder)
+        .map_err(|err| err.to_string())?
+        .trim()
+        .to_owned();
+    let _ = Command::new("kill").args(["-9", &keeper]).status();
     Ok(())
 }

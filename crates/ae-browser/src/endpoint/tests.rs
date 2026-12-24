@@ -608,7 +608,9 @@ fn cookies_follow_the_credentials_mode_and_the_site() -> TestResult {
         ),
         _ => answer("text/css", "p{}"),
     })?;
-    *back.lock().unwrap_or_else(PoisonError::into_inner) = server.other_site("/return");
+    // Back to the original site after a stop on another one: the chain crossed
+    // sites, so the return request is still cross-site and carries no cookies.
+    *back.lock().unwrap_or_else(PoisonError::into_inner) = server.url("/return");
     let other_port = Server::start(|_| answer("text/plain", ""))?;
     let cookies = |server: &Server, path: &str| {
         server

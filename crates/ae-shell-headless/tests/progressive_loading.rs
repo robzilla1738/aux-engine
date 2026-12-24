@@ -8,8 +8,8 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -805,5 +805,68 @@ fn concurrent_cancel_replace_and_deduplication_reject_stale_work() -> Result<(),
     );
     assert_eq!(coord.history().len(), 1);
     assert_eq!(coord.history()[0].url, server.url("/fast-b"));
+    Ok(())
+}
+
+#[test]
+fn progressive_navigation_does_not_request_policy_blocked_scripts() -> Result<(), TestError> {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&seen);
+    let server = ScriptedServer::start(move |path| {
+        if let Ok(mut log) = log.lock() {
+            log.push(path.to_owned());
+        }
+        match path {
+            "/page" => {
+                let body = b"<!doctype html><title>csp</title><head>\
+                    <link rel=preload as=script href=\"/blocked-preload.js?secret=1\">\
+                    <link rel=modulepreload href=\"/blocked-module.mjs?secret=1\">\
+                    <script src=\"/blocked.js?secret=1\"></script>\
+                    <script nonce=n0 src=\"/named.js\"></script>\
+                    </head><body>ok</body>";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                     Content-Security-Policy: script-src 'nonce-n0'\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let mut raw = head.into_bytes();
+                raw.extend_from_slice(body);
+                (Duration::ZERO, raw)
+            }
+            "/named.js" => (
+                Duration::ZERO,
+                http_reply(200, "text/javascript", b"globalThis.NAMED = 1;"),
+            ),
+            _ => (Duration::ZERO, http_reply(404, "text/plain", b"404")),
+        }
+    })?;
+    let token = NavigationToken {
+        tab_id: 3,
+        navigation_generation: 1,
+        request_id: 1,
+    };
+    let nav = ProgressiveNavigation::start_with_wake(
+        token,
+        ProgressiveRequest::Get {
+            url: server.url("/page"),
+        },
+        SharedSubresourceCache::new(),
+        NetworkPolicy::default(),
+        None,
+    );
+    let critical = wait_critical(&nav)?;
+    assert!(
+        critical
+            .preloaded_scripts
+            .contains_key(&server.url("/named.js")),
+        "the named script is preloaded"
+    );
+    let seen = seen.lock().map_err(|_| "seen poisoned")?.clone();
+    assert!(seen.iter().any(|path| path == "/named.js"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|path| path.contains("blocked")),
+        "a policy-blocked script was requested: {seen:?}"
+    );
     Ok(())
 }

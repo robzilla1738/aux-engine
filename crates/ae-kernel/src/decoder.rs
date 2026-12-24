@@ -12,7 +12,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ae_ipc::shm::Ring;
 use ae_ipc::{IpcError, KernelChannel};
@@ -34,6 +34,10 @@ pub const MAX_DECODER_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DECODER_DETAIL_BYTES: usize = 1024;
 /// Default per-request deadline before treating a decoder child as hung.
 pub const DEFAULT_DECODER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default deadline for a freshly spawned decoder to finish its handshake.
+pub const DEFAULT_DECODER_READY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a failed startup is remembered before another spawn is tried.
+const DECODER_STARTUP_BACKOFF: Duration = Duration::from_secs(5);
 
 const TAG_READY: u8 = 0;
 const TAG_REQUEST: u8 = 1;
@@ -590,6 +594,8 @@ struct ActiveDecoder {
 pub struct DecoderService {
     executable: PathBuf,
     timeout: Duration,
+    ready_timeout: Duration,
+    retry_warm_after: Option<Instant>,
     next_req_id: u64,
     active: Option<ActiveDecoder>,
     stats: DecoderStats,
@@ -610,6 +616,8 @@ impl DecoderService {
         Self {
             executable,
             timeout: DEFAULT_DECODER_TIMEOUT,
+            ready_timeout: DEFAULT_DECODER_READY_TIMEOUT,
+            retry_warm_after: None,
             next_req_id: 1,
             active: None,
             stats: DecoderStats::default(),
@@ -643,11 +651,38 @@ impl DecoderService {
         if let Some(active) = &self.active {
             return Ok(active.pid);
         }
+        if let Some(retry_at) = self.retry_warm_after
+            && Instant::now() < retry_at
+        {
+            return Err(DecoderError::Crashed {
+                reason: "decoder child is backing off after a failed startup".to_owned(),
+            });
+        }
+        match self.start_child() {
+            Ok(active) => {
+                let pid = active.pid;
+                if self.stats.spawns > 0 {
+                    self.stats.restarts += 1;
+                }
+                self.stats.spawns += 1;
+                self.retry_warm_after = None;
+                self.active = Some(active);
+                Ok(pid)
+            }
+            Err(err) => {
+                self.retry_warm_after = Some(Instant::now() + DECODER_STARTUP_BACKOFF);
+                Err(err)
+            }
+        }
+    }
+
+    fn start_child(&mut self) -> Result<ActiveDecoder, DecoderError> {
+        let ready_timeout = self.ready_timeout.min(self.timeout);
         let mut child = spawn_sandboxed_child(&self.executable, SandboxProfile::Decoder)?;
         let pid = child.child.id();
         let ready = child
             .channel
-            .recv_raw_within(self.timeout)
+            .recv_raw_within(ready_timeout)
             .map_err(|err| err.to_string())
             .and_then(|bytes| decode_response(&bytes).map_err(str::to_owned));
         let ready = match ready {
@@ -673,23 +708,18 @@ impl DecoderService {
                     }
                 };
                 if let Err(reason) =
-                    install_output_ring(&mut child.channel, &out_ring, self.timeout)
+                    install_output_ring(&mut child.channel, &out_ring, ready_timeout)
                 {
                     reap_child(&mut child);
                     return Err(DecoderError::Crashed { reason });
                 }
-                if self.stats.spawns > 0 {
-                    self.stats.restarts += 1;
-                }
-                self.stats.spawns += 1;
                 // Record the host-namespace PID (on Linux the child reports PID 1 inside
                 // its PID namespace; signaling the host PID trips PR_SET_PDEATHSIG).
-                self.active = Some(ActiveDecoder {
+                Ok(ActiveDecoder {
                     child,
                     pid,
                     out_ring,
-                });
-                Ok(pid)
+                })
             }
             DecoderResponse::Ready {
                 sandbox_enforced: false,

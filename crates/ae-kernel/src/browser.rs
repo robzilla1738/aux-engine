@@ -1371,4 +1371,72 @@ mod tests {
         assert_eq!(stats_end.live_renderers, 0);
         Ok(())
     }
+
+    #[test]
+    fn an_exited_renderer_is_not_reused_for_a_same_site_tab()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut kernel = BrowserKernel::in_process_ipc().with_spare_policy_test(SparePolicy {
+            normal_spares: 0,
+            moderate_spares: 0,
+            critical_spares: 0,
+        });
+        let partition = StoragePartitionId::new(1);
+        let now = Instant::now();
+        let first = kernel.open_tab(
+            partition,
+            "https://exited.example/",
+            IsolationMode::Site,
+            now,
+        )?;
+        let first_pid = first.process_id;
+        {
+            let mut shared = first.handle.lock().map_err(|_| "poisoned")?;
+            shared.send(&KernelToRenderer::Shutdown {
+                reason: ae_ipc_schema::ShutdownReason::Clean,
+            })?;
+        }
+        let started = Instant::now();
+        loop {
+            let finished = {
+                let shared = first.handle.lock().map_err(|_| "poisoned")?;
+                matches!(
+                    &shared.handle.endpoint,
+                    crate::RendererEndpoint::SocketWorker(Some(join)) if join.is_finished()
+                )
+            };
+            if finished {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the renderer worker did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let second = kernel.open_tab(
+            partition,
+            "https://exited.example/",
+            IsolationMode::Site,
+            now,
+        )?;
+        assert_ne!(
+            second.process_id, first_pid,
+            "an exited renderer was reused for the same site"
+        );
+        assert_eq!(
+            kernel.stats().site_reuses,
+            0,
+            "a reuse was counted for an exited renderer"
+        );
+        let second_alive = {
+            let mut shared = second.handle.lock().map_err(|_| "poisoned")?;
+            matches!(shared.try_exit_status(), Ok(None))
+        };
+        assert!(second_alive, "the replacement renderer had already exited");
+        drop(second);
+        drop(first);
+        kernel.shutdown();
+        Ok(())
+    }
 }

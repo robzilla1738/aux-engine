@@ -225,6 +225,16 @@ impl RendererDocuments {
             .remove(&view);
     }
 
+    #[cfg(test)]
+    pub(crate) fn bound_views(&self) -> Vec<u64> {
+        self.views
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
     fn key_of(&self, url: &str, top_url: &str) -> Option<StorageBucketKey> {
         let origin = Url::parse(url).ok()?.origin();
         if origin.is_opaque() {

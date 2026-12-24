@@ -700,9 +700,6 @@ impl RendererHandle {
     /// Returns [`KernelError`] when the command cannot be written.
     pub fn destroy_view(&mut self, view: ViewId) -> Result<(), KernelError> {
         // The ring stays mapped: the view id survives the document swap.
-        if let Some(documents) = &self.documents {
-            documents.unbind(view.raw());
-        }
         self.drop_view(view, true)
     }
 
@@ -717,6 +714,9 @@ impl RendererHandle {
     }
 
     fn drop_view(&mut self, view: ViewId, keep_ring: bool) -> Result<(), KernelError> {
+        if let Some(documents) = &self.documents {
+            documents.unbind(view.raw());
+        }
         self.bulk.forget_view(view);
         let message = KernelToRenderer::DestroyView { view, keep_ring };
         Ok(self.channel.send(&message)?)

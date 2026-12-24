@@ -1905,31 +1905,74 @@ mod tests {
         Ok(())
     }
 
+    /// A filtered item whose declared convolution order charges 1,000,001
+    /// work units per pixel. A pre-rasterized picture entry skips evaluating
+    /// the kernel, so the scene work limit is crossed cheaply while the normal
+    /// lowering accounting runs.
+    fn costly_work_over_red(width: f64, height: f64) -> Result<FilteredContent, String> {
+        let rect =
+            Rect::new(0.0, 0.0, width as f32, height as f32).map_err(|err| err.to_string())?;
+        let red = LinearColor::new(1.0, 0.0, 0.0, 1.0).map_err(|err| err.to_string())?;
+        Ok(FilteredContent {
+            layers: vec![DisplayItemKind::SolidRect { rect, color: red }],
+            pictures: vec![vec![Some(Vec::new())]],
+            graphs: vec![SvgFilterGraph {
+                region: [0.0, 0.0, width, height],
+                primitives: vec![SvgFilterPrimitive {
+                    kind: SvgFilterKind::ConvolveMatrix {
+                        order_x: 1_000_000,
+                        order_y: 1,
+                        kernel: Vec::new(),
+                        divisor: 1.0,
+                        bias: 0.0,
+                        preserve_alpha: false,
+                    },
+                    subregion: None,
+                    input: SvgFilterInput::SourceGraphic,
+                    input2: SvgFilterInput::SourceGraphic,
+                }],
+                linear_rgb: false,
+            }],
+            origin: [0.0, 0.0],
+            shown: [0.0, 0.0, width, height],
+            opacity: 1.0,
+            depth: 0,
+            cache: Mutex::new(None),
+        })
+    }
+
     #[test]
-    fn a_filter_past_the_scene_work_limit_draws_unfiltered() -> Result<(), String> {
-        let mut pass = FilterPass::new(4, 4);
-        pass.work = MAX_SCENE_WORK;
-        let filtered = crate::lower::lower_kinds(
-            &[DisplayItemKind::Filtered(Arc::new(flood_green_over_red(
-                4.0, 4.0,
-            )?))],
-            AffineTransform::IDENTITY,
-            &mut pass,
-        )
-        .map_err(|err| err.to_string())?;
-        assert!(bare_red(&filtered), "{filtered:?}");
-        let mut pass = FilterPass::new(4, 4);
-        let applied = crate::lower::lower_kinds(
-            &[DisplayItemKind::Filtered(Arc::new(flood_green_over_red(
-                4.0, 4.0,
-            )?))],
-            AffineTransform::IDENTITY,
-            &mut pass,
-        )
-        .map_err(|err| err.to_string())?;
+    fn filters_accumulating_past_the_scene_work_limit_draw_unfiltered() -> Result<(), String> {
+        let trees = crate::display::PaintPropertyTrees::new();
+        // 64 pixels x 1,000,001 work units = 64,000,064 per item. 67 items stay
+        // below the 2^32 scene limit; the 68th crosses it and draws bare.
+        let list = DisplayList {
+            items: (0..68)
+                .map(|_| {
+                    Ok(DisplayItem {
+                        node: ae_base::NodeSlot::new(0, 0),
+                        kind: DisplayItemKind::Filtered(Arc::new(costly_work_over_red(8.0, 8.0)?)),
+                        transform: TransformNodeId::ROOT,
+                        clip: None,
+                        effect: EffectNodeId::ROOT,
+                        scroll: ScrollNodeId::ROOT,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        };
+        let scene = crate::lower::lower_display_list(8, 8, LinearColor::TRANSPARENT, &list, &trees)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(scene.commands.len(), 68);
+        let images = scene
+            .commands
+            .iter()
+            .filter(|command| matches!(command, DisplayCommand::Image { .. }))
+            .count();
+        assert_eq!(images, 67, "the 68th item must fall back");
         assert!(
-            matches!(applied.as_slice(), [DisplayCommand::Image { .. }]),
-            "{applied:?}"
+            bare_red(&scene.commands[67..]),
+            "{:?}",
+            scene.commands.last()
         );
         Ok(())
     }

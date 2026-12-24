@@ -567,7 +567,7 @@ fn emit_group_encode(
         out.push_str("        }\n");
     }
     if iface.file.legacy_header {
-        out.push_str("    }\n    if out.len() > crate::MAX_MESSAGE_BYTES { return Err(WireError::FrameTooLarge); }\n    Ok(())\n}\n\n");
+        out.push_str("    }\n    if out.len() > crate::MAX_BULK_BYTES { return Err(WireError::FrameTooLarge); }\n    Ok(())\n}\n\n");
     } else {
         out.push_str("    }\n    Ok(())\n}\n\n");
     }
@@ -616,7 +616,7 @@ fn emit_group_decode(
             .collect();
         let _ = writeln!(
             out,
-            "    if bytes.len() > crate::MAX_MESSAGE_BYTES {{ return Err(WireError::FrameTooLarge); }}"
+            "    if bytes.len() > crate::MAX_BULK_BYTES {{ return Err(WireError::FrameTooLarge); }}"
         );
         let _ = writeln!(
             out,

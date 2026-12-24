@@ -19,7 +19,9 @@ ae-encoding = { path = "../crates/ae-encoding" }
 ae-extensions = { path = "../crates/ae-extensions" }
 ae-gc = { path = "../crates/ae-gc" }
 ae-html = { path = "../crates/ae-html" }
+ae-ipc = { path = "../crates/ae-ipc" }
 ae-ipc-schema = { path = "../crates/ae-ipc-schema" }
+ae-kernel = { path = "../crates/ae-kernel", features = ["fuzzing"] }
 ae-jit = { path = "../crates/ae-jit" }
 ae-js-bytecode = { path = "../crates/ae-js-bytecode" }
 ae-js-syntax = { path = "../crates/ae-js-syntax" }
@@ -207,6 +209,10 @@ name = "ipc_permissions"
 path = "fuzz_targets/ipc_permissions.rs"
 
 [[bin]]
+name = "ipc_recv_long"
+path = "fuzz_targets/ipc_recv_long.rs"
+
+[[bin]]
 name = "ipc_schema_decode"
 path = "fuzz_targets/ipc_schema_decode.rs"
 
@@ -217,6 +223,10 @@ path = "fuzz_targets/ipc_storage.rs"
 [[bin]]
 name = "jit_diff"
 path = "targets/jit_diff/main.rs"
+
+[[bin]]
+name = "kernel_bulk_ledger"
+path = "fuzz_targets/kernel_bulk_ledger.rs"
 
 [[bin]]
 name = "js_bytecode_decode"

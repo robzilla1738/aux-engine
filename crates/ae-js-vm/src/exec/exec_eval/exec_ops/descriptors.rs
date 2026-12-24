@@ -1756,6 +1756,23 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(self.cell_kind_is(value, KIND_ERROR)?))
     }
 
+    /// Live document `[id]` named-property lookup for any property key.
+    ///
+    /// Spec: WHATWG HTML §7.3.3 (named access on the `Window` object). Named
+    /// properties are keyed by DOMString, so canonical numeric ids such as
+    /// `"0"` or `"4294967294"` arrive as [`PKey::Index`] from property-key
+    /// conversion and still resolve through the ID lookup.
+    fn dom_window_named_property(&mut self, key: &PKey) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        match key {
+            PKey::Str(name) => self.dom_window_named_element(name),
+            PKey::Index(index) => {
+                let name = index.to_string();
+                self.dom_window_named_element(&name)
+            }
+            PKey::Sym(_) => Ok(None),
+        }
+    }
+
     pub(super) fn walk_get(
         &mut self,
         mut current: Option<Gc<'gc, JsCell>>,
@@ -1783,8 +1800,7 @@ impl<'gc> Interp<'gc> {
         // prototype members on the global object.
         if saw_global
             && self.dom_host.is_some()
-            && let PKey::Str(name) = key
-            && let Some(found) = self.dom_window_named_element(name)?
+            && let Some(found) = self.dom_window_named_property(key)?
         {
             return Ok(found);
         }
@@ -2119,11 +2135,7 @@ impl<'gc> Interp<'gc> {
             }
             current = self.proto_of(cell)?;
         }
-        if saw_global
-            && self.dom_host.is_some()
-            && let PKey::Str(name) = key
-            && self.dom_window_named_element(name)?.is_some()
-        {
+        if saw_global && self.dom_host.is_some() && self.dom_window_named_property(key)?.is_some() {
             return Ok(true);
         }
         Ok(false)

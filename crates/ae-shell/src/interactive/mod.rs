@@ -15,10 +15,7 @@ mod tab;
 #[cfg(test)]
 mod tests;
 use self::navigation::{elapsed_us, resolve_click_navigation, start_root_history};
-use self::query::{
-    CHILD_SERIALIZE_HTML, child_focusables, dom_hit_from, maybe_present_gpu_frame,
-    surface_dimensions,
-};
+use self::query::{child_focusables, dom_hit_from, maybe_present_gpu_frame, surface_dimensions};
 #[cfg(test)]
 use self::scripts::{PRELOADED_FALLBACK_BUDGET, is_same_site_url, resolve_module_specifier};
 use self::scripts::{
@@ -50,7 +47,7 @@ use ae_kernel::{
     ActivationResult, ActivationTarget, BfcachePolicy, ChildFrame, DocumentSnapshot, DomOp,
     DomResult, EditableOp, FocusAction, FocusStop, FocusTarget, FrameBox, GeometryQuery,
     HistoryError, HistoryEvent, HistoryOutcome, IsolatedSession, IsolationMode, KernelError,
-    NavigateDisposition, PendingNavigation, SelectionOp, SessionHistory, StaleReason,
+    NavigateDisposition, PendingNavigation, SelectionOp, SessionHistory, StaleReason, TextSource,
 };
 use ae_net::Headers;
 use ae_net::NetworkPartitionKey;
@@ -177,38 +174,34 @@ fn activation_form_navigation(
     }
 }
 
-/// Opens the kernel trace: at `AUX_TRACE_JSONL` with the host trace when the
-/// caller asked for one, otherwise in the temp directory, one file per session.
+/// Opens the kernel trace beside the host trace when the caller asked for one
+/// with `AUX_TRACE_JSONL`, and otherwise a trace that only counts.
 fn open_kernel_trace() -> ae_kernel::Trace {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Two writers sharing one file interleave partial lines, so the kernel
-    // stream gets a sibling file when the host trace is redirected.
-    let path = match std::env::var_os("AUX_TRACE_JSONL") {
-        Some(path) => PathBuf::from(path).with_extension("kernel.jsonl"),
-        None => std::env::temp_dir().join(format!(
-            "ae-shell-kernel-{}-{ordinal}.jsonl",
-            std::process::id()
-        )),
-    };
-    ae_kernel::Trace::create(&path, "shell", "window").unwrap_or_else(|_| unreachable_trace())
+    // stream gets a sibling file.
+    std::env::var_os("AUX_TRACE_JSONL")
+        .and_then(|path| {
+            let path = PathBuf::from(path).with_extension("kernel.jsonl");
+            ae_kernel::Trace::create(&path, "shell", "window").ok()
+        })
+        .unwrap_or_else(ae_kernel::Trace::sink)
 }
 
-/// Fallback trace when the file cannot be opened.
-fn unreachable_trace() -> ae_kernel::Trace {
-    ae_kernel::Trace::create(
-        &std::env::temp_dir().join("ae-shell-kernel-unopenable.jsonl"),
-        "shell",
-        "window",
-    )
-    .unwrap_or_else(|_| {
-        ae_kernel::Trace::create(
-            &std::env::temp_dir().join("ae-shell-kernel.jsonl"),
-            "shell",
-            "window",
-        )
-        .unwrap_or_else(|_| unreachable!("temp dir must be writable"))
-    })
+/// The connections, cache and cookies a new tab loads through. Tabs of one
+/// shared browser kernel and storage partition use the same stack.
+fn network_profile_for(
+    shared: Option<(&Mutex<ae_kernel::BrowserKernel>, StoragePartitionId)>,
+) -> Result<NetworkProfile, InteractionError> {
+    let create =
+        || NetworkProfile::new().map_err(|error| InteractionError::Network(error.to_string()));
+    let Some((browser, partition)) = shared else {
+        return create();
+    };
+    let profile = browser
+        .lock()
+        .map_err(|_| InteractionError::InvalidState("browser kernel lock poisoned".to_owned()))?
+        .partition_service(partition, create)?;
+    Ok(NetworkProfile::clone(&profile))
 }
 
 /// Outcome of one scheduled browser tick (`InteractiveBrowser::tick_scheduled`).
@@ -929,6 +922,11 @@ impl InteractiveBrowser {
         let partition = engine.partition(PartitionSpec::ephemeral("interactive-shell"));
 
         let ProcessLauncher::SandboxedRenderer(bin) = &launcher;
+        let network_profile = network_profile_for(
+            shared_kernel
+                .as_ref()
+                .map(|(browser, partition)| (browser.as_ref(), *partition)),
+        )?;
         let mut kernel = if let Some((browser_kernel, partition_id)) = shared_kernel {
             IsolatedSession::with_browser_kernel(
                 browser_kernel,
@@ -965,8 +963,6 @@ impl InteractiveBrowser {
         // Isolated load first: the child parses, scripts, styles, lays out and
         // paints, and its first frame is what the window shows.
         let root_frame = kernel.root_frame();
-        let network_profile =
-            NetworkProfile::new().map_err(|error| InteractionError::Network(error.to_string()))?;
         let initial_markup = broker::broker_document_with_profile(
             initial_url,
             initial_html,
@@ -979,8 +975,6 @@ impl InteractiveBrowser {
             kernel.load_in_frame(root_frame, initial_url, &initial_markup, &mut trace)?;
         kernel.note_presented(&isolated, &mut trace)?;
         let isolated_os_pid = isolated.os_process_id;
-        let isolated_view = isolated.view;
-        let isolated_nav = isolated.nav;
         let child_frame = Some(ChildFramePixels {
             frame_id: root_frame,
             document: 0,
@@ -1028,18 +1022,8 @@ impl InteractiveBrowser {
         let stop_ids: Vec<u32> = focus_map.iter().map(|stop| stop.id).collect();
         kernel.set_focusables(root_frame, &stop_ids)?;
 
-        // The history snapshot is the child's live serialization, not the
-        // host shadow copy.
-        let history_body = kernel
-            .eval_in_frame(
-                root_frame,
-                isolated_view,
-                isolated_nav,
-                CHILD_SERIALIZE_HTML,
-                &mut trace,
-            )?
-            .value;
-        let history = start_root_history(initial_url, history_body)?;
+        // Leaving the page replaces this with the child's live state.
+        let history = start_root_history(initial_url, initial_html.to_owned())?;
 
         let mut frames = BTreeMap::new();
         frames.insert(

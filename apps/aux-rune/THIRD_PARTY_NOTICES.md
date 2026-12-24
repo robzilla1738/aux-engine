@@ -5,7 +5,7 @@ not distributed, so nothing here is a packaging step; it is the obligation recor
 
 ## Pinned Rune
 
-- Source: <https://github.com/anomalyco/rune> at `4c14c01bdb1f54414f6956e2702d1a62677fbc49`.
+- Source: <https://github.com/anomalyco/rune> at `37bce000e1c9ca28d52e9135a4959ca07cf39a2c`.
 - License: MIT (`LICENSE` at the pin), plus its own bundled-asset and dependency notices in
   `THIRD_PARTY_NOTICES.md` at the same revision. That file must travel with any binary built from
   this workspace.
@@ -19,6 +19,12 @@ not distributed, so nothing here is a packaging step; it is the obligation recor
 
 - Source: this repository, MIT (`LICENSE` at the repository root). Reached only through the
   `ae-embed` path dependency.
+
+## Root certificate data
+
+- `webpki-root-certs` carries Mozilla's root certificate list as data under the Community Data
+  License Agreement, Permissive 2.0. The licence text has to be made available with the data.
+  The owner approved it on December 23, 2026.
 
 ## Dependency licence gate
 

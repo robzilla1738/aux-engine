@@ -44,8 +44,9 @@ use ae_testing::frame::{
 use ae_testing::memory::{
     AUX_PER_TAB_PSS_BUDGET_BYTES, AuxBrowserConfig, ChromeConfig, FIXTURE_PAGE_BYTES,
     FixtureServer, LAB_TABS_PER_PARTITION, MEMORY_LAB_WORKAROUNDS, MEMORY_TAB_COUNTS, MemoryError,
-    MemoryGateVerdict, MemoryRow, SettleConfig, evaluate_memory_gate, fixture_page_html,
-    locate_workspace_binary, measure_aux_tabs, measure_chrome_tabs,
+    MemoryGateVerdict, MemoryRow, SettleConfig, check_host_room, evaluate_memory_gate,
+    fixture_page_html, host_room_bytes, locate_workspace_binary, measure_aux_tabs,
+    measure_chrome_tabs,
 };
 use ae_testing::perf::{PerfReport, PerfRunOptions, local_workload, run_workload};
 use ae_testing::receipt::{
@@ -587,7 +588,9 @@ fn measure_aux_series(
 ) -> (Vec<MemoryRow>, Option<String>) {
     let mut rows = Vec::with_capacity(MEMORY_TAB_COUNTS.len());
     for tabs in MEMORY_TAB_COUNTS {
-        match measure_aux_tabs(aux, url, tabs, settle, leak) {
+        let measured = check_host_room(&rows, tabs, host_room_bytes())
+            .and_then(|()| measure_aux_tabs(aux, url, tabs, settle, leak));
+        match measured {
             Ok(row) => rows.push(row),
             Err(error) => return (rows, Some(format!("at {tabs} tabs: {error}"))),
         }

@@ -17,7 +17,7 @@ env:
 
 jobs:
   perf-lab:
-    name: Pinned lab (${{ matrix.name }})
+    name: Hosted smoke (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     concurrency:
       # Serialize captures for each runner class across workflow runs.
@@ -58,8 +58,12 @@ jobs:
             -p ae-shell --bin ae-shell \
             -p ae-renderer --bin ae-renderer
 
-      - name: Run the lab with startup and spare assignment budgets
-        run: ./target/release/perf_lab --out target/perf-lab-report.json --enforce
+      # Shared machines back no claim, so product targets are reported here and
+      # judged on the pinned hosts (docs/perf-lab.md). A lab that cannot run fails.
+      - name: Run the lab and report every gate
+        run: |
+          ./target/release/perf_lab --out target/perf-lab-report.json
+          python3 -B tools/ci/perf_smoke.py target/perf-lab-report.json --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Ratchet local workload against committed baseline
         # Its own check: run it when the lab step above has failed, too.

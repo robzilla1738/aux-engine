@@ -1921,7 +1921,7 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         ),
         ("text-orientation", &["mixed", "upright", "sideways"]),
         ("text-combine-upright", &["none"]),
-        ("box-decoration-break", &["slice"]),
+        ("box-decoration-break", &["slice", "clone"]),
         ("font-variation-settings", &["normal"]),
         (
             "text-transform",

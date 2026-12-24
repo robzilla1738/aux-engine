@@ -291,7 +291,8 @@ impl NetworkProfile {
                     .min(Duration::from_millis(1));
                 if !wait_slice.is_zero()
                     && let Ok(event) = in_flight[0].rx.recv_timeout(wait_slice)
-                    && let Some(outcome) = apply_load_event(&mut in_flight[0], event)
+                    && let Some(outcome) =
+                        apply_batch_event(&mut in_flight[0], event, &self.service)
                 {
                     let finished = in_flight.swap_remove(0);
                     record_batch_completion(
@@ -474,6 +475,20 @@ fn apply_load_event(
     }
 }
 
+/// Applies one event to a batch load, returning the body bytes consumed to
+/// the reactor as delivery credit so a body larger than the initial window
+/// keeps streaming.
+fn apply_batch_event(
+    active: &mut InFlightLoad,
+    event: LoadEvent,
+    service: &NetworkService,
+) -> Option<Result<ReadyBody, ResourceFailure>> {
+    if let LoadEvent::Data { chunk, .. } = &event {
+        let _ = service.credit(active.id, chunk.len());
+    }
+    apply_load_event(active, event)
+}
+
 fn drain_in_flight(
     active: &mut InFlightLoad,
     now: Instant,
@@ -482,12 +497,7 @@ fn drain_in_flight(
     loop {
         match active.rx.try_recv() {
             Ok(event) => {
-                // Consumed body bytes go straight back as delivery credit so
-                // subresources larger than the initial window keep streaming.
-                if let LoadEvent::Data { chunk, .. } = &event {
-                    let _ = service.credit(active.id, chunk.len());
-                }
-                if let Some(outcome) = apply_load_event(active, event) {
+                if let Some(outcome) = apply_batch_event(active, event, service) {
                     return Some(outcome);
                 }
             }
@@ -2750,6 +2760,39 @@ mod tests {
         }
         let text = String::from_utf8_lossy(&buffer);
         text.split_whitespace().nth(1).unwrap_or("/").to_owned()
+    }
+
+    #[test]
+    fn prefetched_bodies_larger_than_the_delivery_window_arrive_whole() -> TestResult {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let bytes = 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/big", listener.local_addr()?);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    line.clear();
+                }
+                let mut stream = reader.into_inner();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/css\r\n\
+                     content-length: {bytes}\r\nconnection: close\r\n\r\n"
+                );
+                if stream.write_all(head.as_bytes()).is_ok() {
+                    let _ = stream.write_all(&vec![b'a'; bytes]);
+                }
+            }
+        });
+        let loader = super::NetLoader::open(&url, NetworkPolicy::default())?;
+        loader.prefetch_parallel(std::slice::from_ref(&url), &[]);
+        let got = super::PageLoader::read_text(&loader, &url).map(|body| body.len());
+        assert_eq!(got, Some(bytes), "{:?}", loader.failures.borrow());
+        Ok(())
     }
 
     fn write_response(

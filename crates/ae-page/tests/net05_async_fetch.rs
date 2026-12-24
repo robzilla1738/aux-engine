@@ -140,6 +140,7 @@ impl TestServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_conn(
     mut stream: std::net::TcpStream,
     chunk1_read: &AtomicBool,
@@ -241,25 +242,7 @@ fn handle_conn(
     }
 
     if path == "/flood" || path == "/large" {
-        let total = if path == "/flood" { 16 << 20 } else { 2 << 20 };
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
-        );
-        if stream.write_all(head.as_bytes()).is_err() {
-            return;
-        }
-        let chunk = vec![b'x'; 64 << 10];
-        let mut sent = 0usize;
-        while sent < total {
-            let n = (total - sent).min(chunk.len());
-            if stream.write_all(&chunk[..n]).is_err() {
-                break;
-            }
-            sent += n;
-            if path == "/flood" {
-                flood_written.fetch_add(n, Ordering::AcqRel);
-            }
-        }
+        serve_flood(&mut stream, path, flood_written);
         return;
     }
 
@@ -274,6 +257,28 @@ fn handle_conn(
 
     let _ = stream
         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+}
+
+fn serve_flood(stream: &mut std::net::TcpStream, path: &str, flood_written: &AtomicUsize) {
+    let total = if path == "/flood" { 16 << 20 } else { 2 << 20 };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let chunk = vec![b'x'; 64 << 10];
+    let mut sent = 0usize;
+    while sent < total {
+        let n = (total - sent).min(chunk.len());
+        if stream.write_all(&chunk[..n]).is_err() {
+            break;
+        }
+        sent += n;
+        if path == "/flood" {
+            flood_written.fetch_add(n, Ordering::AcqRel);
+        }
+    }
 }
 
 fn serve_delay(

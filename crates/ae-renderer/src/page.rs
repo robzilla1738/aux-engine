@@ -2155,6 +2155,7 @@ mod tests {
             (0, 0),
             1,
             None,
+            None,
             |_| {},
         )
         .map_err(|error| error.to_string())?;

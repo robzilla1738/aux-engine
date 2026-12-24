@@ -360,7 +360,9 @@ mod tests {
         let list = |request| Command::ListDatabases { request };
         thread.send(&link, &key, 1, vec![list(1)]);
         let _ = thread.receive(&link, &key, 1, Duration::from_millis(200));
-        link.lock().unwrap().generation = 1;
+        if let Ok(mut link) = link.lock() {
+            link.generation = 1;
+        }
         thread.send(&link, &key, 1, vec![list(2)]);
         let events = thread.receive(&link, &key, 1, Duration::from_millis(200));
         assert!(events.contains(&Event::Lost), "{events:?}");
@@ -381,7 +383,7 @@ mod tests {
             vec![Command::Begin {
                 txn: 3,
                 connection: 1,
-                scope: vec![vec![b's' as u16]],
+                scope: vec![vec![u16::from(b's')]],
                 mode: ae_storage::idb::Mode::ReadWrite,
                 durability: ae_storage::idb::Durability::Default,
             }],

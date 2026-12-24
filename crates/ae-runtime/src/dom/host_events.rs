@@ -768,6 +768,19 @@ impl RuntimeDomHost {
                 .ok_or_else(|| DomHostError::IndexSize("charnum is out of bounds".to_owned()))
         })
     }
+    pub(super) fn dh_input_target_at(
+        &mut self,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<u64>, DomHostError> {
+        let (overrides, adopted) = self.cssom_state_for_doc(0)?;
+        let viewport = self.view().viewport();
+        let hit = self.read_host_at(0, |doc| {
+            let scene = self.cached_hit_scene(doc, &overrides, &adopted)?;
+            hit_test::unretargeted_element_from_point_in(&scene, viewport, doc, x, y)
+        })?;
+        Ok(hit.map(|slot| pack_in(0, slot)))
+    }
     pub(super) fn dh_set_pointer_position(
         &mut self,
         x: f64,

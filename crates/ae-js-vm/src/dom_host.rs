@@ -2631,6 +2631,15 @@ pub trait DomHost {
         0
     }
 
+    /// The node a pointer at the viewport point `(x, y)` is over, inside shadow
+    /// trees too: the same hit test as `elementFromPoint`, before retargeting.
+    ///
+    /// # Errors
+    /// Returns a host error when the document cannot be laid out.
+    fn input_target_at(&mut self, _x: f64, _y: f64) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
     /// Records that `form`'s `submit` event was not canceled.
     fn accept_submission(&mut self, _form: u64) {}
 

@@ -86,6 +86,7 @@ pub mod ids;
 pub mod input;
 pub mod surface;
 pub mod view;
+mod view_input;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::thread::ThreadId;

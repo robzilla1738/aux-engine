@@ -1105,6 +1105,21 @@ impl Embed {
         Ok(allowed)
     }
 
+    /// The node native input at the viewport point `(x, y)` goes to: the one
+    /// `elementFromPoint` hits, inside shadow trees too.
+    ///
+    /// Spec: CSSOM View §5.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the document cannot be laid out.
+    pub fn element_at(&mut self, x: f64, y: f64) -> Result<Option<ae_base::NodeSlot>, EmbedError> {
+        let handle = self
+            .session
+            .input_target_at(x, y)
+            .map_err(EmbedError::Session)?;
+        Ok(handle.map(node_slot))
+    }
+
     /// Returns a trusted [`InputEventSink`] backed directly by `ae-js-vm`
     /// host-event dispatch (zero JS `eval`), guarded by `EMBED_SCRIPT_FUEL`
     /// and `EMBED_CLICK_EVAL_BUDGET`.

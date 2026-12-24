@@ -918,6 +918,16 @@ impl Session {
             .map_err(SessionError::Realm)
     }
 
+    /// The node handle native input at `(x, y)` goes to, if any.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot be entered.
+    pub fn input_target_at(&mut self, x: f64, y: f64) -> Result<Option<u64>, SessionError> {
+        self.realm
+            .dom_input_target_at(x, y)
+            .map_err(SessionError::Realm)
+    }
+
     /// A text control's selection in UTF-16 units and whether it runs
     /// backward, if one was recorded.
     ///

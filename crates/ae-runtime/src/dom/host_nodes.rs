@@ -1174,6 +1174,9 @@ impl DomHost for RuntimeDomHost {
         self.read_at(index, |document| document.parent(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
+    fn input_target_at(&mut self, x: f64, y: f64) -> Result<Option<u64>, DomHostError> {
+        self.dh_input_target_at(x, y)
+    }
     fn accept_submission(&mut self, form: u64) {
         self.accepted_submission = Some(form);
     }

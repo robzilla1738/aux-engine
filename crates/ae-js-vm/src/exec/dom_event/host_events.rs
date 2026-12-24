@@ -317,6 +317,19 @@ impl crate::Realm {
         })
     }
 
+    /// The node handle native input at `(x, y)` goes to, if the point is in
+    /// the viewport.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot be entered or the
+    /// document cannot be laid out.
+    pub fn dom_input_target_at(&mut self, x: f64, y: f64) -> Result<Option<u64>, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.dom_host_call(|host| host.input_target_at(x, y))
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
     /// Requests submission of the form `handle` with no submitter, as implicit
     /// submission does for a form without a submit button.
     ///

@@ -1,11 +1,10 @@
 use super::{
-    BfcachePolicy, CHILD_SERIALIZE_HTML, ClickNavigation, CrashRecoveryReceipt, DocumentSnapshot,
-    DomOp, DomResult, EmbedError, FocusAction, FocusTarget, FrameId, FrameRenderReceipt,
-    FrameRuntime, GeometryQuery, HashMap, HistoryEntryViewState, HistoryEvent, HistoryOutcome,
-    Instant, InteractionError, InteractionTelemetry, InteractiveBrowser, IsolationMode,
-    MemorySnapshot, NavigateDisposition, NodeSlot, PendingNavigation, ProcessId, RecordingDelegate,
-    SessionHistory, Url, child_focusables, geometry, handle_from_slot, is_too_large,
-    run_view_scripts_with_mode, slot_from_handle,
+    BfcachePolicy, ClickNavigation, CrashRecoveryReceipt, DocumentSnapshot, DomOp, DomResult,
+    EmbedError, FocusAction, FocusTarget, FrameId, FrameRenderReceipt, FrameRuntime, GeometryQuery,
+    HashMap, HistoryEntryViewState, HistoryEvent, HistoryOutcome, Instant, InteractionError,
+    InteractionTelemetry, InteractiveBrowser, IsolationMode, MemorySnapshot, NavigateDisposition,
+    NodeSlot, PendingNavigation, ProcessId, RecordingDelegate, SessionHistory, TextSource, Url,
+    child_focusables, geometry, handle_from_slot, run_view_scripts_with_mode, slot_from_handle,
 };
 
 impl InteractiveBrowser {
@@ -172,7 +171,6 @@ impl InteractiveBrowser {
         let root = self.root_frame();
         if target_url != self.current_url() {
             self.save_current_entry_view_state();
-            self.refresh_active_history_snapshot()?;
             let _ = self
                 .history
                 .navigate(target_url, NavigateDisposition::Allow)?;
@@ -409,11 +407,19 @@ impl InteractiveBrowser {
         allow_network_scripts: bool,
     ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
         let root = self.root_frame();
-        self.save_current_entry_view_state();
-        self.refresh_active_history_snapshot()?;
+        // A traversal to an entry whose document is no longer cached, or a
+        // navigation after a failed one, fills the entry that is waiting.
+        let outcome = if self.history.awaits_load() {
+            self.history.retarget_load(url)?
+        } else {
+            self.save_current_entry_view_state();
+            if !self.history.navigation_stays(url) {
+                self.capture_leaving_document();
+            }
+            self.history.navigate(url, NavigateDisposition::Allow)?
+        };
         self.composing = None;
         self.pointer_down_state = None;
-        let outcome = self.history.navigate(url, NavigateDisposition::Allow)?;
         match outcome {
             HistoryOutcome::Aborted => Err(InteractionError::InvalidState(
                 "root navigation aborted".to_owned(),
@@ -457,10 +463,10 @@ impl InteractiveBrowser {
                 self.script_errors.extend(script_report.errors);
                 self.kernel.set_scroll(root, 0.0, 0.0)?;
                 let child_frame = self.load_child_pixels(root, url, html, (0, 0))?;
-                // The committed history snapshot is the child's live
-                // serialization, never the host shadow copy.
+                // A fresh entry restores from the markup it was loaded from;
+                // leaving it replaces this with the child's live state.
                 let snapshot = DocumentSnapshot {
-                    body: self.child_serialized_html(root)?,
+                    body: html.to_owned(),
                     scroll_x: 0,
                     scroll_y: 0,
                 };
@@ -510,8 +516,8 @@ impl InteractiveBrowser {
     /// Returns [`InteractionError`] if the root frame or snapshot is missing.
     pub fn reset_initial_history_to_current(&mut self) -> Result<(), InteractionError> {
         let root = self.root_frame();
-        let url = self.frame_ref(root)?.url.clone();
-        let body = self.child_serialized_html(root)?;
+        let frame = self.frame_ref(root)?;
+        let (url, body) = (frame.url.clone(), frame.html.clone());
         self.history = start_root_history(&url, body)?;
         self.entry_view_states.clear();
         self.sync_js_history_len();
@@ -525,7 +531,9 @@ impl InteractiveBrowser {
     /// Returns [`InteractionError`] if history cannot go back or restore fails.
     pub fn go_back(&mut self) -> Result<(bool, ProcessId, FrameRenderReceipt), InteractionError> {
         self.save_current_entry_view_state();
-        self.refresh_active_history_snapshot()?;
+        if !self.history.traversal_stays(-1) {
+            self.capture_leaving_document();
+        }
         let outcome = self.history.back(NavigateDisposition::Allow)?;
         self.finish_traversal(outcome, -1)
     }
@@ -539,7 +547,9 @@ impl InteractiveBrowser {
         &mut self,
     ) -> Result<(bool, ProcessId, FrameRenderReceipt), InteractionError> {
         self.save_current_entry_view_state();
-        self.refresh_active_history_snapshot()?;
+        if !self.history.traversal_stays(1) {
+            self.capture_leaving_document();
+        }
         let outcome = self.history.forward(NavigateDisposition::Allow)?;
         self.finish_traversal(outcome, 1)
     }
@@ -808,37 +818,33 @@ impl InteractiveBrowser {
         Ok((pid, receipt))
     }
 
-    fn refresh_active_history_snapshot(&mut self) -> Result<(), InteractionError> {
+    /// Replaces the active entry's snapshot with the document as the user leaves
+    /// it, edits and form state included.
+    ///
+    /// The child may be hung, dead, or refuse a document past the message
+    /// bounds. None of that may keep the user on the page: the entry then keeps
+    /// the snapshot it already has.
+    fn capture_leaving_document(&mut self) {
         let root = self.root_frame();
-        let body = match self.child_serialized_html(root) {
-            Ok(body) => body,
-            // Too large to send: the snapshot taken at load stays.
-            Err(InteractionError::Kernel(error)) if is_too_large(&error) => return Ok(()),
-            Err(error) => return Err(error),
+        let Ok(body) = self.checkpoint_root_document() else {
+            return;
         };
-        let (scroll_x, scroll_y) = self.frame_scroll(root)?;
+        let (scroll_x, scroll_y) = self.frame_scroll(root).unwrap_or((0, 0));
         self.history.update_active_snapshot(DocumentSnapshot {
             body,
             scroll_x,
             scroll_y,
         });
-        Ok(())
     }
 
-    /// Serializes the live document held by the assigned child, reflecting
-    /// current form-control state (`input.value`/`checked` are properties, not
-    /// attributes, so a bare `outerHTML` would lose typed edits).
-    fn child_serialized_html(&mut self, frame_id: FrameId) -> Result<String, InteractionError> {
-        self.evaluate_child(frame_id, CHILD_SERIALIZE_HTML)
-    }
-
-    /// Serializes the current root DOM document HTML for inspection.
+    /// Serializes the live root document held by the assigned child, with the
+    /// current state of its form controls.
     ///
     /// # Errors
     /// Returns [`InteractionError`] if serialization fails.
     pub fn checkpoint_root_document(&mut self) -> Result<String, InteractionError> {
         let root = self.root_frame();
-        self.child_serialized_html(root)
+        self.read_child_text(root, TextSource::Document)
     }
 
     pub(super) fn advance_focus_until(

@@ -11,9 +11,9 @@ use crate::generated::types as gt;
 use crate::{
     A11yNode, ActivationResult, ActivationTarget, DamageRect, DocumentState, DomOp, DomResult,
     EditableOp, ErrorCode, FocusAction, FocusStop, FrameSeq, GeometryQuery, GeometryReport,
-    ImeKind, KernelToRenderer, KeyKind, MAX_FONT_SHM_BYTES, MAX_HTML_SHM_BYTES, NavId,
-    PendingNavigation, PixelFormat, PointerKind, RendererToKernel, SelectionOp, SelectionReport,
-    ShutdownReason, TaskId, ViewId, WireError,
+    ImeKind, KernelToRenderer, KeyKind, MAX_BULK_BYTES, MAX_CHUNK_BYTES, MAX_FONT_SHM_BYTES,
+    MAX_URL_BYTES, NavId, PendingNavigation, PixelFormat, PointerKind, RendererToKernel,
+    SelectionOp, SelectionReport, ShutdownReason, TaskId, TextSource, ViewId, WireError,
 };
 
 fn req_nonzero(raw: u64) -> Result<u64, WireError> {
@@ -52,6 +52,32 @@ fn decode_utf8(bytes: Vec<u8>) -> Result<String, WireError> {
     String::from_utf8(bytes).map_err(|_| WireError::InvalidUtf8)
 }
 
+/// Accepts the announced length of a bulk message only inside its bounds.
+fn bulk_len(bytes: u32) -> Result<u32, WireError> {
+    match usize::try_from(bytes) {
+        Ok(0) => Err(WireError::InvalidDomainValue),
+        Ok(len) if len <= MAX_BULK_BYTES => Ok(bytes),
+        _ => Err(WireError::BlobTooLong),
+    }
+}
+
+/// Bounds the URL length announced for a shared-memory document.
+fn shm_url_len(bytes: u32) -> Result<u32, WireError> {
+    if usize::try_from(bytes).unwrap_or(usize::MAX) > MAX_URL_BYTES {
+        return Err(WireError::StringTooLong);
+    }
+    Ok(bytes)
+}
+
+/// A bulk chunk always makes progress and always fits one frame.
+fn bulk_chunk(bytes: &[u8]) -> Result<Vec<u8>, WireError> {
+    match bytes.len() {
+        0 => Err(WireError::InvalidDomainValue),
+        len if len <= MAX_CHUNK_BYTES => Ok(bytes.to_vec()),
+        _ => Err(WireError::BlobTooLong),
+    }
+}
+
 fn decode_canonical_site(scheme: &str, host: &str) -> Result<SiteKey, WireError> {
     let site = SiteKey::new(scheme, host).map_err(|_| WireError::InvalidDomainValue)?;
     if site.scheme() != scheme || site.host() != host {
@@ -82,7 +108,6 @@ const fn to_err_code(c: ErrorCode) -> v5::LegacyErrorCode {
     match c {
         ErrorCode::UnexpectedMessage => v5::LegacyErrorCode::UnexpectedMessage,
         ErrorCode::UnknownView => v5::LegacyErrorCode::UnknownView,
-        ErrorCode::TooManyViews => v5::LegacyErrorCode::TooManyViews,
         ErrorCode::TooManyChunks => v5::LegacyErrorCode::TooManyChunks,
         ErrorCode::SequenceMismatch => v5::LegacyErrorCode::SequenceMismatch,
         ErrorCode::RenderFailed => v5::LegacyErrorCode::RenderFailed,
@@ -97,7 +122,6 @@ const fn from_err_code(c: v5::LegacyErrorCode) -> ErrorCode {
     match c {
         v5::LegacyErrorCode::UnexpectedMessage => ErrorCode::UnexpectedMessage,
         v5::LegacyErrorCode::UnknownView => ErrorCode::UnknownView,
-        v5::LegacyErrorCode::TooManyViews => ErrorCode::TooManyViews,
         v5::LegacyErrorCode::TooManyChunks => ErrorCode::TooManyChunks,
         v5::LegacyErrorCode::SequenceMismatch => ErrorCode::SequenceMismatch,
         v5::LegacyErrorCode::RenderFailed => ErrorCode::RenderFailed,
@@ -173,6 +197,11 @@ fn to_dom_op(op: &DomOp) -> v5::LegacyDomOp {
             EditableOp::Backspace => v5::LegacyEditableOp::Backspace,
         }),
         DomOp::TakeNavigation => v5::LegacyDomOp::TakeNavigation,
+        DomOp::ReadText(source) => v5::LegacyDomOp::ReadText(match source {
+            TextSource::FocusedValue => v5::LegacyTextSource::FocusedValue,
+            TextSource::Selection => v5::LegacyTextSource::Selection,
+            TextSource::Document => v5::LegacyTextSource::Document,
+        }),
     }
 }
 
@@ -228,6 +257,11 @@ fn from_dom_op(op: v5::LegacyDomOp) -> Result<DomOp, WireError> {
             v5::LegacyEditableOp::Backspace => EditableOp::Backspace,
         }),
         v5::LegacyDomOp::TakeNavigation => DomOp::TakeNavigation,
+        v5::LegacyDomOp::ReadText(source) => DomOp::ReadText(match source {
+            v5::LegacyTextSource::FocusedValue => TextSource::FocusedValue,
+            v5::LegacyTextSource::Selection => TextSource::Selection,
+            v5::LegacyTextSource::Document => TextSource::Document,
+        }),
     })
 }
 
@@ -244,8 +278,7 @@ fn to_dom_result(result: &DomResult) -> v5::LegacyDomResult {
             focused_is_password: s.focused_is_password,
             focused_is_text_entry: s.focused_is_text_entry,
             focused_is_editable: s.focused_is_editable,
-            focused_value: s.focused_value.as_bytes().to_vec(),
-            selected_text: s.selected_text.as_bytes().to_vec(),
+            has_selected_text: s.has_selected_text,
             selected_fragments: s.selected_fragments,
             hovered_handle: s.hovered_handle,
             active_transitions: s.active_transitions,
@@ -326,8 +359,7 @@ fn from_dom_result(result: v5::LegacyDomResult) -> Result<DomResult, WireError> 
             focused_is_password: s.focused_is_password,
             focused_is_text_entry: s.focused_is_text_entry,
             focused_is_editable: s.focused_is_editable,
-            focused_value: decode_utf8(s.focused_value)?,
-            selected_text: decode_utf8(s.selected_text)?,
+            has_selected_text: s.has_selected_text,
             selected_fragments: s.selected_fragments,
             hovered_handle: s.hovered_handle,
             active_transitions: s.active_transitions,
@@ -430,8 +462,9 @@ pub(crate) fn encode_kernel_v5(msg: &KernelToRenderer) -> Result<Vec<u8>, WireEr
             height: *height,
             scale_milli: *scale_milli,
         },
-        KernelToRenderer::DestroyView { view } => v5::LegacyKernel::DestroyView {
+        KernelToRenderer::DestroyView { view, keep_ring } => v5::LegacyKernel::DestroyView {
             view: to_gview(*view)?,
+            keep_ring: *keep_ring,
         },
         KernelToRenderer::LoadDocument {
             view,
@@ -641,13 +674,13 @@ pub(crate) fn encode_kernel_v5(msg: &KernelToRenderer) -> Result<Vec<u8>, WireEr
             nav,
             task,
             request,
-            url,
+            url_bytes,
             html_bytes,
             scroll_x,
             scroll_y,
             first_frame,
         } => {
-            if usize::try_from(*html_bytes).unwrap_or(usize::MAX) > MAX_HTML_SHM_BYTES {
+            if usize::try_from(*html_bytes).unwrap_or(usize::MAX) > MAX_BULK_BYTES {
                 return Err(WireError::BlobTooLong);
             }
             v5::LegacyKernel::LoadDocumentShm {
@@ -655,13 +688,16 @@ pub(crate) fn encode_kernel_v5(msg: &KernelToRenderer) -> Result<Vec<u8>, WireEr
                 nav: gt::NavId::new(nav.raw()),
                 task: to_gtask(*task)?,
                 request: *request,
-                url: url.clone(),
+                url_bytes: shm_url_len(*url_bytes)?,
                 html_bytes: *html_bytes,
                 scroll_x: *scroll_x,
                 scroll_y: *scroll_y,
                 first_frame: *first_frame,
             }
         }
+        KernelToRenderer::BulkCommand { bytes } => v5::LegacyKernel::BulkCommand {
+            bytes: bulk_len(*bytes)?,
+        },
     };
     Ok(v5::encode_legacy_kernel(&wire)?.bytes)
 }
@@ -711,8 +747,9 @@ pub(crate) fn decode_kernel_v5(bytes: &[u8]) -> Result<KernelToRenderer, WireErr
             height,
             scale_milli,
         },
-        v5::LegacyKernel::DestroyView { view } => KernelToRenderer::DestroyView {
+        v5::LegacyKernel::DestroyView { view, keep_ring } => KernelToRenderer::DestroyView {
             view: from_gview(view)?,
+            keep_ring,
         },
         v5::LegacyKernel::LoadDocument {
             view,
@@ -922,13 +959,13 @@ pub(crate) fn decode_kernel_v5(bytes: &[u8]) -> Result<KernelToRenderer, WireErr
             nav,
             task,
             request,
-            url,
+            url_bytes,
             html_bytes,
             scroll_x,
             scroll_y,
             first_frame,
         } => {
-            if usize::try_from(html_bytes).unwrap_or(usize::MAX) > MAX_HTML_SHM_BYTES {
+            if usize::try_from(html_bytes).unwrap_or(usize::MAX) > MAX_BULK_BYTES {
                 return Err(WireError::BlobTooLong);
             }
             KernelToRenderer::LoadDocumentShm {
@@ -936,13 +973,16 @@ pub(crate) fn decode_kernel_v5(bytes: &[u8]) -> Result<KernelToRenderer, WireErr
                 nav: NavId::new(nav.raw()),
                 task: from_gtask(task)?,
                 request: req_nonzero(request)?,
-                url,
+                url_bytes: shm_url_len(url_bytes)?,
                 html_bytes,
                 scroll_x,
                 scroll_y,
                 first_frame,
             }
         }
+        v5::LegacyKernel::BulkCommand { bytes } => KernelToRenderer::BulkCommand {
+            bytes: bulk_len(bytes)?,
+        },
     })
 }
 
@@ -1227,6 +1267,14 @@ pub(crate) fn encode_renderer_v5(msg: &RendererToKernel) -> Result<Vec<u8>, Wire
             request: *request,
             result: to_dom_result(result),
         },
+        RendererToKernel::BulkBegin { request, bytes } => v5::LegacyRenderer::BulkBegin {
+            request: req_nonzero(*request)?,
+            bytes: bulk_len(*bytes)?,
+        },
+        RendererToKernel::BulkChunk { request, bytes } => v5::LegacyRenderer::BulkChunk {
+            request: req_nonzero(*request)?,
+            bytes: bulk_chunk(bytes)?,
+        },
     };
     Ok(v5::encode_legacy_renderer(&wire)?.bytes)
 }
@@ -1509,6 +1557,14 @@ pub(crate) fn decode_renderer_v5(bytes: &[u8]) -> Result<RendererToKernel, WireE
             nav: NavId::new(nav.raw()),
             request: req_nonzero(request)?,
             result: from_dom_result(result)?,
+        },
+        v5::LegacyRenderer::BulkBegin { request, bytes } => RendererToKernel::BulkBegin {
+            request: req_nonzero(request)?,
+            bytes: bulk_len(bytes)?,
+        },
+        v5::LegacyRenderer::BulkChunk { request, bytes } => RendererToKernel::BulkChunk {
+            request: req_nonzero(request)?,
+            bytes: bulk_chunk(&bytes)?,
         },
     })
 }

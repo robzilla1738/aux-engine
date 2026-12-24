@@ -339,7 +339,7 @@ impl ProcHandle {
         deadline: Duration,
     ) -> Result<Option<ae_ipc_schema::RendererToKernel>, KernelError> {
         match self {
-            Self::Owned(handle) => handle.take_within(deadline),
+            Self::Owned(handle) => Ok(handle.take_within(deadline)?.map(|(message, _)| message)),
             Self::Shared(shared) => shared
                 .lock()
                 .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
@@ -1216,8 +1216,10 @@ impl IsolatedSession {
                 guard.alloc_view().ok_or(KernelError::MissingView)?
             };
             let nav = guard.alloc_nav();
-            guard.set_frame_view(frame, Some(view_id));
-            Some(self.views.open_with_view(frame, process_id, view_id, nav))
+            let opened = self.views.open_with_view(frame, process_id, view_id, nav);
+            // A frame keeps its first view id; closing the tab must name that one.
+            guard.set_frame_view(frame, Some(opened.0));
+            Some(opened)
         } else {
             self.views.open(frame, process_id)
         };
@@ -3044,7 +3046,6 @@ pub fn error_code_name(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::UnexpectedMessage => "unexpected-message",
         ErrorCode::UnknownView => "unknown-view",
-        ErrorCode::TooManyViews => "too-many-views",
         ErrorCode::TooManyChunks => "too-many-chunks",
         ErrorCode::SequenceMismatch => "sequence-mismatch",
         ErrorCode::RenderFailed => "render-failed",

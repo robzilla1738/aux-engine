@@ -4,10 +4,13 @@
 //! [`Document`] directly. The point under the pointer comes from the paint
 //! order hit test (`ae_page::paint::element_painted_at`).
 
+use std::collections::HashSet;
+
 use ae_base::NodeSlot;
 use ae_dom::Document;
 
 use super::event_path_elements;
+use crate::dom::StyleElement;
 use ae_layout::Fragment;
 
 /// One sequential focus stop computed from the live document and fragment tree.
@@ -18,7 +21,7 @@ pub struct FocusCandidate {
     /// Human-readable `tag#id` label matching existing IPC focus stops.
     pub label: String,
     /// Parsed `tabindex` (`0` default; positive values sort before `0`).
-    pub tab_index: i32,
+    pub tab_index: i64,
 }
 
 fn is_element_slot(document: &Document, slot: NodeSlot) -> bool {
@@ -38,26 +41,38 @@ pub fn closest_link_slot(document: &Document, slot: NodeSlot) -> Option<(NodeSlo
         })
 }
 
-fn has_rendered_box(root: &Fragment, target: NodeSlot) -> bool {
+/// Elements with a non-degenerate box or a rendered descendant, in one pass
+/// over the fragment tree.
+fn rendered_box_slots(root: &Fragment, document: &Document) -> HashSet<NodeSlot> {
+    let mut rendered = HashSet::new();
     let mut stack = vec![root];
     while let Some(frag) = stack.pop() {
-        if frag.node == Some(target) && frag.rect.width > 0.0 && frag.rect.height > 0.0 {
-            return true;
+        if frag.rect.width > 0.0
+            && frag.rect.height > 0.0
+            && let Some(mut node) = frag.node
+        {
+            for _ in 0..256 {
+                if !rendered.insert(node) {
+                    break;
+                }
+                node = match document.parent(node).ok().flatten() {
+                    Some(parent) => parent,
+                    None => match document.shadow_host(node).ok().flatten() {
+                        Some(host) => host,
+                        None => break,
+                    },
+                };
+            }
         }
         for child in &frag.children {
             stack.push(child);
         }
     }
-    false
+    rendered
 }
 
 fn is_hidden_or_disabled(document: &Document, slot: NodeSlot) -> bool {
-    if document
-        .attribute(slot, "disabled")
-        .ok()
-        .flatten()
-        .is_some()
-    {
+    if StyleElement::new(document, slot).is_actually_disabled() {
         return true;
     }
     let mut cur = Some(slot);
@@ -70,6 +85,32 @@ fn is_hidden_or_disabled(document: &Document, slot: NodeSlot) -> bool {
     false
 }
 
+/// Base-10 `parseInt` of an element's `tabindex` attribute, as the browser
+/// reflection reads it. `None` stands for `NaN`, which sorts as zero.
+fn parse_tab_index(raw: Option<&str>) -> Option<i64> {
+    let text = raw?.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, text.get(1..).unwrap_or("")),
+        Some(b'+') => (false, text.get(1..).unwrap_or("")),
+        _ => (false, text),
+    };
+    let mut value: i64 = 0;
+    let mut saw = false;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        saw = true;
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(byte - b'0'));
+    }
+    if !saw {
+        return None;
+    }
+    Some(if negative { -value } else { value })
+}
+
 /// Collects sequential focus stops in HTML §6.6.3 order (positive `tabindex`
 /// ascending by value then tree order, followed by `tabindex == 0` controls),
 /// skipping `disabled`, `hidden` subtrees, negative `tabindex`, and zero-size
@@ -80,6 +121,7 @@ pub fn collect_focusables(
     document: &Document,
     limit: usize,
 ) -> Vec<FocusCandidate> {
+    let rendered = rendered_box_slots(root, document);
     let mut positive = Vec::new();
     let mut zero = Vec::new();
     let mut stack = vec![document.root()];
@@ -87,16 +129,14 @@ pub fn collect_focusables(
         if is_element_slot(document, slot)
             && let Ok(tag) = document.element_local_name(slot)
         {
-            let ti_attr = document
-                .attribute(slot, "tabindex")
-                .ok()
-                .flatten()
-                .and_then(|raw| raw.trim().parse::<i32>().ok());
-            let naturally_focusable = matches!(tag, "button" | "input" | "select" | "textarea")
-                || (tag == "a" && document.attribute(slot, "href").ok().flatten().is_some());
+            let tag = tag.to_ascii_lowercase();
+            let ti_attr = parse_tab_index(document.attribute(slot, "tabindex").ok().flatten());
+            let naturally_focusable =
+                matches!(tag.as_str(), "button" | "input" | "select" | "textarea")
+                    || (tag == "a" && document.attribute(slot, "href").ok().flatten().is_some());
             if (naturally_focusable || ti_attr.is_some())
                 && !is_hidden_or_disabled(document, slot)
-                && has_rendered_box(root, slot)
+                && rendered.contains(&slot)
             {
                 let tab_index = ti_attr.unwrap_or(0);
                 if tab_index >= 0 {

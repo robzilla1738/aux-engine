@@ -274,6 +274,58 @@ fn dynamic_tab_order_respects_tabindex_hidden_disabled_and_keyboard_activation()
 }
 
 #[test]
+fn disabled_fieldset_optgroup_and_option_are_not_tab_stops() -> TestResult {
+    let html = r#"<!doctype html>
+<html>
+<body>
+  <button id="first">First</button>
+  <fieldset id="fs-on" tabindex="0"><legend>On</legend></fieldset>
+  <fieldset id="fs-off" disabled tabindex="0"><legend>Off</legend></fieldset>
+  <fieldset id="fs-wrap" disabled>
+    <legend><button id="legend-btn">Legend</button></legend>
+    <button id="barred-btn">Barred</button>
+  </fieldset>
+  <select id="sel" multiple>
+    <optgroup id="og-on" tabindex="0" label="On">
+      <option id="opt-on" tabindex="0">one</option>
+    </optgroup>
+    <optgroup id="og-off" disabled tabindex="0" label="Off">
+      <option id="opt-off-option" tabindex="0">two</option>
+    </optgroup>
+    <option id="opt-off" disabled tabindex="0">three</option>
+  </select>
+  <button id="last">Last</button>
+</body>
+</html>"#;
+    let mut browser = open_test_browser("https://example.test/disabled", html)?;
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let (_, focused) = browser.tab_next()?;
+        let Some(id) = focused else {
+            break;
+        };
+        if seen.contains(&id) {
+            break;
+        }
+        seen.push(id);
+    }
+    assert_eq!(
+        seen,
+        [
+            "first",
+            "fs-on",
+            "legend-btn",
+            "sel",
+            "og-on",
+            "opt-on",
+            "last"
+        ]
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn select_all_copy_cut_paste_ime_and_password_field_protection() -> TestResult {
     let html = r#"<!doctype html>
 <html>

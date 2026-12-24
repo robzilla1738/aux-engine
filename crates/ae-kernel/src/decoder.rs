@@ -984,8 +984,6 @@ fn send_and_recv(
     let reply = channel
         .recv_raw_within(timeout)
         .map_err(|err| err.to_string())?;
-    // Drop any unexpected descriptor returned by the untrusted decoder child.
-    let _ = channel.take_fd();
     decode_response(&reply).map_err(str::to_owned)
 }
 

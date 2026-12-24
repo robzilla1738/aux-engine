@@ -51,6 +51,7 @@ use ae_html::{
 
 use crate::document::{Document, NodeKind};
 use crate::error::DomError;
+use crate::forms::LiveFormState;
 
 /// HTML void elements, which serialize without an end tag.
 ///
@@ -585,7 +586,7 @@ impl Document {
             .flatten()
             .unwrap_or(element);
         let mut out = String::new();
-        self.serialize_into(&self.children(parent), &mut out)?;
+        self.serialize_into(&self.children(parent), &mut out, None)?;
         Ok(out)
     }
 
@@ -605,9 +606,9 @@ impl Document {
         let index = self.must(node)?;
         let mut out = String::new();
         match self.columns.kind[index] {
-            NodeKind::Element => self.serialize_into(&[node], &mut out)?,
+            NodeKind::Element => self.serialize_into(&[node], &mut out, None)?,
             NodeKind::Document | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
-                self.serialize_into(&self.children(node), &mut out)?;
+                self.serialize_into(&self.children(node), &mut out, None)?;
             }
             NodeKind::Text
             | NodeKind::ProcessingInstruction
@@ -617,6 +618,23 @@ impl Document {
                 return Err(DomError::TypeMismatch);
             }
         }
+        Ok(out)
+    }
+
+    /// Serializes the whole document, doctype included, with the live state of
+    /// its form controls, so that parsing the result restores the page a user
+    /// left. Page script cannot observe or influence this.
+    ///
+    /// Spec: WHATWG HTML §13.3 for the markup and §7.4.6.1 for persisted user
+    /// state.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a corrupt tree or
+    /// [`DomError::Capacity`].
+    pub fn session_html(&self) -> Result<String, DomError> {
+        let mut out = String::new();
+        let mut forms = LiveFormState::default();
+        self.serialize_into(&self.children(self.root()), &mut out, Some(&mut forms))?;
         Ok(out)
     }
 
@@ -746,7 +764,14 @@ impl Document {
     }
 
     /// Appends the serialization of `roots` and their subtrees to `out`.
-    fn serialize_into(&self, roots: &[NodeSlot], out: &mut String) -> Result<(), DomError> {
+    ///
+    /// With `forms`, controls are written with their live state.
+    fn serialize_into(
+        &self,
+        roots: &[NodeSlot],
+        out: &mut String,
+        mut forms: Option<&mut LiveFormState>,
+    ) -> Result<(), DomError> {
         let mut steps: Vec<SerializeStep> = roots
             .iter()
             .rev()
@@ -760,7 +785,7 @@ impl Document {
                     out.push('>');
                 }
                 SerializeStep::Node(slot) => {
-                    self.serialize_node(slot, out, &mut steps)?;
+                    self.serialize_node(slot, out, &mut steps, forms.as_deref_mut())?;
                 }
             }
         }
@@ -772,6 +797,7 @@ impl Document {
         slot: NodeSlot,
         out: &mut String,
         steps: &mut Vec<SerializeStep>,
+        forms: Option<&mut LiveFormState>,
     ) -> Result<(), DomError> {
         let index = self.must(slot)?;
         match self.columns.kind[index] {
@@ -812,7 +838,7 @@ impl Document {
                 out.push_str(data);
                 out.push_str("-->");
             }
-            NodeKind::Element => self.serialize_element(slot, index, out, steps)?,
+            NodeKind::Element => self.serialize_element(slot, index, out, steps, forms)?,
             NodeKind::Vacant => return Err(DomError::InvalidNode),
         }
         Ok(())
@@ -824,6 +850,7 @@ impl Document {
         index: usize,
         out: &mut String,
         steps: &mut Vec<SerializeStep>,
+        forms: Option<&mut LiveFormState>,
     ) -> Result<(), DomError> {
         // Spec: WHATWG HTML §13.3. An element in the HTML, SVG, or MathML
         // namespace serializes with its local name; every other namespace (the
@@ -841,7 +868,12 @@ impl Document {
         };
         out.push('<');
         out.push_str(&tag);
-        for (name, value) in self.attribute_pairs(slot)? {
+        let mut attributes = self.attribute_pairs(slot)?;
+        let live_text = match forms {
+            Some(forms) => self.write_live_form_state(slot, &mut attributes, forms)?,
+            None => None,
+        };
+        for (name, value) in attributes {
             out.push(' ');
             out.push_str(&name);
             out.push_str("=\"");
@@ -850,6 +882,17 @@ impl Document {
         }
         out.push('>');
         if self.is_void(index) {
+            return Ok(());
+        }
+        if let Some(text) = live_text {
+            // The parser drops one line feed that directly follows the start tag.
+            if text.starts_with('\n') {
+                out.push('\n');
+            }
+            escape_text(&text, out);
+            out.push_str("</");
+            out.push_str(&tag);
+            out.push('>');
             return Ok(());
         }
         steps.push(SerializeStep::EndTag(tag));

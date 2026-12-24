@@ -152,38 +152,47 @@ pub(crate) fn broker_document_with_profile(
     ));
     map.push_str("</script>");
 
-    if let Some(modules) = import_map(&modules) {
-        let mut prefixed = String::with_capacity(out.len() + map.len() + modules.len());
-        if let Some(head) = out.find("<head>") {
-            prefixed.push_str(&out[..head + 6]);
-            prefixed.push_str(&modules);
-            prefixed.push_str(&map);
-            prefixed.push_str(&out[head + 6..]);
-        } else {
-            prefixed.push_str(&map);
-            prefixed.push_str(&modules);
-            prefixed.push_str(&out);
-        }
-        return prefixed;
-    }
+    let mut runtime_markup = import_map(&modules).unwrap_or_default();
+    runtime_markup.push_str(&map);
+    insert_runtime(out, &runtime_markup)
+}
+
+/// Puts the runtime at the start of the document's head without writing
+/// anything ahead of its doctype, which would put the page into quirks mode.
+///
+/// Spec: WHATWG HTML §13.2.6.4.1 (the "initial" insertion mode).
+fn insert_runtime(mut out: String, runtime: &str) -> String {
     if let Some(head) = out.find("<head>") {
-        out.insert_str(head + 6, &map);
-        out
+        out.insert_str(head + 6, runtime);
     } else if let Some(html_start) = out.find("<html") {
-        // Insert a real <head> right after the opening <html> tag without
-        // leaving the old closing `>` behind as a body text node (which would
-        // add a stray anonymous line box before the first body child).
+        // A real <head> right after the opening <html> tag, without leaving the
+        // old closing `>` behind as a body text node (which would add a stray
+        // anonymous line box before the first body child).
         let insert_at = out[html_start..]
             .find('>')
             .map_or(out.len(), |end| html_start + end + 1);
-        out.insert_str(insert_at, "<head></head>");
-        let head = out[html_start..]
-            .find("<head>")
-            .map_or(0, |head| html_start + head + 6);
-        out.insert_str(head, &map);
-        out
+        out.insert_str(insert_at, &format!("<head>{runtime}</head>"));
     } else {
-        format!("{map}{out}")
+        out.insert_str(doctype_end(&out), runtime);
+    }
+    out
+}
+
+/// The offset just past the document's doctype, or 0 when it has none.
+fn doctype_end(html: &str) -> usize {
+    let mut rest = html.trim_ascii_start();
+    while let Some((_, after)) = rest
+        .strip_prefix("<!--")
+        .and_then(|comment| comment.split_once("-->"))
+    {
+        rest = after.trim_ascii_start();
+    }
+    let doctype = rest
+        .get(..9)
+        .is_some_and(|start| start.eq_ignore_ascii_case("<!doctype"));
+    match rest.find('>') {
+        Some(end) if doctype => html.len() - rest.len() + end + 1,
+        _ => 0,
     }
 }
 

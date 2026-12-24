@@ -2,8 +2,8 @@ use super::{
     ActivationResult, ActivationTarget, CaretMove, ClickNavigation, ClickOutcome, DomError, DomHit,
     DomOp, DomResult, FocusAction, FocusTarget, FrameId, HoverOutcome, InteractionError,
     InteractiveBrowser, NodeSlot, PointerDownOutcome, PointerDownState, PointerStep, SelectionOp,
-    SelectionOutcome, ViewportRenderer, activation_form_navigation, broker, dom_hit_from,
-    handle_from_slot, resolve_click_navigation, slot_from_handle,
+    SelectionOutcome, TextSource, ViewportRenderer, activation_form_navigation, broker,
+    dom_hit_from, handle_from_slot, resolve_click_navigation, slot_from_handle,
 };
 
 /// The wire's modifier bits (`idl/input.aeidl`).
@@ -411,7 +411,7 @@ impl InteractiveBrowser {
         )?;
         let applied = step.changed;
         let frame_id = hit.frame_id;
-        let has_drag_selection = dragging && !self.child_state(frame_id)?.selected_text.is_empty();
+        let has_drag_selection = dragging && self.child_state(frame_id)?.has_selected_text;
         if has_drag_selection {
             return Ok(ClickOutcome {
                 hit,
@@ -1058,7 +1058,7 @@ impl InteractiveBrowser {
 
     /// The focused field's value after an edit, on a frame painted with it.
     fn edited_value(&mut self, frame_id: FrameId) -> Result<String, InteractionError> {
-        let value = self.child_state(frame_id)?.focused_value;
+        let value = self.read_child_text(frame_id, TextSource::FocusedValue)?;
         let _ = self.composite_frame(frame_id)?;
         Ok(value)
     }
@@ -1145,7 +1145,8 @@ impl InteractiveBrowser {
         if !state.focused_is_text_entry {
             return Ok(None);
         }
-        Ok(Some((slot, state.focused_value, state.focused_is_password)))
+        let value = self.read_child_text(frame_id, TextSource::FocusedValue)?;
+        Ok(Some((slot, value, state.focused_is_password)))
     }
 
     /// Moves focus to the next stop (`Tab`) and returns the focused id.

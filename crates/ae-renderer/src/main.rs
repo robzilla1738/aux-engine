@@ -15,8 +15,8 @@
 //! reader thread flips the JS VM's `Arc<AtomicBool>` interrupt flag immediately
 //! so runaway scripts unwind at the next safepoint instead of blocking the
 //! renderer forever. Commands that arrive mid-task are parked in a queue capped
-//! at [`MAX_PENDING_COMMANDS`]; beyond that the newest command is dropped and
-//! reported as `Error { code: QueueFull }`.
+//! at [`MAX_PENDING_COMMANDS`] per view; beyond that the newest command is
+//! dropped and reported as `Error { code: QueueFull }` naming its request.
 
 mod page;
 
@@ -30,10 +30,10 @@ use std::time::Instant;
 use ae_base::{ProcessId, SiteKey};
 use ae_ipc::{IpcError, RendererChannel, RendererWriter};
 use ae_ipc_schema::{
-    ErrorCode, FrameSeq, KernelToRenderer, MAX_CHUNK_BYTES, MAX_EXPR_BYTES, MAX_LIVE_VIEWS,
-    MAX_PENDING_COMMANDS, NavId, PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION,
-    PROTOCOL_MIN_VERSION, PROTOCOL_MISMATCH_EXIT, PROTOCOL_VERSION, PixelFormat, RendererToKernel,
-    ShutdownReason, TaskId, ViewId, negotiate_version,
+    ErrorCode, FrameSeq, KernelToRenderer, MAX_BULK_BYTES, MAX_CHUNK_BYTES,
+    MAX_INLINE_ANSWER_BYTES, MAX_PENDING_COMMANDS, NavId, PROTOCOL_LEGACY_VERSION,
+    PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, PROTOCOL_MISMATCH_EXIT, PROTOCOL_VERSION,
+    PixelFormat, RendererToKernel, ShutdownReason, TaskId, ViewId, WireError, negotiate_version,
 };
 use ae_sandbox::{SandboxProfile, apply_current_process_sandbox, run_sandbox_self_test};
 use page::{FRAME_FORMAT, Page, PageError, stride};
@@ -147,14 +147,14 @@ fn run() -> Result<(), Fail> {
     let mut state = State::default();
     loop {
         let (queued, dropped) = control.next_command()?;
-        if dropped > 0 {
+        for request in dropped {
             send(
                 &mut writer,
                 wire,
                 &RendererToKernel::Error {
                     code: ErrorCode::QueueFull,
-                    request: 0,
-                    detail: format!("{dropped} command(s) dropped"),
+                    request,
+                    detail: "command queue full".to_owned(),
                 },
             )?;
         }
@@ -192,6 +192,7 @@ fn run() -> Result<(), Fail> {
 const fn command_task(cmd: &KernelToRenderer) -> Option<TaskId> {
     match cmd {
         KernelToRenderer::LoadDocument { task, .. }
+        | KernelToRenderer::LoadDocumentShm { task, .. }
         | KernelToRenderer::Eval { task, .. }
         | KernelToRenderer::Tick {
             task,
@@ -202,14 +203,9 @@ const fn command_task(cmd: &KernelToRenderer) -> Option<TaskId> {
     }
 }
 
-/// Returns the request id paired with a cancellable command.
-const fn command_request(cmd: &KernelToRenderer) -> u64 {
-    match cmd {
-        KernelToRenderer::LoadDocument { request, .. }
-        | KernelToRenderer::Tick { request, .. }
-        | KernelToRenderer::Eval { request, .. } => *request,
-        _ => 0,
-    }
+/// The request a command opens, or 0 for commands without one.
+fn command_request(cmd: &KernelToRenderer) -> u64 {
+    cmd.request_route().map_or(0, |(request, _)| request)
 }
 
 /// Currently executing cancellable task and its JS VM interrupt handle.
@@ -232,9 +228,33 @@ enum QueuedCommand {
 
 struct CommandQueue {
     items: VecDeque<QueuedCommand>,
-    dropped: u32,
+    /// Requests of the commands dropped since the last one was taken; 0 stands
+    /// for any number of commands that open no request.
+    dropped: Vec<u64>,
     closed: bool,
     fatal: Option<Fail>,
+}
+
+impl CommandQueue {
+    /// Parks `cmd` behind the commands already waiting, unless its view has as
+    /// many waiting as it may. Destroying a view is always accepted: it is what
+    /// frees the view and its queue.
+    fn park(&mut self, cmd: KernelToRenderer, fd: Option<OwnedFd>) {
+        let view = cmd.view();
+        let waiting = self
+            .items
+            .iter()
+            .filter(|item| matches!(item, QueuedCommand::Command { cmd, .. } if cmd.view() == view))
+            .count();
+        if waiting < MAX_PENDING_COMMANDS || matches!(cmd, KernelToRenderer::DestroyView { .. }) {
+            self.items.push_back(QueuedCommand::Command { cmd, fd });
+            return;
+        }
+        let request = command_request(&cmd);
+        if request != 0 || !self.dropped.contains(&0) {
+            self.dropped.push(request);
+        }
+    }
 }
 
 /// Shared IPC queue and active-task interrupt state.
@@ -251,7 +271,7 @@ impl ControlState {
         Self {
             queue: Mutex::new(CommandQueue {
                 items: VecDeque::new(),
-                dropped: 0,
+                dropped: Vec::new(),
                 closed: false,
                 fatal: None,
             }),
@@ -260,10 +280,11 @@ impl ControlState {
         }
     }
 
-    /// Blocks until a command arrives, returning any queue-overflow count.
+    /// Blocks until a command arrives, returning the requests dropped from a
+    /// full queue.
     /// When the popped command is cancellable, `active` is installed before
     /// releasing `queue` so a concurrent `Cancel` can never fall between them.
-    fn next_command(&self) -> Result<(QueuedCommand, u32), Fail> {
+    fn next_command(&self) -> Result<(QueuedCommand, Vec<u64>), Fail> {
         let mut guard = self
             .queue
             .lock()
@@ -351,15 +372,8 @@ impl ControlState {
                 return;
             }
         }
-        if queue.items.len() >= MAX_PENDING_COMMANDS {
-            queue.dropped = queue.dropped.saturating_add(1);
-        } else {
-            queue.items.push_back(QueuedCommand::Command {
-                cmd: KernelToRenderer::Cancel { task },
-                fd: None,
-            });
-            self.wake.notify_one();
-        }
+        queue.park(KernelToRenderer::Cancel { task }, None);
+        self.wake.notify_one();
     }
 
     fn push_shutdown(&self, cmd: KernelToRenderer) {
@@ -384,11 +398,7 @@ impl ControlState {
         let Ok(mut queue) = self.queue.lock() else {
             return;
         };
-        if queue.items.len() >= MAX_PENDING_COMMANDS {
-            queue.dropped = queue.dropped.saturating_add(1);
-        } else {
-            queue.items.push_back(QueuedCommand::Command { cmd, fd });
-        }
+        queue.park(cmd, fd);
         self.wake.notify_one();
     }
 
@@ -430,6 +440,7 @@ const fn command_carries_fd(cmd: &KernelToRenderer) -> bool {
         KernelToRenderer::AttachRing { .. }
             | KernelToRenderer::LoadDocumentShm { .. }
             | KernelToRenderer::AttachFonts { .. }
+            | KernelToRenderer::BulkCommand { .. }
     )
 }
 
@@ -461,6 +472,18 @@ fn reader_loop(mut channel: RendererChannel, wire: Wire, control: &ControlState)
             channel.take_fd()
         } else {
             None
+        };
+        let (cmd, fd) = match (cmd, fd) {
+            (KernelToRenderer::BulkCommand { bytes }, Some(fd)) => {
+                match ae_ipc::open_bulk_command(fd, bytes) {
+                    Ok(cmd) => (cmd, None),
+                    Err(err) => {
+                        control.mark_closed(Some(err.into()));
+                        return;
+                    }
+                }
+            }
+            other => other,
         };
         match cmd {
             KernelToRenderer::Cancel { task } => control.handle_cancel(task),
@@ -610,18 +633,59 @@ fn send_handshake(
     Ok(())
 }
 
+/// Sends one message, streaming an answer longer than a frame.
+///
+/// An answer beyond the wire's own bounds becomes a `PayloadTooLarge` error for
+/// its request: a page can make a value of any size, and that must fail one
+/// query rather than the process.
 fn send(writer: &mut RendererWriter, wire: Wire, message: &RendererToKernel) -> Result<(), Fail> {
-    let payload = {
+    let encoded = {
         let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
         match wire {
             Wire::Legacy => {
-                ae_ipc_schema::encode_renderer_message_at(PROTOCOL_LEGACY_VERSION, message)?
+                ae_ipc_schema::encode_renderer_message_at(PROTOCOL_LEGACY_VERSION, message)
             }
-            Wire::Current => ae_ipc_schema::encode_renderer_message(message)?,
+            Wire::Current => ae_ipc_schema::encode_renderer_message(message),
         }
     };
+    let payload = match (encoded, message.answered_request()) {
+        (Ok(payload), _) => payload,
+        (
+            Err(
+                err
+                @ (WireError::BlobTooLong | WireError::StringTooLong | WireError::FrameTooLarge),
+            ),
+            Some(request),
+        ) => ae_ipc_schema::encode_renderer_message(&RendererToKernel::Error {
+            code: ErrorCode::PayloadTooLarge,
+            request,
+            detail: err.to_string(),
+        })?,
+        (Err(err), _) => return Err(err.into()),
+    };
     let _ipc_span = ae_base::phase_trace::span(ae_base::phase_trace::Phase::Ipc);
-    writer.send_raw(&payload)?;
+    match message.answered_request() {
+        Some(request) if payload.len() > MAX_INLINE_ANSWER_BYTES => {
+            stream_answer(writer, request, &payload)
+        }
+        _ => Ok(writer.send_raw(&payload)?),
+    }
+}
+
+/// Streams one encoded answer in frame-sized chunks. The socket paces it: each
+/// write waits until the kernel has taken the earlier ones.
+fn stream_answer(writer: &mut RendererWriter, request: u64, payload: &[u8]) -> Result<(), Fail> {
+    let bytes = u32::try_from(payload.len()).map_err(|_| WireError::FrameTooLarge)?;
+    let mut write = |message: &RendererToKernel| -> Result<(), Fail> {
+        Ok(writer.send_raw(&ae_ipc_schema::encode_renderer_message(message)?)?)
+    };
+    write(&RendererToKernel::BulkBegin { request, bytes })?;
+    for chunk in payload.chunks(MAX_CHUNK_BYTES) {
+        write(&RendererToKernel::BulkChunk {
+            request,
+            bytes: chunk.to_vec(),
+        })?;
+    }
     Ok(())
 }
 
@@ -669,6 +733,51 @@ impl Drop for RendererPageTrace {
     }
 }
 
+/// A document URL and its markup, read in place from sealed shared memory.
+struct DocumentSlot {
+    ring: ae_ipc::shm::Ring,
+    url_bytes: usize,
+    total_bytes: usize,
+}
+
+impl DocumentSlot {
+    fn map(fd: OwnedFd, url_bytes: u32, html_bytes: u32) -> Result<Self, Fail> {
+        let refuse = |what: &str| Fail::new(ErrorCode::UnexpectedMessage, what);
+        let url_bytes = usize::try_from(url_bytes).map_err(|_| refuse("URL length overflow"))?;
+        let total_bytes = usize::try_from(html_bytes)
+            .ok()
+            .and_then(|html| html.checked_add(url_bytes))
+            .ok_or_else(|| refuse("document length overflow"))?;
+        let ring = ae_ipc::shm::Ring::from_fd_readonly(fd, total_bytes)?;
+        ring.check_magic()?;
+        Ok(Self {
+            ring,
+            url_bytes,
+            total_bytes,
+        })
+    }
+
+    fn texts(&self) -> Result<(&str, &str), Fail> {
+        let parts = self
+            .ring
+            .slot()
+            .get(..self.total_bytes)
+            .and_then(|bytes| bytes.split_at_checked(self.url_bytes));
+        let texts = parts.and_then(|(url, html)| {
+            Some((
+                std::str::from_utf8(url).ok()?,
+                std::str::from_utf8(html).ok()?,
+            ))
+        });
+        texts.ok_or_else(|| {
+            Fail::new(
+                ErrorCode::UnexpectedMessage,
+                "document SHM payload is not valid UTF-8",
+            )
+        })
+    }
+}
+
 #[derive(Default)]
 struct State {
     locked_site: Option<SiteKey>,
@@ -712,33 +821,21 @@ impl State {
                         "CreateView before AssignSite",
                     ));
                 }
-                if self.views.len() >= MAX_LIVE_VIEWS {
-                    send(
-                        channel,
-                        wire,
-                        &RendererToKernel::Error {
-                            code: ErrorCode::TooManyViews,
-                            request: 0,
-                            detail: format!("{MAX_LIVE_VIEWS} views in use"),
-                        },
-                    )?;
-                } else {
-                    // A view is created empty; the document arrives with LoadDocument.
-                    match Page::blank(view, width, height, scale_milli, 0) {
-                        Ok(page) => {
-                            self.views.insert(view, page);
-                        }
-                        Err(err) => {
-                            send(
-                                channel,
-                                wire,
-                                &RendererToKernel::Error {
-                                    code: err.code,
-                                    request: 0,
-                                    detail: err.detail,
-                                },
-                            )?;
-                        }
+                // A view is created empty; the document arrives with LoadDocument.
+                match Page::blank(view, width, height, scale_milli, 0) {
+                    Ok(page) => {
+                        self.views.insert(view, page);
+                    }
+                    Err(err) => {
+                        send(
+                            channel,
+                            wire,
+                            &RendererToKernel::Error {
+                                code: err.code,
+                                request: 0,
+                                detail: err.detail,
+                            },
+                        )?;
                     }
                 }
             }
@@ -772,7 +869,7 @@ impl State {
                 nav,
                 task,
                 request,
-                url,
+                url_bytes,
                 html_bytes,
                 scroll_x,
                 scroll_y,
@@ -790,26 +887,11 @@ impl State {
                     )?;
                     return Ok(None);
                 };
-                let len = usize::try_from(html_bytes)
-                    .map_err(|_| Fail::new(ErrorCode::UnexpectedMessage, "HTML length overflow"))?;
-                let ring = ae_ipc::shm::Ring::from_fd_readonly(fd, len).map_err(|err| {
-                    Fail::new(
-                        ErrorCode::UnexpectedMessage,
-                        format!("failed mapping HTML SHM: {err}"),
-                    )
-                })?;
-                ring.check_magic().map_err(|err| {
-                    Fail::new(
-                        ErrorCode::UnexpectedMessage,
-                        format!("invalid HTML SHM header: {err}"),
-                    )
-                })?;
-                let html = std::str::from_utf8(&ring.slot()[..len]).map_err(|_| {
-                    Fail::new(
-                        ErrorCode::UnexpectedMessage,
-                        "HTML SHM payload is not valid UTF-8",
-                    )
-                })?;
+                let slot = DocumentSlot::map(fd, url_bytes, html_bytes)?;
+                let (url, html) = slot.texts()?;
+                // The kernel takes the memory back once it is answered, and the
+                // URL is still needed after that.
+                let url = url.to_owned();
                 self.dispatch_load_document(
                     channel,
                     wire,
@@ -1068,7 +1150,7 @@ impl State {
                 // An answer the wire cannot carry is refused; failing to
                 // encode it would end this renderer.
                 let result = result.and_then(|(value, mutations)| {
-                    if value.len() > MAX_EXPR_BYTES {
+                    if value.len() > MAX_BULK_BYTES {
                         Err(PageError::too_large(
                             "the result is larger than one message",
                         ))
@@ -1444,11 +1526,16 @@ impl State {
                     }
                 }
             }
-            KernelToRenderer::DestroyView { view } => {
-                // The document goes; the ring is carried to the next one.
-                if let Some(mut page) = self.views.remove(&view)
-                    && let Some(ring) = page.take_ring()
-                {
+            KernelToRenderer::DestroyView { view, keep_ring } => {
+                // The document goes; the ring is carried to the next one,
+                // unless the view is closing.
+                let ring = self
+                    .views
+                    .remove(&view)
+                    .and_then(|mut page| page.take_ring());
+                if !keep_ring {
+                    self.rings.remove(&view);
+                } else if let Some(ring) = ring {
                     self.rings.insert(view, ring);
                 }
             }
@@ -1489,6 +1576,14 @@ impl State {
                 let _ = view;
             }
             // Handled before the loop body.
+            // The reader replaces this with the command it announces, unless
+            // the descriptor that carries it is missing.
+            KernelToRenderer::BulkCommand { .. } => {
+                return Err(Fail::new(
+                    ErrorCode::UnexpectedMessage,
+                    "bulk command without its shared memory",
+                ));
+            }
             KernelToRenderer::Hello { .. } | KernelToRenderer::InitRenderer { .. } => {}
         }
         Ok(None)
@@ -1754,3 +1849,82 @@ fn send_frame(
 
 /// Unused-import guard for the pixel format constant relationship.
 const _: PixelFormat = FRAME_FORMAT;
+
+#[cfg(test)]
+mod tests {
+    use super::{ControlState, KernelToRenderer, MAX_PENDING_COMMANDS, QueuedCommand, State, Wire};
+    use ae_ipc_schema::{NavId, ViewId};
+
+    fn hit_test(view: u64, request: u64) -> Option<KernelToRenderer> {
+        Some(KernelToRenderer::HitTest {
+            view: ViewId::new(view)?,
+            nav: NavId::new(1),
+            request,
+            x: 0.0,
+            y: 0.0,
+        })
+    }
+
+    fn dropped_by_the_next_take(control: &ControlState) -> Option<Vec<u64>> {
+        control.next_command().ok().map(|(_, dropped)| dropped)
+    }
+
+    #[test]
+    fn the_queue_bound_is_per_view_and_names_what_it_drops() -> Result<(), &'static str> {
+        let control = ControlState::new();
+        let views = 4 * MAX_PENDING_COMMANDS as u64;
+        for view in 1..=views {
+            control.push_command(hit_test(view, view).ok_or("view id")?, None);
+        }
+        assert_eq!(dropped_by_the_next_take(&control), Some(Vec::new()));
+
+        let busy = views + 1;
+        for offset in 0..=MAX_PENDING_COMMANDS as u64 {
+            let command = hit_test(busy, 1_000 + offset).ok_or("view id")?;
+            control.push_command(command, None);
+        }
+        let last = 1_000 + MAX_PENDING_COMMANDS as u64;
+        assert_eq!(dropped_by_the_next_take(&control), Some(vec![last]));
+        Ok(())
+    }
+
+    #[test]
+    fn destroying_a_view_is_accepted_however_full_its_queue_is() -> Result<(), &'static str> {
+        let control = ControlState::new();
+        for request in 0..MAX_PENDING_COMMANDS as u64 {
+            control.push_command(hit_test(1, 1 + request).ok_or("view id")?, None);
+        }
+        let view = ViewId::new(1).ok_or("view id")?;
+        let destroy = KernelToRenderer::DestroyView {
+            view,
+            keep_ring: false,
+        };
+        control.push_command(destroy.clone(), None);
+        for _ in 0..MAX_PENDING_COMMANDS {
+            assert_eq!(dropped_by_the_next_take(&control), Some(Vec::new()));
+        }
+        let (last, dropped) = control.next_command().map_err(|_| "closed")?;
+        assert!(matches!(last, QueuedCommand::Command { cmd, .. } if cmd == destroy));
+        assert_eq!(dropped, Vec::<u64>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_closing_view_gives_up_its_ring() -> Result<(), Box<dyn std::error::Error>> {
+        let (_kernel, renderer) = ae_ipc::channel_pair()?;
+        let mut writer = renderer.split_writer()?;
+        let control = ControlState::new();
+        let view = ViewId::new(1).ok_or("view id")?;
+        let mut state = State::default();
+        let ring = ae_ipc::shm::Ring::create("renderer-test", 16)?;
+        state.rings.insert(view, ring);
+        for (keep_ring, kept) in [(true, 1), (false, 0)] {
+            let destroy = KernelToRenderer::DestroyView { view, keep_ring };
+            state
+                .dispatch(&mut writer, destroy, None, &control, Wire::Current)
+                .map_err(|_| "dispatch")?;
+            assert_eq!(state.rings.len(), kept, "keep_ring {keep_ring}");
+        }
+        Ok(())
+    }
+}

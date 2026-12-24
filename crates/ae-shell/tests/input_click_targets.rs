@@ -476,8 +476,8 @@ fn a_persons_input_activates_the_window() -> TestResult {
     Ok(())
 }
 
-/// A page whose serialization is larger than one IPC message opens and takes
-/// input.
+/// A page whose serialization exceeds the old inline answer cap opens, carries
+/// the large answer whole, and keeps taking input.
 #[test]
 fn a_page_of_five_thousand_elements_opens_and_takes_pointer_moves() -> TestResult {
     let mut browser = open(
@@ -488,8 +488,14 @@ fn a_page_of_five_thousand_elements_opens_and_takes_pointer_moves() -> TestResul
     )?;
     let _ = browser.pointer_move(10.0, 20.0, false)?;
     assert_eq!(eval(&mut browser, "moves")?, "1");
-    // An answer too large for the wire is refused, not fatal.
-    assert!(eval(&mut browser, "document.documentElement.outerHTML").is_err());
+    // A large answer is streamed through the bulk path, not fatal.
+    let html = eval(&mut browser, "document.documentElement.outerHTML")?;
+    assert!(
+        html.len() > 64 * 1024,
+        "serialization was cut to {}",
+        html.len()
+    );
+    assert!(html.contains("<span>x</span>"));
     assert_eq!(eval(&mut browser, "moves")?, "1");
     browser.shutdown()?;
     Ok(())

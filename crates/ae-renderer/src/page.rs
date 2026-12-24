@@ -22,9 +22,9 @@ use ae_embed::Embed;
 use ae_ipc_schema::{
     A11yNode, ActivationResult, ActivationTarget, DamageRect, DocumentState, DomOp, DomResult,
     EditableOp, ErrorCode, FocusAction, FocusStop, FrameSeq, GeometryQuery, GeometryReport,
-    ImeKind, KeyKind, MAX_A11Y_NODES, MAX_A11Y_TEXT_BYTES, MAX_EXPR_BYTES, MAX_FIND_MATCHES,
-    MAX_FOCUS_STOPS, MAX_FORM_BODY_BYTES, MAX_STRING_BYTES, NavId, PendingNavigation, PixelFormat,
-    PointerKind, SelectionOp, SelectionReport, ViewId,
+    ImeKind, KeyKind, MAX_A11Y_NODES, MAX_A11Y_TEXT_BYTES, MAX_FIND_MATCHES, MAX_FOCUS_STOPS,
+    MAX_STRING_BYTES, MAX_URL_BYTES, NavId, PendingNavigation, PixelFormat, PointerKind,
+    SelectionOp, SelectionReport, TextSource, ViewId,
 };
 use ae_js_vm::DomHostError;
 use ae_page::render::{
@@ -637,8 +637,8 @@ impl Page {
             .map_err(|err| PageError::new(err.to_string()))?
             .unwrap_or((0.0, 0.0, 0.0, 0.0));
         Ok(Some(HitDescriptor {
-            tag,
-            dom_id,
+            tag: truncate_wire(&tag.to_ascii_lowercase(), MAX_STRING_BYTES),
+            dom_id: truncate_wire(&dom_id, MAX_STRING_BYTES),
             handle: node_handle(target),
             href,
             x: bounds.0,
@@ -665,7 +665,7 @@ impl Page {
             stops.push(FocusStop {
                 id: local.saturating_add(1),
                 handle: node_handle(candidate.slot),
-                label: candidate.label,
+                label: truncate_wire(&candidate.label, MAX_STRING_BYTES),
             });
         }
         Ok(stops)
@@ -923,6 +923,8 @@ impl Page {
             layout_live_document_with_cssom(&document, &options, &overrides, &adopted, &mut cache)
                 .map_err(|err| PageError::new(err.to_string()))?;
         drop(cache);
+        let boxes =
+            BoxIndex::new(&fragment, &document).map_err(|err| PageError::new(err.to_string()))?;
         let focused_slot = document.focused_element();
         let mut out = Vec::new();
         let mut stack: Vec<_> = roots.iter().rev().collect();
@@ -932,14 +934,15 @@ impl Page {
             }
             let slot = slots.get(&node.id).copied();
             let bounds = match slot {
-                Some(target) => slot_bounds(&fragment, &document, target)
+                Some(target) => boxes
+                    .bounds(&document, target)
                     .map_err(|err| PageError::new(err.to_string()))?
                     .unwrap_or((0.0, 0.0, 0.0, 0.0)),
                 None => (0.0, 0.0, 0.0, 0.0),
             };
             let dom_id = slot
                 .and_then(|target| document.attribute(target, "id").ok().flatten())
-                .map(|id| truncate_wire(id, MAX_A11Y_TEXT_BYTES))
+                .map(|id| truncate_wire(id, MAX_STRING_BYTES))
                 .unwrap_or_default();
             out.push(A11yNode {
                 id: node.id,
@@ -984,8 +987,7 @@ impl Page {
                     focused_is_password: false,
                     focused_is_text_entry: false,
                     focused_is_editable: false,
-                    focused_value: String::new(),
-                    selected_text: String::new(),
+                    has_selected_text: false,
                     selected_fragments: 0,
                     hovered_handle: None,
                     active_transitions: false,
@@ -1019,19 +1021,10 @@ impl Page {
                             state.focused_is_text_entry =
                                 is_text_entry_control(document, slot).unwrap_or(false);
                             state.focused_is_editable = document.is_editable(slot).unwrap_or(false);
-                            let value = if matches!(tag.as_str(), "input" | "textarea" | "select") {
-                                document.control_value(slot).unwrap_or_else(|_| {
-                                    document.text_content(slot).unwrap_or_default()
-                                })
-                            } else {
-                                document.text_content(slot).unwrap_or_default()
-                            };
-                            state.focused_value = truncate_wire(&value, MAX_EXPR_BYTES);
                         }
-                        state.selected_text = truncate_wire(
-                            &document.extract_selection().unwrap_or_default(),
-                            MAX_EXPR_BYTES,
-                        );
+                        state.has_selected_text = document
+                            .extract_selection()
+                            .is_ok_and(|text| !text.is_empty());
                         state.hovered_handle = document.hovered_element().map(node_handle);
                         state.active_transitions = document.has_active_transitions();
                         state.pending_animation_events =
@@ -1127,7 +1120,8 @@ impl Page {
                 )
                 .map_err(|err| PageError::new(err.to_string()))?;
                 drop(cache);
-                let bounds = slot_bounds(&fragment, &document, slot)
+                let bounds = BoxIndex::new(&fragment, &document)
+                    .and_then(|boxes| boxes.bounds(&document, slot))
                     .map_err(|err| PageError::new(err.to_string()))?;
                 Ok(DomResult::Geometry(match bounds {
                     Some((x, y, width, height)) => GeometryReport {
@@ -1150,6 +1144,12 @@ impl Page {
             }
             DomOp::Selection(op) => {
                 let extract = matches!(op, SelectionOp::Extract);
+                // Dragging a selection runs this for every pointer move, so the
+                // text is extracted only for the operations that hand it out.
+                let reports_text = matches!(
+                    op,
+                    SelectionOp::SelectTextById { .. } | SelectionOp::Extract
+                );
                 let (changed, copied_text) = self
                     .embed
                     .with_document_mut(|document| -> Result<(bool, String), DomError> {
@@ -1229,17 +1229,19 @@ impl Page {
                 } else {
                     None
                 };
-                let selected_text = control.unwrap_or_else(|| {
-                    self.embed
-                        .document()
-                        .and_then(|document| document.extract_selection().ok())
-                        .unwrap_or_default()
-                });
+                let selected_text = if reports_text {
+                    match control {
+                        Some(text) => text,
+                        None => self.read_text(TextSource::Selection)?,
+                    }
+                } else {
+                    String::new()
+                };
                 let highlighted_fragments = self.selection_highlight_count()?;
                 Ok(DomResult::Selection(SelectionReport {
                     changed,
-                    selected_text: truncate_wire(&selected_text, MAX_EXPR_BYTES),
-                    copied_text: truncate_wire(&copied_text, MAX_EXPR_BYTES),
+                    selected_text,
+                    copied_text,
                     highlighted_fragments,
                 }))
             }
@@ -1256,7 +1258,7 @@ impl Page {
             DomOp::Activate(target) => {
                 let to_activation =
                     |submission: ae_dom::FormSubmission| -> Result<ActivationResult, DomError> {
-                        if submission.action.len() > MAX_STRING_BYTES {
+                        if submission.action.len() > MAX_URL_BYTES {
                             return Err(DomError::InvalidState);
                         }
                         let method = match submission.method {
@@ -1268,17 +1270,11 @@ impl Page {
                             SubmitEncoding::TextPlain => 1,
                             SubmitEncoding::MultipartUnsupported => 2,
                         };
-                        let body = match submission.body {
-                            Some(body) if body.len() > MAX_FORM_BODY_BYTES => {
-                                return Err(DomError::InvalidState);
-                            }
-                            other => other,
-                        };
                         Ok(ActivationResult::Form {
                             action: submission.action,
                             method,
                             encoding,
-                            body,
+                            body: submission.body,
                         })
                     };
                 let clicked = self.clicked.take();
@@ -1337,7 +1333,7 @@ impl Page {
                                 }
                                 if let Some((href, target)) = link_target_at(document, slot)? {
                                     let href = against_base_element(document, href);
-                                    if href.len() > MAX_STRING_BYTES
+                                    if href.len() > MAX_URL_BYTES
                                         || target
                                             .as_ref()
                                             .is_some_and(|value| value.len() > MAX_STRING_BYTES)
@@ -1428,19 +1424,23 @@ impl Page {
                         collect_element_text(document, slot)
                     })
                     .map_err(|err| PageError::new(err.to_string()))?;
-                Ok(DomResult::Text {
-                    text: truncate_wire(&text, MAX_EXPR_BYTES),
-                })
+                Ok(DomResult::Text { text })
             }
+            DomOp::ReadText(source) => Ok(DomResult::Text {
+                text: self.read_text(source)?,
+            }),
             DomOp::TakeNavigation => {
-                let pending =
-                    self.embed
-                        .take_pending_navigation()
-                        .map(|pending| PendingNavigation {
-                            url: truncate_wire(&pending.url, MAX_STRING_BYTES),
-                            replace: pending.replace,
-                            reload: pending.reload,
-                        });
+                // A URL past the limit cannot be fetched, and a shortened one
+                // would name a different resource.
+                let pending = self
+                    .embed
+                    .take_pending_navigation()
+                    .filter(|pending| pending.url.len() <= MAX_URL_BYTES)
+                    .map(|pending| PendingNavigation {
+                        url: pending.url,
+                        replace: pending.replace,
+                        reload: pending.reload,
+                    });
                 Ok(DomResult::Navigation { pending })
             }
         }
@@ -1535,6 +1535,23 @@ impl Page {
                     .unwrap_or_default(),
             )
         })))
+    }
+
+    /// Reads one text of unbounded size out of the live document.
+    fn read_text(&mut self, source: TextSource) -> Result<String, PageError> {
+        self.embed
+            .with_document_mut(|document| match source {
+                TextSource::FocusedValue => match document.focused_element() {
+                    Some(slot) => document
+                        .control_value(slot)
+                        .or_else(|_| document.text_content(slot)),
+                    None => Ok(String::new()),
+                },
+                // No selection reads as no text.
+                TextSource::Selection => Ok(document.extract_selection().unwrap_or_default()),
+                TextSource::Document => document.session_html(),
+            })
+            .map_err(|err| PageError::new(err.to_string()))
     }
 
     fn selection_highlight_count(&self) -> Result<u16, PageError> {
@@ -2058,16 +2075,19 @@ fn find_text_matches(
             let raw = document.character_data(slot)?;
             let lower = raw.to_ascii_lowercase();
             let mut offset = 0_usize;
+            // UTF-16 units before `counted`, carried from match to match.
+            let (mut counted, mut units) = (0_usize, 0_usize);
             while let Some(found) = lower[offset..].find(query_lower) {
                 if matches.len() >= MAX_FIND_MATCHES {
                     break;
                 }
                 let start_byte = offset + found;
                 let end_byte = start_byte + query_lower.len();
-                let start_u16 =
-                    u32::try_from(raw[..start_byte].encode_utf16().count()).unwrap_or(u32::MAX);
-                let end_u16 =
-                    u32::try_from(raw[..end_byte].encode_utf16().count()).unwrap_or(u32::MAX);
+                units += raw[counted..start_byte].encode_utf16().count();
+                counted = start_byte;
+                let length = raw[start_byte..end_byte].encode_utf16().count();
+                let start_u16 = u32::try_from(units).unwrap_or(u32::MAX);
+                let end_u16 = u32::try_from(units + length).unwrap_or(u32::MAX);
                 matches.push((node_handle(slot), start_u16, end_u16));
                 offset = end_byte.max(offset + 1);
             }
@@ -2178,6 +2198,16 @@ fn element_border_box(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
     }
 }
 
+fn hit_target_node(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
+    if fragment.box_pseudo.is_some() {
+        return None;
+    }
+    if matches!(fragment.kind, ae_layout::FragmentKind::Text) {
+        return fragment.node;
+    }
+    element_border_box(fragment)
+}
+
 fn collect_border_boxes(
     fragment: &ae_layout::Fragment,
     target: NodeSlot,
@@ -2202,16 +2232,6 @@ fn collect_text_boxes(
     for child in &fragment.children {
         collect_text_boxes(child, owner, out);
     }
-}
-
-fn hit_target_node(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
-    if fragment.box_pseudo.is_some() {
-        return None;
-    }
-    if matches!(fragment.kind, ae_layout::FragmentKind::Text) {
-        return fragment.node;
-    }
-    element_border_box(fragment)
 }
 
 fn collect_inline_descendant_boxes(
@@ -2295,6 +2315,100 @@ fn slot_bounds(
         (x1 - x0) as f32,
         (y1 - y0).max(0.0) as f32,
     )))
+}
+
+/// The box around a set of fragments, as `(x0, y0, x1, y1)`.
+type Extents = HashMap<NodeSlot, (f64, f64, f64, f64)>;
+
+fn extend(extents: &mut Extents, slot: NodeSlot, rect: ae_layout::PhysicalRect) {
+    let (x1, y1) = (rect.x + rect.width, rect.y + rect.height);
+    extents
+        .entry(slot)
+        .and_modify(|all| {
+            *all = (
+                all.0.min(rect.x),
+                all.1.min(rect.y),
+                all.2.max(x1),
+                all.3.max(y1),
+            );
+        })
+        .or_insert((rect.x, rect.y, x1, y1));
+}
+
+/// Where every node of one layout is, gathered in one walk so that asking about
+/// each node of a large page costs no walk of its own.
+struct BoxIndex {
+    /// The border boxes of each element.
+    own: Extents,
+    /// The text fragments each node owns.
+    text: Extents,
+    /// What each node and its descendants paint, for elements with no box.
+    descendants: Extents,
+}
+
+impl BoxIndex {
+    fn new(fragment: &ae_layout::Fragment, document: &Document) -> Result<Self, DomError> {
+        let mut index = Self {
+            own: Extents::new(),
+            text: Extents::new(),
+            descendants: Extents::new(),
+        };
+        index.add(fragment, document)?;
+        Ok(index)
+    }
+
+    fn add(&mut self, fragment: &ae_layout::Fragment, document: &Document) -> Result<(), DomError> {
+        if let Some(element) = element_border_box(fragment) {
+            extend(&mut self.own, element, fragment.rect);
+        }
+        if matches!(fragment.kind, ae_layout::FragmentKind::Text)
+            && let Some(owner) = fragment.node
+        {
+            extend(&mut self.text, owner, fragment.rect);
+        }
+        if fragment.rect.width > 0.0 && fragment.rect.height > 0.0 {
+            let mut next = hit_target_node(fragment);
+            // Bounded like every ancestor walk over an untrusted tree.
+            for _ in 0..256 {
+                let Some(node) = next else { break };
+                extend(&mut self.descendants, node, fragment.rect);
+                next = match document.parent(node)? {
+                    Some(parent) => Some(parent),
+                    None => document.shadow_host(node)?,
+                };
+            }
+        }
+        for child in &fragment.children {
+            self.add(child, document)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn bounds(
+        &self,
+        document: &Document,
+        slot: NodeSlot,
+    ) -> Result<Option<(f32, f32, f32, f32)>, DomError> {
+        if !document.is_connected(slot)? {
+            return Ok(None);
+        }
+        let found = if document.node_type(slot)? == 3 {
+            document
+                .parent(slot)?
+                .and_then(|parent| self.text.get(&parent).or_else(|| self.own.get(&parent)))
+        } else {
+            self.own.get(&slot).or_else(|| self.descendants.get(&slot))
+        };
+        Ok(found.map(|&(x0, y0, x1, y1)| {
+            (
+                x0 as f32,
+                y0 as f32,
+                (x1 - x0) as f32,
+                (y1 - y0).max(0.0) as f32,
+            )
+        }))
+    }
 }
 
 /// Directory of a `file:` document, for its relative subresources.
@@ -2798,6 +2912,134 @@ mod tests {
         assert_eq!(
             stops.first().map(|stop| stop.label.as_str()),
             Some("input#search")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focus_stop_labels_fit_the_wire_for_long_ids() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{NavId, ViewId};
+        use ae_ipc_schema::{FocusStop, RendererToKernel, encode_renderer_message};
+
+        let id = "i".repeat(5000);
+        let (mut page, _) = loaded(&format!("<!doctype html><body><button id={id}>b</button>"))?;
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        assert_eq!(stops.len(), 1);
+        let label = &stops[0].label;
+        assert_eq!(label.len(), super::MAX_STRING_BYTES);
+        assert!(label.starts_with("button#"));
+        let view = ViewId::new(1).ok_or("view id")?;
+        encode_renderer_message(&RendererToKernel::FocusablesDone {
+            view,
+            nav: NavId::new(1),
+            request: 1,
+            stops: vec![FocusStop {
+                id: 1,
+                handle: stops[0].handle,
+                label: label.clone(),
+            }],
+        })?;
+        let nodes = page.accessibility().map_err(|error| error.to_string())?;
+        let long = nodes
+            .iter()
+            .find(|node| !node.dom_id.is_empty())
+            .ok_or("button missing from the accessibility tree")?;
+        assert_eq!(long.dom_id.len(), super::MAX_STRING_BYTES);
+        encode_renderer_message(&RendererToKernel::AccessibilityDone {
+            view,
+            nav: NavId::new(1),
+            request: 1,
+            nodes,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn many_focus_stops_are_gathered_in_one_layout_pass() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::fmt::Write as _;
+        use std::time::{Duration, Instant};
+
+        let mut html = String::from("<!doctype html><body>");
+        for index in 0..2000 {
+            write!(html, "<button id=b{index}>b</button>")?;
+        }
+        let (mut page, _) = loaded(&html)?;
+        let started = Instant::now();
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        let elapsed = started.elapsed();
+        assert_eq!(stops.len(), 2000);
+        assert_eq!(stops[0].label, "button#b0");
+        assert_eq!(stops[1999].label, "button#b1999");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "focus scan took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_fieldset_optgroup_and_option_are_not_focus_stops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><body>
+            <fieldset id="fs-on" tabindex="0"><legend>on</legend></fieldset>
+            <fieldset id="fs-off" disabled tabindex="0"><legend>off</legend></fieldset>
+            <fieldset id="fs-wrap" disabled>
+                <legend><button id="legend-ok">l</button></legend>
+                <button id="barred-btn">b</button>
+            </fieldset>
+            <select id="sel" multiple>
+                <optgroup id="og-on" tabindex="0" label="on">
+                    <option id="opt-on" tabindex="0">one</option>
+                </optgroup>
+                <optgroup id="og-off" disabled tabindex="0" label="off">
+                    <option id="opt-off-option" tabindex="0">two</option>
+                </optgroup>
+                <option id="opt-off" disabled tabindex="0">three</option>
+            </select>
+        </body>"#;
+        let (mut page, _) = loaded(html)?;
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        let labels: Vec<&str> = stops.iter().map(|stop| stop.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "fieldset#fs-on",
+                "button#legend-ok",
+                "select#sel",
+                "optgroup#og-on",
+                "option#opt-on"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focus_stop_order_matches_tabindex_and_document_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><body>
+            <input id="zero-first">
+            <button id="disabled-btn" disabled>Disabled</button>
+            <input id="neg" tabindex="-1">
+            <div hidden><button id="hidden-btn">Hidden</button></div>
+            <button id="pos-two" tabindex="2">Second</button>
+            <input id="pos-one" tabindex="1">
+            <input id="weird" tabindex=" 3x">
+            <a id="kbd" href="https://example.test/">link</a>
+            <span id="empty" tabindex="0"></span>
+        "</body>"#;
+        let (mut page, _) = loaded(html)?;
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        let labels: Vec<&str> = stops.iter().map(|stop| stop.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "input#pos-one",
+                "button#pos-two",
+                "input#weird",
+                "input#zero-first",
+                "a#kbd"
+            ]
         );
         Ok(())
     }

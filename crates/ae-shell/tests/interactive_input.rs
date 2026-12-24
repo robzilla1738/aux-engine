@@ -1037,3 +1037,28 @@ fn a_click_on_empty_space_is_not_a_successful_interaction() -> TestResult {
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn the_preload_runtime_leaves_a_standards_mode_document_in_standards_mode() -> TestResult {
+    for html in [
+        "<!doctype html><p>no head tag</p>",
+        "  <!-- banner -->\n<!DOCTYPE html>\n<p>comment first</p>",
+    ] {
+        let mut browser = InteractiveBrowser::open(
+            HostSurface::Headless {
+                width: 320,
+                height: 240,
+            },
+            launcher(),
+            "https://mode.test/page",
+            html,
+        )?;
+        let root = browser.root_frame();
+        assert_eq!(
+            browser.evaluate_in_frame(root, "document.compatMode + ':' + window.__aeShim")?,
+            "CSS1Compat:1",
+            "{html}"
+        );
+    }
+    Ok(())
+}

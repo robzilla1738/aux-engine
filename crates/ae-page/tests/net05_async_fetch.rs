@@ -27,6 +27,7 @@ struct TestServer {
     chunk2_sent: Arc<AtomicBool>,
     beacon_hits: Arc<AtomicUsize>,
     abort_disconnected: Arc<AtomicBool>,
+    flood_written: Arc<AtomicUsize>,
     delays: Arc<DelayLog>,
 }
 
@@ -86,6 +87,7 @@ impl TestServer {
         let gathered = Arc::new(AtomicUsize::new(0));
         let beacon_hits = Arc::new(AtomicUsize::new(0));
         let abort_disconnected = Arc::new(AtomicBool::new(false));
+        let flood_written = Arc::new(AtomicUsize::new(0));
         let delays = Arc::new(DelayLog::default());
 
         let stop_bg = Arc::clone(&stop);
@@ -94,6 +96,7 @@ impl TestServer {
         let ga_bg = gathered;
         let bh_bg = Arc::clone(&beacon_hits);
         let ab_bg = Arc::clone(&abort_disconnected);
+        let fw_bg = Arc::clone(&flood_written);
         let de_bg = Arc::clone(&delays);
 
         thread::spawn(move || {
@@ -108,9 +111,10 @@ impl TestServer {
                             let ga = Arc::clone(&ga_bg);
                             let bh = Arc::clone(&bh_bg);
                             let ab = Arc::clone(&ab_bg);
+                            let fw = Arc::clone(&fw_bg);
                             let de = Arc::clone(&de_bg);
                             thread::spawn(move || {
-                                handle_conn(stream, &c1, &c2, &ga, &bh, &ab, &de);
+                                handle_conn(stream, &c1, &c2, &ga, &bh, &ab, &fw, &de);
                             });
                         }
                         Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -130,11 +134,13 @@ impl TestServer {
             chunk2_sent,
             beacon_hits,
             abort_disconnected,
+            flood_written,
             delays,
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_conn(
     mut stream: std::net::TcpStream,
     chunk1_read: &AtomicBool,
@@ -142,6 +148,7 @@ fn handle_conn(
     gathered: &AtomicUsize,
     beacon_hits: &AtomicUsize,
     abort_disconnected: &AtomicBool,
+    flood_written: &AtomicUsize,
     delays: &DelayLog,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -234,6 +241,11 @@ fn handle_conn(
         return;
     }
 
+    if path == "/flood" || path == "/large" {
+        serve_flood(&mut stream, path, flood_written);
+        return;
+    }
+
     if path == "/beacon" {
         thread::sleep(Duration::from_millis(60));
         beacon_hits.fetch_add(1, Ordering::AcqRel);
@@ -245,6 +257,28 @@ fn handle_conn(
 
     let _ = stream
         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+}
+
+fn serve_flood(stream: &mut std::net::TcpStream, path: &str, flood_written: &AtomicUsize) {
+    let total = if path == "/flood" { 16 << 20 } else { 2 << 20 };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let chunk = vec![b'x'; 64 << 10];
+    let mut sent = 0usize;
+    while sent < total {
+        let n = (total - sent).min(chunk.len());
+        if stream.write_all(&chunk[..n]).is_err() {
+            break;
+        }
+        sent += n;
+        if path == "/flood" {
+            flood_written.fetch_add(n, Ordering::AcqRel);
+        }
+    }
 }
 
 fn serve_delay(
@@ -609,5 +643,77 @@ fn send_beacon_is_non_blocking_and_enforces_keepalive_budget() -> TestResult {
     assert_eq!(event_loop.window().eval("b3")?.value, "true");
     let _ = event_loop.pump(256)?;
     assert_eq!(server.beacon_hits.load(Ordering::Acquire), 2);
+    Ok(())
+}
+
+#[test]
+fn an_unread_fetch_body_stops_the_producer_at_the_credit_window() -> TestResult {
+    let server = TestServer::start()?;
+    let mut event_loop = setup_loop(&server.origin)?;
+    event_loop.window().eval(&format!(
+        "var floodStatus = 0;
+         fetch('{}/flood').then(function(r) {{ floodStatus = r.status; }});",
+        server.origin
+    ))?;
+    let deadline = Instant::now() + PATIENCE;
+    while Instant::now() < deadline {
+        let _ = event_loop.window().poll_networking()?;
+        if event_loop.window().eval("floodStatus")?.value == "200" {
+            break;
+        }
+        let _ = event_loop
+            .window()
+            .wait_for_networking(Duration::from_millis(2));
+    }
+    assert_eq!(event_loop.window().eval("floodStatus")?.value, "200");
+    let settle = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < settle {
+        let _ = event_loop.window().poll_networking()?;
+        let _ = event_loop
+            .window()
+            .wait_for_networking(Duration::from_millis(5));
+    }
+    let written = server.flood_written.load(Ordering::Acquire);
+    assert!(written > 0, "the server sent nothing");
+    assert!(
+        written < 16 << 20,
+        "the server sent all {written} bytes with no reader"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_large_streamed_fetch_body_arrives_whole() -> TestResult {
+    let server = TestServer::start()?;
+    let mut event_loop = setup_loop(&server.origin)?;
+    event_loop.window().eval(&format!(
+        "var bodyLength = -1;
+         var bodyError = '';
+         fetch('{}/large').then(function(r) {{ return r.arrayBuffer(); }}).then(
+           function(b) {{ bodyLength = b.byteLength; }},
+           function(e) {{ bodyError = String(e); }});",
+        server.origin
+    ))?;
+    let deadline = Instant::now() + 2 * PATIENCE;
+    while Instant::now() < deadline {
+        let _ = event_loop.window().poll_networking()?;
+        let done = event_loop.window().eval("bodyLength")?.value != "-1";
+        let failed = event_loop.window().eval("bodyError")?.value;
+        if done || !failed.is_empty() {
+            break;
+        }
+        let _ = event_loop
+            .window()
+            .wait_for_networking(Duration::from_millis(2));
+    }
+    assert_eq!(
+        event_loop.window().eval("bodyError")?.value,
+        "",
+        "large body fetch failed"
+    );
+    assert_eq!(
+        event_loop.window().eval("bodyLength")?.value,
+        (2 << 20).to_string()
+    );
     Ok(())
 }

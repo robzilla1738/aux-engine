@@ -90,12 +90,14 @@ pub const WINDOW_LOAD_SCRIPT: &str = "\
   } catch (e) {}\
 })()";
 
-/// Copies element ids onto `window` when that name is still free.
+/// Legacy loop that copied element ids onto `window` as own properties.
 ///
-/// Spec: WHATWG HTML §7.3.3 (named access on the `Window` object). A classic
-/// script's bare `target` reads that property. The realm global does not
-/// perform the lookup, so the host publishes the ids that exist now. An own or
-/// inherited property of the same name is left alone.
+/// Spec: WHATWG HTML §7.3.3 (named access on the `Window` object). The realm
+/// global resolves live document ids directly for both string and canonical
+/// numeric property keys, so evaluating this loop no longer publishes anything
+/// for elements in the current document. It remains available for embedders
+/// that still evaluate it; an own or inherited property of the same name is
+/// left alone.
 pub const WINDOW_NAMED_ELEMENTS: &str = "\
 (function () {\
   try {\

@@ -1970,6 +1970,75 @@ mod tests {
         decode(&render_html(&html, &options(200.0))?)
     }
 
+    /// A page's commands grow with its text runs, not with the boxes decorating
+    /// them or the dashes their lines break into.
+    #[test]
+    fn deeply_nested_decorations_add_no_commands() -> TestResult {
+        let commands = |style: &str, depth: usize| -> Result<usize, Box<dyn Error>> {
+            let html = format!(
+                "<!doctype html><style>u {{ text-decoration-style: {style} }}</style>{}{}{}",
+                "<u>".repeat(depth),
+                "<span>word </span>".repeat(40),
+                "</u>".repeat(depth)
+            );
+            Ok(render_html(&html, &options(200.0))?
+                .diagnostics
+                .scene_commands)
+        };
+        for style in ["solid", "double", "dotted", "wavy"] {
+            let shallow = commands(style, 1)?;
+            // A line command and a glyph command for each word.
+            assert_eq!(shallow, 80, "{style}");
+            assert_eq!(commands(style, 60)?, shallow, "{style}");
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.7 and Appendix B: vertical Japanese is
+    /// underlined on the right unless the page says otherwise, and turned text
+    /// has one under side whatever it says.
+    #[test]
+    fn a_vertical_underline_takes_its_side_from_the_language_and_the_property() -> TestResult {
+        let page = |lang: &str, rules: &str| {
+            decorated_page(
+                &format!("div {{ writing-mode: vertical-rl; height: 80px }} {rules}"),
+                &format!("<div lang=\"{lang}\"><u>MMMM</u></div>"),
+            )
+        };
+        let right = page("en", "u { text-underline-position: right }")?;
+        let left = page("en", "")?;
+        assert!(!right.same_pixels(&left));
+        assert!(page("ja-JP", "")?.same_pixels(&right));
+        assert!(page("zh", "")?.same_pixels(&left));
+        assert!(page("ja", "u { text-underline-position: left }")?.same_pixels(&left));
+        for turned in [
+            "div { writing-mode: sideways-rl }",
+            "div { writing-mode: sideways-lr }",
+            "div { text-orientation: sideways }",
+        ] {
+            assert!(
+                page("ja", turned)?.same_pixels(&page("en", turned)?),
+                "{turned}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Values 4 §6: a zero length needs no unit.
+    #[test]
+    fn a_unitless_zero_underline_offset_keeps_the_underline() -> TestResult {
+        let page = |offset: &str| {
+            decorated_page(
+                &format!("u {{ text-underline-offset: {offset} }}"),
+                "<u>MMMM</u>",
+            )
+        };
+        let unitless = page("0")?;
+        assert!(unitless.same_pixels(&page("0px")?));
+        assert!(!unitless.same_pixels(&decorated_page("", "MMMM")?));
+        Ok(())
+    }
+
     /// Spec: CSS Text Decoration 4 §2.1 and §5.1.
     #[test]
     fn an_ancestors_underline_paints_over_a_descendants_background() -> TestResult {

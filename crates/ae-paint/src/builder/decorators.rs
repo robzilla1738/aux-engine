@@ -12,7 +12,7 @@
 //!
 //! Spec: CSS Text Decoration 4 §2 and §2.1.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
@@ -30,6 +30,8 @@ struct Link {
     depth: usize,
     /// Depth of the nearest box at or above it that specifies a color.
     color_depth: Option<usize>,
+    /// The box's language puts an `auto` vertical underline on the right.
+    underline_right: bool,
 }
 
 /// What one element passes down to the text below it.
@@ -41,6 +43,8 @@ struct Reaching {
     block: Option<usize>,
     depth: usize,
     color_depth: Option<usize>,
+    /// The element's language puts an `auto` vertical underline on the right.
+    underline_right: bool,
 }
 
 /// Everything that decides the lines a run takes from its ancestors. Runs with
@@ -61,7 +65,16 @@ pub(super) struct Decorating {
     pub(super) style: Arc<ComputedStyle>,
     /// The style whose font places the line.
     pub(super) metrics: Arc<ComputedStyle>,
+    /// Names the pair of styles, which every chain through the box shares.
+    /// `None` when `::first-line` recolored the box for this chain.
+    pub(super) id: Option<BoxId>,
+    /// The box's language puts an `auto` vertical underline on the right.
+    pub(super) underline_right: bool,
 }
+
+/// A decorating box, and the block style whose font places its lines if that is
+/// not its own.
+pub(super) type BoxId = (usize, Option<usize>);
 
 /// The text run whose decorating boxes are being recorded.
 #[derive(Debug, Clone, Copy)]
@@ -86,14 +99,16 @@ pub struct TextDecorators {
     elements: HashMap<NodeSlot, Reaching>,
     runs: HashMap<NodeSlot, (usize, Option<usize>)>,
     first_line: HashMap<NodeSlot, (NodeSlot, Rgba)>,
+    /// Runs whose language puts an `auto` vertical underline on the right.
+    underline_right: HashSet<NodeSlot>,
 }
 
 impl TextDecorators {
     /// Records the boxes above `run` whose decorations reach it. The run's own
     /// decorations come from its style and are not recorded here.
     ///
-    /// `parent` is the flat-tree parent of an element and `style` its computed
-    /// style.
+    /// `parent` is the flat-tree parent of an element, `style` its computed
+    /// style, and `language` the language it declares itself, if any.
     ///
     /// Spec: CSS Text Decoration 4 §2.1: decorations reach all in-flow
     /// descendants, and not floats, out-of-flow boxes, or the contents of
@@ -103,7 +118,16 @@ impl TextDecorators {
         run: DecoratedRun<'_>,
         parent: impl Fn(NodeSlot) -> Option<NodeSlot>,
         style: impl Fn(NodeSlot) -> Option<Arc<ComputedStyle>>,
+        language: impl Fn(NodeSlot) -> Option<String>,
     ) {
+        // Spec: CSS Text Decoration 4 §2.7: `auto` may take the side the text's
+        // language calls for, which the run's own lines need too.
+        if self
+            .reaching(run.element, &parent, &style, &language)
+            .underline_right
+        {
+            self.underline_right.insert(run.fragment);
+        }
         // An inside marker is inline content of its list item; an outside
         // one hangs out of the flow (CSS Lists 3 §3.3).
         if run.pseudo == Some(BoxPseudo::Marker)
@@ -124,13 +148,13 @@ impl TextDecorators {
             return;
         }
         if let Some(node) = start {
-            let reaching = self.reaching(node, &parent, &style);
+            let reaching = self.reaching(node, &parent, &style, &language);
             let Some(link) = reaching.link else {
                 return;
             };
             // Text directly in a block is in that block's formatting context.
             let block = if run.pseudo.is_none() && is_block(run.style) {
-                self.reaching(run.element, &parent, &style).block
+                self.reaching(run.element, &parent, &style, &language).block
             } else {
                 reaching.block
             };
@@ -146,6 +170,12 @@ impl TextDecorators {
     /// inline box inherits from `::first-line`.
     pub fn set_first_line_color(&mut self, fragment: NodeSlot, originating: NodeSlot, color: Rgba) {
         self.first_line.insert(fragment, (originating, color));
+    }
+
+    /// Whether the language of `fragment` puts an `auto` vertical underline on
+    /// the right.
+    pub(super) fn underline_right(&self, fragment: NodeSlot) -> bool {
+        self.underline_right.contains(&fragment)
     }
 
     /// The key of the lines `fragment` takes from its ancestors, if any.
@@ -173,12 +203,15 @@ impl TextDecorators {
         let block = key.block.and_then(|index| self.blocks.get(index));
         let mut boxes = Vec::new();
         let mut next = Some(key.link);
-        while let Some(link) = next.and_then(|index| self.links.get(index)) {
+        while let Some((index, link)) = next.and_then(|index| Some((index, self.links.get(index)?)))
+        {
+            let mut recolored = false;
             let style = match key.first_line {
                 Some((origin, bits))
                     if link.depth >= origin
                         && link.color_depth.is_none_or(|depth| depth <= origin) =>
                 {
+                    recolored = true;
                     let [r, g, b, a] = bits.map(f32::from_bits);
                     let mut style = (*link.style).clone();
                     style
@@ -188,10 +221,15 @@ impl TextDecorators {
                 }
                 _ => Arc::clone(&link.style),
             };
-            let metrics = block
-                .filter(|_| is_block(&link.style))
-                .map_or_else(|| Arc::clone(&style), Arc::clone);
-            boxes.push(Decorating { style, metrics });
+            let placed_by = block.filter(|_| is_block(&link.style));
+            let id = (!recolored).then(|| (index, placed_by.and(key.block)));
+            let metrics = placed_by.map_or_else(|| Arc::clone(&style), Arc::clone);
+            boxes.push(Decorating {
+                style,
+                metrics,
+                id,
+                underline_right: link.underline_right,
+            });
             next = link.outer;
         }
         boxes.reverse();
@@ -205,6 +243,7 @@ impl TextDecorators {
         node: NodeSlot,
         parent: &impl Fn(NodeSlot) -> Option<NodeSlot>,
         style: &impl Fn(NodeSlot) -> Option<Arc<ComputedStyle>>,
+        language: &impl Fn(NodeSlot) -> Option<String>,
     ) -> Reaching {
         let mut pending = Vec::new();
         let mut current = Some(node);
@@ -224,6 +263,9 @@ impl TextDecorators {
         }
         while let Some((node, computed)) = pending.pop() {
             outer.depth += 1;
+            if let Some(tag) = language(node) {
+                outer.underline_right = underlines_right(&tag);
+            }
             if let Some(style) = computed {
                 if style.specifies_concrete_color() {
                     outer.color_depth = Some(outer.depth);
@@ -238,6 +280,7 @@ impl TextDecorators {
                         outer: outer.link,
                         depth: outer.depth,
                         color_depth: outer.color_depth,
+                        underline_right: outer.underline_right,
                     });
                     outer.link = Some(self.links.len() - 1);
                 }
@@ -246,6 +289,16 @@ impl TextDecorators {
         }
         outer
     }
+}
+
+/// Whether vertical text of the language `tag` is underlined on the right.
+///
+/// Spec: CSS Text Decoration 4 Appendix B: Japanese, Korean, and Mongolian.
+fn underlines_right(tag: &str) -> bool {
+    let primary = tag.split('-').next().unwrap_or_default();
+    ["ja", "ko", "mn"]
+        .iter()
+        .any(|language| primary.eq_ignore_ascii_case(language))
 }
 
 /// Whether the box is something other than an inline box.
@@ -330,6 +383,7 @@ mod tests {
             },
             |node| node.raw_index().checked_sub(1).map(slot),
             |node| styles.get(node.index()).cloned(),
+            |_| None,
         );
         decorators
             .key(fragment)

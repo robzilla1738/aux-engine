@@ -1134,29 +1134,3 @@ fn axis_aligned_fractional_sprite_paths_match_general_bilinear() -> Result<(), R
     }
     Ok(())
 }
-
-#[test]
-fn a_stacked_rect_draws_what_that_many_solid_rects_draw() -> Result<(), RasterError> {
-    let rect = Rect::new(1.25, 2.5, 20.75, 4.0)?;
-    let color = LinearColor::new(0.1, 0.4, 0.8, 0.6)?;
-    let scene = |commands| DisplayScene::new(32, 8, LinearColor::WHITE, commands);
-    let single = DisplayCommand::SolidRect {
-        rect,
-        color,
-        clip: None,
-    };
-    let apart = scene(vec![single; 7])?;
-    let stacked = scene(vec![DisplayCommand::StackedRect {
-        rect,
-        color,
-        clip: None,
-        layers: 7,
-    }])?;
-    assert_eq!(
-        CpuRasterizer::new().rasterize(&apart)?,
-        CpuRasterizer::new().rasterize(&stacked)?
-    );
-    let fast = FastCpuRasterizer::new();
-    assert_eq!(fast.rasterize(&apart)?, fast.rasterize(&stacked)?);
-    Ok(())
-}

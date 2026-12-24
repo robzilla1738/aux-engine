@@ -13,7 +13,8 @@ use crate::color::PremulLinearColor;
 use crate::color::blend_srgb;
 use crate::color::srgb_decode;
 use crate::color::srgb_encode;
-use crate::geometry::Rect;
+use crate::decoration::{LineSet, LineSpan};
+use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::FillRule;
 use crate::path::Path;
 use crate::scene::BlendMode;
@@ -37,6 +38,16 @@ impl PixelBounds {
             y0: self.y0.min(other.y0),
             x1: self.x1.max(other.x1),
             y1: self.y1.max(other.y1),
+        }
+    }
+
+    /// The same pixels as a rectangle.
+    pub(super) fn to_rect(self) -> Rect {
+        Rect {
+            x0: exact_u32_to_f32(self.x0),
+            y0: exact_u32_to_f32(self.y0),
+            x1: exact_u32_to_f32(self.x1),
+            y1: exact_u32_to_f32(self.y1),
         }
     }
 
@@ -206,6 +217,25 @@ fn effective_rect_bounds(
     PixelBounds::new(x0, y0, x1, y1)
 }
 
+/// Pixels decoration lines can touch, with a pixel around them for
+/// anti-aliased edges.
+pub(super) fn text_line_bounds(
+    lines: &LineSet,
+    span: &LineSpan,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<PixelBounds> {
+    let bounds = lines.bounds(span)?;
+    let padded = Rect {
+        x0: bounds.x0 - 1.0,
+        y0: bounds.y0 - 1.0,
+        x1: bounds.x1 + 1.0,
+        y1: bounds.y1 + 1.0,
+    };
+    effective_rect_bounds(padded, clip, width, height)
+}
+
 fn path_pixel_bounds(
     path: &Path,
     clip: Option<Rect>,
@@ -262,14 +292,14 @@ pub(super) fn command_pixel_bounds(
     height: u32,
 ) -> Result<(Option<PixelBounds>, bool), RasterError> {
     match command {
-        DisplayCommand::SolidRect { rect, color, clip }
-        | DisplayCommand::StackedRect {
-            rect, color, clip, ..
-        } => {
+        DisplayCommand::SolidRect { rect, color, clip } => {
             let bounds = (color.a > 0.0)
                 .then(|| effective_rect_bounds(*rect, *clip, width, height))
                 .flatten();
             Ok((bounds, false))
+        }
+        DisplayCommand::TextLines { lines, span, clip } => {
+            Ok((text_line_bounds(lines, span, *clip, width, height), false))
         }
         DisplayCommand::LinearGradientRect { rect, clip, .. } => {
             Ok((effective_rect_bounds(*rect, *clip, width, height), false))

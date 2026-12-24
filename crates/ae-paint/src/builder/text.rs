@@ -83,6 +83,8 @@
 //! CSS Color 4 §3.1 and §4.4 (initial color, `currentcolor`), CSS 2.2 §11.2
 //! (`visibility`), and Aux Engine SPEC §13.
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
@@ -95,7 +97,7 @@ use ae_raster::{Color, LinearColor, Rect};
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
-use super::decorators::Decorating;
+use super::decorators::{BoxId, Decorating};
 use crate::display::{DisplayItem, DisplayItemKind};
 use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
 
@@ -200,6 +202,29 @@ pub struct TextDecoration {
     /// The decorating box's face, whose metrics `auto` values use, when it is
     /// an ancestor of the run. `None` is the run's own face.
     pub face: Option<Arc<FontFaceId>>,
+    /// The box asks for `text-underline-position: right`, which in vertical
+    /// typographic mode puts its underline on the right and its overline on the
+    /// left.
+    pub underline_right: bool,
+}
+
+/// Which way a run's decoration lines lie.
+///
+/// Spec: CSS Writing Modes 4 §4.1 and §6; CSS Text Decoration 4 §2.7.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LineOrientation {
+    /// Across the page, under the text's baseline.
+    #[default]
+    Horizontal,
+    /// Down a column set in vertical typographic mode. The under side is on the
+    /// left unless the decorating box asks for the right.
+    Column,
+    /// Down a column of text turned clockwise, under side on the left, as
+    /// `sideways-rl` and `text-orientation: sideways` set it.
+    SidewaysUnderLeft,
+    /// Down a column of text turned counterclockwise, under side on the right,
+    /// as `sideways-lr` sets it.
+    SidewaysUnderRight,
 }
 
 /// The lines a run's ancestors draw across it.
@@ -305,9 +330,8 @@ pub struct GlyphRun {
     pub shadows: Vec<TextShadow>,
     /// Emphasis marks for this run, when `text-emphasis-style` is not `none`.
     pub emphasis: Option<TextEmphasis>,
-    /// The run is set in a vertical writing mode, so its lines run down its
-    /// column.
-    pub vertical: bool,
+    /// Which way the run's decoration lines lie.
+    pub orientation: LineOrientation,
 }
 
 /// Coverage counters for text painting.
@@ -342,6 +366,7 @@ pub struct TextDiagnostics {
 }
 
 /// A style value paint cannot resolve exactly in this phase.
+#[derive(Clone, Copy)]
 struct Unresolved;
 
 /// Emits the glyph run for one text fragment, if it is fully resolvable.
@@ -418,10 +443,8 @@ pub(super) fn emit_text(
         diagnostics.invalid_geometry += 1;
         return;
     }
-    let vertical = matches!(
-        style.get("writing-mode"),
-        Some(PropertyValue::Keyword(keyword)) if !keyword.eq_ignore_ascii_case("horizontal-tb")
-    );
+    let orientation = line_orientation(style);
+    let vertical = orientation != LineOrientation::Horizontal;
     if vertical {
         let ascent = narrow(fragment.line_ascent()).unwrap_or(0.0);
         let column_left = bounds.x0;
@@ -449,7 +472,7 @@ pub(super) fn emit_text(
     let own = if boxless {
         Ok(Vec::new())
     } else {
-        self::decorations(style, fill_color, face.size_px)
+        self::decorations(style, fill_color, face.size_px, ancestry.underline_right)
     };
     let decorations = own.unwrap_or_else(|Unresolved| {
         diagnostics.unresolved_decorations += 1;
@@ -493,7 +516,7 @@ pub(super) fn emit_text(
         baseline,
         &glyphs,
         &face_indices,
-        vertical,
+        orientation,
         &decorations,
         propagated.as_ref(),
         &shadows,
@@ -503,10 +526,55 @@ pub(super) fn emit_text(
     );
 }
 
+/// The orientation of the lines of text set in `style`'s writing mode.
+fn line_orientation(style: &ComputedStyle) -> LineOrientation {
+    let is = |property, value: &str| {
+        matches!(
+            style.get(property),
+            Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case(value)
+        )
+    };
+    match style.get("writing-mode") {
+        Some(PropertyValue::Keyword(keyword)) if !keyword.eq_ignore_ascii_case("horizontal-tb") => {
+            if keyword.eq_ignore_ascii_case("sideways-lr") {
+                LineOrientation::SidewaysUnderRight
+            } else if keyword.eq_ignore_ascii_case("sideways-rl")
+                || is("text-orientation", "sideways")
+            {
+                LineOrientation::SidewaysUnderLeft
+            } else {
+                LineOrientation::Column
+            }
+        }
+        _ => LineOrientation::Horizontal,
+    }
+}
+
+/// The side `text-underline-position` puts a vertical underline on: the one it
+/// names, else the one the language calls for.
+///
+/// Spec: CSS Text Decoration 4 §2.7.
+fn underline_right(style: &ComputedStyle, right_by_language: bool) -> bool {
+    let names = |side: &str| match style.get("text-underline-position") {
+        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case(side),
+        Some(PropertyValue::Tokens(tokens)) => tokens.iter().any(|token| {
+            matches!(
+                token,
+                ComponentValue::PreservedToken(Token::Ident(ident))
+                    if ident.eq_ignore_ascii_case(side)
+            )
+        }),
+        _ => false,
+    };
+    names("right") || (right_by_language && !names("left"))
+}
+
 /// What lies above a text run: the lines of its decorating boxes and the
 /// baseline of its line box.
 #[derive(Clone, Copy)]
 pub(super) struct Ancestry<'a> {
+    /// The run's language puts an `auto` vertical underline on the right.
+    pub(super) underline_right: bool,
     pub(super) lines: Option<&'a Arc<[TextDecoration]>>,
     pub(super) line_baseline: Option<f32>,
 }
@@ -543,25 +611,99 @@ fn propagated_decorations(
 /// Spec: CSS Text Decoration 4 §2 and §5.1.
 pub(super) fn ancestor_lines(
     boxes: &[Decorating],
+    shared: &mut SharedLines,
     diagnostics: &mut TextDiagnostics,
 ) -> Arc<[TextDecoration]> {
     let mut lines = Vec::new();
     for decorating in boxes {
-        let style = &decorating.style;
-        let resolved = face_id(&decorating.metrics).and_then(|face| {
-            let color = text_fill_color(style, text_color(style)?)?;
-            let resolved = decorations(style, color, face_id(style)?.size_px)?;
-            Ok((Arc::new(face), resolved))
+        let known = decorating.id.and_then(|id| shared.boxes.get(&id).cloned());
+        let resolved = known.unwrap_or_else(|| {
+            let resolved = box_lines(decorating, shared);
+            if let Some(id) = decorating.id {
+                shared.boxes.insert(id, resolved.clone());
+            }
+            resolved
         });
         match resolved {
-            Ok((face, resolved)) => lines.extend(resolved.into_iter().map(|line| TextDecoration {
-                face: Some(Arc::clone(&face)),
-                ..line
-            })),
+            Ok(own) => lines.extend_from_slice(&own),
             Err(Unresolved) => diagnostics.unresolved_decorations += 1,
         }
     }
-    lines.into()
+    shared.list(lines)
+}
+
+/// The lines one decorating box draws, with its face.
+fn box_lines(
+    decorating: &Decorating,
+    shared: &mut SharedLines,
+) -> Result<Arc<[TextDecoration]>, Unresolved> {
+    let style = &decorating.style;
+    let face = face_id(&decorating.metrics)?;
+    let color = text_fill_color(style, text_color(style)?)?;
+    let size = face_id(style)?.size_px;
+    let mut lines = decorations(style, color, size, decorating.underline_right)?;
+    if !lines.is_empty() {
+        let face = shared.face(face);
+        for line in &mut lines {
+            line.face = Some(Arc::clone(&face));
+        }
+    }
+    Ok(lines.into())
+}
+
+/// Faces and lists of lines already built, so boxes that draw alike share them
+/// however many chains of boxes there are.
+#[derive(Default)]
+pub(super) struct SharedLines {
+    /// What each box resolved to.
+    boxes: HashMap<BoxId, Result<Arc<[TextDecoration]>, Unresolved>>,
+    faces: HashMap<FaceBits, Arc<FontFaceId>>,
+    /// Lists by the hash of their lines.
+    lists: HashMap<u64, Vec<Arc<[TextDecoration]>>>,
+}
+
+/// Every field of a [`FontFaceId`], with its numbers as bits.
+type FaceBits = (Vec<String>, u16, bool, u32, u32, Option<usize>);
+
+impl SharedLines {
+    fn face(&mut self, face: FontFaceId) -> Arc<FontFaceId> {
+        let key = (
+            face.families.clone(),
+            face.weight,
+            face.italic,
+            face.stretch.to_bits(),
+            face.size_px.to_bits(),
+            face.face_index,
+        );
+        Arc::clone(self.faces.entry(key).or_insert_with(|| Arc::new(face)))
+    }
+
+    fn list(&mut self, lines: Vec<TextDecoration>) -> Arc<[TextDecoration]> {
+        let mut hasher = DefaultHasher::new();
+        for line in &lines {
+            std::mem::discriminant(&line.line).hash(&mut hasher);
+            std::mem::discriminant(&line.style).hash(&mut hasher);
+            [line.color.r, line.color.g, line.color.b, line.color.a]
+                .map(f32::to_bits)
+                .hash(&mut hasher);
+            for metric in [line.thickness, line.offset] {
+                match metric {
+                    DecorationMetric::Auto => None,
+                    DecorationMetric::Px(px) => Some(px.to_bits()),
+                }
+                .hash(&mut hasher);
+            }
+            line.face.as_ref().map(Arc::as_ptr).hash(&mut hasher);
+            line.underline_right.hash(&mut hasher);
+        }
+        let known = self.lists.entry(hasher.finish()).or_default();
+        if let Some(list) = known.iter().find(|list| list[..] == lines[..]) {
+            return Arc::clone(list);
+        }
+        let list: Arc<[TextDecoration]> = lines.into();
+        known.push(Arc::clone(&list));
+        list
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -573,7 +715,7 @@ fn push_face_runs(
     baseline: f32,
     glyphs: &[ShapedGlyph],
     face_indices: &[Option<usize>],
-    vertical: bool,
+    orientation: LineOrientation,
     decorations: &[TextDecoration],
     propagated: Option<&PropagatedDecorations>,
     shadows: &[TextShadow],
@@ -613,7 +755,7 @@ fn push_face_runs(
                 propagated: run_propagated,
                 shadows: shadows.to_vec(),
                 emphasis: run_emphasis,
-                vertical,
+                orientation,
             }),
             transform: TransformNodeId::ROOT,
             clip: None,
@@ -995,6 +1137,7 @@ fn decorations(
     style: &ComputedStyle,
     text_color: LinearColor,
     size_px: f32,
+    right_by_language: bool,
 ) -> Result<Vec<TextDecoration>, Unresolved> {
     let lines = decoration_lines(style)?;
     if lines.is_empty() {
@@ -1027,6 +1170,7 @@ fn decorations(
                 }
             },
             face: None,
+            underline_right: underline_right(style, right_by_language),
         })
         .collect())
 }
@@ -1146,6 +1290,8 @@ fn length_px(value: &PropertyValue, style: &ComputedStyle, em_px: f64) -> Option
     ctx.font_size = em_px;
     ctx.percentage_basis = Some(em_px);
     match value {
+        // CSS Values 4 §6: a zero length needs no unit.
+        PropertyValue::Number(number) => (*number == 0.0).then_some(0.0),
         PropertyValue::LengthPercentage(length) => length_percentage_px(length, &ctx),
         PropertyValue::Percentage(percent) => {
             let px = percent / 100.0 * em_px;
@@ -1378,7 +1524,8 @@ mod tests {
     use ae_text::{FontSet, builtin_face};
 
     use super::{
-        DecorationMetric, GlyphRun, TextDecorationLine, TextDecorationStyle, TextDiagnostics,
+        DecorationMetric, GlyphRun, LineOrientation, SharedLines, TextDecoration,
+        TextDecorationLine, TextDecorationStyle, TextDiagnostics,
     };
     use crate::builder::{DisplayListBuilder, StyleMap, build_display_list, fragment_slot};
     use crate::display::{DisplayItem, DisplayItemKind};
@@ -1546,6 +1693,24 @@ mod tests {
         run_of(item)
     }
 
+    /// Boxes that decorate alike give one list, whichever chain they are in.
+    #[test]
+    fn chains_that_draw_alike_share_one_list() {
+        let line = |px| TextDecoration {
+            line: TextDecorationLine::Underline,
+            style: TextDecorationStyle::Solid,
+            color: LinearColor::BLACK,
+            thickness: DecorationMetric::Px(px),
+            offset: DecorationMetric::Auto,
+            face: None,
+            underline_right: false,
+        };
+        let mut shared = SharedLines::default();
+        let first = shared.list(vec![line(1.0); 3]);
+        assert!(Arc::ptr_eq(&first, &shared.list(vec![line(1.0); 3])));
+        assert!(!Arc::ptr_eq(&first, &shared.list(vec![line(2.0); 3])));
+    }
+
     /// Spec: CSS Text Decoration 4 §2. The lines of one chain of boxes are
     /// resolved once, however many runs it decorates.
     #[test]
@@ -1578,6 +1743,7 @@ mod tests {
                 },
                 |node| (node.raw_index() == 1).then(|| NodeSlot::new(0, 0)),
                 |node| (node.raw_index() == 0).then(|| Arc::clone(&outer)),
+                |_| None,
             );
         }
         let mut builder = DisplayListBuilder::new(&tree, &map);
@@ -2246,7 +2412,7 @@ mod tests {
             12.0,
             &glyphs,
             &[Some(0), Some(7)],
-            false,
+            LineOrientation::Horizontal,
             &[],
             None,
             &[],

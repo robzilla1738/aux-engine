@@ -3,7 +3,6 @@
 //! Spec: Aux Engine SPEC §13 (`PaintNG` display lists and property trees);
 //! CSS Transforms 1 §5 (2D matrices); Compositing and Blending 1 §5.1.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -13,11 +12,14 @@ use ae_raster::{
 };
 
 use crate::PaintError;
-use crate::builder::text::{
-    FontFaceId, GlyphRun, TextDecoration, TextDecorationLine, TextDecorationStyle,
-};
+use crate::builder::text::{FontFaceId, GlyphRun, TextDecorationLine};
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
 use crate::properties::{ClipNodeId, ClipShape, EffectNode, EffectNodeId, FilterEffect};
+
+mod lines;
+
+pub use lines::DecorationCache;
+use lines::{DecorationPass, lower_decorations};
 
 /// Decoration stroke geometry resolved from one face at one size.
 ///
@@ -158,6 +160,7 @@ pub fn lower_display_list(
         display_list,
         trees,
         &mut NoText,
+        &mut DecorationCache::default(),
     )
 }
 
@@ -175,7 +178,16 @@ pub fn lower_display_list_with_text(
     trees: &PaintPropertyTrees,
     text: &mut dyn TextProvider,
 ) -> Result<DisplayScene, PaintError> {
-    lower_with(width, height, 1.0, background, display_list, trees, text)
+    lower_with(
+        width,
+        height,
+        1.0,
+        background,
+        display_list,
+        trees,
+        text,
+        &mut DecorationCache::default(),
+    )
 }
 
 /// Lowers `display_list` with a `device_scale` factor applied across scene
@@ -193,6 +205,35 @@ pub fn lower_display_list_with_text_scaled(
     trees: &PaintPropertyTrees,
     text: &mut dyn TextProvider,
 ) -> Result<DisplayScene, PaintError> {
+    lower_display_list_sharing_lines(
+        width,
+        height,
+        device_scale,
+        background,
+        display_list,
+        trees,
+        text,
+        &mut DecorationCache::default(),
+    )
+}
+
+/// [`lower_display_list_with_text_scaled`] for a caller that lowers one page in
+/// several calls: runs under the same boxes share their decoration lines across
+/// every call handed the same `lines`.
+///
+/// # Errors
+/// Returns [`lower_display_list_with_text_scaled`]'s errors.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_display_list_sharing_lines(
+    width: u32,
+    height: u32,
+    device_scale: f64,
+    background: LinearColor,
+    display_list: &DisplayList,
+    trees: &PaintPropertyTrees,
+    text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
+) -> Result<DisplayScene, PaintError> {
     if !device_scale.is_finite() || device_scale <= 0.0 {
         return Err(PaintError::Validation(format!(
             "device_scale must be finite and positive, got {device_scale}"
@@ -206,6 +247,7 @@ pub fn lower_display_list_with_text_scaled(
         display_list,
         trees,
         text,
+        lines,
     )
 }
 
@@ -296,6 +338,51 @@ impl LowerCaches {
     }
 }
 
+/// Scales the filter lengths, which are in CSS pixels, to device pixels.
+fn scale_filter_lengths(commands: &mut [DisplayCommand], scale_f32: f32) {
+    for command in commands {
+        match command {
+            DisplayCommand::EndLayer { filter, .. }
+            | DisplayCommand::EndBlendLayer { filter, .. } => match filter {
+                LayerFilter::Blur { radius } => *radius *= scale_f32,
+                LayerFilter::DropShadow { dx, dy, blur, .. } => {
+                    *dx *= scale_f32;
+                    *dy *= scale_f32;
+                    *blur *= scale_f32;
+                }
+                _ => {}
+            },
+            DisplayCommand::BackdropFilter { filters, .. } => {
+                for filter in filters {
+                    match filter {
+                        LayerFilter::Blur { radius } => *radius *= scale_f32,
+                        LayerFilter::DropShadow { dx, dy, blur, .. } => {
+                            *dx *= scale_f32;
+                            *dy *= scale_f32;
+                            *blur *= scale_f32;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            DisplayCommand::SolidRect { .. }
+            | DisplayCommand::TextLines { .. }
+            | DisplayCommand::LinearGradientRect { .. }
+            | DisplayCommand::FillPath { .. }
+            | DisplayCommand::FillGradient { .. }
+            | DisplayCommand::GlyphRun { .. }
+            | DisplayCommand::Image { .. }
+            | DisplayCommand::RepeatedImage { .. }
+            | DisplayCommand::BeginLayer
+            | DisplayCommand::BeginClipLayer
+            | DisplayCommand::EndClipLayer { .. }
+            | DisplayCommand::BeginAlphaMask
+            | DisplayCommand::EndAlphaMask => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn lower_with(
     width: u32,
     height: u32,
@@ -304,6 +391,7 @@ fn lower_with(
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
 ) -> Result<DisplayScene, PaintError> {
     #[allow(clippy::cast_possible_truncation)]
     let scale_f32 = device_scale as f32;
@@ -360,39 +448,13 @@ fn lower_with(
             trees,
             &layers,
             text,
+            lines,
             &mut commands,
         )?;
     }
     close_scopes(&mut cursor, 0, scale_tx, trees, &mut commands)?;
     if has_scale {
-        for command in &mut commands {
-            match command {
-                DisplayCommand::EndLayer { filter, .. }
-                | DisplayCommand::EndBlendLayer { filter, .. } => match filter {
-                    LayerFilter::Blur { radius } => *radius *= scale_f32,
-                    LayerFilter::DropShadow { dx, dy, blur, .. } => {
-                        *dx *= scale_f32;
-                        *dy *= scale_f32;
-                        *blur *= scale_f32;
-                    }
-                    _ => {}
-                },
-                DisplayCommand::BackdropFilter { filters, .. } => {
-                    for filter in filters {
-                        match filter {
-                            LayerFilter::Blur { radius } => *radius *= scale_f32,
-                            LayerFilter::DropShadow { dx, dy, blur, .. } => {
-                                *dx *= scale_f32;
-                                *dy *= scale_f32;
-                                *blur *= scale_f32;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        scale_filter_lengths(&mut commands, scale_f32);
     }
     DisplayScene::new(scene_w, scene_h, background, commands)
         .map_err(|err| PaintError::Raster(err.to_string()))
@@ -417,12 +479,14 @@ struct LayerCursor {
 
 /// Lowers one glyph run: placed masks for upright runs, filled outlines for
 /// transformed runs, and rect or quad decorations that follow the transform.
+#[allow(clippy::too_many_arguments)]
 fn lower_glyph_run(
     run: &GlyphRun,
     paint: DirectPaint<'_>,
     transform: AffineTransform,
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     // A zero used size has no ink and no decoration extent; paint nothing rather
@@ -442,7 +506,7 @@ fn lower_glyph_run(
     // order behind the glyphs and decorations.
     for shadow in run.shadows.iter().rev() {
         lower_text_shadow(
-            run, shadow, face_key, paint, transform, clip, text, commands,
+            run, shadow, face_key, paint, transform, clip, text, lines, commands,
         )?;
     }
 
@@ -453,7 +517,9 @@ fn lower_glyph_run(
         color: None,
         offset: (0.0, 0.0),
     };
-    lower_decorations(run, face_key, below, paint, transform, clip, text, commands)?;
+    lower_decorations(
+        run, face_key, below, paint, transform, clip, text, lines, commands,
+    )?;
 
     // Glyph masks are rasterized upright at one size, so only a uniform,
     // axis-aligned, positive scale can place them exactly. Every other
@@ -482,7 +548,9 @@ fn lower_glyph_run(
         under: false,
         ..below
     };
-    lower_decorations(run, face_key, above, paint, transform, clip, text, commands)?;
+    lower_decorations(
+        run, face_key, above, paint, transform, clip, text, lines, commands,
+    )?;
     if let Some(emphasis) = run.emphasis.as_ref() {
         lower_text_emphasis(run, emphasis, paint, transform, clip, commands);
     }
@@ -545,6 +613,7 @@ fn lower_text_shadow(
     transform: AffineTransform,
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     let plain = is_axis_aligned(transform)
@@ -582,7 +651,7 @@ fn lower_text_shadow(
         propagated: None,
         shadows: Vec::new(),
         emphasis: None,
-        vertical: run.vertical,
+        orientation: run.orientation,
     };
     if plain {
         emit_plain_glyph_run(
@@ -613,7 +682,9 @@ fn lower_text_shadow(
         color: Some(shadow.color),
         offset: (shadow.offset_x, shadow.offset_y),
     };
-    lower_decorations(run, face_key, pass, paint, transform, clip, text, commands)?;
+    lower_decorations(
+        run, face_key, pass, paint, transform, clip, text, lines, commands,
+    )?;
     if blurred {
         commands.push(DisplayCommand::EndLayer {
             opacity: 1.0,
@@ -851,473 +922,6 @@ fn lower_glyph_outlines(
             clip,
         });
     }
-    Ok(())
-}
-
-/// Which decoration lines of a run one call lowers, and how.
-#[derive(Clone, Copy)]
-struct DecorationPass {
-    /// Underlines and overlines, or else line-throughs.
-    under: bool,
-    /// Replaces each line's color, for a text shadow.
-    color: Option<LinearColor>,
-    offset: (f32, f32),
-}
-
-/// Lowers the run's decoration lines into device rects or transformed quads,
-/// its ancestors' lines before its own.
-///
-/// Spec: CSS Text Decoration 4 §2.4 (thickness floored at one device pixel),
-/// §5.1 (underline and overline paint below the glyphs, line-through above).
-#[allow(clippy::too_many_arguments)]
-fn lower_decorations(
-    run: &GlyphRun,
-    face_key: u32,
-    pass: DecorationPass,
-    paint: DirectPaint<'_>,
-    transform: AffineTransform,
-    clip: Option<Rect>,
-    text: &mut dyn TextProvider,
-    commands: &mut Vec<DisplayCommand>,
-) -> Result<(), PaintError> {
-    let propagated = run.propagated.iter().flat_map(|above| {
-        let baseline = above.baseline;
-        above.lines.iter().map(move |line| (line, baseline))
-    });
-    let own = run.decorations.iter().map(|line| (line, run.baseline));
-    // Neighboring lines mostly share one face, so its metrics are looked up once.
-    let mut measured: Option<(&FontFaceId, DecorationMetrics)> = None;
-    for (decoration, baseline) in propagated.chain(own) {
-        if matches!(decoration.line, TextDecorationLine::LineThrough) == pass.under {
-            continue;
-        }
-        // Spec: CSS Text Decoration 4 §2 — a propagated line is measured from
-        // its decorating box's face and baseline, not the text it crosses.
-        let face = decoration.face.as_deref().unwrap_or(&run.face);
-        let metrics = match measured {
-            Some((known, metrics)) if std::ptr::eq(known, face) => metrics,
-            _ => {
-                let metrics = decoration_face_metrics(run, face_key, face, text)?;
-                measured = Some((face, metrics));
-                metrics
-            }
-        };
-        let span = if run.vertical {
-            // Along the column, in the transposed space `lower_decoration`
-            // maps back: x is the page's y, and y is the page's x.
-            Rect {
-                x0: run.bounds.y0 + pass.offset.1,
-                y0: run.bounds.x0 + pass.offset.0,
-                x1: run.bounds.y1 + pass.offset.1,
-                y1: run.bounds.x1 + pass.offset.0,
-            }
-        } else {
-            Rect {
-                x0: run.bounds.x0 + pass.offset.0,
-                y0: baseline + pass.offset.1,
-                x1: run.bounds.x1 + pass.offset.0,
-                y1: run.bounds.y1 + pass.offset.1,
-            }
-        };
-        let line = match pass.color {
-            None => Cow::Borrowed(decoration),
-            Some(color) => Cow::Owned(TextDecoration {
-                color,
-                ..decoration.clone()
-            }),
-        };
-        let em = run.vertical.then_some(face.size_px);
-        lower_decoration(span, em, &line, &metrics, paint, transform, clip, commands)?;
-    }
-    Ok(())
-}
-
-fn decoration_face_metrics(
-    run: &GlyphRun,
-    face_key: u32,
-    face: &FontFaceId,
-    text: &mut dyn TextProvider,
-) -> Result<DecorationMetrics, PaintError> {
-    // The run's own font is already resolved, to the face that shaped it.
-    let same = face.families == run.face.families
-        && face.weight == run.face.weight
-        && face.italic == run.face.italic;
-    let key = if same {
-        face_key
-    } else {
-        text.face_key(face).unwrap_or(face_key)
-    };
-    text.decoration_metrics(key, face.size_px).ok_or_else(|| {
-        PaintError::Unsupported(format!(
-            "no decoration metrics for {} at {} px",
-            face_description(face),
-            face.size_px
-        ))
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lower_decoration(
-    // The run's inline extent; `y0` is the baseline to measure from, or for a
-    // vertical run the near side of its column.
-    span: Rect,
-    // The em size of a vertical run, whose glyphs stand between `y0` and
-    // `y0 + em` of the transposed `span`.
-    vertical_em: Option<f32>,
-    decoration: &TextDecoration,
-    metrics: &DecorationMetrics,
-    paint: DirectPaint<'_>,
-    transform: AffineTransform,
-    clip: Option<Rect>,
-    commands: &mut Vec<DisplayCommand>,
-) -> Result<(), PaintError> {
-    let automatic = metrics.line(decoration.line);
-    let offset = match decoration.offset {
-        crate::DecorationMetric::Px(value) => value,
-        crate::DecorationMetric::Auto => automatic.offset_px,
-    };
-    let thickness = match decoration.thickness {
-        crate::DecorationMetric::Px(value) => value,
-        crate::DecorationMetric::Auto => automatic.thickness_px,
-    };
-    if !offset.is_finite() || !thickness.is_finite() || thickness < 0.0 {
-        return Err(PaintError::Validation(format!(
-            "decoration {:?} geometry is not representable (offset {offset}, thickness {thickness})",
-            decoration.line
-        )));
-    }
-    // Spec: CSS Writing Modes 4 §4.1 — in a vertical line the under side of
-    // upright text is its left and the over side its right.
-    let top = match (vertical_em, decoration.line) {
-        (None, _) => span.y0 + offset,
-        (Some(_), TextDecorationLine::Underline) => match decoration.offset {
-            crate::DecorationMetric::Px(value) => span.y0 - value - thickness,
-            crate::DecorationMetric::Auto => span.y0 - thickness,
-        },
-        (Some(em), TextDecorationLine::Overline) => span.y0 + em,
-        (Some(em), TextDecorationLine::LineThrough) => span.y0 + (em - thickness) * 0.5,
-    };
-    let local = Rect {
-        x0: span.x0,
-        y0: top,
-        x1: span.x1,
-        y1: top + thickness,
-    };
-    // Vertical lines are built as horizontal ones with x and y exchanged.
-    let exchange = AffineTransform {
-        a: 0.0,
-        b: 1.0,
-        c: 1.0,
-        d: 0.0,
-        e: 0.0,
-        f: 0.0,
-    };
-    // Spec: CSS Text Decoration 4 §2.4 — thickness floors at one device pixel.
-    // Patterns derive from the device thickness so dashes and dots stay
-    // proportionate at every text size.
-    let color = tone(decoration.color, paint);
-    // An axis-aligned rect lowers to a device rect exactly; a rotated or
-    // skewed run needs the quad itself. Spec: CSS Transforms 1 §5.
-    let upright = is_axis_aligned(transform);
-    let transform = match vertical_em {
-        None => transform,
-        Some(_) => transform.multiply(exchange),
-    };
-    let rotated = !is_axis_aligned(transform);
-    let mut rect = |part: Rect| {
-        if vertical_em.is_some() && upright {
-            // Still a device rect once mapped back.
-            let mut device = transform.transform_rect_bounds(part);
-            device.x1 = device.x1.max(device.x0 + 1.0);
-            if device.y1 > device.y0 {
-                push_stacked_rect(device, color, clip, commands);
-            }
-        } else if rotated {
-            push_decoration_quad(part, color, transform, clip, commands);
-        } else {
-            push_decoration_rect(part, color, transform, clip, commands);
-        }
-    };
-    match decoration.style {
-        TextDecorationStyle::Solid => {
-            rect(local);
-        }
-        TextDecorationStyle::Double => {
-            // Spec: CSS Text Decoration 3 §2.4 — two parallel strokes with a
-            // gap; thirds of the thickness each.
-            let third = thickness / 3.0;
-            rect(Rect {
-                y1: local.y0 + third,
-                ..local
-            });
-            rect(Rect {
-                y0: local.y1 - third,
-                ..local
-            });
-        }
-        TextDecorationStyle::Dotted => {
-            // UA-defined dot pattern: square dots with a 1:1 dot:gap ratio.
-            if rotated {
-                push_rotated_dashes(local, color, transform, clip, commands, 1.0, 1.0);
-            } else {
-                push_decoration_dashes(local, color, transform, clip, commands, 1.0, 1.0);
-            }
-        }
-        TextDecorationStyle::Dashed => {
-            // UA-defined dash pattern: 3:1 dash:gap ratio.
-            if rotated {
-                push_rotated_dashes(local, color, transform, clip, commands, 3.0, 1.0);
-            } else {
-                push_decoration_dashes(local, color, transform, clip, commands, 3.0, 1.0);
-            }
-        }
-        TextDecorationStyle::Wavy => {
-            push_decoration_wavy(local, color, transform, clip, commands)?;
-        }
-    }
-    Ok(())
-}
-
-/// Fills one decoration rectangle as a transformed quad.
-fn push_decoration_quad(
-    local: Rect,
-    color: LinearColor,
-    transform: AffineTransform,
-    clip: Option<Rect>,
-    commands: &mut Vec<DisplayCommand>,
-) {
-    if local.x1 <= local.x0 || local.y1 <= local.y0 {
-        return;
-    }
-    let corners = [
-        Point {
-            x: local.x0,
-            y: local.y0,
-        },
-        Point {
-            x: local.x1,
-            y: local.y0,
-        },
-        Point {
-            x: local.x1,
-            y: local.y1,
-        },
-        Point {
-            x: local.x0,
-            y: local.y1,
-        },
-    ];
-    let mut builder = Path::builder();
-    for (index, corner) in corners.into_iter().enumerate() {
-        let point = transform.transform_point(corner);
-        let result = if index == 0 {
-            builder.move_to(point.x, point.y)
-        } else {
-            builder.line_to(point.x, point.y)
-        };
-        if result.is_err() {
-            return;
-        }
-    }
-    builder.close();
-    commands.push(DisplayCommand::FillPath {
-        path: builder.finish(),
-        fill_rule: FillRule::NonZero,
-        color,
-        clip,
-    });
-}
-
-/// Emits a dash pattern along a rotated decoration line, in local space.
-fn push_rotated_dashes(
-    local: Rect,
-    color: LinearColor,
-    transform: AffineTransform,
-    clip: Option<Rect>,
-    commands: &mut Vec<DisplayCommand>,
-    dash: f32,
-    gap: f32,
-) {
-    let thickness = local.y1 - local.y0;
-    if thickness <= 0.0 || local.x1 <= local.x0 {
-        return;
-    }
-    let dash_len = (dash * thickness).max(f32::MIN_POSITIVE);
-    let gap_len = (gap * thickness).max(0.0);
-    let mut x = local.x0;
-    while x < local.x1 {
-        let x1 = (x + dash_len).min(local.x1);
-        push_decoration_quad(
-            Rect { x0: x, x1, ..local },
-            color,
-            transform,
-            clip,
-            commands,
-        );
-        x += dash_len + gap_len;
-    }
-}
-
-/// Emits one axis-aligned decoration rect (floored at one device pixel tall).
-fn push_decoration_rect(
-    local: Rect,
-    color: LinearColor,
-    transform: AffineTransform,
-    clip: Option<Rect>,
-    commands: &mut Vec<DisplayCommand>,
-) {
-    let mut device = transform.transform_rect_bounds(local);
-    if device.y1 - device.y0 < 1.0 {
-        device.y1 = device.y0 + 1.0;
-    }
-    if device.x1 <= device.x0 {
-        return;
-    }
-    push_stacked_rect(device, color, clip, commands);
-}
-
-/// Appends a solid rect. Nested boxes declaring the same line draw coincident
-/// rects, which stay one command that composites as often.
-fn push_stacked_rect(
-    rect: Rect,
-    color: LinearColor,
-    clip: Option<Rect>,
-    commands: &mut Vec<DisplayCommand>,
-) {
-    let single = DisplayCommand::SolidRect { rect, color, clip };
-    match commands.last_mut() {
-        Some(DisplayCommand::StackedRect {
-            rect: below,
-            color: under,
-            clip: within,
-            layers,
-        }) if (*below, *under, *within) == (rect, color, clip) => {
-            *layers = layers.saturating_add(1);
-        }
-        Some(last) if *last == single => {
-            *last = DisplayCommand::StackedRect {
-                rect,
-                color,
-                clip,
-                layers: 2,
-            };
-        }
-        _ => commands.push(single),
-    }
-}
-
-/// Emits a run of dash rects along a decoration line.
-///
-/// `dash` and `gap` are multiples of the device thickness; the pattern starts
-/// and ends with a (possibly clipped) dash so short runs still show ink.
-fn push_decoration_dashes(
-    local: Rect,
-    color: LinearColor,
-    transform: AffineTransform,
-    clip: Option<Rect>,
-    commands: &mut Vec<DisplayCommand>,
-    dash: f32,
-    gap: f32,
-) {
-    // Device thickness drives the pattern; flooring keeps sub-pixel
-    // decorations visible exactly like their solid counterparts.
-    let device_thickness = (transform.a * (local.y1 - local.y0)).max(1.0);
-    let dash_px = (dash * device_thickness).max(1.0);
-    let gap_px = (gap * device_thickness).max(0.0);
-    let period = dash_px + gap_px;
-    if period <= 0.0 {
-        return;
-    }
-    let scale = transform.a.max(f32::MIN_POSITIVE);
-    let mut device = transform.transform_rect_bounds(Rect {
-        y0: local.y0,
-        y1: local.y0 + device_thickness / scale,
-        ..local
-    });
-    if device.y1 - device.y0 < 1.0 {
-        device.y1 = device.y0 + 1.0;
-    }
-    let mut x = device.x0;
-    while x < device.x1 {
-        let end = (x + dash_px).min(device.x1);
-        if end > x {
-            commands.push(DisplayCommand::SolidRect {
-                rect: Rect {
-                    x0: x,
-                    y0: device.y0,
-                    x1: end,
-                    y1: device.y1,
-                },
-                color,
-                clip,
-            });
-        }
-        x += period;
-    }
-}
-
-/// Emits a wavy decoration as one filled sine ribbon.
-///
-/// The wave is UA-defined (CSS Text Decoration 3 §2.4): amplitude one device
-/// thickness, wavelength six device thicknesses, sampled every twenty-fourth
-/// of a wavelength. The ribbon is built in local space and transformed once,
-/// so it follows the run's own transform exactly like the solid rect would.
-fn push_decoration_wavy(
-    local: Rect,
-    color: LinearColor,
-    transform: AffineTransform,
-    clip: Option<Rect>,
-    commands: &mut Vec<DisplayCommand>,
-) -> Result<(), PaintError> {
-    if local.x1 <= local.x0 {
-        return Ok(());
-    }
-    let thickness = (local.y1 - local.y0).max(0.0);
-    if thickness <= 0.0 {
-        return Ok(());
-    }
-    let amplitude = thickness;
-    let wavelength = 6.0 * thickness;
-    let step = (wavelength / 24.0).max(0.25);
-    let center = f32::midpoint(local.y0, local.y1);
-    let half = thickness * 0.5;
-    let phase = |x: f32| (2.0 * std::f32::consts::PI * (x - local.x0) / wavelength).sin();
-    let mut builder = Path::builder();
-    let mut first = true;
-    let mut x = local.x0;
-    while x < local.x1 {
-        let y = center + amplitude * phase(x);
-        let result = if first {
-            builder.move_to(x, y - half)
-        } else {
-            builder.line_to(x, y - half)
-        };
-        result.map_err(|error| {
-            PaintError::Validation(format!("wavy decoration path failed to extend: {error}"))
-        })?;
-        first = false;
-        x += step;
-    }
-    let mut x = local.x1;
-    loop {
-        let clamped = x.min(local.x1);
-        let y = center + amplitude * phase(clamped);
-        builder.line_to(clamped, y + half).map_err(|error| {
-            PaintError::Validation(format!("wavy decoration path failed to return: {error}"))
-        })?;
-        if x <= local.x0 {
-            break;
-        }
-        x -= step;
-    }
-    builder.close();
-    let path = builder.finish().transformed(transform);
-    commands.push(DisplayCommand::FillPath {
-        path,
-        fill_rule: FillRule::NonZero,
-        color,
-        clip,
-    });
     Ok(())
 }
 
@@ -1564,6 +1168,28 @@ struct DirectPaint<'a> {
     transfers: &'a [ColorTransfer],
 }
 
+impl DirectPaint<'_> {
+    /// The opacity and transfers as bits that compare equal when they paint
+    /// every color alike.
+    fn key(&self) -> Vec<u32> {
+        let mut key = vec![self.opacity.to_bits()];
+        for transfer in self.transfers {
+            let (kind, amount) = match *transfer {
+                ColorTransfer::Invert(amount) => (0, amount),
+                ColorTransfer::Grayscale(amount) => (1, amount),
+                ColorTransfer::Brightness(amount) => (2, amount),
+                ColorTransfer::Contrast(amount) => (3, amount),
+                ColorTransfer::Saturate(amount) => (4, amount),
+                ColorTransfer::Sepia(amount) => (5, amount),
+                ColorTransfer::HueRotate(amount) => (6, amount),
+                ColorTransfer::Opacity(amount) => (7, amount),
+            };
+            key.extend([kind, amount.to_bits()]);
+        }
+        key
+    }
+}
+
 #[allow(clippy::float_cmp)]
 fn direct_transfers(
     trees: &PaintPropertyTrees,
@@ -1674,6 +1300,7 @@ fn push_item(
     trees: &PaintPropertyTrees,
     layers: &HashSet<EffectNodeId>,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     let raw_transform = trees.item_transform(item)?;
@@ -1692,10 +1319,11 @@ fn push_item(
     };
     let transfers = direct_transfers(trees, item.effect, layers)?;
     lower_item_kind(
-        &item.kind, &transfers, opacity, transform, clip, text, commands,
+        &item.kind, &transfers, opacity, transform, clip, text, lines, commands,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_item_kind(
     kind: &DisplayItemKind,
     transfers: &[ColorTransfer],
@@ -1703,6 +1331,7 @@ fn lower_item_kind(
     transform: AffineTransform,
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     let paint = DirectPaint { opacity, transfers };
@@ -1753,7 +1382,7 @@ fn lower_item_kind(
             lower_backdrop_filter(*rect, mask.as_ref(), filters, transform, clip, commands)?;
         }
         DisplayItemKind::GlyphRun(run) => {
-            lower_glyph_run(run, paint, transform, clip, text, commands)?;
+            lower_glyph_run(run, paint, transform, clip, text, lines, commands)?;
         }
         DisplayItemKind::RepeatedImage { rect, tile } => {
             lower_repeated_image_item(*rect, tile, transfers, opacity, transform, clip, commands);
@@ -1763,7 +1392,7 @@ fn lower_item_kind(
         }
         DisplayItemKind::ClippedTextBackground { layers, mask } => {
             lower_clipped_text_background(
-                layers, mask, transfers, opacity, transform, clip, text, commands,
+                layers, mask, transfers, opacity, transform, clip, text, lines, commands,
             )?;
         }
         DisplayItemKind::AlphaMaskedGroup {
@@ -1779,6 +1408,7 @@ fn lower_item_kind(
                 transform,
                 clip,
                 text,
+                lines,
                 commands,
             )?;
         }
@@ -1840,6 +1470,7 @@ fn lower_alpha_masked_group(
     transform: AffineTransform,
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     for _ in transfers {
@@ -1847,11 +1478,11 @@ fn lower_alpha_masked_group(
     }
     commands.push(DisplayCommand::BeginLayer);
     for layer in layers {
-        lower_item_kind(layer, &[], 1.0, transform, clip, text, commands)?;
+        lower_item_kind(layer, &[], 1.0, transform, clip, text, lines, commands)?;
     }
     commands.push(DisplayCommand::BeginAlphaMask);
     for mask_layer in mask_layers {
-        lower_item_kind(mask_layer, &[], 1.0, transform, clip, text, commands)?;
+        lower_item_kind(mask_layer, &[], 1.0, transform, clip, text, lines, commands)?;
     }
     commands.push(DisplayCommand::EndAlphaMask);
     let inner_opacity = if transfers.is_empty() { opacity } else { 1.0 };
@@ -1882,6 +1513,7 @@ fn lower_clipped_text_background(
     transform: AffineTransform,
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     for _ in transfers {
@@ -1889,7 +1521,7 @@ fn lower_clipped_text_background(
     }
     commands.push(DisplayCommand::BeginLayer);
     for layer in layers {
-        lower_item_kind(layer, &[], 1.0, transform, clip, text, commands)?;
+        lower_item_kind(layer, &[], 1.0, transform, clip, text, lines, commands)?;
     }
     commands.push(DisplayCommand::BeginAlphaMask);
     let mut alpha_mask = mask.clone();
@@ -1905,6 +1537,7 @@ fn lower_clipped_text_background(
         transform,
         clip,
         text,
+        lines,
         commands,
     )?;
     commands.push(DisplayCommand::EndAlphaMask);

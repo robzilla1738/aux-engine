@@ -162,6 +162,12 @@ impl Wire {
     }
 
     fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
+        if deadline.is_some_and(|duration| duration.is_zero()) {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot set a 0 duration timeout",
+            )));
+        }
         self.set_read_deadline(deadline)?;
         match self.stream.set_write_timeout(deadline) {
             Ok(()) => Ok(()),
@@ -173,16 +179,24 @@ impl Wire {
     }
 
     fn set_read_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
-        if self.read_timeout.get().matches(deadline) {
+        // `UnixStream::set_read_timeout` rejects zero duration with
+        // `InvalidInput`. A zero read deadline is an immediate, bounded check,
+        // so use the shortest probe timeout the socket accepts instead.
+        let effective = match deadline {
+            Some(duration) if duration.is_zero() => Some(PROBE_DEADLINE),
+            other => other,
+        };
+        if self.read_timeout.get().matches(effective) {
             return Ok(());
         }
-        match self.stream.set_read_timeout(deadline) {
+        match self.stream.set_read_timeout(effective) {
             Ok(()) => {
-                self.read_timeout.set(ReadTimeout::for_deadline(deadline));
+                self.read_timeout.set(ReadTimeout::for_deadline(effective));
                 Ok(())
             }
             // On macOS, setting SO_RCVTIMEO on a connected Unix stream whose
-            // peer has closed fails with EINVAL for any duration. The socket
+            // peer has closed fails with EINVAL for any duration. Zero is
+            // handled above, so this only occurs for a gone peer. The socket
             // cannot block once the peer is gone; keep the previous timeout
             // state and let the read return buffered bytes or EOF.
             Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
@@ -421,7 +435,9 @@ impl KernelChannel {
 
     /// Receives one message sent with `send_long`. The buffer grows as the
     /// frames arrive, so a length that is only announced costs nothing.
-    /// `deadline` bounds the wait for each frame; `None` blocks.
+    /// `deadline` bounds the wait for each frame; `None` blocks. A zero deadline
+    /// returns an already-arrived frame, else the closure when the peer is
+    /// gone, or `Timeout` when the peer is still open.
     ///
     /// # Errors
     /// Returns [`IpcError`] on EOF, an expired deadline, a message past `limit`,
@@ -444,10 +460,12 @@ impl KernelChannel {
 
     /// Bounds every subsequent read and write.
     ///
-    /// A `None` deadline restores blocking operation.
+    /// A `None` deadline restores blocking operation. A zero deadline is
+    /// rejected because a socket cannot be given a zero timeout.
     ///
     /// # Errors
-    /// Returns [`IpcError::Io`] if the OS rejects the socket option.
+    /// Returns [`IpcError::Io`] for a zero deadline or if the OS rejects the
+    /// socket option.
     pub fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
         self.wire.set_deadline(deadline)
     }
@@ -505,6 +523,9 @@ impl KernelChannel {
 
     /// Receives the next raw frame, giving up after `deadline`.
     ///
+    /// A zero deadline returns a ready or buffered frame, else the closure when
+    /// the peer is gone, or `Timeout` when the peer is still open.
+    ///
     /// # Errors
     /// Returns [`IpcError::Timeout`] when the deadline expires, or [`IpcError`]
     /// on EOF or an oversized frame.
@@ -540,6 +561,9 @@ impl KernelChannel {
     }
 
     /// Receives the next message, giving up after `deadline`.
+    ///
+    /// A zero deadline returns a ready or buffered frame, else the closure when
+    /// the peer is gone, or `Timeout` when the peer is still open.
     ///
     /// # Errors
     /// Returns [`IpcError::Timeout`] when the deadline expires. Bytes already
@@ -596,7 +620,9 @@ impl RendererChannel {
 
     /// Receives one message sent with `send_long`. The buffer grows as the
     /// frames arrive, so a length that is only announced costs nothing.
-    /// `deadline` bounds the wait for each frame; `None` blocks.
+    /// `deadline` bounds the wait for each frame; `None` blocks. A zero deadline
+    /// returns an already-arrived frame, else the closure when the peer is
+    /// gone, or `Timeout` when the peer is still open.
     ///
     /// # Errors
     /// Returns [`IpcError`] on EOF, an expired deadline, a message past `limit`,
@@ -729,8 +755,12 @@ impl RendererChannel {
 
     /// Bounds every subsequent read and write.
     ///
+    /// A `None` deadline restores blocking operation. A zero deadline is
+    /// rejected because a socket cannot be given a zero timeout.
+    ///
     /// # Errors
-    /// Returns [`IpcError::Io`] if the OS rejects the socket option.
+    /// Returns [`IpcError::Io`] for a zero deadline or if the OS rejects the
+    /// socket option.
     pub fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
         self.wire.set_deadline(deadline)
     }
@@ -906,18 +936,166 @@ mod tests {
     }
 
     #[test]
-    fn deadline_changes_between_reads_are_applied() -> Result<(), Box<dyn std::error::Error>> {
+    fn zero_deadline_is_rejected_by_set_deadline() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, _renderer) = channel_pair()?;
+        kernel.set_deadline(Some(Duration::from_millis(20)))?;
+        let rejected = kernel.set_deadline(Some(Duration::ZERO));
+        assert!(
+            matches!(
+                rejected,
+                Err(IpcError::Io(ref err))
+                    if err.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "{rejected:?}"
+        );
+        // The rejected call left the previous deadline in place.
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            kernel.recv_raw_within(Duration::from_millis(20)),
+            Err(IpcError::Timeout)
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(10));
+
+        // A fresh channel stays blocking after the rejected call.
         let (mut kernel, mut renderer) = channel_pair()?;
-        kernel.set_deadline(Some(Duration::from_millis(50)))?;
-        kernel.set_deadline(Some(Duration::from_millis(10)))?;
+        assert!(kernel.set_deadline(Some(Duration::ZERO)).is_err());
         let sender = std::thread::spawn(move || -> Result<(), IpcError> {
             std::thread::sleep(Duration::from_millis(30));
+            renderer.send(&RendererToKernel::Pong { nonce: 11 })
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(kernel.recv()?, RendererToKernel::Pong { nonce: 11 });
+        assert!(started.elapsed() >= Duration::from_millis(15));
+        sender.join().map_err(|_| "sender panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn zero_deadline_reads_are_bounded_and_keep_ready_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, renderer) = channel_pair()?;
+        let (transmit, receive) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let raw = kernel.recv_raw_within(Duration::ZERO);
+            let typed = kernel.recv_within(Duration::ZERO);
+            let _ = transmit.send((
+                started.elapsed(),
+                matches!(raw, Err(IpcError::Timeout)),
+                matches!(typed, Err(IpcError::Timeout)),
+            ));
+            kernel
+        });
+        if let Ok((elapsed, raw_timeout, typed_timeout)) =
+            receive.recv_timeout(Duration::from_millis(250))
+        {
+            assert!(raw_timeout, "recv_raw_within(ZERO) did not time out");
+            assert!(typed_timeout, "recv_within(ZERO) did not time out");
+            assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
+        } else {
+            drop(renderer);
+            let _ = reader.join();
+            return Err("a zero deadline read blocked on a live silent peer".into());
+        }
+        let _kernel = reader.join().map_err(|_| "reader panicked")?;
+
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send(&RendererToKernel::Pong { nonce: 6 })?;
+        assert_eq!(
+            kernel.recv_raw_within(Duration::ZERO)?,
+            encode_renderer_message(&RendererToKernel::Pong { nonce: 6 })?
+        );
+        renderer.send(&RendererToKernel::Pong { nonce: 7 })?;
+        renderer.send(&RendererToKernel::Pong { nonce: 8 })?;
+        assert_eq!(
+            kernel.recv_within(Duration::ZERO)?,
+            RendererToKernel::Pong { nonce: 7 }
+        );
+        assert_eq!(
+            kernel.recv_within(Duration::ZERO)?,
+            RendererToKernel::Pong { nonce: 8 }
+        );
+        renderer.send(&RendererToKernel::Pong { nonce: 9 })?;
+        drop(renderer);
+        assert_eq!(
+            kernel.recv_within(Duration::ZERO)?,
+            RendererToKernel::Pong { nonce: 9 }
+        );
+        assert!(matches!(
+            kernel.recv_within(Duration::ZERO),
+            Err(IpcError::Closed)
+        ));
+        assert!(matches!(
+            kernel.recv_raw_within(Duration::ZERO),
+            Err(IpcError::Closed)
+        ));
+
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send_long(b"ready", 8)?;
+        assert_eq!(kernel.recv_long(8, Some(Duration::ZERO))?, b"ready");
+        drop(renderer);
+        assert!(matches!(
+            kernel.recv_long(8, Some(Duration::ZERO)),
+            Err(IpcError::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_changes_between_reads_are_applied() -> Result<(), Box<dyn std::error::Error>> {
+        // Read deadlines: a shorter deadline is applied to the next read.
+        let (mut kernel, mut renderer) = channel_pair()?;
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            kernel.recv_raw_within(Duration::from_millis(100)),
+            Err(IpcError::Timeout)
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(70));
+        let sender = std::thread::spawn(move || -> Result<(), IpcError> {
+            std::thread::sleep(Duration::from_millis(50));
             renderer.send(&RendererToKernel::Pong { nonce: 5 })
         });
+        let started = std::time::Instant::now();
+        let got = kernel.recv_raw_within(Duration::from_millis(10));
+        assert!(matches!(got, Err(IpcError::Timeout)), "{got:?}");
+        assert!(started.elapsed() < Duration::from_millis(40));
         assert_eq!(
-            kernel.recv_raw_within(Duration::from_millis(50))?,
+            kernel.recv_raw_within(Duration::from_millis(200))?,
             encode_renderer_message(&RendererToKernel::Pong { nonce: 5 })?
         );
+        sender.join().map_err(|_| "sender panicked")??;
+
+        // set_deadline: decreasing the write deadline updates the tracked
+        // read deadline, so a later read requesting the older value must still
+        // apply it instead of reusing the shorter socket timeout.
+        let (mut kernel, mut renderer) = channel_pair()?;
+        kernel.set_deadline(Some(Duration::from_millis(150)))?;
+        kernel.set_deadline(Some(Duration::from_millis(10)))?;
+        let sender = std::thread::spawn(move || -> Result<(), IpcError> {
+            std::thread::sleep(Duration::from_millis(40));
+            renderer.send(&RendererToKernel::Pong { nonce: 10 })
+        });
+        assert_eq!(
+            kernel.recv_raw_within(Duration::from_millis(150))?,
+            encode_renderer_message(&RendererToKernel::Pong { nonce: 10 })?
+        );
+        sender.join().map_err(|_| "sender panicked")??;
+
+        // set_deadline(None) restores blocking operation.
+        let (mut kernel, mut renderer) = channel_pair()?;
+        kernel.set_deadline(Some(Duration::from_millis(10)))?;
+        assert!(matches!(
+            kernel.recv_raw_within(Duration::from_millis(10)),
+            Err(IpcError::Timeout)
+        ));
+        kernel.set_deadline(None)?;
+        let sender = std::thread::spawn(move || -> Result<(), IpcError> {
+            std::thread::sleep(Duration::from_millis(40));
+            renderer.send(&RendererToKernel::Pong { nonce: 12 })
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(kernel.recv()?, RendererToKernel::Pong { nonce: 12 });
+        assert!(started.elapsed() >= Duration::from_millis(20));
         sender.join().map_err(|_| "sender panicked")??;
         Ok(())
     }

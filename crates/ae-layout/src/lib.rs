@@ -57,7 +57,7 @@ pub use fragment::{
 };
 pub use reuse::LayoutReuse;
 pub use shape_image::{ShapeImage, ShapeImageMap};
-pub use stack::run_nested;
+pub use stack::{run_nested, run_nested_result};
 pub use svg::{
     SvgAlign, SvgAlignX, SvgAlignY, SvgDraw, SvgLength, SvgLinearGradient, SvgMeetOrSlice, SvgNode,
     SvgPaint, SvgPreserveAspectRatio, SvgSizing, SvgSpread, SvgTextRun, SvgUsedSize, ViewBox,

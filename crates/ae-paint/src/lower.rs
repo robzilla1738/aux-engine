@@ -68,7 +68,7 @@ impl DecorationMetrics {
 /// A provider must return `Some(mask)` for every glyph the face maps, including
 /// glyphs with no ink (a space). Returning `None` claims the face cannot draw the
 /// glyph at all, which lowering reports instead of dropping silently.
-pub trait TextProvider {
+pub trait TextProvider: Send {
     /// Face key for `face` in the provider's font set.
     fn face_key(&mut self, face: &FontFaceId) -> Option<u32>;
 
@@ -383,8 +383,72 @@ fn scale_filter_lengths(commands: &mut [DisplayCommand], scale_f32: f32) {
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// Deepest nesting of display item groups in `display_list`.
+fn display_nesting(display_list: &DisplayList) -> usize {
+    let mut deepest = 0;
+    let mut pending: Vec<(&DisplayItemKind, usize)> = display_list
+        .items
+        .iter()
+        .map(|item| (&item.kind, 0))
+        .collect();
+    while let Some((kind, depth)) = pending.pop() {
+        deepest = deepest.max(depth);
+        let next = depth.saturating_add(1);
+        match kind {
+            DisplayItemKind::AlphaMaskedGroup {
+                layers,
+                mask_layers,
+                ..
+            } => {
+                pending.extend(layers.iter().map(|layer| (layer, next)));
+                pending.extend(mask_layers.iter().map(|mask| (mask, next)));
+            }
+            DisplayItemKind::ClippedTextBackground { layers, .. } => {
+                pending.extend(layers.iter().map(|layer| (layer, next)));
+            }
+            DisplayItemKind::Filtered(content) => {
+                let (layers, _, _) = content.unfiltered();
+                pending.extend(layers.iter().map(|layer| (layer, next)));
+                deepest = deepest.max(depth.saturating_add(content.depth()).saturating_add(1));
+            }
+            _ => {}
+        }
+    }
+    deepest
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_with(
+    width: u32,
+    height: u32,
+    device_scale: f64,
+    background: LinearColor,
+    display_list: &DisplayList,
+    trees: &PaintPropertyTrees,
+    text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
+) -> Result<DisplayScene, PaintError> {
+    ae_layout::run_nested_result(display_nesting(display_list), || {
+        lower_with_inner(
+            width,
+            height,
+            device_scale,
+            background,
+            display_list,
+            trees,
+            text,
+            lines,
+        )
+    })
+    .unwrap_or_else(|| {
+        Err(PaintError::Unsupported(
+            "display list nesting exceeds the available stack".into(),
+        ))
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn lower_with_inner(
     width: u32,
     height: u32,
     device_scale: f64,

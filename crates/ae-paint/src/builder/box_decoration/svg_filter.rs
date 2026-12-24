@@ -94,6 +94,11 @@ impl FilteredContent {
     pub(crate) fn unfiltered(&self) -> (&[DisplayItemKind], [f64; 2], f32) {
         (&self.layers, self.origin, self.opacity)
     }
+
+    /// How deeply the filtered content nests.
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
+    }
 }
 
 /// What one lowering has spent on filters.

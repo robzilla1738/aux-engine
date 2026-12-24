@@ -10,15 +10,22 @@ const BASE_STACK: usize = 8 << 20;
 /// is shallow and otherwise on a thread sized for it. `false` when it could not
 /// run to its end.
 pub fn run_nested(levels: usize, work: impl FnOnce() + Send) -> bool {
+    run_nested_result(levels, work).is_some()
+}
+
+/// [`run_nested`] returning what `work` returned; `None` when the worker could
+/// not start or panicked.
+pub fn run_nested_result<R: Send>(levels: usize, work: impl FnOnce() -> R + Send) -> Option<R> {
     if levels <= SHALLOW_LEVELS {
-        work();
-        return true;
+        return Some(work());
     }
     let size = BASE_STACK.saturating_add(levels.saturating_mul(STACK_PER_LEVEL));
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(size)
             .spawn_scoped(scope, work)
-            .is_ok_and(|worker| worker.join().is_ok())
+            .ok()?
+            .join()
+            .ok()
     })
 }

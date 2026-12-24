@@ -221,6 +221,8 @@ pub(crate) struct SharedRenderer {
     inbox: HashMap<ViewId, VecDeque<(RendererToKernel, usize)>>,
     /// Bytes charged for `inbox`.
     queued_bytes: usize,
+    /// Bytes `inbox` may hold before the renderer is terminated.
+    queued_budget: usize,
     /// Views that exist; nothing is kept for any other.
     views: HashSet<ViewId>,
     request_views: HashMap<u64, ViewId>,
@@ -234,6 +236,7 @@ impl SharedRenderer {
             handle,
             inbox: HashMap::new(),
             queued_bytes: 0,
+            queued_budget: MAX_QUEUED_ANSWER_BYTES,
             views: HashSet::new(),
             request_views: HashMap::new(),
             task_views: HashMap::new(),
@@ -255,6 +258,12 @@ impl SharedRenderer {
     #[cfg(test)]
     pub(crate) fn queued_messages(&self) -> usize {
         self.inbox.values().map(VecDeque::len).sum()
+    }
+
+    /// Sets how many bytes `inbox` may hold.
+    #[cfg(test)]
+    pub(crate) fn set_queued_budget(&mut self, bytes: usize) {
+        self.queued_budget = bytes;
     }
 
     pub(crate) fn send(&mut self, msg: &KernelToRenderer) -> Result<(), KernelError> {
@@ -334,7 +343,7 @@ impl SharedRenderer {
         }
         let charge = queued_charge(&msg, wire_bytes);
         self.queued_bytes = self.queued_bytes.saturating_add(charge);
-        if self.queued_bytes > MAX_QUEUED_ANSWER_BYTES {
+        if self.queued_bytes > self.queued_budget {
             self.handle.kill_and_reap();
             self.inbox.clear();
             self.queued_bytes = 0;

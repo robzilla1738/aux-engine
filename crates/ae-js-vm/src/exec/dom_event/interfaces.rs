@@ -2053,6 +2053,28 @@ impl<'gc> Interp<'gc> {
         handle: u64,
         type_name: &str,
     ) -> Result<(), Fail<'gc>> {
+        self.fire_element_simple_event_with_timing(handle, type_name, None)
+    }
+
+    /// Fires a trusted SMIL timing event (`beginEvent`, `endEvent`,
+    /// `repeatEvent`) carrying the TimeEvent iteration `detail` and the
+    /// elapsed animation time in seconds.
+    pub(crate) fn fire_element_svg_timing_event(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        detail: f64,
+        elapsed_s: f64,
+    ) -> Result<(), Fail<'gc>> {
+        self.fire_element_simple_event_with_timing(handle, type_name, Some((detail, elapsed_s)))
+    }
+
+    fn fire_element_simple_event_with_timing(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        timing: Option<(f64, f64)>,
+    ) -> Result<(), Fail<'gc>> {
         self.with_native_roots(|vm| {
             let proto = vm
                 .scope
@@ -2069,6 +2091,31 @@ impl<'gc> Interp<'gc> {
             })?;
             let event_root = vm.root_native(Val::from_cell(cell));
             vm.dom_event_attach_own_is_trusted(event_root.get(vm))?;
+            if let Some((detail, elapsed_s)) = timing
+                && let Some(ev_cell) = event_root.get(vm).cell()
+            {
+                let elapsed_s = if elapsed_s.is_finite() {
+                    elapsed_s
+                } else {
+                    0.0
+                };
+                vm.def_val(
+                    ev_cell,
+                    &PKey::Str("detail".into()),
+                    Val::number(detail),
+                    false,
+                    false,
+                    true,
+                )?;
+                vm.def_val(
+                    ev_cell,
+                    &PKey::Str("elapsedTime".into()),
+                    Val::number(elapsed_s),
+                    false,
+                    false,
+                    true,
+                )?;
+            }
             // The IDL `on<type>` slot runs here unless the element carries an
             // `on<type>` content attribute: that attribute is compiled and invoked
             // by the dispatch's AT_TARGET bubble step below, and a body/frameset

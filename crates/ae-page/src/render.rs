@@ -572,7 +572,8 @@ pub struct PreparedLiveScene {
     pub scroll: (i32, i32),
     /// Scrollable overflow height in CSS pixels (CSS Overflow 3 §2.2).
     pub scrollable_height: f64,
-    /// Whether any element carries a running CSS animation at this sample.
+    /// Whether any element carries a running CSS animation or SMIL animation
+    /// with pending or active work at this sample.
     pub has_active_animations: bool,
     /// Whether the document used external stylesheets, images, fonts, or frames.
     pub used_external_resources: bool,
@@ -804,6 +805,9 @@ pub fn render_live_document_view_cached(
             Some(&mut cache.glyph_text),
         )?;
     let _ = cache.update_resource_revision(resource_sig);
+    let smil_pending =
+        ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
+            .map_err(RenderError::Layout)?;
     #[allow(clippy::cast_possible_truncation)]
     let scroll = (
         (-layout_root.x).round() as i32,
@@ -813,7 +817,7 @@ pub fn render_live_document_view_cached(
         image,
         content_height: scrollable_height,
         scroll,
-        has_active_animations: diagnostics.active_animations > 0,
+        has_active_animations: diagnostics.active_animations > 0 || smil_pending,
     })
 }
 
@@ -939,7 +943,10 @@ pub fn prepare_live_document_scene(
         container_second_pass,
     } = layout;
     let scrollable_height = laid.fragment_tree.scrollable_overflow_height();
-    let has_active_animations = cascade.styles.has_active_animations();
+    let smil_pending =
+        ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
+            .map_err(RenderError::Layout)?;
+    let has_active_animations = cascade.styles.has_active_animations() || smil_pending;
     let used_external_resources = font_faces_installed > 0
         || !image_store.paint.by_url.is_empty()
         || !image_store.paint.frames.is_empty()
@@ -1015,6 +1022,9 @@ pub fn render_live_document_view(
     // so the narrowing cast is exact. `scrollable_height` carries the CSS
     // Overflow 3 §2.2 scrollable overflow extent even when `html`/`body` has a
     // viewport-clamped height (`height: 100%`).
+    let smil_pending =
+        ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
+            .map_err(RenderError::Layout)?;
     #[allow(clippy::cast_possible_truncation)]
     let scroll = (
         (-layout_root.x).round() as i32,
@@ -1024,7 +1034,7 @@ pub fn render_live_document_view(
         image,
         content_height: scrollable_height,
         scroll,
-        has_active_animations: diagnostics.active_animations > 0,
+        has_active_animations: diagnostics.active_animations > 0 || smil_pending,
     })
 }
 

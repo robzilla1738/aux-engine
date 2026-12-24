@@ -169,6 +169,112 @@ fn smil_animates_shape_geometry_paint_and_opacity() -> TestResult {
 }
 
 #[test]
+fn smil_transform_respects_css_transform_origin() -> TestResult {
+    let animated = render(
+        r#"<svg width="40" height="30"><rect x="10" y="10" width="10" height="10" fill="green"
+        style="transform-origin: 10px 10px"><animateTransform attributeName="transform"
+        type="rotate" begin="-1s" dur="1s" from="0" to="90" fill="freeze"/></rect></svg>"#,
+    )?;
+    let static_rotated = render(
+        r#"<svg width="40" height="30"><rect x="10" y="10" width="10" height="10" fill="green"
+        transform="rotate(90)" style="transform-origin: 10px 10px"/></svg>"#,
+    )?;
+    let ink = |image: &Image| {
+        image
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 16 && px[1] > 100 && px[2] < 16)
+            .count()
+    };
+    let (animated_ink, static_ink) = (ink(&animated), ink(&static_rotated));
+    assert!(
+        static_ink > 50,
+        "static reference must show the rotated rect: {static_ink}"
+    );
+    assert_eq!(
+        animated_ink, static_ink,
+        "animated transform must apply with CSS transform-origin like the static attribute"
+    );
+    Ok(())
+}
+
+#[test]
+fn smil_animates_root_svg_size_in_headless_render() -> TestResult {
+    let animated = render(
+        r#"<svg width="20" height="10"><animate attributeName="width" begin="-1s" dur="1s"
+        from="20" to="40" fill="freeze"/><rect width="100%" height="10" fill="green"/></svg>"#,
+    )?;
+    let expected = render(
+        r#"<svg width="40" height="10"><rect width="100%" height="10" fill="green"/></svg>"#,
+    )?;
+    assert_same(
+        &animated,
+        &expected,
+        "animated root width must resize the SVG box and percentage content",
+    );
+    Ok(())
+}
+
+#[test]
+fn smil_rotates_the_outer_svg_box_like_the_static_attribute() -> TestResult {
+    let animated = render(
+        r#"<svg width="20" height="10"><animateTransform attributeName="transform" type="rotate"
+        begin="-1s" dur="1s" from="0" to="90" fill="freeze"/>
+        <rect width="10" height="10" fill="green"/></svg>"#,
+    )?;
+    let expected = render(
+        r#"<svg width="20" height="10" transform="rotate(90)">
+        <rect width="10" height="10" fill="green"/></svg>"#,
+    )?;
+    assert_same(
+        &animated,
+        &expected,
+        "animated outer rotate must match static transform attribute",
+    );
+    Ok(())
+}
+
+#[test]
+fn smil_identity_transform_overrides_static_root_transform() -> TestResult {
+    let animated = render(
+        r#"<svg width="20" height="10" style="transform:translate(10px)">
+        <animateTransform attributeName="transform" type="translate"
+          begin="-1s" dur="1s" from="0 0" to="0 0" fill="freeze"/>
+        <rect width="10" height="10" fill="green"/></svg>"#,
+    )?;
+    let expected =
+        render(r#"<svg width="20" height="10"><rect width="10" height="10" fill="green"/></svg>"#)?;
+    assert_same(
+        &animated,
+        &expected,
+        "identity SMIL transform must override the static root transform",
+    );
+    Ok(())
+}
+
+#[test]
+fn smil_identity_transform_keeps_css_translate_longhand() -> TestResult {
+    let animated = render(
+        r#"<svg width="20" height="10" style="translate:5px; transform:translate(10px)">
+        <animateTransform attributeName="transform" type="translate"
+          begin="-1s" dur="1s" from="0 0" to="0 0" fill="freeze"/>
+        <rect width="10" height="10" fill="green"/></svg>"#,
+    )?;
+    let expected = render(
+        r#"<svg width="20" height="10" style="translate:5px">
+        <rect width="10" height="10" fill="green"/></svg>"#,
+    )?;
+    assert_same(
+        &animated,
+        &expected,
+        "SMIL transform replaces only the transform property, keeping CSS longhands",
+    );
+    Ok(())
+}
+
+#[test]
 fn smil_animates_stroke_and_root_viewbox() -> TestResult {
     let actual = render(
         r#"<svg width="40" height="20" viewBox="0 0 20 10">

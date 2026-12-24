@@ -212,6 +212,10 @@ pub struct WindowProxy {
     animation_clock_ms: f64,
     /// Timeline instant of the previous SMIL event tick, in milliseconds.
     smil_last_tick_ms: f64,
+    /// SMIL timing events left at the tick's event cap, carrying their exact
+    /// instant forward so same-timestamp events are not dropped when a tick
+    /// truncates.
+    smil_pending_events: Vec<SmilEvent>,
     /// Cached `(DOM mutation epoch, document has SMIL animations)` so an idle
     /// frame on a page without SMIL does not walk the document.
     smil_scan: Option<(u64, bool)>,
@@ -340,6 +344,27 @@ enum SmilEventKind {
     End,
 }
 
+impl SmilEventKind {
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Begin => ("beginEvent", "begin"),
+            Self::Repeat => ("repeatEvent", "repeat"),
+            Self::End => ("endEvent", "end"),
+        }
+    }
+}
+
+/// One queued SMIL timing event ready to dispatch.
+#[derive(Debug, Clone, Copy)]
+struct SmilEvent {
+    node: ae_base::NodeSlot,
+    kind: SmilEventKind,
+    /// 1-based repeat iteration for `repeatEvent`; 0 for begin/end.
+    detail: f64,
+    /// Elapsed animation time in seconds.
+    elapsed_time_s: f64,
+}
+
 /// Crossed-event iterator state for one SMIL boundary in one tick.
 struct SmilCursor<'a> {
     node: ae_base::NodeSlot,
@@ -348,6 +373,48 @@ struct SmilCursor<'a> {
     end: Option<f64>,
     next_repeat: Option<f64>,
     now: f64,
+}
+
+impl SmilCursor<'_> {
+    fn event_at(&self, at: f64, kind: SmilEventKind) -> SmilEvent {
+        let elapsed_ms = (at - self.boundary.begin_ms).max(0.0);
+        let detail = match kind {
+            SmilEventKind::Repeat => self
+                .boundary
+                .repeat_every_ms
+                .filter(|every| every.is_finite() && *every > 0.0)
+                .map_or(1.0, |every| (elapsed_ms / every).round().max(1.0)),
+            SmilEventKind::Begin | SmilEventKind::End => 0.0,
+        };
+        SmilEvent {
+            node: self.node,
+            kind,
+            detail,
+            elapsed_time_s: elapsed_ms / 1000.0,
+        }
+    }
+}
+
+/// Earliest pending event across the tick's SMIL cursors.
+fn peek_best_smil(cursors: &[SmilCursor<'_>]) -> Option<(f64, usize, SmilEventKind)> {
+    let mut best: Option<(f64, u8, usize, SmilEventKind)> = None;
+    for (index, cursor) in cursors.iter().enumerate() {
+        let Some((time, order, kind)) = cursor.peek() else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            Some((current_time, current_order, _, _)) => match time.total_cmp(&current_time) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => order < current_order,
+                std::cmp::Ordering::Greater => false,
+            },
+        };
+        if better {
+            best = Some((time, order, index, kind));
+        }
+    }
+    best.map(|(time, _, index, kind)| (time, index, kind))
 }
 
 impl<'a> SmilCursor<'a> {
@@ -471,6 +538,7 @@ impl WindowProxy {
             implicit_scripts: ClassicScriptReport::default(),
             animation_clock_ms: 0.0,
             smil_last_tick_ms: -1.0,
+            smil_pending_events: Vec::new(),
             smil_scan: None,
             next_major_gc_cells: MAJOR_GC_INITIAL_CELLS,
             next_major_gc_external_bytes: MAJOR_GC_INITIAL_EXTERNAL_BYTES,
@@ -770,25 +838,27 @@ impl WindowProxy {
         let outcome = self.realm.fire_dom_content_loaded();
         let content_loaded = reconcile_script_drain(outcome, self.drain_inline_pending_scripts());
         self.step_major_gc();
-        self.fire_svg_load_events();
+        let svg_load = self.fire_svg_load_events();
         let outcome = self.realm.fire_window_load();
         let window_load = reconcile_script_drain(outcome, self.drain_inline_pending_scripts());
         self.step_major_gc();
         content_loaded?;
+        svg_load?;
         window_load
     }
 
     /// Fires the SVG `load` event at each outermost connected `svg` element
     /// between `DOMContentLoaded` and window `load` (SVG 2, the `SVGElement`
     /// load event; SMIL begins the document timeline at load). One throwing
-    /// listener does not stop the others or window `load`.
-    fn fire_svg_load_events(&mut self) {
+    /// listener does not stop the others or window `load`, and the first
+    /// listener/dispatch error is reported after every event has fired.
+    fn fire_svg_load_events(&mut self) -> Result<(), VmError> {
         let Some(document) = &self.dom else {
-            return;
+            return Ok(());
         };
         let roots = {
             let Ok(document) = document.try_borrow() else {
-                return;
+                return Ok(());
             };
             let mut roots = Vec::new();
             let collect = document.visit_shadow_including_elements(|node, _| {
@@ -807,12 +877,21 @@ impl WindowProxy {
                 Ok(())
             });
             if collect.is_err() {
-                return;
+                return Ok(());
             }
             roots
         };
+        let mut first_error = None;
         for slot in roots {
-            let _ = self.realm.fire_dom_load(dom::pack_primary(slot));
+            if let Err(error) = self.realm.fire_dom_load(dom::pack_primary(slot))
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -929,8 +1008,12 @@ impl WindowProxy {
         Ok(present)
     }
 
-    /// Whether SMIL boundaries are still active or ahead.
+    /// Whether SMIL boundaries are still active or ahead, or a truncated tick
+    /// left pending timing events.
     fn smil_work_pending(&mut self) -> Result<bool, RuntimeError> {
+        if !self.smil_pending_events.is_empty() {
+            return Ok(true);
+        }
         if !self.smil_animations_present()? {
             return Ok(false);
         }
@@ -959,77 +1042,91 @@ impl WindowProxy {
     /// large jump dispatches a bounded batch and leaves the remaining crossed
     /// instants for the next frame.
     fn tick_smil_timeline(&mut self) -> Result<bool, RuntimeError> {
-        if !self.smil_animations_present()? {
+        let has_animations = self.smil_animations_present()?;
+        if !has_animations && self.smil_pending_events.is_empty() {
             return Ok(false);
         }
         let Some(document) = &self.dom else {
             return Ok(false);
         };
-        let (events, new_prev, pending) = {
+        let prev = self.smil_last_tick_ms;
+        let pending_before = std::mem::take(&mut self.smil_pending_events);
+        let (events, new_prev, pending_after, pending) = {
             let document = document
                 .try_borrow()
                 .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
             let now = document.smil_time_ms();
-            let prev = self.smil_last_tick_ms;
-            let boundaries = dom::svg::smil::boundaries(&document).map_err(RuntimeError::Dom)?;
-            let mut cursors: Vec<SmilCursor<'_>> = boundaries
-                .iter()
-                .filter_map(|boundary| {
-                    let cursor = SmilCursor::new(boundary, prev, now);
-                    cursor.peek().is_some().then_some(cursor)
-                })
-                .collect();
-            let mut events: Vec<(ae_base::NodeSlot, &'static str, &'static str)> = Vec::new();
-            let mut truncated = false;
+            let boundaries = if has_animations {
+                dom::svg::smil::boundaries(&document).map_err(RuntimeError::Dom)?
+            } else {
+                Vec::new()
+            };
+            let mut events: Vec<SmilEvent> = Vec::with_capacity(MAX_SMIL_EVENTS_PER_TICK);
+            let mut pending_iter = pending_before.into_iter();
+            while events.len() < MAX_SMIL_EVENTS_PER_TICK {
+                let Some(event) = pending_iter.next() else {
+                    break;
+                };
+                events.push(event);
+            }
+            let mut pending_after: Vec<SmilEvent> = pending_iter.collect();
+            let mut truncated = !pending_after.is_empty();
             let mut last_time = prev;
-            loop {
-                let mut best: Option<(f64, u8, usize, SmilEventKind)> = None;
-                for (index, cursor) in cursors.iter().enumerate() {
-                    let Some((time, order, kind)) = cursor.peek() else {
-                        continue;
-                    };
-                    let better = match best {
-                        None => true,
-                        Some((current_time, current_order, _, _)) => {
-                            match time.total_cmp(&current_time) {
-                                std::cmp::Ordering::Less => true,
-                                std::cmp::Ordering::Equal => order < current_order,
-                                std::cmp::Ordering::Greater => false,
+            if !truncated {
+                let mut cursors: Vec<SmilCursor<'_>> = boundaries
+                    .iter()
+                    .filter_map(|boundary| {
+                        let cursor = SmilCursor::new(boundary, prev, now);
+                        cursor.peek().is_some().then_some(cursor)
+                    })
+                    .collect();
+                while let Some((time, index, kind)) = peek_best_smil(&cursors) {
+                    if events.len() >= MAX_SMIL_EVENTS_PER_TICK {
+                        truncated = true;
+                        // Events sharing the last dispatched instant cannot be
+                        // regenerated from `prev` on the next tick, so drain
+                        // that instant into the pending queue instead of
+                        // exceeding the per-tick cap.
+                        if time.total_cmp(&last_time).is_eq() {
+                            let mut next = Some((time, index, kind));
+                            while let Some((t, idx, k)) = next {
+                                if !t.total_cmp(&last_time).is_eq() {
+                                    break;
+                                }
+                                if let Some(at) = cursors[idx].take(k) {
+                                    pending_after.push(cursors[idx].event_at(at, k));
+                                }
+                                next = peek_best_smil(&cursors);
                             }
                         }
-                    };
-                    if better {
-                        best = Some((time, order, index, kind));
+                        break;
                     }
+                    let Some(at) = cursors[index].take(kind) else {
+                        continue;
+                    };
+                    last_time = at;
+                    events.push(cursors[index].event_at(at, kind));
                 }
-                let Some((time, _, index, kind)) = best else {
-                    break;
-                };
-                if events.len() >= MAX_SMIL_EVENTS_PER_TICK && time > last_time {
-                    truncated = true;
-                    break;
-                }
-                let Some(at) = cursors[index].take(kind) else {
-                    continue;
-                };
-                last_time = at;
-                let node = cursors[index].node;
-                let (type_name, alias) = match kind {
-                    SmilEventKind::Begin => ("beginEvent", "begin"),
-                    SmilEventKind::Repeat => ("repeatEvent", "repeat"),
-                    SmilEventKind::End => ("endEvent", "end"),
-                };
-                events.push((node, type_name, alias));
             }
             let new_prev = if truncated { last_time } else { now };
-            let pending = truncated || dom::svg::smil::has_pending_work(&boundaries, new_prev, now);
-            (events, new_prev, pending)
+            let pending_work = truncated
+                || !pending_after.is_empty()
+                || dom::svg::smil::has_pending_work(&boundaries, new_prev, now);
+            (events, new_prev, pending_after, pending_work)
         };
         self.smil_last_tick_ms = new_prev;
+        self.smil_pending_events = pending_after;
         let fired = !events.is_empty();
-        for (slot, type_name, alias) in events {
+        for event in events {
+            let (type_name, alias) = event.kind.names();
             self.realm
-                .fire_svg_animation_timing_event(dom::pack_primary(slot), type_name, alias)
+                .fire_svg_animation_timing_event(
+                    dom::pack_primary(event.node),
+                    type_name,
+                    alias,
+                    event.detail,
+                    event.elapsed_time_s,
+                )
                 .map_err(RuntimeError::Realm)?;
         }
         if fired {
@@ -1407,6 +1504,7 @@ impl WindowProxy {
         self.transitions_running = false;
         self.smil_scan = None;
         self.smil_last_tick_ms = -1.0;
+        self.smil_pending_events.clear();
         self.classic_scripts_prepared.clear();
         self.draining_scripts = false;
         self.implicit_scripts = ClassicScriptReport::default();
@@ -1449,6 +1547,7 @@ impl WindowProxy {
         // both need one style pass.
         self.smil_scan = None;
         self.smil_last_tick_ms = -1.0;
+        self.smil_pending_events.clear();
         self.mark_style_dirty();
         self.classic_scripts_prepared.clear();
         self.implicit_scripts = ClassicScriptReport::default();

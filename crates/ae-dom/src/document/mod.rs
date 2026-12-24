@@ -312,18 +312,28 @@ pub struct Document {
     /// Last rendered viewport size `(width, height)` in CSS pixels, used for
     /// offscreen infinite CSS animation event throttling (Web Animations 1 §4.8).
     animation_viewport: std::cell::Cell<Option<(f64, f64)>>,
-    /// `SVGSVGElement.setCurrentTime` override of the SMIL timeline, in
-    /// milliseconds; `None` samples the transition clock (SVG 2 / SMIL
-    /// Animation: the document has one timeline).
-    smil_clock_ms: std::cell::Cell<Option<f64>>,
-    /// Time frozen while `pauseAnimations` is active; cleared on resume so
-    /// the shared document clock (or a seek) applies again.
-    smil_pause_clock_ms: std::cell::Cell<Option<f64>>,
+    /// Offset added to the shared document (transition) clock to obtain the
+    /// running SMIL timeline, in milliseconds. A seek sets it to
+    /// `target - transition_time_ms()`, so later samples continue advancing
+    /// with the document clock (SVG 2 / SMIL Animation: one timeline).
+    smil_offset_ms: std::cell::Cell<f64>,
+    /// Time frozen while `pauseAnimations` is active; `None` while running.
+    /// Resuming converts the frozen instant into a new [`Self::smil_offset_ms`]
+    /// so paused time never jumps the SMIL clock forward.
+    smil_paused_clock_ms: std::cell::Cell<Option<f64>>,
     /// `beginElementAt`/`endElementAt` instance times per animation element,
     /// in document-timeline milliseconds (SMIL Animation §3.7.1).
     smil_instances: std::cell::RefCell<SmilInstanceTimes>,
     /// `pauseAnimations` state (SVG 2 `SVGSVGElement` interface).
     smil_paused: std::cell::Cell<bool>,
+    /// Whether a `setCurrentTime` seek or `pauseAnimations` call has changed
+    /// the SMIL timeline's mapping onto the document clock.
+    smil_overridden: std::cell::Cell<bool>,
+    /// Monotonic revision bumped whenever a script changes SMIL timeline state
+    /// (seek, pause/resume, or `beginElementAt`/`endElementAt`) so interactive
+    /// hosts can invalidate cached frames even when the document clock stands
+    /// still.
+    smil_revision: std::cell::Cell<u64>,
     /// When `true`, [`Document::with_transitions_mut`] evaluates against a
     /// scratch record instead of mutating [`Self::transition_states`] (used
     /// when a partial stylesheet-less cascade queries layout without external

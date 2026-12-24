@@ -206,32 +206,53 @@ impl Document {
     }
 
     /// Seeks the SMIL timeline (`SVGSVGElement.setCurrentTime`, SVG 2
-    /// `SVGSVGElement` interface) to `ms` on the document timeline.
+    /// `SVGSVGElement` interface) to `ms` on the document timeline. The
+    /// timeline keeps advancing from `ms` with the shared document clock (or
+    /// stays frozen at `ms` while `pauseAnimations` is active).
     pub fn set_smil_time_ms(&self, ms: f64) {
         if ms.is_finite() {
             let ms = ms.max(0.0);
-            self.smil_clock_ms.set(Some(ms));
             if self.smil_paused.get() {
-                self.smil_pause_clock_ms.set(Some(ms));
+                self.smil_paused_clock_ms.set(Some(ms));
+            } else {
+                self.smil_offset_ms.set(ms - self.transition_time_ms());
             }
+            self.smil_overridden.set(true);
+            self.bump_smil_revision();
         }
     }
 
-    /// The SMIL timeline time: the paused instant while `pauseAnimations` is
-    /// active, else the `setCurrentTime` seek when one happened, otherwise the
-    /// shared document (transition) clock.
+    /// The SMIL timeline time: the frozen instant while `pauseAnimations` is
+    /// active, else the shared document (transition) clock shifted by the
+    /// accumulated pause duration and any `setCurrentTime` seek.
     #[must_use]
     pub fn smil_time_ms(&self) -> f64 {
-        self.smil_pause_clock_ms
-            .get()
-            .or_else(|| self.smil_clock_ms.get())
-            .unwrap_or_else(|| self.transition_time_ms())
+        if self.smil_paused.get() {
+            self.smil_paused_clock_ms
+                .get()
+                .unwrap_or_else(|| self.transition_time_ms() + self.smil_offset_ms.get())
+        } else {
+            self.transition_time_ms() + self.smil_offset_ms.get()
+        }
     }
 
-    /// Whether a `setCurrentTime` seek or pause override pins the SMIL clock.
+    /// Whether a `setCurrentTime` seek or pause has shifted the SMIL timeline
+    /// away from the plain document clock.
     #[must_use]
     pub fn smil_time_overridden(&self) -> bool {
-        self.smil_clock_ms.get().is_some() || self.smil_pause_clock_ms.get().is_some()
+        self.smil_overridden.get()
+    }
+
+    /// Monotonic revision bumped whenever scripted SMIL timeline control
+    /// changes the timeline mapping.
+    #[must_use]
+    pub fn smil_revision(&self) -> u64 {
+        self.smil_revision.get()
+    }
+
+    fn bump_smil_revision(&self) {
+        self.smil_revision
+            .set(self.smil_revision.get().wrapping_add(1));
     }
 
     /// Records a `beginElementAt` instance time for one animation element
@@ -244,6 +265,7 @@ impl Document {
                 .or_default()
                 .0
                 .push(ms);
+            self.bump_smil_revision();
         }
     }
 
@@ -256,21 +278,35 @@ impl Document {
                 .or_default()
                 .1
                 .push(ms);
+            self.bump_smil_revision();
         }
     }
 
     /// Pauses or resumes the SMIL timeline (`SVGSVGElement.pauseAnimations`).
-    /// Pausing freezes the timeline at the current time; resuming returns it
-    /// to the shared document clock unless a seek pinned it.
+    /// Pausing freezes the timeline at its current instant; resuming converts
+    /// that frozen instant into an offset against the shared document clock,
+    /// so the timeline continues from where it stopped instead of jumping over
+    /// the paused interval.
     pub fn set_smil_paused(&self, paused: bool) {
+        let was_paused = self.smil_paused.get();
         if paused {
-            if !self.smil_paused.get() {
-                self.smil_pause_clock_ms.set(Some(self.smil_time_ms()));
+            if !was_paused {
+                let frozen = self.smil_time_ms();
+                self.smil_paused_clock_ms.set(Some(frozen));
+                self.smil_paused.set(true);
+                self.smil_overridden.set(true);
+                self.bump_smil_revision();
             }
-        } else {
-            self.smil_pause_clock_ms.set(None);
+        } else if was_paused {
+            let frozen = self
+                .smil_paused_clock_ms
+                .get()
+                .unwrap_or_else(|| self.smil_time_ms());
+            self.smil_offset_ms.set(frozen - self.transition_time_ms());
+            self.smil_paused_clock_ms.set(None);
+            self.smil_paused.set(false);
+            self.bump_smil_revision();
         }
-        self.smil_paused.set(paused);
     }
 
     /// Whether the SMIL timeline is paused.

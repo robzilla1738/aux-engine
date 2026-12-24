@@ -62,3 +62,35 @@ fn svg_load_fires_after_dom_content_loaded_and_only_for_outermost_svg() -> TestR
     );
     Ok(())
 }
+
+#[test]
+fn svg_load_listener_error_is_reported_after_remaining_load_events() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.set_document_html(
+        r#"<!doctype html><body>
+        <svg id="outer" width="10" height="10"></svg>
+        <svg id="second" width="10" height="10"></svg>
+        </body>"#,
+    )?;
+    window.eval(
+        "window.order = [];
+         document.getElementById('outer').onload = function () {
+           window.order.push('outer');
+           throw new Error('boom');
+         };
+         document.getElementById('second').addEventListener('load', function () {
+           window.order.push('second');
+         });
+         window.addEventListener('load', function () { window.order.push('window-load'); });",
+    )?;
+    assert!(
+        window.fire_trusted_dom_content_loaded_and_load().is_err(),
+        "a throwing script-assigned SVG onload handler must be reported"
+    );
+    assert_eq!(
+        window.eval("window.order.join(',')")?.value,
+        "outer,second,window-load"
+    );
+    Ok(())
+}

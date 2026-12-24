@@ -1574,6 +1574,9 @@ impl Viewport<'_> {
         let mut attrs = Vec::new();
         // SMIL overrides outrank the style and attribute values (the SMIL
         // override cascade level, SVG 1.1 §19.2.10 / Web Animations 1 §5.4.4).
+        // A SMIL `transform` replaces only the `transform` property: CSS
+        // `transform-origin`, `transform-box`, and the individual `translate`/
+        // `rotate`/`scale` properties still apply around it.
         let mut smil_transform = false;
         for (name, value) in self.smil.for_node(node) {
             if name == "transform" {
@@ -1581,8 +1584,12 @@ impl Viewport<'_> {
             }
             attrs.push((name.clone(), value.clone()));
         }
-        if !smil_transform {
-            attrs.extend(self.css_transform_attributes(node));
+        for (name, value) in self.css_transform_attributes(node) {
+            let overridden =
+                smil_transform && name.strip_prefix(SVG_CSS_PREFIX) == Some("transform");
+            if !overridden {
+                attrs.push((name, value));
+            }
         }
         attrs.extend(self.natural_size_attribute(node)?);
         let filter = self.used_filter(node)?;

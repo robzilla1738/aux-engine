@@ -1163,9 +1163,7 @@ fn apply_svg_root_transforms(
             && let Some(style) = styles.get_mut(&slot)
         {
             let style = Arc::make_mut(style);
-            for name in ["translate", "rotate", "scale", "transform"] {
-                style.properties.remove(name);
-            }
+            style.properties.remove("transform");
             let [m0, m1, m2, m3, m4, m5] = *matrix;
             style.properties.insert(
                 "transform",

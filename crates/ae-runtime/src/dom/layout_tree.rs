@@ -480,6 +480,7 @@ impl LayoutArena {
             document,
             styles,
             images,
+            smil: None,
             hidden: 0,
             unsupported: 0,
             tolerant,
@@ -626,6 +627,10 @@ struct Builder<'a> {
     styles: &'a StyleMap,
     /// Intrinsic sizes of decoded image resources, keyed by DOM slot.
     images: &'a std::collections::HashMap<NodeSlot, (u32, u32)>,
+    /// SMIL attribute overrides sampled once on the first `<svg>` of the box
+    /// projection, so many roots share one document scan and timeline sample
+    /// while HTML-only documents pay no scan.
+    smil: Option<super::svg::smil::SmilOverrides>,
     hidden: usize,
     unsupported: usize,
     tolerant: bool,
@@ -926,20 +931,34 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Samples SMIL overrides once on the first `<svg>`, then projects every
+    /// root against that shared snapshot.
+    ///
     /// Spec: SVG 2 §5.1, §8.12 and CSS Images 3 §4.3.1. A presentation
     /// attribute supplies a size only where CSS leaves the axis automatic.
     fn replaced_svg(
-        &self,
+        &mut self,
         slot: NodeSlot,
         style: &Arc<ComputedStyle>,
     ) -> Result<OwnedElement, LayoutTreeError> {
-        use ae_layout::{SvgLength, SvgSizing, ViewBox};
-        let smil = if super::svg::smil::document_has_animations(self.document)? {
-            super::svg::smil::sample(self.document, self.document.smil_time_ms())?
-        } else {
-            super::svg::smil::SmilOverrides::default()
+        if self.smil.is_none() {
+            let smil = super::svg::smil::sample(self.document, self.document.smil_time_ms())?;
+            self.smil = Some(smil);
+        }
+        let Some(smil) = self.smil.as_ref() else {
+            return Err(LayoutTreeError::Dom(DomError::InvalidState));
         };
-        let attrs = super::svg::geometry_attributes(self.document, slot, &smil)?;
+        self.project_svg(slot, style, smil)
+    }
+
+    fn project_svg(
+        &self,
+        slot: NodeSlot,
+        style: &Arc<ComputedStyle>,
+        smil: &super::svg::smil::SmilOverrides,
+    ) -> Result<OwnedElement, LayoutTreeError> {
+        use ae_layout::{SvgLength, SvgSizing, ViewBox};
+        let attrs = super::svg::geometry_attributes(self.document, slot, smil)?;
         let sizing = SvgSizing::from_attributes(&attrs)?;
         let ratio = attrs
             .iter()

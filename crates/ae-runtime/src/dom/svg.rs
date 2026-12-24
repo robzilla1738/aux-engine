@@ -84,12 +84,9 @@ pub fn layout_viewports(
     let mut stats = SvgDrawStats::default();
     let mut budget = MAX_VISITED_NODES;
     // SMIL samples the same document clock CSS animations use, so there is
-    // one timeline (SMIL Animation 1.0 and Web Animations 1 §4.4).
-    let smil = if smil::document_has_animations(document)? {
-        smil::sample(document, document.smil_time_ms())?
-    } else {
-        smil::SmilOverrides::default()
-    };
+    // one timeline (SMIL Animation 1.0 and Web Animations 1 §4.4). One scan
+    // serves every viewport in the document.
+    let smil = smil::sample(document, document.smil_time_ms())?;
     for &root in roots.keys() {
         let nested_svg = document.parent(root)?.is_some_and(|parent| {
             document.node_type(parent).is_ok_and(|kind| kind == 1)
@@ -102,17 +99,14 @@ pub fn layout_viewports(
             continue;
         };
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-            continue;
-        }
-        if let Some(matrix) = parse_svg_transform(trimmed)
-            && matrix
-                .iter()
-                .zip([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
-                .any(|(actual, identity)| (actual - identity).abs() > f64::EPSILON)
-        {
-            content.root_transforms.insert(root, matrix);
-        }
+        // Presence of a SMIL transform overrides the static CSS transform even
+        // when it samples to identity (`translate(0 0)`, `none`, or identity).
+        let matrix = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        } else {
+            parse_svg_transform(trimmed).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+        };
+        content.root_transforms.insert(root, matrix);
     }
     let mut pending = vec![&tree.root];
     while let Some(fragment) = pending.pop() {
@@ -141,6 +135,16 @@ pub fn layout_viewports(
     }
     content.unsupported = stats.unsupported;
     Ok(content)
+}
+
+/// Whether any SMIL animation in `document` is active or begins after
+/// `time_ms`, so a live host must keep sampling the timeline.
+///
+/// # Errors
+/// Reports stale DOM links while scanning the animation elements.
+pub fn has_pending_smil_work(document: &Document, time_ms: f64) -> Result<bool, LayoutTreeError> {
+    let boundaries = smil::boundaries(document)?;
+    Ok(smil::has_pending_work(&boundaries, time_ms, time_ms))
 }
 
 fn is_svg(document: &Document, node: NodeSlot, local: &str) -> Result<bool, DomError> {

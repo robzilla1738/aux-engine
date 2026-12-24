@@ -47,7 +47,9 @@ impl crate::Realm {
     /// Fires a non-bubbling SMIL timing event (`beginEvent`, `endEvent`,
     /// `repeatEvent`) at the animation element `handle`, together with its
     /// handler-attribute alias (`begin`, `end`, `repeat`), so `onbegin=""`
-    /// content handlers run (SMIL Animation §3.6.8).
+    /// content handlers run (SMIL Animation §3.6.8). `detail` carries the
+    /// 1-based repeat iteration for `repeatEvent` and 0 otherwise; `elapsed_s`
+    /// is the elapsed animation time in seconds.
     ///
     /// # Errors
     /// Returns [`crate::VmError`] when a listener throws or the interpreter fails.
@@ -56,10 +58,12 @@ impl crate::Realm {
         handle: u64,
         type_name: &str,
         alias: &str,
+        detail: f64,
+        elapsed_s: f64,
     ) -> Result<(), crate::VmError> {
         self.with_interp(|vm| {
-            vm.fire_element_simple_event(handle, type_name)
-                .and_then(|()| vm.fire_element_simple_event(handle, alias))
+            vm.fire_element_svg_timing_event(handle, type_name, detail, elapsed_s)
+                .and_then(|()| vm.fire_element_svg_timing_event(handle, alias, detail, elapsed_s))
                 .map_err(|fail| vm.fail_to_vm(fail))
         })
     }

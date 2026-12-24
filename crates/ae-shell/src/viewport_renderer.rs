@@ -512,7 +512,7 @@ impl ViewportRenderer {
         let surface = SurfaceKey::new(css_w, css_h, dev_w, dev_h, dpr, options);
         let requested_scroll = document.scroll_offset();
         let (dom_fp, canvas_fp) = document_fingerprints(document).map_err(|err| err.to_string())?;
-        let anim_bits = document.transition_time_ms().to_bits();
+        let anim_bits = animation_time_bits(document);
         let nav_key = NavigationKey::from_options(options);
         let subresource_cache_len = options.subresource_cache.as_ref().map_or(
             0,
@@ -939,6 +939,14 @@ impl ViewportRenderer {
         let mut skipped_offscreen = prev.has_stale_offscreen_animations;
 
         if anim_changed {
+            // SMIL transforms, geometry, and text are baked into the scene by
+            // the full cascade/layout/paint build; the retained CSS compositor
+            // fast path cannot resample them, so fall back before touching it.
+            if ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
+                .map_err(|err| err.to_string())?
+            {
+                return Ok(false);
+            }
             let Some((still_active, offscreen_skipped)) = apply_fast_animation_tick(
                 retained,
                 document.transition_time_ms(),
@@ -1458,8 +1466,16 @@ impl PixelRect {
 /// only the changed canvas tile without hashing megabytes of RGBA or running
 /// DOM cascade/layout, while any DOM/shadow/attribute/text/form/selection/
 /// focus/hover/stylesheet-disabled mutation invalidates cleanly.
+fn animation_time_bits(document: &Document) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    document.transition_time_ms().to_bits().hash(&mut hasher);
+    document.smil_time_ms().to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
 fn document_fingerprints(document: &Document) -> Result<(u64, u64), DomError> {
     let mut dom_hasher = std::collections::hash_map::DefaultHasher::new();
+    document.smil_revision().hash(&mut dom_hasher);
     document.focused_element().hash(&mut dom_hasher);
     document.hovered_element().hash(&mut dom_hasher);
     if let Some(range) = document.selection().range() {
@@ -4988,9 +5004,7 @@ fn apply_svg_root_transforms(
             && let Some(style) = styles.get_mut(&slot)
         {
             let style = Arc::make_mut(style);
-            for name in ["translate", "rotate", "scale", "transform"] {
-                style.properties.remove(name);
-            }
+            style.properties.remove("transform");
             let [m0, m1, m2, m3, m4, m5] = *matrix;
             style.properties.insert(
                 "transform",

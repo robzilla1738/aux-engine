@@ -698,8 +698,10 @@ pub fn hit_test(
             DisplayItemKind::GlyphRun(_)
             | DisplayItemKind::ClippedTextBackground { .. }
             | DisplayItemKind::AlphaMaskedGroup { .. }
-            | DisplayItemKind::Filtered(_)
             | DisplayItemKind::BackdropFilter { .. } => false,
+            DisplayItemKind::Filtered(content) => {
+                content.bounds().is_some_and(|rect| rect.contains(local))
+            }
         };
         if hit {
             return Ok(Some(HitTestResult {

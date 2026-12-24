@@ -639,7 +639,8 @@ impl Page {
         // One layout pass answers the visibility test for every candidate;
         // calling back into the script engine's `getBoundingClientRect` for
         // each control would lay the page out once per control.
-        let boxes = BoxIndex::new(&fragment, &doc).map_err(|err| PageError::new(err.to_string()))?;
+        let boxes =
+            BoxIndex::new(&fragment, &doc).map_err(|err| PageError::new(err.to_string()))?;
         let candidates = focus_candidates(&doc).map_err(|err| PageError::new(err.to_string()))?;
         let mut positive: Vec<(i64, FocusStop)> = Vec::new();
         let mut sequential: Vec<FocusStop> = Vec::new();
@@ -696,10 +697,7 @@ impl Page {
         }
         // A stable sort keeps document order among equal positive tabindexes.
         positive.sort_by_key(|(tab, _)| *tab);
-        let ordered = positive
-            .into_iter()
-            .map(|(_, stop)| stop)
-            .chain(sequential);
+        let ordered = positive.into_iter().map(|(_, stop)| stop).chain(sequential);
         let mut stops = Vec::new();
         for (index, mut stop) in ordered.take(MAX_FOCUS_STOPS).enumerate() {
             let local = u32::try_from(index).map_err(|_| PageError::new("focus stop overflow"))?;
@@ -2447,15 +2445,12 @@ mod tests {
     }
 
     #[test]
-    fn focus_stop_labels_fit_the_wire_for_long_ids()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn focus_stop_labels_fit_the_wire_for_long_ids() -> Result<(), Box<dyn std::error::Error>> {
         use super::{NavId, ViewId};
         use ae_ipc_schema::{FocusStop, RendererToKernel, encode_renderer_message};
 
         let id = "i".repeat(5000);
-        let (mut page, _) = loaded(&format!(
-            "<!doctype html><body><button id={id}>b</button>"
-        ))?;
+        let (mut page, _) = loaded(&format!("<!doctype html><body><button id={id}>b</button>"))?;
         let stops = page.focusables().map_err(|error| error.to_string())?;
         assert_eq!(stops.len(), 1);
         let label = &stops[0].label;
@@ -2488,8 +2483,8 @@ mod tests {
     }
 
     #[test]
-    fn many_focus_stops_are_gathered_in_one_layout_pass()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn many_focus_stops_are_gathered_in_one_layout_pass() -> Result<(), Box<dyn std::error::Error>>
+    {
         use std::fmt::Write as _;
         use std::time::{Duration, Instant};
 

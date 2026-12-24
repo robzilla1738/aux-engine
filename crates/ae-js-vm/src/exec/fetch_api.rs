@@ -3738,7 +3738,8 @@ impl<'gc> Interp<'gc> {
                         }
                     }
                 }
-                if !enqueued && chunk_len > 0
+                if !enqueued
+                    && chunk_len > 0
                     && let Some(host) = self.fetch_host.as_mut()
                 {
                     host.credit(id, chunk_len);

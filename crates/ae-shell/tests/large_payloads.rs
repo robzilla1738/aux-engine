@@ -212,9 +212,7 @@ fn a_page_with_two_thousand_buttons_opens_and_tabs_to_the_last() -> TestResult {
 #[test]
 fn a_long_element_id_does_not_block_page_open() -> TestResult {
     let id = "i".repeat(5000);
-    let mut browser = open(&format!(
-        "<!doctype html><body><button id={id}>b</button>"
-    ))?;
+    let mut browser = open(&format!("<!doctype html><body><button id={id}>b</button>"))?;
     let root = browser.root_frame();
     let (_, focused) = browser.tab_next()?;
     assert_eq!(focused.map(|value| value.len()), Some(4096));

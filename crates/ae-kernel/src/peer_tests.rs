@@ -123,7 +123,10 @@ fn a_queued_answer_past_the_renderer_budget_ends_it() -> TestResult {
     shared.send(&eval(2, 2)?)?;
     let renderer = flood(&mut shared, renderer, message, 1)?;
     assert_eq!(shared.queued_bytes(), charge);
-    assert!(shared.queued_bytes() >= wire, "charged less than its encoding");
+    assert!(
+        shared.queued_bytes() >= wire,
+        "charged less than its encoding"
+    );
     assert_eq!(shared.queued_messages(), 1);
     let second = navigation(2, URL_BYTES)?;
     let sender = thread::spawn(move || {

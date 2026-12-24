@@ -14,6 +14,7 @@ use ae_render_tree::StyleMap;
 use ae_style::computed::PropertyValue;
 
 mod effects;
+pub(crate) mod smil;
 mod text;
 mod vector;
 use text::Presentation;
@@ -80,6 +81,13 @@ pub fn layout_viewports(
     // Every viewport of the document draws on the same budgets.
     let mut stats = SvgDrawStats::default();
     let mut budget = MAX_VISITED_NODES;
+    // SMIL samples the same document clock CSS animations use, so there is
+    // one timeline (SMIL Animation 1.0 and Web Animations 1 §4.4).
+    let smil = if smil::document_has_animations(document)? {
+        smil::sample(document, document.smil_time_ms())?
+    } else {
+        smil::SmilOverrides::default()
+    };
     let mut pending = vec![&tree.root];
     while let Some(fragment) = pending.pop() {
         pending.extend(&fragment.children);
@@ -93,6 +101,7 @@ pub fn layout_viewports(
             fonts,
             scope,
             ids: &ids,
+            smil: &smil,
             root: geometry_attributes(document, root)?,
             bounds: PhysicalRect {
                 x: 0.0,
@@ -141,6 +150,7 @@ struct Viewport<'a> {
     fonts: &'a ae_text::FontSet,
     scope: Scope,
     ids: &'a Ids<'a>,
+    smil: &'a smil::SmilOverrides,
     root: Vec<(&'a str, &'a str)>,
     bounds: PhysicalRect,
     image_size: ImageSize<'a>,
@@ -294,7 +304,8 @@ impl Viewport<'_> {
             }
             "defs" | "clipPath" | "symbol" | "title" | "desc" | "style" | "script" | "metadata"
             | "linearGradient" | "radialGradient" | "filter" | "pattern" | "stop" | "mask"
-            | "marker" | "view" => {}
+            | "marker" | "view" | "animate" | "set" | "animateTransform" | "animateMotion"
+            | "mpath" | "discard" => {}
             _ => stats.unsupported += 1,
         }
         Ok(())

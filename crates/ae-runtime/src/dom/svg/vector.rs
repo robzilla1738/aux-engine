@@ -1571,7 +1571,24 @@ impl Viewport<'_> {
     }
 
     pub(super) fn svg_node_attrs(&self, node: NodeSlot) -> Result<Vec<(String, String)>, DomError> {
-        let mut attrs = self.css_transform_attributes(node);
+        let mut attrs = Vec::new();
+        // SMIL overrides outrank the style and attribute values (the SMIL
+        // override cascade level, SVG 1.1 §19.2.10 / Web Animations 1 §5.4.4).
+        for (name, value) in self.smil.for_node(node) {
+            if name == "transform-append" {
+                let base = self
+                    .value(node, "transform")?
+                    .filter(|raw| {
+                        let raw = raw.trim();
+                        !raw.is_empty() && !raw.eq_ignore_ascii_case("none")
+                    })
+                    .unwrap_or_default();
+                attrs.push(("transform".to_owned(), format!("{base} {value}")));
+            } else {
+                attrs.push((name.clone(), value.clone()));
+            }
+        }
+        attrs.extend(self.css_transform_attributes(node));
         attrs.extend(self.natural_size_attribute(node)?);
         let filter = self.used_filter(node)?;
         attrs.push((

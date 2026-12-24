@@ -1131,3 +1131,59 @@ fn a_d3_style_chart_draws_its_axes_grid_labels_and_series() -> TestResult {
     assert!(ink > 8, "the rotated label is drawn: {ink}");
     Ok(())
 }
+
+#[test]
+fn smil_set_applies_at_time_zero() -> TestResult {
+    let image = render(
+        r#"<svg width="20" height="10">
+        <rect width="20" height="10" fill="red">
+          <set attributeName="fill" to="green"/>
+        </rect>
+    </svg>"#,
+    )?;
+    sample(&image, 10, 5, [0, 128, 0])
+}
+
+#[test]
+fn smil_frozen_animate_holds_the_final_value() -> TestResult {
+    // The animation began one second before the timeline origin and froze, so
+    // every sample sees the final value whatever the current frame time is.
+    let image = render(
+        r#"<svg width="30" height="10">
+        <rect y="0" width="10" height="10" fill="red">
+          <animate attributeName="x" begin="-1s" dur="1s" from="0" to="20" fill="freeze"/>
+        </rect>
+    </svg>"#,
+    )?;
+    sample(&image, 25, 5, [255, 0, 0])?;
+    sample(&image, 5, 5, [255, 255, 255])
+}
+
+#[test]
+fn smil_frozen_animate_transform_translates_the_shape() -> TestResult {
+    let image = render(
+        r#"<svg width="30" height="10">
+        <rect width="10" height="10" fill="blue">
+          <animateTransform attributeName="transform" type="translate"
+            begin="-2s" dur="1s" from="0 0" to="20 0" fill="freeze"/>
+        </rect>
+    </svg>"#,
+    )?;
+    sample(&image, 25, 5, [0, 0, 255])?;
+    sample(&image, 5, 5, [255, 255, 255])
+}
+
+#[test]
+fn smil_syncbase_begin_waits_for_the_other_animation() -> TestResult {
+    // `b` begins at `a.end` (= 1s). Both froze before the origin, so the
+    // second animation's final value wins on the shared attribute.
+    let image = render(
+        r#"<svg width="30" height="10">
+        <rect width="10" height="10" fill="red">
+          <animate id="a" attributeName="fill" begin="-3s" dur="1s" to="blue" fill="freeze"/>
+          <animate begin="a.end" attributeName="fill" dur="1s" to="green" fill="freeze"/>
+        </rect>
+    </svg>"#,
+    )?;
+    sample(&image, 5, 5, [0, 128, 0])
+}

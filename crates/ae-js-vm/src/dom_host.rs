@@ -2684,6 +2684,56 @@ pub trait DomHost {
         Err(DomHostError::NotSupported("no SVG text shaper".to_owned()))
     }
 
+    /// `SVGSVGElement.setCurrentTime(seconds)`: seeks the SMIL timeline
+    /// (SVG 2, `SVGSVGElement` interface).
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_set_current_time(&mut self, _svg: u64, _seconds: f64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGSVGElement.getCurrentTime()`, in seconds.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_current_time(&mut self, _svg: u64) -> Result<f64, DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGSVGElement.pauseAnimations()` / `unpauseAnimations()`.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_pause_animations(&mut self, _svg: u64, _paused: bool) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGSVGElement.animationsPaused()`.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_animations_paused(&mut self, _svg: u64) -> Result<bool, DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGAnimationElement.beginElementAt(offset)` (SMIL Animation §3.7.1):
+    /// adds a begin instance time at now + `offset_ms`.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_animation_begin(&mut self, _element: u64, _offset_ms: f64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGAnimationElement.endElementAt(offset)`.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_animation_end(&mut self, _element: u64, _offset_ms: f64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
     /// Updates pointer coordinates for CSS `:hover` hit-testing.
     ///
     /// Returns the previous and current unretargeted hover targets so the VM

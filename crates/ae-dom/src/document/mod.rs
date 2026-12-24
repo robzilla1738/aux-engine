@@ -236,6 +236,9 @@ impl Columns {
     }
 }
 
+/// `(begin, end)` instance times per animation element, in timeline ms.
+type SmilInstanceTimes = std::collections::HashMap<NodeSlot, (Vec<f64>, Vec<f64>)>;
+
 /// One HTML document.
 ///
 /// The tree is pinned `SoA` columns. Each live node has one [`DomNodeCell`] rooted for
@@ -309,6 +312,15 @@ pub struct Document {
     /// Last rendered viewport size `(width, height)` in CSS pixels, used for
     /// offscreen infinite CSS animation event throttling (Web Animations 1 §4.8).
     animation_viewport: std::cell::Cell<Option<(f64, f64)>>,
+    /// `SVGSVGElement.setCurrentTime` override of the SMIL timeline, in
+    /// milliseconds; `None` samples the transition clock (SVG 2 / SMIL
+    /// Animation: the document has one timeline).
+    smil_clock_ms: std::cell::Cell<Option<f64>>,
+    /// `beginElementAt`/`endElementAt` instance times per animation element,
+    /// in document-timeline milliseconds (SMIL Animation §3.7.1).
+    smil_instances: std::cell::RefCell<SmilInstanceTimes>,
+    /// `pauseAnimations` state (SVG 2 `SVGSVGElement` interface).
+    smil_paused: std::cell::Cell<bool>,
     /// When `true`, [`Document::with_transitions_mut`] evaluates against a
     /// scratch record instead of mutating [`Self::transition_states`] (used
     /// when a partial stylesheet-less cascade queries layout without external

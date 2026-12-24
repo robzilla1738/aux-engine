@@ -1892,6 +1892,79 @@ impl<'gc> Interp<'gc> {
         Ok(arr)
     }
 
+    /// The element handle when `this` is an SVG element with one of the given
+    /// local names.
+    fn require_svg_element(&mut self, this: Val<'gc>, names: &[&str]) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let ns = self.dom_host_call(|h| h.namespace_uri(handle))?;
+        let local = self.dom_host_call(|h| h.local_name(handle))?;
+        if ns.as_deref() != Some("http://www.w3.org/2000/svg") || !names.contains(&local.as_str()) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(handle)
+    }
+
+    pub(super) fn svg_set_current_time(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.require_svg_element(this, &["svg"])?;
+        let seconds = match args.first() {
+            Some(&value) => self.to_number(value)?,
+            None => 0.0,
+        };
+        self.dom_host_call(|h| h.svg_set_current_time(handle, seconds))?;
+        Ok(Val::undef())
+    }
+
+    pub(super) fn svg_get_current_time(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.require_svg_element(this, &["svg"])?;
+        let seconds = self.dom_host_call(|h| h.svg_current_time(handle))?;
+        Ok(Val::number(seconds))
+    }
+
+    pub(super) fn svg_set_paused(
+        &mut self,
+        this: Val<'gc>,
+        paused: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.require_svg_element(this, &["svg"])?;
+        self.dom_host_call(|h| h.svg_pause_animations(handle, paused))?;
+        Ok(Val::undef())
+    }
+
+    pub(super) fn svg_animations_paused_native(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.require_svg_element(this, &["svg"])?;
+        let paused = self.dom_host_call(|h| h.svg_animations_paused(handle))?;
+        Ok(Val::bool(paused))
+    }
+
+    pub(super) fn svg_begin_or_end_element(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+        end: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.require_svg_element(
+            this,
+            &["animate", "set", "animateTransform", "animateMotion"],
+        )?;
+        let offset_ms = match args.first() {
+            Some(&value) => self.to_number(value)? * 1000.0,
+            None => 0.0,
+        };
+        if end {
+            self.dom_host_call(|h| h.svg_animation_end(handle, offset_ms))?;
+        } else {
+            self.dom_host_call(|h| h.svg_animation_begin(handle, offset_ms))?;
+        }
+        Ok(Val::undef())
+    }
+
     fn require_svg_text_content_element(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_element_handle(this)?;
         let ns = self.dom_host_call(|h| h.namespace_uri(handle))?;

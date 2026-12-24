@@ -702,7 +702,7 @@ impl WindowProxy {
             let document = self
                 .document()
                 .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
-            if !is_html(&document, script, "script")? {
+            if !is_script_element(&document, script)? {
                 return Err(RuntimeError::Dom(DomError::InvalidState));
             }
             classic_source(&document, script)?
@@ -923,7 +923,7 @@ impl WindowProxy {
                     let document = self
                         .document()
                         .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
-                    if !document.is_connected(slot)? || !is_html(&document, slot, "script")? {
+                    if !document.is_connected(slot)? || !is_script_element(&document, slot)? {
                         // Removed or retargeted before the drain: never started.
                         continue;
                     }
@@ -1112,7 +1112,7 @@ fn walk_classic_scripts(
         // classic `<script>` elements inside that shadow tree execute in
         // shadow-including tree order (WHATWG HTML §13.2.6.4.4).
         if document.node_type(current)? == 1 && !is_html(document, current, "template")? {
-            if is_html(document, current, "script")? {
+            if is_script_element(document, current)? {
                 match classic_source(document, current)? {
                     PreparedScript::Classic(item) => collected.items.push(item),
                     PreparedScript::Module(item) => collected.modules.push(item),
@@ -1143,7 +1143,7 @@ fn walk_script_elements(
     let mut child = document.first_child(node)?;
     while let Some(current) = child {
         if document.node_type(current)? == 1 && !is_html(document, current, "template")? {
-            if is_html(document, current, "script")? {
+            if is_script_element(document, current)? {
                 visit(current);
             }
             walk_script_elements(document, current, visit)?;
@@ -1171,6 +1171,19 @@ fn script_element_ordinal(document: &Document, slot: NodeSlot) -> Result<Option<
 fn is_html(document: &Document, node: NodeSlot, name: &str) -> Result<bool, DomError> {
     Ok(document.element_local_name(node)? == name
         && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE))
+}
+
+/// Whether `node` is a script element that runs as a classic script: an HTML
+/// `script`, or an SVG `script` (SVG 2 §15.3, `SVGScriptElement` processes
+/// like its HTML counterpart).
+fn is_script_element(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
+    if document.element_local_name(node)? != "script" {
+        return Ok(false);
+    }
+    Ok(matches!(
+        document.element_namespace_uri(node)?,
+        Some(HTML_NAMESPACE | "http://www.w3.org/2000/svg")
+    ))
 }
 
 fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript, DomError> {

@@ -205,6 +205,80 @@ impl Document {
         }
     }
 
+    /// Seeks the SMIL timeline (`SVGSVGElement.setCurrentTime`, SVG 2
+    /// `SVGSVGElement` interface) to `ms` on the document timeline.
+    pub fn set_smil_time_ms(&self, ms: f64) {
+        if ms.is_finite() {
+            self.smil_clock_ms.set(Some(ms.max(0.0)));
+        }
+    }
+
+    /// The SMIL timeline time: the `setCurrentTime` seek when one happened,
+    /// otherwise the shared document (transition) clock.
+    #[must_use]
+    pub fn smil_time_ms(&self) -> f64 {
+        self.smil_clock_ms
+            .get()
+            .unwrap_or_else(|| self.transition_time_ms())
+    }
+
+    /// Whether a `setCurrentTime` seek is in effect.
+    #[must_use]
+    pub fn smil_time_overridden(&self) -> bool {
+        self.smil_clock_ms.get().is_some()
+    }
+
+    /// Records a `beginElementAt` instance time for one animation element
+    /// (SMIL Animation §3.7.1), in document-timeline milliseconds.
+    pub fn add_smil_begin_instant(&self, node: NodeSlot, ms: f64) {
+        if ms.is_finite() {
+            self.smil_instances
+                .borrow_mut()
+                .entry(node)
+                .or_default()
+                .0
+                .push(ms);
+        }
+    }
+
+    /// Records an `endElementAt` instance time for one animation element.
+    pub fn add_smil_end_instant(&self, node: NodeSlot, ms: f64) {
+        if ms.is_finite() {
+            self.smil_instances
+                .borrow_mut()
+                .entry(node)
+                .or_default()
+                .1
+                .push(ms);
+        }
+    }
+
+    /// Pauses or resumes the SMIL timeline (`SVGSVGElement.pauseAnimations`).
+    /// Pausing freezes the timeline at the current time; resuming returns it
+    /// to the shared document clock unless a seek pinned it.
+    pub fn set_smil_paused(&self, paused: bool) {
+        if paused && !self.smil_paused.get() {
+            self.smil_clock_ms.set(Some(self.smil_time_ms()));
+        }
+        self.smil_paused.set(paused);
+    }
+
+    /// Whether the SMIL timeline is paused.
+    #[must_use]
+    pub fn smil_paused(&self) -> bool {
+        self.smil_paused.get()
+    }
+
+    /// The `(begin, end)` instance times recorded for one animation element.
+    #[must_use]
+    pub fn smil_instants(&self, node: NodeSlot) -> (Vec<f64>, Vec<f64>) {
+        self.smil_instances
+            .borrow()
+            .get(&node)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Drains every queued `transitionend` completion, oldest slot first.
     ///
     /// Spec: CSS Transitions 2 §4. Completions are queued as tasks by the style

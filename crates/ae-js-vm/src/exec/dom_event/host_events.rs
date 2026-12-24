@@ -44,6 +44,26 @@ impl crate::Realm {
         })
     }
 
+    /// Fires a non-bubbling SMIL timing event (`beginEvent`, `endEvent`,
+    /// `repeatEvent`) at the animation element `handle`, together with its
+    /// handler-attribute alias (`begin`, `end`, `repeat`), so `onbegin=""`
+    /// content handlers run (SMIL Animation §3.6.8).
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when a listener throws or the interpreter fails.
+    pub fn fire_svg_animation_timing_event(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        alias: &str,
+    ) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_element_simple_event(handle, type_name)
+                .and_then(|()| vm.fire_element_simple_event(handle, alias))
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
     /// Sets `document.currentScript` to the DOM wrapper for `handle`, or `null`
     /// when `None` (WHATWG HTML §4.12.1).
     ///

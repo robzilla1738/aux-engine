@@ -210,6 +210,8 @@ pub struct WindowProxy {
     /// frame pump is deterministic: no wall-clock reading, no sleep, and the
     /// same pump sequence produces the same timestamps.
     animation_clock_ms: f64,
+    /// Timeline instant of the previous SMIL event tick, in milliseconds.
+    smil_last_tick_ms: f64,
     /// Adaptive live-cell threshold for automatic major GC cycles.
     next_major_gc_cells: usize,
     /// Adaptive external-byte threshold (strings, buffers, images) for automatic major GC cycles.
@@ -357,6 +359,7 @@ impl WindowProxy {
             inline_module_seq: 0,
             implicit_scripts: ClassicScriptReport::default(),
             animation_clock_ms: 0.0,
+            smil_last_tick_ms: -1.0,
             next_major_gc_cells: MAJOR_GC_INITIAL_CELLS,
             next_major_gc_external_bytes: MAJOR_GC_INITIAL_EXTERNAL_BYTES,
             script_tier: tier,
@@ -605,6 +608,7 @@ impl WindowProxy {
             self.dispatch_transition_ends(pending_trans)?;
         }
         more_work |= self.dispatch_animation_events()?;
+        more_work |= self.tick_smil_timeline()?;
         // A transition listener or any earlier callback can have connected a
         // script element; prepare the inline ones now, at this rendering
         // boundary.
@@ -647,10 +651,42 @@ impl WindowProxy {
     /// # Errors
     /// Returns [`VmError`] when the realm cannot dispatch.
     pub fn fire_trusted_dom_content_loaded_and_load(&mut self) -> Result<(), VmError> {
+        self.fire_svg_load_events()?;
         let outcome = self.realm.fire_dom_content_loaded_and_window_load();
         let res = reconcile_script_drain(outcome, self.drain_inline_pending_scripts());
         self.step_major_gc();
         res
+    }
+
+    /// Fires the SVG `load` event at every connected `svg` element before the
+    /// window load event (SVG 2, the `SVGElement` load event; SMIL begins the
+    /// document timeline at load).
+    fn fire_svg_load_events(&mut self) -> Result<(), VmError> {
+        let Some(document) = &self.dom else {
+            return Ok(());
+        };
+        let roots = {
+            let Ok(document) = document.try_borrow() else {
+                return Ok(());
+            };
+            let mut roots = Vec::new();
+            let collect = document.visit_shadow_including_elements(|node, _| {
+                if document.element_namespace_uri(node)? == Some("http://www.w3.org/2000/svg")
+                    && document.element_local_name(node)? == "svg"
+                {
+                    roots.push(node);
+                }
+                Ok(())
+            });
+            if collect.is_err() {
+                return Ok(());
+            }
+            roots
+        };
+        for slot in roots {
+            self.realm.fire_dom_load(dom::pack_primary(slot))?;
+        }
+        Ok(())
     }
 
     fn flush_details_toggles(&mut self) -> Result<usize, RuntimeError> {
@@ -742,6 +778,68 @@ impl WindowProxy {
         }
         self.step_major_gc();
         Ok(())
+    }
+
+    /// Dispatches SMIL timing events whose instants were crossed since the
+    /// previous rendering update, and reports whether boundaries remain ahead
+    /// so the loop keeps producing frames.
+    ///
+    /// Spec: SMIL Animation §3.6.8 (`beginEvent`, `endEvent`, `repeatEvent`),
+    /// sampled on the same document timeline CSS animations use.
+    fn tick_smil_timeline(&mut self) -> Result<bool, RuntimeError> {
+        let Some(document) = &self.dom else {
+            return Ok(false);
+        };
+        let (events, pending, now) = {
+            let document = document
+                .try_borrow()
+                .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
+            if !dom::svg::smil::document_has_animations(&document).map_err(RuntimeError::Dom)? {
+                return Ok(false);
+            }
+            let now = document.smil_time_ms();
+            let prev = self.smil_last_tick_ms;
+            let boundaries = dom::svg::smil::boundaries(&document).map_err(RuntimeError::Dom)?;
+            let mut events: Vec<(ae_base::NodeSlot, &'static str, &'static str)> = Vec::new();
+            let mut pending = false;
+            for boundary in &boundaries {
+                if prev < boundary.begin_ms && boundary.begin_ms <= now {
+                    events.push((boundary.node, "beginEvent", "begin"));
+                }
+                pending |= boundary.begin_ms > now;
+                if let Some(every) = boundary.repeat_every_ms {
+                    let horizon = boundary.end_ms.unwrap_or(now).min(now);
+                    let mut instant = boundary.begin_ms + every;
+                    let mut guard = 0;
+                    while instant <= horizon && guard < 64 {
+                        if prev < instant && boundary.end_ms.is_none_or(|end| instant < end) {
+                            events.push((boundary.node, "repeatEvent", "repeat"));
+                        }
+                        instant += every;
+                        guard += 1;
+                    }
+                    pending |= boundary.end_ms.is_none_or(|end| instant < end) && guard < 64;
+                }
+                if let Some(end) = boundary.end_ms {
+                    if prev < end && end <= now {
+                        events.push((boundary.node, "endEvent", "end"));
+                    }
+                    pending |= end > now && now >= boundary.begin_ms;
+                }
+            }
+            (events, pending, now)
+        };
+        self.smil_last_tick_ms = now;
+        let fired = !events.is_empty();
+        for (slot, type_name, alias) in events {
+            self.realm
+                .fire_svg_animation_timing_event(dom::pack_primary(slot), type_name, alias)
+                .map_err(RuntimeError::Realm)?;
+        }
+        if fired {
+            self.step_major_gc();
+        }
+        Ok(pending || fired)
     }
 
     fn dispatch_animation_events(&mut self) -> Result<bool, RuntimeError> {

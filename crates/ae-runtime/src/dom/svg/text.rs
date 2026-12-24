@@ -728,12 +728,14 @@ pub fn text_char_positions(
         return Ok(Vec::new());
     };
     let ids = std::collections::HashMap::new();
+    let smil = super::smil::SmilOverrides::default();
     let viewport = Viewport {
         document,
         styles,
         fonts,
         scope: None,
         ids: &ids,
+        smil: &smil,
         root: Vec::new(),
         bounds: ae_layout::PhysicalRect {
             x: 0.0,

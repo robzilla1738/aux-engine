@@ -2037,7 +2037,11 @@ impl<'gc> Interp<'gc> {
         self.fire_element_simple_event(handle, "error")
     }
 
-    fn fire_element_simple_event(&mut self, handle: u64, type_name: &str) -> Result<(), Fail<'gc>> {
+    pub(crate) fn fire_element_simple_event(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+    ) -> Result<(), Fail<'gc>> {
         self.with_native_roots(|vm| {
             let proto = vm
                 .scope

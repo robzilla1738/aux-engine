@@ -20,6 +20,17 @@ const SURFACE: HostSurface = HostSurface::Headless {
     height: 240,
 };
 
+/// Heavy documents each launch browser and renderer processes; running them
+/// together oversubscribes small CI runners and can push a single request past
+/// the kernel's per-request deadline. Serialize the tests on a shared lock.
+static HEAVY_BROWSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn heavy_browser() -> std::sync::MutexGuard<'static, ()> {
+    HEAVY_BROWSER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn launcher() -> Result<ProcessLauncher, Box<dyn std::error::Error>> {
     Ok(ProcessLauncher::SandboxedRenderer(locate_renderer_binary()?))
 }
@@ -59,6 +70,7 @@ fn assert_page_is_live(browser: &mut InteractiveBrowser, bytes: usize) -> TestRe
 
 #[test]
 fn documents_of_every_size_open_and_stay_live() -> TestResult {
+    let _heavy = heavy_browser();
     for bytes in [60 << 10, 70 << 10, 300 << 10, 2 << 20] {
         let mut browser = open(&page_with_data(bytes))?;
         assert_page_is_live(&mut browser, bytes)?;
@@ -68,6 +80,7 @@ fn documents_of_every_size_open_and_stay_live() -> TestResult {
 
 #[test]
 fn a_fifty_mebibyte_document_opens_and_stays_live() -> TestResult {
+    let _heavy = heavy_browser();
     let bytes = 50 << 20;
     let mut browser = open(&page_with_data(bytes))?;
     assert_page_is_live(&mut browser, bytes)
@@ -75,6 +88,7 @@ fn a_fifty_mebibyte_document_opens_and_stays_live() -> TestResult {
 
 #[test]
 fn a_large_document_survives_leaving_and_coming_back() -> TestResult {
+    let _heavy = heavy_browser();
     let bytes = 400 << 10;
     let mut browser = open(&page_with_data(bytes))?;
     let root = browser.root_frame();
@@ -99,6 +113,7 @@ fn a_large_document_survives_leaving_and_coming_back() -> TestResult {
 
 #[test]
 fn script_sources_and_results_have_no_inline_cap() -> TestResult {
+    let _heavy = heavy_browser();
     let mut browser = open("<!doctype html><p>eval</p>")?;
     let root = browser.root_frame();
     let result = browser.evaluate_in_frame(root, "'ab'.repeat(3 * 1024 * 1024)")?;
@@ -115,6 +130,7 @@ fn script_sources_and_results_have_no_inline_cap() -> TestResult {
 
 #[test]
 fn page_text_is_reported_whole() -> TestResult {
+    let _heavy = heavy_browser();
     let words = "word ".repeat(40_000);
     let mut browser = open(&format!("<!doctype html><p>{words}</p><p>the end</p>"))?;
     let text = browser.visible_text()?;
@@ -125,6 +141,7 @@ fn page_text_is_reported_whole() -> TestResult {
 
 #[test]
 fn typing_into_a_large_control_keeps_its_whole_value_and_submits_it() -> TestResult {
+    let _heavy = heavy_browser();
     let value = "v".repeat(300 << 10);
     let mut browser = open(&format!(
         "<!doctype html><form method=post action=\"/send\">\
@@ -150,6 +167,7 @@ fn typing_into_a_large_control_keeps_its_whole_value_and_submits_it() -> TestRes
 
 #[test]
 fn script_cannot_block_or_forge_the_state_a_page_is_left_in() -> TestResult {
+    let _heavy = heavy_browser();
     let mut browser = open(
         "<!doctype html><p id=mark>real</p><input id=name>\
          <script>\
@@ -176,6 +194,7 @@ fn script_cannot_block_or_forge_the_state_a_page_is_left_in() -> TestResult {
 
 #[test]
 fn cutting_more_than_a_few_mebibytes_reaches_the_clipboard_whole() -> TestResult {
+    let _heavy = heavy_browser();
     let length = (4 << 20) + 64;
     let mut browser = open("<!doctype html><textarea id=t></textarea>")?;
     let _ = browser.tab_next()?;
@@ -199,6 +218,7 @@ fn cutting_more_than_a_few_mebibytes_reaches_the_clipboard_whole() -> TestResult
 
 #[test]
 fn a_page_with_two_thousand_buttons_opens_and_tabs_to_the_last() -> TestResult {
+    let _heavy = heavy_browser();
     let mut html = String::from("<!doctype html><body>");
     for index in 0..2000 {
         write!(html, "<button id=b{index}>b</button>")?;
@@ -211,6 +231,7 @@ fn a_page_with_two_thousand_buttons_opens_and_tabs_to_the_last() -> TestResult {
 
 #[test]
 fn a_long_element_id_does_not_block_page_open() -> TestResult {
+    let _heavy = heavy_browser();
     let id = "i".repeat(5000);
     let mut browser = open(&format!("<!doctype html><body><button id={id}>b</button>"))?;
     let root = browser.root_frame();
@@ -227,6 +248,7 @@ fn a_long_element_id_does_not_block_page_open() -> TestResult {
 
 #[test]
 fn a_page_with_many_elements_is_reported_to_the_last_one() -> TestResult {
+    let _heavy = heavy_browser();
     // More focus stops, accessible nodes and matches than 512, 1024 and 1024.
     let (buttons, items, matches) = (600, 500, 1100);
     let label = "l".repeat(2000);

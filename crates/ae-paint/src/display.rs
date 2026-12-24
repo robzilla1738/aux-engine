@@ -255,6 +255,7 @@ impl std::fmt::Debug for ImagePaintStore {
             .field("resolve_url", &self.resolve_url.is_some())
             .field("natural", &self.natural)
             .field("svg", &self.svg.keys().collect::<Vec<_>>())
+            .field("svg_root_transforms", &self.svg_root_transforms)
             .field("canvas", &self.canvas.keys().collect::<Vec<_>>())
             .field("frames", &self.frames.keys().collect::<Vec<_>>())
             .finish()

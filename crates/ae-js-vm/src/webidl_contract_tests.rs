@@ -72,6 +72,8 @@ fn webidl_descriptor_enumerability_constants_and_mixins() -> Result<(), VmError>
         "ShadowRoot.prototype.getElementById.length === 1",
         "Element.prototype.getElementById.length === 1",
         "document.createElement('div').getElementById.length === 1",
+        "DOMTokenList.prototype.item.length === 1",
+        "DOMRectList.prototype.item.length === 1",
         "typeof Element.prototype.webkitMatchesSelector === 'function'",
         "Object.getPrototypeOf(Range.prototype) === NodeRange.prototype",
         "Object.getPrototypeOf(NodeRange.prototype) === AbstractRange.prototype",

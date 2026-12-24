@@ -709,13 +709,25 @@ mod tests {
     use super::*;
     use ae_ipc_schema::{PROTOCOL_VERSION, ViewId};
 
+    fn assert_peer_closed(stream: &mut UnixStream) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read as _;
+        match stream.read(&mut [0; 1]) {
+            Ok(0) => Ok(()),
+            // macOS reports EINVAL from read on an AF_UNIX stream once the
+            // peer is gone and a read timeout is set.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Ok(_) => Err("a received descriptor was left open".into()),
+            Err(err) => Err(format!("a received descriptor was left open: {err}").into()),
+        }
+    }
+
     #[test]
     fn every_descriptor_a_message_brings_is_adopted_or_closed()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::Read as _;
         use std::os::fd::AsRawFd as _;
         let (sender, receiver) = UnixStream::pair()?;
         let (mut kept, passed) = UnixStream::pair()?;
+        kept.set_read_timeout(Some(Duration::from_secs(5)))?;
         let frame = [&3_u32.to_le_bytes()[..], b"two"].concat();
         crate::shm::send_fds(&sender, &frame, &[passed.as_raw_fd(), passed.as_raw_fd()])?;
         drop(passed);
@@ -723,8 +735,45 @@ mod tests {
         assert_eq!(channel.recv_raw()?, b"two");
         drop(channel);
         // The other end is closed once nothing holds what was sent.
-        kept.set_read_timeout(Some(Duration::from_secs(5)))?;
-        assert_eq!(kept.read(&mut [0; 1])?, 0, "a descriptor was left open");
+        assert_peer_closed(&mut kept)
+    }
+
+    #[test]
+    fn several_descriptors_arrive_with_their_payload_and_are_all_adopted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::AsRawFd as _;
+        let (sender, receiver) = UnixStream::pair()?;
+        let mut pairs = Vec::new();
+        for _ in 0..3 {
+            let (kept, passed) = UnixStream::pair()?;
+            kept.set_read_timeout(Some(Duration::from_secs(5)))?;
+            pairs.push((kept, passed));
+        }
+        let passed: Vec<_> = pairs.iter().map(|(_, fd)| fd.as_raw_fd()).collect();
+        let frame = [&5_u32.to_le_bytes()[..], b"three"].concat();
+        crate::shm::send_fds(&sender, &frame, &passed)?;
+        let mut kept = Vec::new();
+        for (peer, passed) in pairs {
+            kept.push(peer);
+            drop(passed);
+        }
+        let mut channel = KernelChannel::from_stream(receiver);
+        assert_eq!(channel.recv_raw()?, b"three");
+        drop(channel);
+        for mut peer in kept {
+            assert_peer_closed(&mut peer)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_with_no_descriptors_still_carries_its_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let frame = [&5_u32.to_le_bytes()[..], b"plain"].concat();
+        crate::shm::send_fds(&sender, &frame, &[])?;
+        let mut channel = KernelChannel::from_stream(receiver);
+        assert_eq!(channel.recv_raw()?, b"plain");
         Ok(())
     }
 

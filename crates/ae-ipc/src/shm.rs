@@ -221,12 +221,6 @@ const CMSG_LEN_RIGHTS_U64: u64 = 16;
 /// Same value as `u64` for writing the platform-sized length prefix.
 #[cfg(target_os = "linux")]
 const CMSG_LEN_RIGHTS_U64: u64 = 20;
-/// `CMSG_SPACE(sizeof(int))`: aligned control buffer size.
-#[cfg(not(target_os = "linux"))]
-const CMSG_SPACE_RIGHTS: ControlLen = 16;
-/// `CMSG_SPACE(sizeof(int))`: aligned control buffer size.
-#[cfg(target_os = "linux")]
-const CMSG_SPACE_RIGHTS: ControlLen = 24;
 const CMSG_LEVEL_OFFSET: usize = CMSG_LEN_BYTES;
 const CMSG_TYPE_OFFSET: usize = CMSG_LEN_BYTES + 4;
 const CMSG_DATA_OFFSET: usize = CMSG_TYPE_OFFSET + 4;
@@ -240,6 +234,24 @@ const CMSG_SPACE_RECEIVE: ControlLen = CMSG_SPACE_BYTES;
 /// [`CMSG_SPACE_BYTES`] as the platform's `msg_controllen`.
 #[cfg(not(target_os = "linux"))]
 const CMSG_SPACE_RECEIVE: ControlLen = 1032;
+
+/// `CMSG_SPACE` for a `cmsg_len` holding `fd_count` descriptors.
+///
+/// Darwin aligns the 12-byte header and 4-byte descriptors to 4 bytes; Linux
+/// aligns its 16-byte header and 4-byte descriptors to `size_t` (8 bytes).
+#[cfg(not(target_os = "linux"))]
+fn cmsg_space_for_fds(fd_count: usize) -> ControlLen {
+    let raw = CMSG_DATA_OFFSET.saturating_add(4_usize.saturating_mul(fd_count));
+    let aligned = raw.saturating_add(3) & !3;
+    u32::try_from(aligned).unwrap_or(u32::MAX)
+}
+
+/// `CMSG_SPACE` for a `cmsg_len` holding `fd_count` descriptors.
+#[cfg(target_os = "linux")]
+fn cmsg_space_for_fds(fd_count: usize) -> ControlLen {
+    let raw = CMSG_DATA_OFFSET.saturating_add(4_usize.saturating_mul(fd_count));
+    raw.saturating_add(7) & !7
+}
 
 /// Sends `payload` with `fd` attached as `SCM_RIGHTS`.
 ///
@@ -259,12 +271,25 @@ pub(crate) fn send_fds(
     payload: &[u8],
     fds: &[std::os::fd::RawFd],
 ) -> Result<(), IpcError> {
+    if fds.is_empty() {
+        use std::io::Write as _;
+        let mut writer = stream;
+        return writer.write_all(payload).map_err(IpcError::from);
+    }
+    let max_fds = (CMSG_SPACE_BYTES - CMSG_DATA_OFFSET) / 4;
+    if fds.len() > max_fds {
+        return Err(IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)));
+    }
     let mut iov = IoVec {
         base: payload.as_ptr().cast_mut().cast::<c_void>(),
         len: payload.len(),
     };
     let mut control = [0_u8; CMSG_SPACE_BYTES];
     let length = CMSG_LEN_RIGHTS_U64 + 4 * (fds.len() as u64 - 1);
+    let controllen = cmsg_space_for_fds(fds.len());
+    if control_len_usize(controllen) > CMSG_SPACE_BYTES {
+        return Err(IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)));
+    }
     control[..CMSG_LEN_BYTES].copy_from_slice(&length.to_le_bytes()[..CMSG_LEN_BYTES]);
     control[CMSG_LEVEL_OFFSET..CMSG_LEVEL_OFFSET + 4].copy_from_slice(&SOL_SOCKET.to_le_bytes());
     control[CMSG_TYPE_OFFSET..CMSG_TYPE_OFFSET + 4].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
@@ -282,7 +307,7 @@ pub(crate) fn send_fds(
         iov: &raw mut iov,
         iovlen: 1,
         control: control.as_mut_ptr().cast::<c_void>(),
-        controllen: CMSG_SPACE_RIGHTS,
+        controllen,
         flags: 0,
     };
     // SAFETY: `msg` describes one live iovec and a control buffer of the declared

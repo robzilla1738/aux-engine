@@ -3367,24 +3367,21 @@ mod tests {
         let doc_ref = embed.document_ref().ok_or("missing document ref")?;
         let mut dispatcher = InputDispatcher::new();
         let mut sink = embed.input_sink();
-        let _ = dispatcher
-            .dispatch_key(
-                &mut sink,
-                &doc_ref,
-                input,
-                &NativeKeyEvent {
-                    action: NativeKeyAction::Down,
-                    key: "a".to_owned(),
-                    code: "KeyA".to_owned(),
-                    text: "a".to_owned(),
-                    modifiers: InputModifiers::default(),
-                    repeat: false,
-                    is_composing: false,
-                    timestamp_us: 1,
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        drop(sink);
+        let _ = dispatcher.dispatch_key(
+            &mut sink,
+            &doc_ref,
+            input,
+            &NativeKeyEvent {
+                action: NativeKeyAction::Down,
+                key: "a".to_owned(),
+                code: "KeyA".to_owned(),
+                text: "a".to_owned(),
+                modifiers: InputModifiers::default(),
+                repeat: false,
+                is_composing: false,
+                timestamp_us: 1,
+            },
+        )?;
 
         assert_eq!(
             embed

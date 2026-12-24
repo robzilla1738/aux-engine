@@ -1105,7 +1105,8 @@ fn many_readonly_transactions_run_and_commit_in_one_batch() -> TestResult {
         .iter()
         .filter(|event| matches!(event, Event::Done { .. }))
         .count();
-    assert_eq!((committed, done), (COUNT as usize, COUNT as usize));
+    let count = usize::try_from(COUNT)?;
+    assert_eq!((committed, done), (count, count));
     Ok(())
 }
 

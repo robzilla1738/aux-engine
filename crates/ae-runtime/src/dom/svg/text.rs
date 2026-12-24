@@ -164,12 +164,22 @@ impl<'a> Viewport<'a> {
                 .style(node)
                 .is_some_and(|s| s.specified.contains(key))
         };
-        if specified("font-family") {
+        if let Some(value) = self.smil_value(node, "font-family") {
+            parent.family = Some(value);
+        } else if specified("font-family") {
             parent.family = None;
         } else if let Some(value) = self.document.attribute(node, "font-family")? {
             parent.family = Some(value);
         }
-        if specified("font-size") {
+        if let Some(value) = self.smil_value(node, "font-size") {
+            let raw = value.trim();
+            if let Ok(px) = raw.strip_suffix("px").unwrap_or(raw).parse::<f64>()
+                && px.is_finite()
+                && px >= 0.0
+            {
+                parent.size = Some(px);
+            }
+        } else if specified("font-size") {
             parent.size = None;
         } else if let Some(value) = self.document.attribute(node, "font-size")? {
             let raw = value.trim();
@@ -183,7 +193,10 @@ impl<'a> Viewport<'a> {
         if let Some(visibility) = self.value(node, "visibility")? {
             parent.visible = visibility == "visible";
         }
-        if specified("fill-opacity") || self.document.attribute(node, "fill-opacity")?.is_some() {
+        if self.smil_value(node, "fill-opacity").is_some()
+            || specified("fill-opacity")
+            || self.document.attribute(node, "fill-opacity")?.is_some()
+        {
             parent.fill_opacity = self.opacity(node, "fill-opacity")?;
         }
         if !boxless {
@@ -230,8 +243,8 @@ impl<'a> Viewport<'a> {
         if !self.contents(node)? {
             let units = self.user_units();
             for (axis, key) in ["x", "y"].iter().enumerate() {
-                if let Some(raw) = self.document.attribute(node, key)? {
-                    let Some(value) = units.coordinate(raw, axis) else {
+                if let Some(raw) = self.value(node, key)? {
+                    let Some(value) = units.coordinate(&raw, axis) else {
                         *unsupported += 1;
                         return Ok(());
                     };
@@ -431,7 +444,8 @@ impl<'a> Viewport<'a> {
                                 stack.push((Some(first), child, style));
                             }
                         }
-                        "title" | "desc" | "metadata" => {}
+                        "title" | "desc" | "metadata" | "animate" | "set" | "animateTransform"
+                        | "animateMotion" | "mpath" | "discard" => {}
                         _ => *unsupported += 1,
                     }
                 }
@@ -638,7 +652,8 @@ impl<'a> Viewport<'a> {
                             )?;
                             continue;
                         }
-                        "title" | "desc" | "metadata" => continue,
+                        "title" | "desc" | "metadata" | "animate" | "set" | "animateTransform"
+                        | "animateMotion" | "mpath" | "discard" => continue,
                         _ => {
                             *unsupported += 1;
                             continue;

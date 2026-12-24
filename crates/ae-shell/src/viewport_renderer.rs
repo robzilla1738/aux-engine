@@ -28,6 +28,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use ae_base::NodeSlot;
+use ae_css::parse_component_values_str;
 use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentKind, FragmentTree};
 use ae_paint::{
@@ -1549,7 +1550,12 @@ fn lower_fragment_tree_to_units(
     let has_canvases = !image_store.canvas.is_empty();
     let retain_chunks = !animated_candidates.is_empty() || has_canvases;
 
-    let (paint_styles, decorators) = build_paint_styles(fragment_tree, styles, document);
+    let (mut paint_styles, decorators) = build_paint_styles(fragment_tree, styles, document);
+    apply_svg_root_transforms(
+        &mut paint_styles,
+        &image_store.svg_root_transforms,
+        fragment_tree,
+    );
     let mut builder = DisplayListBuilder::with_images(fragment_tree, &paint_styles, image_store);
     builder.set_text_decorators(decorators);
     if !force_nodes.is_empty() {
@@ -4960,6 +4966,41 @@ fn text_run_is_selected(document: &Document, node: NodeSlot) -> Result<bool, Dom
         child = document.next_sibling(slot)?;
     }
     Ok(saw_text)
+}
+
+/// Replaces the transform properties of each fragment named in `transforms`
+/// with its SMIL-animated outer SVG matrix.
+fn apply_svg_root_transforms(
+    styles: &mut ae_paint::StyleMap,
+    transforms: &HashMap<NodeSlot, [f64; 6]>,
+    tree: &FragmentTree,
+) {
+    if transforms.is_empty() {
+        return;
+    }
+    let mut index = 0u32;
+    let mut stack = vec![&tree.root];
+    while let Some(fragment) = stack.pop() {
+        let slot = fragment_slot(index);
+        index = index.saturating_add(1);
+        if let Some(node) = fragment.node
+            && let Some(matrix) = transforms.get(&node)
+            && let Some(style) = styles.get_mut(&slot)
+        {
+            let style = Arc::make_mut(style);
+            for name in ["translate", "rotate", "scale", "transform"] {
+                style.properties.remove(name);
+            }
+            let [a, b, c, d, e, f] = *matrix;
+            style.properties.insert(
+                "transform",
+                PropertyValue::Tokens(parse_component_values_str(&format!(
+                    "matrix({a}, {b}, {c}, {d}, {e}, {f})"
+                ))),
+            );
+        }
+        stack.extend(fragment.children.iter().rev());
+    }
 }
 
 fn build_paint_styles(

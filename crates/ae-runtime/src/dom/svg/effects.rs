@@ -60,7 +60,13 @@ fn fraction(raw: &str) -> Option<f64> {
     Some(value.clamp(0.0, 1.0))
 }
 
-impl Viewport<'_> {
+impl<'a> Viewport<'a> {
+    /// The SMIL-animated value of `name` on `node`, when one applies.
+    pub(super) fn smil_value(&self, node: NodeSlot, name: &str) -> Option<&'a str> {
+        let smil: &'a super::smil::SmilOverrides = self.smil;
+        smil.value(node, name)
+    }
+
     pub(super) fn user_units(&self) -> Units {
         let attr = |key| {
             self.root
@@ -86,6 +92,9 @@ impl Viewport<'_> {
     }
 
     pub(super) fn value(&self, node: NodeSlot, name: &str) -> Result<Option<String>, DomError> {
+        if let Some(value) = self.smil_value(node, name) {
+            return Ok(Some(value.to_owned()));
+        }
         if let Some(style) = self.styles.style(node)
             && style.specified.contains(name)
             && let Some(value) = style.get(name)

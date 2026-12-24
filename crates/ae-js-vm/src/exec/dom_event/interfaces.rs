@@ -1546,10 +1546,8 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Fires trusted `readystatechange` (`"interactive"`), `DOMContentLoaded`,
-    /// `readystatechange` (`"complete"`), and window `load` per WHATWG HTML §13.2.7.
-    pub(crate) fn fire_dom_content_loaded_and_window_load_internal(
-        &mut self,
-    ) -> Result<(), Fail<'gc>> {
+    /// and `readystatechange` (`"complete"`) per WHATWG HTML §13.2.7.
+    pub(crate) fn fire_dom_content_loaded_internal(&mut self) -> Result<(), Fail<'gc>> {
         let doc_handle = self.dom_primary_document_handle()?;
         let doc_key = doc_handle.to_string();
 
@@ -1614,7 +1612,11 @@ impl<'gc> Interp<'gc> {
         self.dom_event_attach_own_is_trusted(rs2)?;
         self.dom_dispatch_path_host_trusted(rs2, std::slice::from_ref(&doc_key))?;
         self.drain_microtasks()?;
+        Ok(())
+    }
 
+    /// Fires trusted `load` at `window` (WHATWG HTML §13.2.7 step 8).
+    pub(crate) fn fire_window_load_internal(&mut self) -> Result<(), Fail<'gc>> {
         // Step 8: fire `load` at `window`.
         let proto = self
             .scope
@@ -1634,6 +1636,15 @@ impl<'gc> Interp<'gc> {
         self.dom_dispatch_path_host_trusted(load_ev, &[WINDOW_TARGET_KEY.to_owned()])?;
         self.drain_microtasks()?;
         Ok(())
+    }
+
+    /// Fires trusted `readystatechange` (`"interactive"`), `DOMContentLoaded`,
+    /// `readystatechange` (`"complete"`), and window `load` per WHATWG HTML §13.2.7.
+    pub(crate) fn fire_dom_content_loaded_and_window_load_internal(
+        &mut self,
+    ) -> Result<(), Fail<'gc>> {
+        self.fire_dom_content_loaded_internal()?;
+        self.fire_window_load_internal()
     }
 
     /// Shared legacy-init guard: a no-op while the event is dispatching (WHATWG

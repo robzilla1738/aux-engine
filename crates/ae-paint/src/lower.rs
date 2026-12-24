@@ -68,6 +68,9 @@ impl DecorationMetrics {
 /// A provider must return `Some(mask)` for every glyph the face maps, including
 /// glyphs with no ink (a space). Returning `None` claims the face cannot draw the
 /// glyph at all, which lowering reports instead of dropping silently.
+///
+/// Providers are `Send` because deeply nested display lists lower on a scoped
+/// worker thread sized for their nesting.
 pub trait TextProvider: Send {
     /// Face key for `face` in the provider's font set.
     fn face_key(&mut self, face: &FontFaceId) -> Option<u32>;

@@ -1186,10 +1186,30 @@ fn is_script_element(document: &Document, node: NodeSlot) -> Result<bool, DomErr
     ))
 }
 
+/// The external source attribute of a script element: HTML `src`, or SVG
+/// `href` / `xlink:href` (SVG 2 §15.3, `SVGScriptElement`).
+fn script_source(document: &Document, node: NodeSlot) -> Result<Option<String>, DomError> {
+    if document.element_namespace_uri(node)? == Some("http://www.w3.org/2000/svg") {
+        if let Some(href) = document.attribute(node, "href")? {
+            return Ok(Some(href.to_owned()));
+        }
+        if let Some(href) =
+            document.get_attribute_ns(node, Some("http://www.w3.org/1999/xlink"), "href")?
+        {
+            return Ok(Some(href.to_owned()));
+        }
+        if let Some(href) = document.attribute(node, "xlink:href")? {
+            return Ok(Some(href.to_owned()));
+        }
+        return Ok(None);
+    }
+    Ok(document.attribute(node, "src")?.map(str::to_owned))
+}
+
 fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript, DomError> {
     let type_attr = document.attribute(node, "type")?.map(str::to_owned);
     if is_importmap_type(type_attr.as_deref()) {
-        if document.attribute(node, "src")?.is_some() {
+        if script_source(document, node)?.is_some() {
             return Ok(PreparedScript::ImportMap(ImportMapItem {
                 slot: node,
                 external: true,
@@ -1204,10 +1224,10 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript,
         }));
     }
     if is_module_type(type_attr.as_deref()) {
-        if let Some(src) = document.attribute(node, "src")? {
+        if let Some(src) = script_source(document, node)? {
             return Ok(PreparedScript::Module(ClassicItem {
                 slot: node,
-                kind: ClassicKind::External(src.to_string()),
+                kind: ClassicKind::External(src),
                 deferred: true,
             }));
         }
@@ -1229,14 +1249,14 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript,
     if document.attribute(node, "nomodule")?.is_some() {
         return Ok(PreparedScript::Skipped);
     }
-    if let Some(src) = document.attribute(node, "src")? {
+    if let Some(src) = script_source(document, node)? {
         // Spec: WHATWG HTML §4.12.1, `async` takes precedence when both
         // attributes are present, so only a non-async script is deferred.
         let is_async = document.attribute(node, "async")?.is_some();
         let deferred = !is_async && document.attribute(node, "defer")?.is_some();
         return Ok(PreparedScript::Classic(ClassicItem {
             slot: node,
-            kind: ClassicKind::External(src.to_string()),
+            kind: ClassicKind::External(src),
             deferred,
         }));
     }

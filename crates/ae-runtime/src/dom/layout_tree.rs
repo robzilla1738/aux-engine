@@ -934,12 +934,17 @@ impl Builder<'_> {
         style: &Arc<ComputedStyle>,
     ) -> Result<OwnedElement, LayoutTreeError> {
         use ae_layout::{SvgLength, SvgSizing, ViewBox};
-        let attrs = super::svg::geometry_attributes(self.document, slot)?;
+        let smil = if super::svg::smil::document_has_animations(self.document)? {
+            super::svg::smil::sample(self.document, self.document.smil_time_ms())?
+        } else {
+            super::svg::smil::SmilOverrides::default()
+        };
+        let attrs = super::svg::geometry_attributes(self.document, slot, &smil)?;
         let sizing = SvgSizing::from_attributes(&attrs)?;
-        let ratio = self
-            .document
-            .attribute(slot, "viewBox")?
-            .and_then(ViewBox::parse)
+        let ratio = attrs
+            .iter()
+            .find(|(key, _)| *key == "viewBox")
+            .and_then(|(_, value)| ViewBox::parse(value))
             .and_then(ViewBox::ratio);
         let intrinsic = sizing.used_size(&ConstraintSpace::horizontal(300.0), ratio);
         let mut viewport = atomic_replaced("svg", slot, style, intrinsic.width, intrinsic.height);

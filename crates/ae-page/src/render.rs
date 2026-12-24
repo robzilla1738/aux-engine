@@ -956,6 +956,7 @@ pub fn prepare_live_document_scene(
         Err(err) => return Err(RenderError::Layout(err)),
     };
     image_store.paint.svg = svg.fills;
+    image_store.paint.svg_root_transforms = svg.root_transforms;
     image_store.paint.frames = rasterize_nested_frames(
         &laid.fragment_tree.root,
         &cascade.styles,

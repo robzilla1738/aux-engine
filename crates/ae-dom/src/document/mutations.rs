@@ -209,23 +209,29 @@ impl Document {
     /// `SVGSVGElement` interface) to `ms` on the document timeline.
     pub fn set_smil_time_ms(&self, ms: f64) {
         if ms.is_finite() {
-            self.smil_clock_ms.set(Some(ms.max(0.0)));
+            let ms = ms.max(0.0);
+            self.smil_clock_ms.set(Some(ms));
+            if self.smil_paused.get() {
+                self.smil_pause_clock_ms.set(Some(ms));
+            }
         }
     }
 
-    /// The SMIL timeline time: the `setCurrentTime` seek when one happened,
-    /// otherwise the shared document (transition) clock.
+    /// The SMIL timeline time: the paused instant while `pauseAnimations` is
+    /// active, else the `setCurrentTime` seek when one happened, otherwise the
+    /// shared document (transition) clock.
     #[must_use]
     pub fn smil_time_ms(&self) -> f64 {
-        self.smil_clock_ms
+        self.smil_pause_clock_ms
             .get()
+            .or_else(|| self.smil_clock_ms.get())
             .unwrap_or_else(|| self.transition_time_ms())
     }
 
-    /// Whether a `setCurrentTime` seek is in effect.
+    /// Whether a `setCurrentTime` seek or pause override pins the SMIL clock.
     #[must_use]
     pub fn smil_time_overridden(&self) -> bool {
-        self.smil_clock_ms.get().is_some()
+        self.smil_clock_ms.get().is_some() || self.smil_pause_clock_ms.get().is_some()
     }
 
     /// Records a `beginElementAt` instance time for one animation element
@@ -257,8 +263,12 @@ impl Document {
     /// Pausing freezes the timeline at the current time; resuming returns it
     /// to the shared document clock unless a seek pinned it.
     pub fn set_smil_paused(&self, paused: bool) {
-        if paused && !self.smil_paused.get() {
-            self.smil_clock_ms.set(Some(self.smil_time_ms()));
+        if paused {
+            if !self.smil_paused.get() {
+                self.smil_pause_clock_ms.set(Some(self.smil_time_ms()));
+            }
+        } else {
+            self.smil_pause_clock_ms.set(None);
         }
         self.smil_paused.set(paused);
     }

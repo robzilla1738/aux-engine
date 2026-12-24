@@ -316,6 +316,9 @@ pub struct Document {
     /// milliseconds; `None` samples the transition clock (SVG 2 / SMIL
     /// Animation: the document has one timeline).
     smil_clock_ms: std::cell::Cell<Option<f64>>,
+    /// Time frozen while `pauseAnimations` is active; cleared on resume so
+    /// the shared document clock (or a seek) applies again.
+    smil_pause_clock_ms: std::cell::Cell<Option<f64>>,
     /// `beginElementAt`/`endElementAt` instance times per animation element,
     /// in document-timeline milliseconds (SMIL Animation §3.7.1).
     smil_instances: std::cell::RefCell<SmilInstanceTimes>,

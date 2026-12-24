@@ -29,18 +29,22 @@ const SYNC_PASSES: usize = 8;
 /// Animated attribute overrides for every animation target in the document.
 #[derive(Debug, Default)]
 pub(crate) struct SmilOverrides {
-    /// `(attribute, value)` pairs per target, in document order of the
-    /// animation elements (later elements win within one attribute).
+    /// One winning `(attribute, value)` override per attribute and target.
     by_target: HashMap<NodeSlot, Vec<(String, String)>>,
-    /// Whether any animation is active or waiting at the sampled time, so the
-    /// host keeps producing frames.
-    pub(super) active: bool,
 }
 
 impl SmilOverrides {
     /// Overrides for one element, highest precedence first.
     pub(super) fn for_node(&self, node: NodeSlot) -> &[(String, String)] {
         self.by_target.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// The winning override for one attribute, when an animation sets it.
+    pub(super) fn value(&self, node: NodeSlot, name: &str) -> Option<&str> {
+        self.for_node(node)
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -129,7 +133,6 @@ pub(crate) fn sample(document: &Document, time_ms: f64) -> Result<SmilOverrides,
             continue;
         };
         if time_ms < begin_ms {
-            out.active = true;
             continue;
         }
         let active_end = animation.active_end_ms;
@@ -137,7 +140,6 @@ pub(crate) fn sample(document: &Document, time_ms: f64) -> Result<SmilOverrides,
         if !in_active && animation.fill == Fill::Remove {
             continue;
         }
-        out.active |= in_active && active_end.is_some();
         let sample_at = if in_active {
             time_ms
         } else {
@@ -146,7 +148,7 @@ pub(crate) fn sample(document: &Document, time_ms: f64) -> Result<SmilOverrides,
         if let Some((attr, value)) =
             sample_animation(document, animation, begin_ms, sample_at, !in_active)?
         {
-            merge_override(&mut out, animation, attr, value);
+            merge_override(document, &mut out, animation, attr, value)?;
         }
     }
     Ok(out)
@@ -163,6 +165,18 @@ pub(crate) struct SmilBoundary {
     pub(crate) end_ms: Option<f64>,
     /// The simple duration, in ms, when repeating produces `repeatEvent`s.
     pub(crate) repeat_every_ms: Option<f64>,
+}
+
+/// Whether any boundary is still ahead or active at `now`, so rendering must
+/// keep producing frames. `prev` is the timeline instant the last tick saw.
+pub(crate) fn has_pending_work(boundaries: &[SmilBoundary], prev: f64, now: f64) -> bool {
+    boundaries.iter().any(|boundary| {
+        boundary.begin_ms > now
+            || (prev < boundary.begin_ms && boundary.begin_ms <= now)
+            || (boundary.begin_ms <= now && boundary.end_ms.is_none())
+            || (boundary.begin_ms <= now && boundary.end_ms.is_some_and(|end| now < end))
+            || boundary.end_ms.is_some_and(|end| prev < end && end <= now)
+    })
 }
 
 /// Resolved timing boundaries of every SMIL animation in `document`.
@@ -209,21 +223,44 @@ pub(crate) fn document_has_animations(document: &Document) -> Result<bool, DomEr
     Ok(found)
 }
 
-fn merge_override(out: &mut SmilOverrides, animation: &Animation, attr: String, value: String) {
+fn merge_override(
+    document: &Document,
+    out: &mut SmilOverrides,
+    animation: &Animation,
+    attr: String,
+    value: String,
+) -> Result<(), DomError> {
     let entry = out.by_target.entry(animation.target).or_default();
-    if attr == "transform" && animation.additive_sum {
-        // Additive transforms append to earlier samples and the base list.
-        if let Some(existing) = entry.iter_mut().find(|(k, _)| k == "transform") {
-            existing.1.push(' ');
-            existing.1.push_str(&value);
-            return;
+    if attr == "transform" {
+        if animation.additive_sum {
+            // Additive transforms append to the prior animation stack and,
+            // for the first one, to the element's base transform list.
+            if let Some(existing) = entry.iter_mut().find(|(k, _)| k == "transform") {
+                existing.1.push(' ');
+                existing.1.push_str(&value);
+                return Ok(());
+            }
+            let base = document
+                .attribute(animation.target, "transform")?
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty() && !raw.eq_ignore_ascii_case("none"))
+                .map(str::to_owned);
+            let composed = match base {
+                Some(base) => format!("{base} {value}"),
+                None => value,
+            };
+            entry.push(("transform".to_owned(), composed));
+            return Ok(());
         }
-        entry.push(("transform-append".to_owned(), value));
-        return;
+        // A replace transform discards earlier additions and the base value.
+        entry.retain(|(k, _)| k != "transform");
+        entry.push(("transform".to_owned(), value));
+        return Ok(());
     }
     // Later animation elements override earlier ones for the same attribute.
     entry.retain(|(k, _)| *k != attr);
     entry.push((attr, value));
+    Ok(())
 }
 
 fn collect_animations(document: &Document) -> Result<Vec<Animation>, DomError> {

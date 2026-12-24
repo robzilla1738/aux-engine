@@ -21,11 +21,13 @@ pub fn run_nested_result<R: Send>(levels: usize, work: impl FnOnce() -> R + Send
     }
     let size = BASE_STACK.saturating_add(levels.saturating_mul(STACK_PER_LEVEL));
     std::thread::scope(|scope| {
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .stack_size(size)
             .spawn_scoped(scope, work)
-            .ok()?
-            .join()
-            .ok()
+            .ok()?;
+        match worker.join() {
+            Ok(value) => Some(value),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     })
 }

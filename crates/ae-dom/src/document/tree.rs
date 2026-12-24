@@ -142,6 +142,7 @@ impl Document {
             transition_epoch: std::time::Instant::now(),
             animation_viewport: std::cell::Cell::new(None),
             smil_clock_ms: std::cell::Cell::new(None),
+            smil_pause_clock_ms: std::cell::Cell::new(None),
             smil_instances: std::cell::RefCell::new(std::collections::HashMap::new()),
             smil_paused: std::cell::Cell::new(false),
             suppress_transition_mutations: std::cell::Cell::new(false),

@@ -846,6 +846,7 @@ pub(crate) fn load_page_images(
             canvas,
             frames: HashMap::new(),
             svg: HashMap::new(),
+            svg_root_transforms: HashMap::new(),
         },
     })
 }

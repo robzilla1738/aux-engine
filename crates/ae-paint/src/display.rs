@@ -179,6 +179,8 @@ pub struct ImagePaintStore {
     pub resolve_url: Option<UrlResolver>,
     /// Native SVG shapes and text runs in paint order, local to the viewport.
     pub svg: std::collections::HashMap<ae_base::NodeSlot, Vec<ae_layout::SvgDraw>>,
+    /// SMIL-animated outer `transform` matrices for root `<svg>` elements.
+    pub svg_root_transforms: std::collections::HashMap<ae_base::NodeSlot, [f64; 6]>,
     /// Canvas 2D bitmaps keyed by the element's DOM slot.
     ///
     /// Spec: WHATWG HTML, the `canvas` element. Paint scales the bitmap to the

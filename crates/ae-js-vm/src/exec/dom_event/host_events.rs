@@ -222,6 +222,29 @@ impl crate::Realm {
         })
     }
 
+    /// Fires trusted document readiness (`readystatechange`, `DOMContentLoaded`)
+    /// up to the `"complete"` state.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_content_loaded(&mut self) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_dom_content_loaded_internal()
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires trusted `load` at `window`.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_window_load(&mut self) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_window_load_internal()
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
     /// Fires trusted `DOMContentLoaded` on `document` and trusted `load` on `window`.
     ///
     /// # Errors

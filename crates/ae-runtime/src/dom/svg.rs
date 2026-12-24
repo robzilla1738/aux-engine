@@ -37,6 +37,8 @@ const MAX_VISITED_NODES: usize = 1_000_000;
 pub struct SvgContent {
     /// Ordered drawing operations keyed by the viewport element.
     pub fills: HashMap<NodeSlot, Vec<SvgDraw>>,
+    /// SMIL-animated outer `transform` matrices for root `<svg>` elements.
+    pub root_transforms: HashMap<NodeSlot, [f64; 6]>,
     /// Unsupported drawing elements, including non-rectangular clip sources.
     pub unsupported: usize,
 }
@@ -88,6 +90,27 @@ pub fn layout_viewports(
     } else {
         smil::SmilOverrides::default()
     };
+    for &root in roots.keys() {
+        let nested_svg = document.parent(root)?.is_some_and(|parent| {
+            document.node_type(parent).is_ok_and(|kind| kind == 1)
+                && document.element_namespace_uri(parent).ok().flatten() == Some(SVG_NAMESPACE_URI)
+        });
+        if nested_svg {
+            continue;
+        }
+        let Some(raw) = smil.value(root, "transform") else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        if let Some(matrix) = parse_svg_transform(trimmed)
+            && matrix != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        {
+            content.root_transforms.insert(root, matrix);
+        }
+    }
     let mut pending = vec![&tree.root];
     while let Some(fragment) = pending.pop() {
         pending.extend(&fragment.children);
@@ -102,7 +125,7 @@ pub fn layout_viewports(
             scope,
             ids: &ids,
             smil: &smil,
-            root: geometry_attributes(document, root)?,
+            root: geometry_attributes(document, root, &smil)?,
             bounds: PhysicalRect {
                 x: 0.0,
                 y: 0.0,
@@ -122,10 +145,11 @@ fn is_svg(document: &Document, node: NodeSlot, local: &str) -> Result<bool, DomE
         && document.element_namespace_uri(node)? == Some(SVG_NAMESPACE_URI))
 }
 
-pub(super) fn geometry_attributes(
-    document: &Document,
+pub(super) fn geometry_attributes<'a>(
+    document: &'a Document,
     node: NodeSlot,
-) -> Result<Vec<(&'static str, &str)>, DomError> {
+    smil: &'a smil::SmilOverrides,
+) -> Result<Vec<(&'static str, &'a str)>, DomError> {
     let mut attrs = Vec::new();
     for key in [
         "viewBox",
@@ -137,7 +161,9 @@ pub(super) fn geometry_attributes(
         "rx",
         "ry",
     ] {
-        if let Some(value) = document.attribute(node, key)? {
+        if let Some(value) = smil.value(node, key) {
+            attrs.push((key, value));
+        } else if let Some(value) = document.attribute(node, key)? {
             attrs.push((key, value));
         }
     }
@@ -151,7 +177,7 @@ struct Viewport<'a> {
     scope: Scope,
     ids: &'a Ids<'a>,
     smil: &'a smil::SmilOverrides,
-    root: Vec<(&'a str, &'a str)>,
+    root: Vec<(&'static str, &'a str)>,
     bounds: PhysicalRect,
     image_size: ImageSize<'a>,
 }
@@ -449,6 +475,21 @@ impl Viewport<'_> {
     fn check_transform(&self, node: NodeSlot, viewport: bool) -> Result<TransformCheck, DomError> {
         // The walk applies CSS transforms; the text path cannot, so it only
         // needs to know that the branch is transformed.
+        if let Some(raw) = self.smil_value(node, "transform") {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                return Ok(TransformCheck::None);
+            }
+            return Ok(if parse_svg_transform(trimmed).is_some() {
+                if viewport {
+                    TransformCheck::None
+                } else {
+                    TransformCheck::ValidSvg
+                }
+            } else {
+                TransformCheck::Unsupported
+            });
+        }
         if let Some(css) = self.css_transform(node) {
             return Ok(if css && !viewport {
                 TransformCheck::ValidSvg
@@ -486,6 +527,10 @@ impl Viewport<'_> {
     /// Spec: SVG 2 §8.5. A transform changes the coordinate system of the
     /// whole subtree. Never draw unsupported geometry in the parent space.
     fn has_transform(&self, node: NodeSlot, viewport: bool) -> Result<bool, DomError> {
+        if let Some(value) = self.smil_value(node, "transform") {
+            let value = value.trim();
+            return Ok(!value.is_empty() && !value.eq_ignore_ascii_case("none") && !viewport);
+        }
         if let Some(css) = self.css_transform(node) {
             return Ok(css && !viewport);
         }

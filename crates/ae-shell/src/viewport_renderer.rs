@@ -645,6 +645,7 @@ impl ViewportRenderer {
             dom_fingerprint: dom_fp,
             canvas_fingerprint: canvas_fp,
             anim_time_bits: anim_bits,
+            smil_time_ms: built.smil_time_ms,
             has_stale_offscreen_animations: false,
             retained_paint: built.retained_paint,
             hit_test_scene: built.hit_test_scene,
@@ -759,6 +760,7 @@ impl ViewportRenderer {
             root_height,
             content_height,
             has_active_animations: prepared.has_active_animations,
+            smil_time_ms: prepared.smil_time_ms,
             has_fixed_or_sticky,
             scroll_mode,
             resource_revision: prepared.resource_revision,
@@ -941,10 +943,9 @@ impl ViewportRenderer {
         if anim_changed {
             // SMIL transforms, geometry, and text are baked into the scene by
             // the full cascade/layout/paint build; the retained CSS compositor
-            // fast path cannot resample them, so fall back before touching it.
-            if ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
-                .map_err(|err| err.to_string())?
-            {
+            // fast path cannot resample them, so rebuild when the timeline
+            // crossed an active interval or a begin/end instant since sampling.
+            if smil_scene_outdated(document, prev.smil_time_ms)? {
                 return Ok(false);
             }
             let Some((still_active, offscreen_skipped)) = apply_fast_animation_tick(
@@ -1287,6 +1288,8 @@ struct CachedViewport {
     dom_fingerprint: u64,
     canvas_fingerprint: u64,
     anim_time_bits: u64,
+    /// SMIL timeline instant at which this scene sampled SVG animations.
+    smil_time_ms: f64,
     retained_paint: Option<RetainedPaintScene>,
     hit_test_scene: HitTestScene,
     /// `None` while `retained_paint.chunks` has newer in-place updates; re-flattened lazily.
@@ -1360,6 +1363,7 @@ struct BuiltDocumentScene {
     root_height: f64,
     content_height: f64,
     has_active_animations: bool,
+    smil_time_ms: f64,
     has_fixed_or_sticky: bool,
     scroll_mode: ScrollMode,
     resource_revision: u64,
@@ -1466,6 +1470,15 @@ impl PixelRect {
 /// only the changed canvas tile without hashing megabytes of RGBA or running
 /// DOM cascade/layout, while any DOM/shadow/attribute/text/form/selection/
 /// focus/hover/stylesheet-disabled mutation invalidates cleanly.
+fn smil_scene_outdated(document: &Document, scene_smil_time_ms: f64) -> Result<bool, String> {
+    ae_runtime::dom::svg::smil_sample_changed_since(
+        document,
+        scene_smil_time_ms,
+        document.smil_time_ms(),
+    )
+    .map_err(|err| err.to_string())
+}
+
 fn animation_time_bits(document: &Document) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     document.transition_time_ms().to_bits().hash(&mut hasher);

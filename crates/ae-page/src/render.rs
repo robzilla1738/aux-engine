@@ -551,8 +551,9 @@ pub struct LiveFrame {
     pub content_height: f64,
     /// The scroll offset this render used, already clamped to the content.
     pub scroll: (i32, i32),
-    /// Whether any element carried a running CSS animation at this sample, so
-    /// an interactive host knows it must keep presenting frames.
+    /// Whether any element carried a running CSS animation or pending/active
+    /// SMIL animation at this sample, so an interactive host knows it must
+    /// keep presenting frames.
     pub has_active_animations: bool,
 }
 
@@ -575,6 +576,9 @@ pub struct PreparedLiveScene {
     /// Whether any element carries a running CSS animation or SMIL animation
     /// with pending or active work at this sample.
     pub has_active_animations: bool,
+    /// SMIL timeline instant in milliseconds at which this scene sampled SVG
+    /// animations, so a retained scene can detect an end-crossing frame.
+    pub smil_time_ms: f64,
     /// Whether the document used external stylesheets, images, fonts, or frames.
     pub used_external_resources: bool,
     /// Whether this pass ran the second `@container` cascade/layout pass.
@@ -590,6 +594,7 @@ impl fmt::Debug for PreparedLiveScene {
             .field("scroll", &self.scroll)
             .field("scrollable_height", &self.scrollable_height)
             .field("has_active_animations", &self.has_active_animations)
+            .field("smil_time_ms", &self.smil_time_ms)
             .field("used_external_resources", &self.used_external_resources)
             .field("container_second_pass", &self.container_second_pass)
             .field("resource_revision", &self.resource_revision)
@@ -928,6 +933,7 @@ pub fn prepare_live_document_scene(
 ) -> Result<PreparedLiveScene, RenderError> {
     cache.sync_loader(base)?;
     sync_live_frames(document, base, &mut cache.frames)?;
+    let smil_time_ms = document.smil_time_ms();
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
     let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
@@ -943,9 +949,8 @@ pub fn prepare_live_document_scene(
         container_second_pass,
     } = layout;
     let scrollable_height = laid.fragment_tree.scrollable_overflow_height();
-    let smil_pending =
-        ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
-            .map_err(RenderError::Layout)?;
+    let smil_pending = ae_runtime::dom::svg::has_pending_smil_work(document, smil_time_ms)
+        .map_err(RenderError::Layout)?;
     let has_active_animations = cascade.styles.has_active_animations() || smil_pending;
     let used_external_resources = font_faces_installed > 0
         || !image_store.paint.by_url.is_empty()
@@ -987,6 +992,7 @@ pub fn prepare_live_document_scene(
         scroll: scroll.unwrap_or((0, 0)),
         scrollable_height,
         has_active_animations,
+        smil_time_ms,
         used_external_resources,
         container_second_pass,
         resource_revision,

@@ -138,13 +138,40 @@ pub fn layout_viewports(
 }
 
 /// Whether any SMIL animation in `document` is active or begins after
-/// `time_ms`, so a live host must keep sampling the timeline.
+/// `time_ms`, so a live host must keep sampling the timeline. A paused
+/// timeline is frozen, so it needs no new frames until it resumes (which bumps
+/// [`Document::smil_revision`]).
 ///
 /// # Errors
 /// Reports stale DOM links while scanning the animation elements.
 pub fn has_pending_smil_work(document: &Document, time_ms: f64) -> Result<bool, LayoutTreeError> {
+    if document.smil_paused() {
+        return Ok(false);
+    }
     let boundaries = smil::boundaries(document)?;
     Ok(smil::has_pending_work(&boundaries, time_ms, time_ms))
+}
+
+/// Whether sampling the SMIL timeline at `now_time_ms` can differ from a
+/// retained scene sampled at `prev_time_ms` because an animation was active,
+/// began, or ended in the interval. A non-advancing clock (including a paused
+/// timeline) leaves the retained sample valid; seek/rewind state changes are
+/// tracked separately through [`Document::smil_revision`].
+///
+/// # Errors
+/// Reports stale DOM links while scanning the animation elements.
+pub fn smil_sample_changed_since(
+    document: &Document,
+    prev_time_ms: f64,
+    now_time_ms: f64,
+) -> Result<bool, LayoutTreeError> {
+    if now_time_ms <= prev_time_ms {
+        return Ok(false);
+    }
+    let boundaries = smil::boundaries(document)?;
+    Ok(boundaries.iter().any(|boundary| {
+        boundary.begin_ms <= now_time_ms && boundary.end_ms.is_none_or(|end| end > prev_time_ms)
+    }))
 }
 
 fn is_svg(document: &Document, node: NodeSlot, local: &str) -> Result<bool, DomError> {

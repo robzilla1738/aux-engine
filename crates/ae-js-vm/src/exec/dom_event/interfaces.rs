@@ -2059,6 +2059,12 @@ impl<'gc> Interp<'gc> {
     /// Fires a trusted SMIL timing event (`beginEvent`, `endEvent`,
     /// `repeatEvent`) carrying the TimeEvent iteration `detail` and the
     /// elapsed animation time in seconds.
+    ///
+    /// `detail` matches SVG TimeEvent (0 for begin/end, 1-based repeat
+    /// iteration). `elapsedTime` is an Aux Engine extension on the event (SVG
+    /// Animations Level 2 TimeEvent itself defines only `view` and `detail`);
+    /// it reports animation-local elapsed seconds and is kept by the SMIL
+    /// timing-event contract tests.
     pub(crate) fn fire_element_svg_timing_event(
         &mut self,
         handle: u64,

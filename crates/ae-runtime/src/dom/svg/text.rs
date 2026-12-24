@@ -5,7 +5,7 @@
 use ae_base::NodeSlot;
 use ae_css::{LengthPercentage, LengthUnit, Rgba, parse_component_values_str};
 use ae_dom::DomError;
-use ae_layout::{SampledSvgPath, SvgDraw, SvgTextRun};
+use ae_layout::{SampledSvgPath, SvgDraw, SvgTextRun, ViewportTransform};
 use ae_style::{ComputedStyle, PropertyValue};
 
 use super::effects::{PaintRequest, Units};
@@ -19,6 +19,42 @@ pub(super) struct Presentation<'a> {
     fill_opacity: f32,
     opacity: f32,
     visible: bool,
+}
+
+/// Where laid-out runs go.
+pub(super) enum TextSink<'a> {
+    /// Glyph runs, painted through the font provider.
+    Runs(&'a mut Vec<SvgDraw>),
+    /// Runs with the element whose characters each one holds, to be outlined.
+    Outlines(&'a mut Vec<(NodeSlot, SvgTextRun)>),
+}
+
+impl TextSink<'_> {
+    /// The glyph color. Outlines take their paint from the walk.
+    fn color(&self, presentation: Presentation<'_>, unsupported: &mut usize) -> Rgba {
+        match self {
+            Self::Runs(_) => resolved_fill_color(presentation, unsupported),
+            Self::Outlines(_) => Rgba::BLACK,
+        }
+    }
+
+    fn push(
+        &mut self,
+        parent: NodeSlot,
+        run: SvgTextRun,
+        presentation: Presentation<'_>,
+        color: Rgba,
+    ) {
+        match self {
+            Self::Runs(draws) => {
+                if presentation.visible && color.a > 0.0 {
+                    draws.push(SvgDraw::Text(Box::new(run)));
+                }
+            }
+            // The walk applies visibility; hidden glyphs still have a box.
+            Self::Outlines(runs) => runs.push((parent, run)),
+        }
+    }
 }
 
 impl Default for Presentation<'_> {
@@ -128,12 +164,22 @@ impl<'a> Viewport<'a> {
                 .style(node)
                 .is_some_and(|s| s.specified.contains(key))
         };
-        if specified("font-family") {
+        if let Some(value) = self.smil_value(node, "font-family") {
+            parent.family = Some(value);
+        } else if specified("font-family") {
             parent.family = None;
         } else if let Some(value) = self.document.attribute(node, "font-family")? {
             parent.family = Some(value);
         }
-        if specified("font-size") {
+        if let Some(value) = self.smil_value(node, "font-size") {
+            let raw = value.trim();
+            if let Ok(px) = raw.strip_suffix("px").unwrap_or(raw).parse::<f64>()
+                && px.is_finite()
+                && px >= 0.0
+            {
+                parent.size = Some(px);
+            }
+        } else if specified("font-size") {
             parent.size = None;
         } else if let Some(value) = self.document.attribute(node, "font-size")? {
             let raw = value.trim();
@@ -147,7 +193,10 @@ impl<'a> Viewport<'a> {
         if let Some(visibility) = self.value(node, "visibility")? {
             parent.visible = visibility == "visible";
         }
-        if specified("fill-opacity") || self.document.attribute(node, "fill-opacity")?.is_some() {
+        if self.smil_value(node, "fill-opacity").is_some()
+            || specified("fill-opacity")
+            || self.document.attribute(node, "fill-opacity")?.is_some()
+        {
             parent.fill_opacity = self.opacity(node, "fill-opacity")?;
         }
         if !boxless {
@@ -194,8 +243,8 @@ impl<'a> Viewport<'a> {
         if !self.contents(node)? {
             let units = self.user_units();
             for (axis, key) in ["x", "y"].iter().enumerate() {
-                if let Some(raw) = self.document.attribute(node, key)? {
-                    let Some(value) = units.coordinate(raw, axis) else {
+                if let Some(raw) = self.value(node, key)? {
+                    let Some(value) = units.coordinate(&raw, axis) else {
                         *unsupported += 1;
                         return Ok(());
                     };
@@ -208,9 +257,98 @@ impl<'a> Viewport<'a> {
             self.presentation(target, parent, false)?,
             offset,
             budget,
-            draws,
+            &mut TextSink::Runs(draws),
             unsupported,
         )
+    }
+
+    /// The glyph outlines of the `text` element `node` as path data in user
+    /// units, one piece per run of characters of the same element. `None`,
+    /// counted in `unsupported`, when the text cannot be reproduced.
+    pub(super) fn text_outlines(
+        &self,
+        node: NodeSlot,
+        budget: &mut usize,
+        unsupported: &mut usize,
+    ) -> Result<Option<Vec<(NodeSlot, String)>>, LayoutTreeError> {
+        let mut runs = Vec::new();
+        let before = *unsupported;
+        self.draw_text(
+            node,
+            self.inherited_presentation(node)?,
+            [0.0; 2],
+            budget,
+            &mut TextSink::Outlines(&mut runs),
+            unsupported,
+        )?;
+        if *unsupported > before {
+            return Ok(None);
+        }
+        let mut pieces: Vec<(NodeSlot, String)> = Vec::new();
+        for (parent, run) in runs {
+            let Some(data) = run.outline_path(self.fonts) else {
+                *unsupported += 1;
+                return Ok(None);
+            };
+            match pieces.last_mut() {
+                Some((last, joined)) if *last == parent => joined.push_str(&data),
+                _ => pieces.push((parent, data)),
+            }
+        }
+        Ok(Some(pieces))
+    }
+
+    /// The presentation `node` computes from its ancestors and itself.
+    pub(super) fn inherited_presentation(
+        &self,
+        node: NodeSlot,
+    ) -> Result<Presentation<'a>, DomError> {
+        let mut chain = vec![node];
+        let mut cursor = self.document.parent(node)?;
+        while let Some(parent) = cursor {
+            if self.document.node_type(parent)? != 1
+                || self.document.element_namespace_uri(parent)? != Some(SVG_NAMESPACE_URI)
+            {
+                break;
+            }
+            chain.push(parent);
+            cursor = self.document.parent(parent)?;
+        }
+        chain
+            .into_iter()
+            .rev()
+            .try_fold(Presentation::default(), |inherited, element| {
+                self.presentation(element, inherited, false)
+            })
+    }
+
+    /// Whether glyph runs cannot paint the `text` element `node` as authored:
+    /// it or a span strokes, fills with a paint server, transforms, clips,
+    /// masks, or filters.
+    pub(super) fn text_needs_outlines(&self, node: NodeSlot) -> Result<bool, DomError> {
+        let mut pending = vec![node];
+        while let Some(element) = pending.pop() {
+            if self.isolates(element)? || self.has_transform(element, false)? {
+                return Ok(true);
+            }
+            if self
+                .value(element, "stroke")?
+                .is_some_and(|stroke| stroke.trim() != "none")
+                || self
+                    .value(element, "fill")?
+                    .is_some_and(|fill| fill.trim_start().starts_with("url("))
+            {
+                return Ok(true);
+            }
+            let mut child = self.document.first_child(element)?;
+            while let Some(slot) = child {
+                child = self.document.next_sibling(slot)?;
+                if self.document.node_type(slot)? == 1 {
+                    pending.push(slot);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// SVG 2 §§11.2.1–11.2.2. Absolute and relative positions set the
@@ -222,7 +360,7 @@ impl<'a> Viewport<'a> {
         cursor: &mut Cursor,
         mut shift: f64,
     ) -> Result<Option<f64>, DomError> {
-        if self.content_unsupported(node)? {
+        if self.content_unsupported(node, units)? {
             return Ok(None);
         }
         let mut x = cursor.x;
@@ -252,11 +390,18 @@ impl<'a> Viewport<'a> {
         Ok(Some(shift))
     }
 
-    fn content_unsupported(&self, node: NodeSlot) -> Result<bool, DomError> {
-        if self.has_transform(node, false)? {
+    /// Whether text layout cannot place or paint `node`. Outlines take any
+    /// transform, stroke, and effect through the walk.
+    fn content_unsupported(&self, node: NodeSlot, units: Units) -> Result<bool, DomError> {
+        let rejected: &[&str] = if units.outlines {
+            &["rotate"]
+        } else {
+            &["rotate", "filter", "clip-path", "stroke"]
+        };
+        if !units.outlines && self.has_transform(node, false)? {
             return Ok(true);
         }
-        for name in ["rotate", "filter", "clip-path", "stroke"] {
+        for name in rejected {
             if self.value(node, name)?.is_some_and(|s| s != "none") {
                 return Ok(true);
             }
@@ -299,7 +444,8 @@ impl<'a> Viewport<'a> {
                                 stack.push((Some(first), child, style));
                             }
                         }
-                        "title" | "desc" | "metadata" => {}
+                        "title" | "desc" | "metadata" | "animate" | "set" | "animateTransform"
+                        | "animateMotion" | "mpath" | "discard" => {}
                         _ => *unsupported += 1,
                     }
                 }
@@ -360,13 +506,13 @@ impl<'a> Viewport<'a> {
         units: Units,
         perp_dy: f64,
         budget: &mut usize,
-        draws: &mut Vec<SvgDraw>,
+        out: &mut TextSink<'_>,
         unsupported: &mut usize,
     ) -> Result<(), LayoutTreeError>
     where
         Self: 'b,
     {
-        if self.content_unsupported(node)? {
+        if self.content_unsupported(node, units)? {
             *unsupported += 1;
             return Ok(());
         }
@@ -411,7 +557,7 @@ impl<'a> Viewport<'a> {
             let Some(style) = self.styles.style(parent) else {
                 return Err(LayoutTreeError::MissingStyle(parent));
             };
-            let color = resolved_fill_color(pres, unsupported);
+            let color = out.color(pres, unsupported);
             let runs = SvgTextRun::shape_along_path(
                 &text,
                 pres.text_style(style, color),
@@ -422,10 +568,8 @@ impl<'a> Viewport<'a> {
                 extra_spacing,
                 map,
             )?;
-            if pres.visible && color.a > 0.0 {
-                for run in runs {
-                    draws.push(SvgDraw::Text(Box::new(run)));
-                }
+            for run in runs {
+                out.push(parent, run, pres, color);
             }
         }
         Ok(())
@@ -458,10 +602,14 @@ impl<'a> Viewport<'a> {
         context: Presentation<'a>,
         offset: [f64; 2],
         budget: &mut usize,
-        draws: &mut Vec<SvgDraw>,
+        out: &mut TextSink<'_>,
         unsupported: &mut usize,
     ) -> Result<(), LayoutTreeError> {
-        let units = self.user_units();
+        let mut units = self.user_units();
+        if matches!(out, TextSink::Outlines(_)) {
+            units.transform = ViewportTransform::IDENTITY;
+            units.outlines = true;
+        }
         let map = units.transform;
         let mut pen = Cursor::default();
         let Some(shift) = self.position(root, units, &mut pen, 0.0)? else {
@@ -499,12 +647,13 @@ impl<'a> Viewport<'a> {
                                 units,
                                 pen.y - shift,
                                 budget,
-                                draws,
+                                out,
                                 unsupported,
                             )?;
                             continue;
                         }
-                        "title" | "desc" | "metadata" => continue,
+                        "title" | "desc" | "metadata" | "animate" | "set" | "animateTransform"
+                        | "animateMotion" | "mpath" | "discard" => continue,
                         _ => {
                             *unsupported += 1;
                             continue;
@@ -538,7 +687,7 @@ impl<'a> Viewport<'a> {
                     let Some(style) = self.styles.style(parent) else {
                         return Err(LayoutTreeError::MissingStyle(parent));
                     };
-                    let color = resolved_fill_color(presentation, unsupported);
+                    let color = out.color(presentation, unsupported);
                     let run = SvgTextRun::shape(
                         &text,
                         presentation.text_style(style, color),
@@ -548,9 +697,7 @@ impl<'a> Viewport<'a> {
                         map.scale_x,
                     )?;
                     pen.x += run.advance() / map.scale_x;
-                    if presentation.visible && color.a > 0.0 {
-                        draws.push(SvgDraw::Text(Box::new(run)));
-                    }
+                    out.push(parent, run, presentation, color);
                 }
                 _ => {}
             }
@@ -596,12 +743,14 @@ pub fn text_char_positions(
         return Ok(Vec::new());
     };
     let ids = std::collections::HashMap::new();
+    let smil = super::smil::SmilOverrides::default();
     let viewport = Viewport {
         document,
         styles,
         fonts,
         scope: None,
         ids: &ids,
+        smil: &smil,
         root: Vec::new(),
         bounds: ae_layout::PhysicalRect {
             x: 0.0,
@@ -609,6 +758,7 @@ pub fn text_char_positions(
             width: 300.0,
             height: 150.0,
         },
+        image_size: &|_| None,
     };
     if viewport.hidden(root) {
         return Ok(Vec::new());

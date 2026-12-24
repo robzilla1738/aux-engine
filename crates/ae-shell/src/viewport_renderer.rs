@@ -28,6 +28,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use ae_base::NodeSlot;
+use ae_css::parse_component_values_str;
 use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentKind, FragmentTree};
 use ae_paint::{
@@ -511,7 +512,7 @@ impl ViewportRenderer {
         let surface = SurfaceKey::new(css_w, css_h, dev_w, dev_h, dpr, options);
         let requested_scroll = document.scroll_offset();
         let (dom_fp, canvas_fp) = document_fingerprints(document).map_err(|err| err.to_string())?;
-        let anim_bits = document.transition_time_ms().to_bits();
+        let anim_bits = animation_time_bits(document);
         let nav_key = NavigationKey::from_options(options);
         let subresource_cache_len = options.subresource_cache.as_ref().map_or(
             0,
@@ -644,6 +645,7 @@ impl ViewportRenderer {
             dom_fingerprint: dom_fp,
             canvas_fingerprint: canvas_fp,
             anim_time_bits: anim_bits,
+            smil_time_ms: built.smil_time_ms,
             has_stale_offscreen_animations: false,
             retained_paint: built.retained_paint,
             hit_test_scene: built.hit_test_scene,
@@ -758,6 +760,7 @@ impl ViewportRenderer {
             root_height,
             content_height,
             has_active_animations: prepared.has_active_animations,
+            smil_time_ms: prepared.smil_time_ms,
             has_fixed_or_sticky,
             scroll_mode,
             resource_revision: prepared.resource_revision,
@@ -938,6 +941,13 @@ impl ViewportRenderer {
         let mut skipped_offscreen = prev.has_stale_offscreen_animations;
 
         if anim_changed {
+            // SMIL transforms, geometry, and text are baked into the scene by
+            // the full cascade/layout/paint build; the retained CSS compositor
+            // fast path cannot resample them, so rebuild when the timeline
+            // crossed an active interval or a begin/end instant since sampling.
+            if smil_scene_outdated(document, prev.smil_time_ms)? {
+                return Ok(false);
+            }
             let Some((still_active, offscreen_skipped)) = apply_fast_animation_tick(
                 retained,
                 document.transition_time_ms(),
@@ -1278,6 +1288,8 @@ struct CachedViewport {
     dom_fingerprint: u64,
     canvas_fingerprint: u64,
     anim_time_bits: u64,
+    /// SMIL timeline instant at which this scene sampled SVG animations.
+    smil_time_ms: f64,
     retained_paint: Option<RetainedPaintScene>,
     hit_test_scene: HitTestScene,
     /// `None` while `retained_paint.chunks` has newer in-place updates; re-flattened lazily.
@@ -1351,6 +1363,7 @@ struct BuiltDocumentScene {
     root_height: f64,
     content_height: f64,
     has_active_animations: bool,
+    smil_time_ms: f64,
     has_fixed_or_sticky: bool,
     scroll_mode: ScrollMode,
     resource_revision: u64,
@@ -1457,8 +1470,25 @@ impl PixelRect {
 /// only the changed canvas tile without hashing megabytes of RGBA or running
 /// DOM cascade/layout, while any DOM/shadow/attribute/text/form/selection/
 /// focus/hover/stylesheet-disabled mutation invalidates cleanly.
+fn smil_scene_outdated(document: &Document, scene_smil_time_ms: f64) -> Result<bool, String> {
+    ae_runtime::dom::svg::smil_sample_changed_since(
+        document,
+        scene_smil_time_ms,
+        document.smil_time_ms(),
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn animation_time_bits(document: &Document) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    document.transition_time_ms().to_bits().hash(&mut hasher);
+    document.smil_time_ms().to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
 fn document_fingerprints(document: &Document) -> Result<(u64, u64), DomError> {
     let mut dom_hasher = std::collections::hash_map::DefaultHasher::new();
+    document.smil_revision().hash(&mut dom_hasher);
     document.focused_element().hash(&mut dom_hasher);
     document.hovered_element().hash(&mut dom_hasher);
     if let Some(range) = document.selection().range() {
@@ -1549,7 +1579,12 @@ fn lower_fragment_tree_to_units(
     let has_canvases = !image_store.canvas.is_empty();
     let retain_chunks = !animated_candidates.is_empty() || has_canvases;
 
-    let (paint_styles, decorators) = build_paint_styles(fragment_tree, styles, document);
+    let (mut paint_styles, decorators) = build_paint_styles(fragment_tree, styles, document);
+    apply_svg_root_transforms(
+        &mut paint_styles,
+        &image_store.svg_root_transforms,
+        fragment_tree,
+    );
     let mut builder = DisplayListBuilder::with_images(fragment_tree, &paint_styles, image_store);
     builder.set_text_decorators(decorators);
     if !force_nodes.is_empty() {
@@ -4960,6 +4995,39 @@ fn text_run_is_selected(document: &Document, node: NodeSlot) -> Result<bool, Dom
         child = document.next_sibling(slot)?;
     }
     Ok(saw_text)
+}
+
+/// Replaces the transform properties of each fragment named in `transforms`
+/// with its SMIL-animated outer SVG matrix.
+fn apply_svg_root_transforms(
+    styles: &mut ae_paint::StyleMap,
+    transforms: &HashMap<NodeSlot, [f64; 6]>,
+    tree: &FragmentTree,
+) {
+    if transforms.is_empty() {
+        return;
+    }
+    let mut index = 0u32;
+    let mut stack = vec![&tree.root];
+    while let Some(fragment) = stack.pop() {
+        let slot = fragment_slot(index);
+        index = index.saturating_add(1);
+        if let Some(node) = fragment.node
+            && let Some(matrix) = transforms.get(&node)
+            && let Some(style) = styles.get_mut(&slot)
+        {
+            let style = Arc::make_mut(style);
+            style.properties.remove("transform");
+            let [m0, m1, m2, m3, m4, m5] = *matrix;
+            style.properties.insert(
+                "transform",
+                PropertyValue::Tokens(parse_component_values_str(&format!(
+                    "matrix({m0}, {m1}, {m2}, {m3}, {m4}, {m5})"
+                ))),
+            );
+        }
+        stack.extend(fragment.children.iter().rev());
+    }
 }
 
 fn build_paint_styles(

@@ -1,410 +1,616 @@
-//! SVG 2 §14.2 and Filter Effects 1 §9.10. Rasterize paint servers in
-//! viewport space to a single bounded tile shared by all image backends.
+//! SVG 2 §13–§14: vector path draws emitted as ordinary display commands.
 
 use std::sync::Arc;
 
-use ae_base::NodeSlot;
-use ae_css::color::{Rgba, linear_to_srgb, srgb_to_linear};
+use ae_css::color::Rgba;
 use ae_layout::{
-    PhysicalRect, SvgDiffuseLighting, SvgDraw, SvgFill, SvgFillRule, SvgLineCap, SvgLineJoin,
-    SvgLinearGradient, SvgPaint, SvgPathDraw, SvgPathOp, SvgRadialGradient, SvgRect, SvgSpread,
-    SvgStroke, ViewportTransform,
+    SvgDraw, SvgFillRule, SvgFilterKind, SvgGroupDraw, SvgImageDraw, SvgLineCap, SvgLineJoin,
+    SvgPaint, SvgPathDraw, SvgPathOp, SvgRadialGradient, SvgSpread, SvgStroke, run_nested,
 };
-use ae_raster::scene::{Image, pixel_byte_len};
+use ae_raster::scene::Image;
 use ae_raster::{
-    CpuRasterizer, DisplayCommand, DisplayScene, FillRule, GradientKind, GradientSpace,
+    AffineTransform, CpuRasterizer, DisplayScene, FillRule, GradientKind, GradientSpace,
     GradientStop, LinearColor, Path, PathBuilder,
 };
 
-use super::{
-    BoxRect, BuildDiagnostics, DisplayItem, DisplayItemKind, EffectNodeId, ScrollNodeId,
-    TransformNodeId, linear_color,
-};
+use super::svg_dash::{DashStroke, Dashing, for_each_dash};
+use super::svg_filter::FilterPass;
+use super::{BoxRect, BuildDiagnostics, DisplayItemKind, linear_color};
 use crate::display::ImageTile;
 
 // Cap the aggregate allocation per display list, including many small SVGs.
-const MAX_SURFACE_PIXELS: usize = 16 * 1024 * 1024;
-const MAX_COVERAGE_TESTS: usize = 64 * 1024 * 1024;
+pub(super) const MAX_SURFACE_PIXELS: usize = 16 * 1024 * 1024;
 
-pub(super) fn surface(
-    viewport: BoxRect,
-    fill: &SvgFill,
-    node: NodeSlot,
-    diagnostics: &mut BuildDiagnostics,
-) -> Option<DisplayItem> {
-    let first = fill.regions.first()?.rect;
-    let mut bounds = BoxRect::from_physical(first)?;
-    for region in &fill.regions[1..] {
-        let r = BoxRect::from_physical(region.rect)?;
-        bounds.x0 = bounds.x0.min(r.x0);
-        bounds.x1 = bounds.x1.max(r.x1);
-        bounds.y0 = bounds.y0.min(r.y0);
-        bounds.y1 = bounds.y1.max(r.y1);
-    }
-    bounds.x0 = bounds.x0.floor().max(0.0);
-    bounds.y0 = bounds.y0.floor().max(0.0);
-    bounds.x1 = bounds.x1.ceil().min(viewport.width());
-    bounds.y1 = bounds.y1.ceil().min(viewport.height());
-    if bounds.is_empty() {
-        return None;
-    }
-    let width = bounds.width().ceil() as u32;
-    let height = bounds.height().ceil() as u32;
-    let count = pixel_byte_len(width, height).ok()?;
-    let total = diagnostics.svg_surface_pixels.checked_add(count / 4)?;
-    if total > MAX_SURFACE_PIXELS
-        || (count / 4).checked_mul(fill.regions.len())? > MAX_COVERAGE_TESTS
-    {
-        return None;
-    }
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(count).ok()?;
-    for row in 0..height {
-        let y = bounds.y0 + f64::from(row) + 0.5;
-        for col in 0..width {
-            let x = bounds.x0 + f64::from(col) + 0.5;
-            let color = if !fill.regions.iter().any(|rect| contains(*rect, x, y)) {
-                Rgba::TRANSPARENT
-            } else if let Some(light) = fill.lighting {
-                diffuse(&light, &fill.paint, x, y)
-            } else {
-                sample(&fill.paint, x, y)
-            };
-            pixels.extend_from_slice(&color.to_u8_rgba());
+/// Pixel budget for the filters of one standalone SVG image. Filtered groups
+/// stay in memory until the image is rasterized.
+/// Pixels the nested layers of one viewport may hold at the same time.
+const MAX_NESTED_LAYER_PIXELS: f64 = (1u32 << 29) as f64;
+
+/// Resolves an `<image>` reference to decoded pixels.
+pub(super) type ImageLookup<'a> = &'a (dyn Fn(&SvgImageDraw) -> Option<Arc<Image>> + Sync);
+
+/// Where SVG viewport coordinates land in the target.
+#[derive(Clone, Copy)]
+pub(super) struct Frame {
+    /// Target position of the viewport's origin.
+    pub(super) origin: [f64; 2],
+    /// The part of the target that is shown, in target coordinates.
+    pub(super) visible: BoxRect,
+}
+
+impl Frame {
+    /// A viewport shown where it is placed.
+    pub(super) const fn viewport(viewport: BoxRect) -> Self {
+        Self {
+            origin: [viewport.x0, viewport.y0],
+            visible: viewport,
         }
     }
-    let rect = BoxRect {
-        x0: bounds.x0 + viewport.x0,
-        x1: bounds.x1 + viewport.x0,
-        y0: bounds.y0 + viewport.y0,
-        y1: bounds.y1 + viewport.y0,
+
+    fn overflows(&self, bounds: BoxRect) -> bool {
+        bounds.x0 < self.visible.x0
+            || bounds.y0 < self.visible.y0
+            || bounds.x1 > self.visible.x1
+            || bounds.y1 > self.visible.y1
     }
-    .raster()?;
-    let image = Arc::new(Image::new(width, height, pixels).ok()?);
-    diagnostics.svg_surface_pixels = total;
-    Some(DisplayItem {
-        node,
-        kind: DisplayItemKind::Image(ImageTile { rect, image }),
-        transform: TransformNodeId::ROOT,
-        clip: None,
-        effect: EffectNodeId::ROOT,
-        scroll: ScrollNodeId::ROOT,
+}
+
+/// Turns SVG draws into display item kinds.
+pub(super) struct SvgPainter<'a> {
+    pub(super) images: ImageLookup<'a>,
+    pub(super) diagnostics: &'a mut BuildDiagnostics,
+}
+
+/// How deeply groups, their masks, and their `feImage` content nest.
+pub(super) fn nesting(draws: &[SvgDraw]) -> usize {
+    let mut deepest = 0;
+    let mut pending = vec![(draws, 0)];
+    while let Some((draws, depth)) = pending.pop() {
+        deepest = deepest.max(depth);
+        for draw in draws {
+            let SvgDraw::Group(group) = draw else {
+                continue;
+            };
+            pending.push((&group.draws, depth + 1));
+            // Each mask wraps the group in one more layer.
+            let masked = depth + group.masks.len();
+            pending.extend(group.masks.iter().map(|mask| (&mask[..], masked + 1)));
+            let primitives = group.filter.iter().flat_map(|graph| &graph.primitives);
+            pending.extend(primitives.filter_map(|primitive| match &primitive.kind {
+                SvgFilterKind::Image { content } => Some((&content.0[..], depth + 1)),
+                _ => None,
+            }));
+            deepest = deepest.max(masked);
+        }
+    }
+    deepest
+}
+
+/// Whether `depth` layers of `area` stay within the memory they may hold.
+fn layers_fit(depth: usize, area: BoxRect) -> bool {
+    let pixels = (area.x1 - area.x0).max(0.0) * (area.y1 - area.y0).max(0.0);
+    #[allow(clippy::cast_precision_loss)]
+    let held = pixels * depth as f64;
+    held <= MAX_NESTED_LAYER_PIXELS
+}
+
+impl SvgPainter<'_> {
+    /// [`Self::collect`] on a stack deep enough for the nesting in `draws`.
+    pub(super) fn collect_nested(
+        &mut self,
+        frame: Frame,
+        draws: &[SvgDraw],
+        kinds: &mut Vec<DisplayItemKind>,
+    ) -> bool {
+        let mut overflows = false;
+        let depth = nesting(draws);
+        if !layers_fit(depth, frame.visible)
+            || !run_nested(depth, || overflows = self.collect(frame, draws, kinds))
+        {
+            self.diagnostics.unsupported_svg_surfaces += 1;
+        }
+        overflows
+    }
+
+    /// Appends the kinds of `draws` in paint order and reports whether any of
+    /// them can paint outside the visible area.
+    pub(super) fn collect(
+        &mut self,
+        frame: Frame,
+        draws: &[SvgDraw],
+        kinds: &mut Vec<DisplayItemKind>,
+    ) -> bool {
+        let mut overflows = false;
+        for draw in draws {
+            overflows |= match draw {
+                SvgDraw::Path(path) => {
+                    collect_path_draw_kinds(frame, path, self.diagnostics, kinds)
+                }
+                SvgDraw::Image(image) => self.collect_image(frame, image, kinds),
+                SvgDraw::Group(group) => self.collect_group(frame, group, kinds),
+                // Glyph runs need the lowering-time font provider, so text is
+                // not drawn into an offscreen group.
+                SvgDraw::Text(_) => {
+                    self.diagnostics.unsupported_svg_surfaces += 1;
+                    false
+                }
+            };
+        }
+        overflows
+    }
+
+    /// Spec: Filter Effects 1 §5 and CSS Masking 1 §2 — the group is filtered
+    /// and then multiplied by each clip and mask.
+    fn collect_group(
+        &mut self,
+        frame: Frame,
+        group: &SvgGroupDraw,
+        kinds: &mut Vec<DisplayItemKind>,
+    ) -> bool {
+        let Some(bounds) = frame.visible.raster() else {
+            self.diagnostics.invalid_rects += 1;
+            return false;
+        };
+        let mut content = Vec::new();
+        let mut overflows = false;
+        #[allow(clippy::cast_possible_truncation)]
+        let opacity = (group.opacity as f32).clamp(0.0, 1.0);
+        if group.filter.is_empty() {
+            overflows = self.collect(frame, &group.draws, &mut content);
+            if opacity < 1.0 && !content.is_empty() {
+                let Some(veil) = dest_fill_kind(bounds, opacity) else {
+                    return overflows;
+                };
+                content = vec![DisplayItemKind::AlphaMaskedGroup {
+                    layers: content,
+                    mask_layers: vec![veil],
+                    bounds,
+                }];
+            }
+        } else if let Some(filtered) = self.filtered_group(frame, group, opacity) {
+            overflows = true;
+            content.push(DisplayItemKind::Filtered(Arc::new(filtered)));
+        }
+        for mask in &group.masks {
+            if content.is_empty() {
+                break;
+            }
+            let mut mask_layers = Vec::new();
+            self.collect(frame, mask, &mut mask_layers);
+            if mask_layers.is_empty() {
+                return false;
+            }
+            content = vec![DisplayItemKind::AlphaMaskedGroup {
+                layers: content,
+                mask_layers,
+                bounds,
+            }];
+        }
+        kinds.append(&mut content);
+        overflows
+    }
+
+    /// Draws an `<image>`, clipping sliced content to the destination
+    /// rectangle (SVG 2 §12.3).
+    fn collect_image(
+        &mut self,
+        frame: Frame,
+        draw: &SvgImageDraw,
+        kinds: &mut Vec<DisplayItemKind>,
+    ) -> bool {
+        #[allow(clippy::cast_possible_truncation)]
+        let opacity = (draw.opacity as f32).clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return false;
+        }
+        let Some(image) = (self.images)(draw) else {
+            self.diagnostics.unresolved_images += 1;
+            return false;
+        };
+        let natural = (f64::from(image.width), f64::from(image.height));
+        let Some((dest, content)) = image_draw_rects(draw, natural, frame.origin) else {
+            self.diagnostics.unresolved_images += 1;
+            return false;
+        };
+        let (Some(dest_rect), Some(content_rect)) = (dest.raster(), content.raster()) else {
+            self.diagnostics.invalid_rects += 1;
+            return false;
+        };
+        let tile = DisplayItemKind::Image(ImageTile {
+            rect: content_rect,
+            image,
+        });
+        let needs_dest_clip = content.x0 < dest.x0 - 1e-6
+            || content.y0 < dest.y0 - 1e-6
+            || content.x1 > dest.x1 + 1e-6
+            || content.y1 > dest.y1 + 1e-6
+            || opacity < 1.0;
+        kinds.push(if needs_dest_clip {
+            // The destination rectangle clips sliced content, and its alpha
+            // carries the element opacity.
+            let Some(dest_fill) = dest_fill_kind(dest_rect, opacity) else {
+                self.diagnostics.invalid_rects += 1;
+                return false;
+            };
+            DisplayItemKind::AlphaMaskedGroup {
+                layers: vec![tile],
+                mask_layers: vec![dest_fill],
+                bounds: dest_rect,
+            }
+        } else {
+            tile
+        });
+        frame.overflows(dest)
+    }
+}
+
+/// Device-space destination and content rectangles for an `<image>` draw.
+///
+/// Spec: SVG 2 §12.3 and §8.7 — `preserveAspectRatio` scales the natural
+/// size into the destination, aligning the slack or slicing the overflow.
+fn image_draw_rects(
+    draw: &ae_layout::SvgImageDraw,
+    natural: (f64, f64),
+    origin: [f64; 2],
+) -> Option<(BoxRect, BoxRect)> {
+    use ae_layout::{SvgAlign, SvgAlignX, SvgAlignY, SvgMeetOrSlice};
+    let t = draw.transform;
+    // Only axis-aligned placements map onto one image command.
+    if t[1].abs() > 1e-9 || t[2].abs() > 1e-9 || t[0] <= 0.0 || t[3] <= 0.0 {
+        return None;
+    }
+    let (nat_w, nat_h) = natural;
+    if !(nat_w > 0.0 && nat_h > 0.0) {
+        return None;
+    }
+    let dw = draw.width.unwrap_or(nat_w);
+    let dh = draw.height.unwrap_or(nat_h);
+    if !(dw > 0.0 && dh > 0.0) {
+        return None;
+    }
+    let x0 = t[0] * draw.x + t[4] + origin[0];
+    let y0 = t[3] * draw.y + t[5] + origin[1];
+    let dest = BoxRect {
+        x0,
+        y0,
+        x1: x0 + dw * t[0],
+        y1: y0 + dh * t[3],
+    };
+    let (mut scale_x, mut scale_y) = (dest.width() / nat_w, dest.height() / nat_h);
+    if draw.preserve.align != SvgAlign::None {
+        let uniform = match draw.preserve.meet_or_slice {
+            SvgMeetOrSlice::Meet => scale_x.min(scale_y),
+            SvgMeetOrSlice::Slice => scale_x.max(scale_y),
+        };
+        scale_x = uniform;
+        scale_y = uniform;
+    }
+    let (content_w, content_h) = (nat_w * scale_x, nat_h * scale_y);
+    let (mut cx, mut cy) = (dest.x0, dest.y0);
+    if let SvgAlign::Aligned { x, y } = draw.preserve.align {
+        cx += match x {
+            SvgAlignX::Min => 0.0,
+            SvgAlignX::Mid => (dest.width() - content_w) / 2.0,
+            SvgAlignX::Max => dest.width() - content_w,
+        };
+        cy += match y {
+            SvgAlignY::Min => 0.0,
+            SvgAlignY::Mid => (dest.height() - content_h) / 2.0,
+            SvgAlignY::Max => dest.height() - content_h,
+        };
+    }
+    let content = BoxRect {
+        x0: cx,
+        y0: cy,
+        x1: cx + content_w,
+        y1: cy + content_h,
+    };
+    Some((dest, content))
+}
+
+fn dest_fill_kind(rect: ae_raster::Rect, alpha: f32) -> Option<DisplayItemKind> {
+    let mut builder = PathBuilder::new();
+    builder.move_to(rect.x0, rect.y0).ok()?;
+    builder.line_to(rect.x1, rect.y0).ok()?;
+    builder.line_to(rect.x1, rect.y1).ok()?;
+    builder.line_to(rect.x0, rect.y1).ok()?;
+    builder.close();
+    let mut color = LinearColor::WHITE;
+    color.a = alpha;
+    Some(DisplayItemKind::FillPath {
+        path: builder.finish(),
+        fill_rule: FillRule::NonZero,
+        color,
     })
 }
 
-fn contains(shape: SvgRect, x: f64, y: f64) -> bool {
-    let PhysicalRect {
-        x: left,
-        y: top,
-        width,
-        height,
-    } = shape.rect;
-    let (x, y) = (x - left, y - top);
-    if x < 0.0 || x >= width || y < 0.0 || y >= height {
+// Output is what costs memory, so it is what the limits count: the commands of
+// the paths a display list holds, its gradient stops, and the dash entries
+// walked to make them.
+
+/// Output of the SVG content of one display list.
+const MAX_SVG_OUTPUT: usize = 1 << 23;
+/// Commands of one stroke outline piece, well within what flattening accepts.
+const PIECE_COMMANDS: usize = 1 << 16;
+/// Points of one stroked run; longer runs are stroked in overlapping pieces.
+const PIECE_POINTS: usize = 1 << 13;
+/// Gradient stops kept apart; stops closer than one part in this many merge.
+const MAX_GRADIENT_STOPS: usize = 1024;
+
+/// Stroke outlines cut into paths that a rasterizer can flatten.
+struct Outline {
+    pieces: Vec<Path>,
+    builder: PathBuilder,
+    /// Commands in `builder`.
+    current: usize,
+    total: usize,
+    limit: usize,
+}
+
+impl Outline {
+    fn new(limit: usize) -> Self {
+        Self {
+            pieces: Vec::new(),
+            builder: PathBuilder::new(),
+            current: 0,
+            total: 0,
+            limit,
+        }
+    }
+
+    /// Adds one closed ring; `None` when the outline passes its limit.
+    fn ring(&mut self, ring: &[[f64; 2]]) -> Option<()> {
+        let commands = ring.len() + 1;
+        self.total = self.total.checked_add(commands)?;
+        if self.total > self.limit {
+            return None;
+        }
+        emit_poly_ring(ring, &mut self.builder)?;
+        self.current += commands;
+        if self.current >= PIECE_COMMANDS {
+            self.pieces
+                .push(std::mem::replace(&mut self.builder, PathBuilder::new()).finish());
+            self.current = 0;
+        }
+        Some(())
+    }
+
+    fn finish(mut self) -> Vec<Path> {
+        let last = self.builder.finish();
+        if !last.is_empty() {
+            self.pieces.push(last);
+        }
+        self.pieces
+    }
+}
+
+/// Takes `amount` of output from the display list's budget, or counts the
+/// drawing as unsupported.
+fn charge(diagnostics: &mut BuildDiagnostics, amount: usize) -> bool {
+    let total = diagnostics.svg_output.saturating_add(amount);
+    if total > MAX_SVG_OUTPUT {
+        diagnostics.unsupported_svg_surfaces += 1;
         return false;
     }
-    if shape.rx == 0.0 || shape.ry == 0.0 {
+    diagnostics.svg_output = total;
+    true
+}
+
+/// A fill path the rasterizer can flatten at any device scale in use.
+fn fillable(path: &Path) -> bool {
+    let large = path
+        .control_bounds()
+        .is_some_and(|bounds| bounds.width() > 65_536.0 || bounds.height() > 65_536.0);
+    if path.commands().len() <= PIECE_COMMANDS && !large {
         return true;
     }
-    let dx = (shape.rx - x.min(width - x)).max(0.0) / shape.rx;
-    let dy = (shape.ry - y.min(height - y)).max(0.0) / shape.ry;
-    dx * dx + dy * dy <= 1.0
-}
-
-fn inverse(t: ViewportTransform, x: f64, y: f64) -> [f64; 2] {
-    [
-        (x - t.translate_x) / t.scale_x,
-        (y - t.translate_y) / t.scale_y,
-    ]
-}
-
-fn sample(paint: &SvgPaint, x: f64, y: f64) -> Rgba {
-    match paint {
-        SvgPaint::Solid(color) => *color,
-        SvgPaint::Linear(gradient) => gradient_color(gradient, x, y),
-    }
-}
-
-fn decode(value: f32, linear: bool) -> f64 {
-    if linear {
-        srgb_to_linear(f64::from(value))
-    } else {
-        f64::from(value)
-    }
-}
-
-fn encode(value: f64, linear: bool) -> f32 {
-    (if linear { linear_to_srgb(value) } else { value }) as f32
-}
-
-/// Spec: SVG 2 §§14.2.2, 14.2.4. Project before bounding-box stretching.
-/// Coincident stops take the last stop at that offset.
-fn gradient_color(g: &SvgLinearGradient, x: f64, y: f64) -> Rgba {
-    let [x, y] = inverse(g.units, x, y);
-    let [x0, y0] = g.start;
-    let dx = g.end[0] - x0;
-    let dy = g.end[1] - y0;
-    let length = dx * dx + dy * dy;
-    if length == 0.0 {
-        return g.stops.last().map_or(Rgba::TRANSPARENT, |last| last.1);
-    }
-    let t = ((x - x0) * dx + (y - y0) * dy) / length;
-    let t = match g.spread {
-        SvgSpread::Pad => t.clamp(0.0, 1.0),
-        SvgSpread::Repeat => t.rem_euclid(1.0),
-        SvgSpread::Reflect => 1.0 - (t.rem_euclid(2.0) - 1.0).abs(),
-    };
-    let end = g.stops.partition_point(|stop| stop.0 <= t);
-    let Some(&(to, b)) = g.stops.get(end) else {
-        return g.stops.last().map_or(Rgba::TRANSPARENT, |last| last.1);
-    };
-    if end == 0 {
-        return b;
-    }
-    let (from, a) = g.stops[end - 1];
-    let f = (t - from) / (to - from);
-    let channel = |u: f32, v: f32| {
-        encode(
-            decode(u, g.linear_rgb) * (1.0 - f) + decode(v, g.linear_rgb) * f,
-            g.linear_rgb,
-        )
-    };
-    Rgba::new(
-        channel(a.r, b.r),
-        channel(a.g, b.g),
-        channel(a.b, b.b),
-        a.a + (b.a - a.a) * f as f32,
-    )
-}
-
-/// Spec: Filter Effects 1 §9.10. The Sobel matrix separates into a
-/// [1,2,1] smoothing vector and a difference. One-sided differences at
-/// input boundaries have half the span of the central difference.
-fn normal(light: &SvgDiffuseLighting, paint: &SvgPaint, x: f64, y: f64) -> [f64; 3] {
-    let r = light.region;
-    let xs = [(x - 1.0 >= r.x), true, (x + 1.0 < r.x + r.width)];
-    let ys = [(y - 1.0 >= r.y), true, (y + 1.0 < r.y + r.height)];
-    let mut height = [[0.0; 3]; 3];
-    let delta = [-1.0, 0.0, 1.0];
-    for (row, &in_y) in ys.iter().enumerate() {
-        for (col, &in_x) in xs.iter().enumerate() {
-            let px = x + delta[col];
-            let py = y + delta[row];
-            if in_x && in_y && contains(light.source, px, py) {
-                height[row][col] = light.surface_scale * f64::from(sample(paint, px, py).a);
-            }
-        }
-    }
-    let slope = |horizontal: bool, along: [bool; 3], across: [bool; 3]| {
-        let start = usize::from(!along[0]);
-        let end = 1 + usize::from(along[2]);
-        if start == end {
-            return 0.0;
-        }
-        let mut diff = 0.0;
-        let mut weight = 0.0;
-        for (i, &valid) in across.iter().enumerate() {
-            if valid {
-                let w = if i == 1 { 2.0 } else { 1.0 };
-                let z = |j: usize| {
-                    if horizontal {
-                        height[i][j]
-                    } else {
-                        height[j][i]
-                    }
-                };
-                diff += w * (z(end) - z(start));
-                weight += w;
-            }
-        }
-        2.0 * diff / ((end - start) as f64 * weight)
-    };
-    [
-        -slope(true, xs, ys) * light.units.scale_x,
-        -slope(false, ys, xs) * light.units.scale_y,
-        height[1][1],
-    ]
-}
-
-/// Spec: Filter Effects 1 §§9.10 and 10.2. Diffuse output is opaque.
-fn diffuse(light: &SvgDiffuseLighting, paint: &SvgPaint, x: f64, y: f64) -> Rgba {
-    let [nx, ny, z] = normal(light, paint, x, y);
-    let [u, v] = inverse(light.units, x, y);
-    let [lx, ly, lz] = light.light;
-    let (dx, dy, dz) = (lx - u, ly - v, lz - z);
-    let denominator = (dx * dx + dy * dy + dz * dz).sqrt() * (nx * nx + ny * ny + 1.0).sqrt();
-    let intensity = if denominator > 0.0 {
-        light.diffuse_constant * ((nx * dx + ny * dy + dz) / denominator).max(0.0)
-    } else {
-        0.0
-    };
-    let channel = |c| encode(decode(c, light.linear_rgb) * intensity, light.linear_rgb);
-    let c = light.color;
-    Rgba::new(channel(c.r), channel(c.g), channel(c.b), 1.0)
-}
-
-pub(super) fn emit_path_draw(
-    viewport: BoxRect,
-    draw: &SvgPathDraw,
-    slot: NodeSlot,
-    diagnostics: &mut BuildDiagnostics,
-    items: &mut Vec<DisplayItem>,
-) -> bool {
-    let mut kinds = Vec::new();
-    let overflows = collect_path_draw_kinds(viewport, draw, diagnostics, &mut kinds);
-    for kind in kinds {
-        diagnostics.image_items += 1;
-        items.push(DisplayItem {
-            node: slot,
-            kind,
-            transform: TransformNodeId::ROOT,
-            clip: None,
-            effect: EffectNodeId::ROOT,
-            scroll: ScrollNodeId::ROOT,
-        });
-    }
-    overflows
-}
-
-/// Emits one [`DisplayItemKind::AlphaMaskedGroup`] for a batch of SVG paths
-/// sharing an `<mask>` definition (CSS Masking 1 §7).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_masked_path_group(
-    viewport: BoxRect,
-    bounds: ae_raster::Rect,
-    draws: &[&SvgPathDraw],
-    mask_draws: &[SvgPathDraw],
-    slot: NodeSlot,
-    diagnostics: &mut BuildDiagnostics,
-    items: &mut Vec<DisplayItem>,
-) -> bool {
-    let mut overflows = false;
-    let mut layers = Vec::new();
-    for draw in draws {
-        overflows |= collect_path_draw_kinds(viewport, draw, diagnostics, &mut layers);
-    }
-    if layers.is_empty() {
-        return overflows;
-    }
-    let mut mask_layers = Vec::new();
-    for mask_draw in mask_draws {
-        let _ = collect_path_draw_kinds(viewport, mask_draw, diagnostics, &mut mask_layers);
-    }
-    if mask_layers.is_empty() {
-        return overflows;
-    }
-    diagnostics.image_items += 1;
-    items.push(DisplayItem {
-        node: slot,
-        kind: DisplayItemKind::AlphaMaskedGroup {
-            layers,
-            mask_layers,
-            bounds,
-        },
-        transform: TransformNodeId::ROOT,
-        clip: None,
-        effect: EffectNodeId::ROOT,
-        scroll: ScrollNodeId::ROOT,
-    });
-    overflows
+    path.flatten(ae_raster::cpu::REFERENCE_FLATTEN_TOLERANCE / 4.0)
+        .is_ok()
 }
 
 fn collect_path_draw_kinds(
-    viewport: BoxRect,
+    frame: Frame,
     draw: &SvgPathDraw,
     diagnostics: &mut BuildDiagnostics,
     kinds: &mut Vec<DisplayItemKind>,
 ) -> bool {
-    let mut overflows = false;
-    if let Some((paint, rule, opacity)) = &draw.fill
-        && let Some(path) = ops_to_raster_path(&draw.ops, draw.transform, viewport.x0, viewport.y0)
+    let [left, top] = frame.origin;
+    let solid = SvgPaint::Solid(Rgba::TRANSPARENT);
+    let mut paints = Vec::new();
+    let fill = match (&draw.fill, &draw.radial_fill) {
+        (Some((paint, rule, opacity)), _) => Some((paint, None, rule, *opacity)),
+        (None, Some((radial, rule, opacity))) => Some((&solid, Some(radial), rule, *opacity)),
+        (None, None) => None,
+    };
+    if let Some((paint, radial, rule, opacity)) = fill
+        && charge(diagnostics, draw.ops.len() + stop_count(paint, radial))
+        && let Some(path) = ops_to_raster_path(&draw.ops, draw.transform, left, top)
     {
-        if let Some(bounds) = path.control_bounds() {
-            overflows |= f64::from(bounds.x0) < viewport.x0
-                || f64::from(bounds.y0) < viewport.y0
-                || f64::from(bounds.x1) > viewport.x1
-                || f64::from(bounds.y1) > viewport.y1;
-        }
-        let fill_rule = match rule {
+        let rule = match rule {
             SvgFillRule::NonZero => FillRule::NonZero,
             SvgFillRule::EvenOdd => FillRule::EvenOdd,
         };
-        push_svg_paint_kind(
-            path,
-            fill_rule,
-            paint,
-            None,
-            *opacity,
-            viewport,
-            diagnostics,
-            kinds,
-        );
-    } else if let Some((radial, rule, opacity)) = &draw.radial_fill
-        && let Some(path) = ops_to_raster_path(&draw.ops, draw.transform, viewport.x0, viewport.y0)
-    {
-        if let Some(bounds) = path.control_bounds() {
-            overflows |= f64::from(bounds.x0) < viewport.x0
-                || f64::from(bounds.y0) < viewport.y0
-                || f64::from(bounds.x1) > viewport.x1
-                || f64::from(bounds.y1) > viewport.y1;
+        if fillable(&path) {
+            paints.push((vec![path], rule, paint, radial, opacity));
+        } else {
+            diagnostics.unsupported_svg_surfaces += 1;
         }
-        let fill_rule = match rule {
-            SvgFillRule::NonZero => FillRule::NonZero,
-            SvgFillRule::EvenOdd => FillRule::EvenOdd,
-        };
-        push_svg_paint_kind(
-            path,
-            fill_rule,
-            &SvgPaint::Solid(Rgba::TRANSPARENT),
-            Some(radial),
-            *opacity,
-            viewport,
-            diagnostics,
-            kinds,
-        );
     }
     if let Some(stroke) = &draw.stroke
         && stroke.width > 0.0
-        && let Some(path) =
-            stroke_ops_to_path(&draw.ops, draw.transform, viewport.x0, viewport.y0, stroke)
     {
-        if let Some(bounds) = path.control_bounds() {
-            overflows |= f64::from(bounds.x0) < viewport.x0
-                || f64::from(bounds.y0) < viewport.y0
-                || f64::from(bounds.x1) > viewport.x1
-                || f64::from(bounds.y1) > viewport.y1;
+        let radial = stroke.radial.as_ref();
+        let entries = stroke.dash_array.len() + stop_count(&stroke.paint, radial);
+        if charge(diagnostics, draw.ops.len() + entries) {
+            let pieces = stroke_pieces(draw, frame, stroke, diagnostics);
+            paints.push((
+                pieces,
+                FillRule::NonZero,
+                &stroke.paint,
+                radial,
+                stroke.opacity,
+            ));
         }
-        push_svg_paint_kind(
-            path,
-            FillRule::NonZero,
-            &stroke.paint,
-            stroke.radial.as_ref(),
-            stroke.opacity,
-            viewport,
-            diagnostics,
+    }
+    let mut overflows = false;
+    for (pieces, rule, paint, radial, opacity) in paints {
+        let Some(bounds) = union_bounds(&pieces) else {
+            continue;
+        };
+        overflows |= frame.overflows(bounds);
+        let fill = |path| paint_to_display_kind(path, rule, paint, radial, opacity, frame.origin);
+        push_pieces(
+            pieces,
+            bounds,
+            translucent(paint, radial, opacity),
+            &fill,
             kinds,
         );
     }
     overflows
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_svg_paint_kind(
-    path: Path,
-    fill_rule: FillRule,
-    paint: &SvgPaint,
-    radial: Option<&SvgRadialGradient>,
-    opacity: f64,
-    viewport: BoxRect,
+/// The stroke outline of `draw`, dashes included. Dashes that do not fit the
+/// output budget are drawn as a solid stroke, so the line stays visible.
+fn stroke_pieces(
+    draw: &SvgPathDraw,
+    frame: Frame,
+    stroke: &SvgStroke,
     diagnostics: &mut BuildDiagnostics,
+) -> Vec<Path> {
+    let [left, top] = frame.origin;
+    let outline = |dashed: bool, diagnostics: &BuildDiagnostics| {
+        let remaining = MAX_SVG_OUTPUT.saturating_sub(diagnostics.svg_output);
+        let mut outline = Outline::new(remaining);
+        stroke_ops_to_path(
+            &draw.ops,
+            draw.transform,
+            [left, top],
+            stroke,
+            dashed,
+            frame.visible,
+            &mut outline,
+        )
+        .map(|()| (outline.total, outline.finish()))
+    };
+    let made = outline(true, diagnostics).or_else(|| {
+        diagnostics.unsupported_svg_surfaces += 1;
+        outline(false, diagnostics)
+    });
+    let Some((commands, pieces)) = made else {
+        return Vec::new();
+    };
+    diagnostics.svg_output += commands;
+    pieces
+}
+
+fn stop_count(paint: &SvgPaint, radial: Option<&SvgRadialGradient>) -> usize {
+    match (paint, radial) {
+        (_, Some(radial)) => radial.stops.len(),
+        (SvgPaint::Linear(linear), None) => linear.stops.len(),
+        (SvgPaint::Solid(_), None) => 0,
+    }
+}
+
+fn translucent(paint: &SvgPaint, radial: Option<&SvgRadialGradient>, opacity: f64) -> bool {
+    let clear = |stops: &[(f64, Rgba)]| stops.iter().any(|(_, color)| color.a < 1.0);
+    opacity < 1.0
+        || match (paint, radial) {
+            (_, Some(radial)) => clear(&radial.stops),
+            (SvgPaint::Linear(linear), None) => clear(&linear.stops),
+            (SvgPaint::Solid(color), None) => color.a < 1.0,
+        }
+}
+
+fn union_bounds(pieces: &[Path]) -> Option<BoxRect> {
+    pieces
+        .iter()
+        .filter_map(Path::control_bounds)
+        .map(|bounds| BoxRect {
+            x0: f64::from(bounds.x0),
+            y0: f64::from(bounds.y0),
+            x1: f64::from(bounds.x1),
+            y1: f64::from(bounds.y1),
+        })
+        .reduce(|a, b| BoxRect {
+            x0: a.x0.min(b.x0),
+            y0: a.y0.min(b.y0),
+            x1: a.x1.max(b.x1),
+            y1: a.y1.max(b.y1),
+        })
+}
+
+/// Paints the pieces of one outline. Pieces may overlap, so a translucent
+/// paint goes once over their union.
+fn push_pieces(
+    mut pieces: Vec<Path>,
+    bounds: BoxRect,
+    translucent: bool,
+    fill: &dyn Fn(Path) -> Option<DisplayItemKind>,
     kinds: &mut Vec<DisplayItemKind>,
 ) {
-    let Some(kind) = paint_to_display_kind(path, fill_rule, paint, radial, opacity, viewport)
-    else {
-        diagnostics.unresolved_images += 1;
+    if !translucent || pieces.len() <= 1 {
+        kinds.extend(pieces.drain(..).filter_map(fill));
+        return;
+    }
+    let Some(area) = bounds.raster() else {
         return;
     };
-    kinds.push(kind);
+    let mut rect = PathBuilder::new();
+    let corners = [
+        [bounds.x0, bounds.y0],
+        [bounds.x1, bounds.y0],
+        [bounds.x1, bounds.y1],
+        [bounds.x0, bounds.y1],
+    ];
+    if emit_poly_ring(&corners, &mut rect).is_none() {
+        return;
+    }
+    let Some(layer) = fill(rect.finish()) else {
+        return;
+    };
+    kinds.push(DisplayItemKind::AlphaMaskedGroup {
+        layers: vec![layer],
+        mask_layers: pieces
+            .into_iter()
+            .map(|path| DisplayItemKind::FillPath {
+                path,
+                fill_rule: FillRule::NonZero,
+                color: LinearColor::WHITE,
+            })
+            .collect(),
+        bounds: area,
+    });
+}
+
+/// Gradient stops in the raster model, with stops too close to tell apart
+/// merged so that the list stays short.
+fn raster_stops(stops: &[(f64, Rgba)], alpha_scale: f32) -> Vec<GradientStop> {
+    #[allow(clippy::cast_precision_loss)]
+    let grid = (MAX_GRADIENT_STOPS / 2) as f64;
+    let bucket = |offset: f64| (offset * grid).floor();
+    let crowded = stops.len() > MAX_GRADIENT_STOPS;
+    stops
+        .iter()
+        .enumerate()
+        .filter(|&(index, &(offset, _))| {
+            // The first and last stop of each cell keep hard edges.
+            !crowded
+                || index == 0
+                || bucket(stops[index - 1].0) < bucket(offset)
+                || stops
+                    .get(index + 1)
+                    .is_none_or(|next| bucket(next.0) > bucket(offset))
+        })
+        .filter_map(|(_, &(offset, rgba))| {
+            let mut color = linear_color(rgba)?;
+            color.a *= alpha_scale;
+            Some(GradientStop {
+                offset: offset as f32,
+                color,
+            })
+        })
+        .collect()
 }
 
 fn paint_to_display_kind(
@@ -413,7 +619,7 @@ fn paint_to_display_kind(
     paint: &SvgPaint,
     radial: Option<&SvgRadialGradient>,
     opacity: f64,
-    viewport: BoxRect,
+    [left, top]: [f64; 2],
 ) -> Option<DisplayItemKind> {
     let alpha_scale = (opacity as f32).clamp(0.0, 1.0);
     if alpha_scale <= 0.0 {
@@ -423,33 +629,27 @@ fn paint_to_display_kind(
         if !(grad.rx > 0.0 && grad.ry > 0.0 && grad.rx.is_finite() && grad.ry.is_finite()) {
             return None;
         }
-        let stops = grad
-            .stops
-            .iter()
-            .filter_map(|(offset, rgba)| {
-                let mut color = linear_color(*rgba)?;
-                color.a *= alpha_scale;
-                Some(GradientStop {
-                    offset: *offset as f32,
-                    color,
-                })
-            })
-            .collect::<Vec<_>>();
+        let stops = raster_stops(&grad.stops, alpha_scale);
         if stops.is_empty() {
             return None;
         }
+        let (stops, repeating, extent) = apply_spread(stops, grad.spread);
         return Some(DisplayItemKind::FillGradient {
             path,
             fill_rule,
             kind: GradientKind::Radial {
-                cx: (viewport.x0 + grad.cx) as f32,
-                cy: (viewport.y0 + grad.cy) as f32,
-                rx: grad.rx as f32,
-                ry: grad.ry as f32,
+                cx: (left + grad.cx) as f32,
+                cy: (top + grad.cy) as f32,
+                rx: (grad.rx * extent) as f32,
+                ry: (grad.ry * extent) as f32,
             },
             stops,
-            repeating: matches!(grad.spread, SvgSpread::Repeat),
-            space: GradientSpace::Srgb,
+            repeating,
+            space: if grad.linear_rgb {
+                GradientSpace::LinearSrgb
+            } else {
+                GradientSpace::Srgb
+            },
         });
     }
     match paint {
@@ -463,36 +663,29 @@ fn paint_to_display_kind(
             })
         }
         SvgPaint::Linear(grad) => {
-            let sx = grad.start[0] * grad.units.scale_x + grad.units.translate_x;
-            let sy = grad.start[1] * grad.units.scale_y + grad.units.translate_y;
-            let ex = grad.end[0] * grad.units.scale_x + grad.units.translate_x;
-            let ey = grad.end[1] * grad.units.scale_y + grad.units.translate_y;
-            let stops = grad
-                .stops
-                .iter()
-                .filter_map(|(offset, rgba)| {
-                    let mut color = linear_color(*rgba)?;
-                    color.a *= alpha_scale;
-                    Some(GradientStop {
-                        offset: *offset as f32,
-                        color,
-                    })
-                })
-                .collect::<Vec<_>>();
+            // Spec: SVG 2 §14.2.2 — the gradient projects in gradient space
+            // before the bounding-box stretch, so a non-uniform stretch
+            // shears the bands. Solve for the device-space line whose
+            // perpendicular projection reproduces `t(p)`.
+            let (sx, sy, ex, ey) = linear_gradient_device_line(grad);
+            let stops = raster_stops(&grad.stops, alpha_scale);
             if stops.is_empty() {
                 return None;
             }
+            let (stops, repeating, extent) = apply_spread(stops, grad.spread);
+            let fx = ex + (ex - sx) * (extent - 1.0);
+            let fy = ey + (ey - sy) * (extent - 1.0);
             Some(DisplayItemKind::FillGradient {
                 path,
                 fill_rule,
                 kind: GradientKind::Linear {
-                    x0: (viewport.x0 + sx) as f32,
-                    y0: (viewport.y0 + sy) as f32,
-                    x1: (viewport.x0 + ex) as f32,
-                    y1: (viewport.y0 + ey) as f32,
+                    x0: (left + sx) as f32,
+                    y0: (top + sy) as f32,
+                    x1: (left + fx) as f32,
+                    y1: (top + fy) as f32,
                 },
                 stops,
-                repeating: matches!(grad.spread, SvgSpread::Repeat),
+                repeating,
                 space: if grad.linear_rgb {
                     GradientSpace::LinearSrgb
                 } else {
@@ -503,160 +696,115 @@ fn paint_to_display_kind(
     }
 }
 
+/// Device-space `(x0, y0, x1, y1)` whose perpendicular projection equals the
+/// gradient-space offset `t` of [`SvgLinearGradient`] (SVG 2 §14.2.2).
+fn linear_gradient_device_line(grad: &ae_layout::SvgLinearGradient) -> (f64, f64, f64, f64) {
+    let u = &grad.units;
+    let d0 = grad.end[0] - grad.start[0];
+    let d1 = grad.end[1] - grad.start[1];
+    let len = d0 * d0 + d1 * d1;
+    let naive = (
+        grad.start[0] * u.scale_x + u.translate_x,
+        grad.start[1] * u.scale_y + u.translate_y,
+        grad.end[0] * u.scale_x + u.translate_x,
+        grad.end[1] * u.scale_y + u.translate_y,
+    );
+    if !(len > 0.0 && len.is_finite() && u.scale_x != 0.0 && u.scale_y != 0.0) {
+        return naive;
+    }
+    // t(p) = a*px + b*py + c over device coordinates.
+    let a = d0 / (u.scale_x * len);
+    let b = d1 / (u.scale_y * len);
+    let c =
+        -(u.translate_x * a + u.translate_y * b) - (grad.start[0] * d0 + grad.start[1] * d1) / len;
+    let norm = a * a + b * b;
+    if !(norm > 0.0 && norm.is_finite() && c.is_finite()) {
+        return naive;
+    }
+    let x0 = -c * a / norm;
+    let y0 = -c * b / norm;
+    (x0, y0, x0 + a / norm, y0 + b / norm)
+}
+
+/// Maps an SVG `spreadMethod` onto the raster gradient model.
+///
+/// Spec: SVG 2 §14.2.2 — `reflect` doubles the gradient vector and mirrors
+/// the stops so one repeating period covers a forward and a reverse pass.
+fn apply_spread(stops: Vec<GradientStop>, spread: SvgSpread) -> (Vec<GradientStop>, bool, f64) {
+    match spread {
+        SvgSpread::Pad => (stops, false, 1.0),
+        SvgSpread::Repeat => (stops, true, 1.0),
+        SvgSpread::Reflect => {
+            let mut mirrored = Vec::with_capacity(stops.len() * 2);
+            for stop in &stops {
+                mirrored.push(GradientStop {
+                    offset: stop.offset / 2.0,
+                    color: stop.color,
+                });
+            }
+            for stop in stops.iter().rev() {
+                mirrored.push(GradientStop {
+                    offset: 1.0 - stop.offset / 2.0,
+                    color: stop.color,
+                });
+            }
+            (mirrored, true, 2.0)
+        }
+    }
+}
+
 /// Rasterizes a standalone list of [`SvgDraw`] primitives into an RGBA [`Image`].
 #[must_use]
 pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option<Image> {
-    if width == 0
-        || height == 0
-        || usize::try_from(width)
-            .ok()?
-            .saturating_mul(usize::try_from(height).ok()?)
-            > MAX_SURFACE_PIXELS
-    {
+    rasterize_svg_draws_with_images(width, height, draws, &|_| None)
+}
+
+/// [`rasterize_svg_draws`] with pre-decoded pixels for `<image>` references.
+#[must_use]
+pub fn rasterize_svg_draws_with_images(
+    width: u32,
+    height: u32,
+    draws: &[SvgDraw],
+    images: &(dyn Fn(&SvgImageDraw) -> Option<Arc<Image>> + Sync),
+) -> Option<Image> {
+    let pixels = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    if pixels == 0 || pixels > MAX_SURFACE_PIXELS {
         return None;
     }
-    let viewport = BoxRect {
+    let mut diagnostics = BuildDiagnostics::default();
+    let mut kinds = Vec::new();
+    let mut painter = SvgPainter {
+        images,
+        diagnostics: &mut diagnostics,
+    };
+    let frame = Frame::viewport(BoxRect {
         x0: 0.0,
         y0: 0.0,
         x1: f64::from(width),
         y1: f64::from(height),
-    };
-    let mut commands = Vec::new();
-    let mut idx = 0;
-    while idx < draws.len() {
-        let SvgDraw::Path(path_draw) = &draws[idx] else {
-            idx += 1;
-            continue;
-        };
-        if let Some(mask) = &path_draw.mask {
-            let mut end = idx + 1;
-            while end < draws.len() {
-                if let SvgDraw::Path(next) = &draws[end]
-                    && next
-                        .mask
-                        .as_ref()
-                        .is_some_and(|other| Arc::ptr_eq(mask, other) || mask == other)
-                {
-                    end += 1;
-                } else {
-                    break;
-                }
-            }
-            let mut content_cmds = Vec::new();
-            for draw in &draws[idx..end] {
-                if let SvgDraw::Path(p) = draw {
-                    push_path_draw_commands(p, viewport, &mut content_cmds);
-                }
-            }
-            let mut mask_cmds = Vec::new();
-            for mask_draw in mask.iter() {
-                push_path_draw_commands(mask_draw, viewport, &mut mask_cmds);
-            }
-            if !content_cmds.is_empty() && !mask_cmds.is_empty() {
-                commands.push(DisplayCommand::BeginLayer);
-                commands.extend(content_cmds);
-                commands.push(DisplayCommand::BeginAlphaMask);
-                commands.extend(mask_cmds);
-                commands.push(DisplayCommand::EndAlphaMask);
-                commands.push(DisplayCommand::EndLayer {
-                    opacity: 1.0,
-                    filter: ae_raster::LayerFilter::None,
-                });
-            }
-            idx = end;
-            continue;
-        }
-        push_path_draw_commands(path_draw, viewport, &mut commands);
-        idx += 1;
+    });
+    let depth = nesting(draws);
+    if !layers_fit(depth, frame.visible) {
+        return None;
     }
+    // Lowering and rasterizing recurse over the layers too.
+    let mut image = None;
+    run_nested(depth, || {
+        painter.collect(frame, draws, &mut kinds);
+        image = rasterize_kinds(width, height, &kinds);
+    });
+    image
+}
+
+/// Rasterizes display item kinds over transparent black.
+fn rasterize_kinds(width: u32, height: u32, kinds: &[DisplayItemKind]) -> Option<Image> {
+    let mut filters = FilterPass::new(width, height);
+    let commands =
+        crate::lower::lower_kinds(kinds, AffineTransform::IDENTITY, &mut filters).ok()?;
     let scene = DisplayScene::new(width, height, LinearColor::TRANSPARENT, commands).ok()?;
     CpuRasterizer::new().rasterize(&scene).ok()
-}
-
-fn push_path_draw_commands(
-    path_draw: &SvgPathDraw,
-    viewport: BoxRect,
-    commands: &mut Vec<DisplayCommand>,
-) {
-    if let Some((paint, rule, opacity)) = &path_draw.fill
-        && let Some(path) = ops_to_raster_path(&path_draw.ops, path_draw.transform, 0.0, 0.0)
-    {
-        let fill_rule = match rule {
-            SvgFillRule::NonZero => FillRule::NonZero,
-            SvgFillRule::EvenOdd => FillRule::EvenOdd,
-        };
-        if let Some(kind) = paint_to_display_kind(path, fill_rule, paint, None, *opacity, viewport)
-            && let Some(cmd) = display_kind_to_command(kind)
-        {
-            commands.push(cmd);
-        }
-    } else if let Some((radial, rule, opacity)) = &path_draw.radial_fill
-        && let Some(path) = ops_to_raster_path(&path_draw.ops, path_draw.transform, 0.0, 0.0)
-    {
-        let fill_rule = match rule {
-            SvgFillRule::NonZero => FillRule::NonZero,
-            SvgFillRule::EvenOdd => FillRule::EvenOdd,
-        };
-        if let Some(kind) = paint_to_display_kind(
-            path,
-            fill_rule,
-            &SvgPaint::Solid(Rgba::TRANSPARENT),
-            Some(radial),
-            *opacity,
-            viewport,
-        ) && let Some(cmd) = display_kind_to_command(kind)
-        {
-            commands.push(cmd);
-        }
-    }
-    if let Some(stroke) = &path_draw.stroke
-        && stroke.width > 0.0
-        && let Some(path) =
-            stroke_ops_to_path(&path_draw.ops, path_draw.transform, 0.0, 0.0, stroke)
-        && let Some(kind) = paint_to_display_kind(
-            path,
-            FillRule::NonZero,
-            &stroke.paint,
-            stroke.radial.as_ref(),
-            stroke.opacity,
-            viewport,
-        )
-        && let Some(cmd) = display_kind_to_command(kind)
-    {
-        commands.push(cmd);
-    }
-}
-
-fn display_kind_to_command(kind: DisplayItemKind) -> Option<DisplayCommand> {
-    match kind {
-        DisplayItemKind::FillPath {
-            path,
-            fill_rule,
-            color,
-        } => Some(DisplayCommand::FillPath {
-            path,
-            fill_rule,
-            color,
-            clip: None,
-        }),
-        DisplayItemKind::FillGradient {
-            path,
-            fill_rule,
-            kind,
-            stops,
-            repeating,
-            space,
-        } => Some(DisplayCommand::FillGradient {
-            path,
-            fill_rule,
-            kind,
-            stops,
-            repeating,
-            space,
-            clip: None,
-        }),
-        _ => None,
-    }
 }
 
 fn ops_to_raster_path(
@@ -699,25 +847,128 @@ fn ops_to_raster_path(
     (!path.is_empty()).then_some(path)
 }
 
+/// Strokes `ops` into `outline`; `None` when it passes the outline's limit or
+/// cannot be placed.
 fn stroke_ops_to_path(
     ops: &[SvgPathOp],
     tx: [f64; 6],
-    offset_x: f64,
-    offset_y: f64,
+    [offset_x, offset_y]: [f64; 2],
     stroke: &SvgStroke,
-) -> Option<Path> {
-    let scale = f64::midpoint(tx[0].hypot(tx[1]), tx[2].hypot(tx[3]));
+    dashed: bool,
+    visible: BoxRect,
+    outline: &mut Outline,
+) -> Option<()> {
+    // Spec: SVG 2 §13.6 — `non-scaling-stroke` keeps the stroke width (and
+    // its dash pattern) in device pixels.
+    let scale = if stroke.non_scaling {
+        1.0
+    } else {
+        f64::midpoint(tx[0].hypot(tx[1]), tx[2].hypot(tx[3]))
+    };
     let half_w = 0.5 * stroke.width * scale;
     if !(half_w > 0.0 && half_w.is_finite()) {
-        return None;
+        return Some(());
     }
     let subpaths = flatten_ops_to_subpaths(ops, tx, offset_x, offset_y);
-    let mut builder = PathBuilder::new();
-    for (pts, closed) in subpaths {
-        append_stroked_subpath(&pts, closed, half_w, stroke, &mut builder)?;
+    // Spec: SVG 2 §9.9 — `pathLength` rescales distance-along-the-path, so
+    // dash lengths multiply by computed length over the author's length.
+    let dash_scale = match stroke.path_length {
+        Some(author_length) => {
+            let computed: f64 = subpaths
+                .iter()
+                .map(|(pts, closed)| polyline_length(pts, *closed))
+                .sum();
+            if computed > 0.0 {
+                computed / author_length
+            } else {
+                scale
+            }
+        }
+        None => scale,
+    };
+    if dashed && !stroke.dash_array.is_empty() {
+        let lengths: Vec<f64> = stroke.dash_array.iter().map(|d| d * dash_scale).collect();
+        // Spec: SVG 2 §13.5.7 — a closed subpath dashes along its ring; each
+        // dash is an open segment with the stroke's caps.
+        let rings: Vec<Vec<[f64; 2]>> = subpaths
+            .iter()
+            .map(|(pts, closed)| {
+                let mut ring = pts.clone();
+                if *closed && ring.first() != ring.last() {
+                    ring.extend(ring.first().copied());
+                }
+                ring
+            })
+            .collect();
+        let params = DashStroke {
+            lengths: &lengths,
+            offset: stroke.dash_offset * dash_scale,
+            half_width: half_w,
+            miter_limit: stroke.miter_limit,
+            cap: stroke.line_cap,
+            viewport: [visible.x0, visible.y0, visible.x1, visible.y1],
+        };
+        match for_each_dash(&rings, &params, &mut |dash, cap| {
+            append_stroked_run(dash, false, half_w, stroke, cap, outline)
+        }) {
+            Dashing::Solid => {}
+            Dashing::Stopped => return None,
+            Dashing::Done => return Some(()),
+        }
     }
-    let path = builder.finish();
-    (!path.is_empty()).then_some(path)
+    for (pts, closed) in subpaths {
+        append_stroked_run(&pts, closed, half_w, stroke, stroke.line_cap, outline)?;
+    }
+    Some(())
+}
+
+/// Strokes one run of points. A run too long for one piece is cut into pieces
+/// that share a segment, with flat ends at the cuts.
+fn append_stroked_run(
+    pts: &[[f64; 2]],
+    closed: bool,
+    half_w: f64,
+    stroke: &SvgStroke,
+    cap: SvgLineCap,
+    outline: &mut Outline,
+) -> Option<()> {
+    if pts.len() <= PIECE_POINTS {
+        return append_stroked_subpath(pts, closed, half_w, stroke, [cap; 2], outline);
+    }
+    let mut line = pts.to_vec();
+    if closed {
+        line.extend_from_slice(&pts[..2]);
+    }
+    let mut start = 0;
+    loop {
+        let end = (start + PIECE_POINTS + 2).min(line.len());
+        let flat = SvgLineCap::Butt;
+        let caps = [
+            if start == 0 && !closed { cap } else { flat },
+            if end == line.len() && !closed {
+                cap
+            } else {
+                flat
+            },
+        ];
+        append_stroked_subpath(&line[start..end], false, half_w, stroke, caps, outline)?;
+        if end == line.len() {
+            return Some(());
+        }
+        start += PIECE_POINTS;
+    }
+}
+
+/// Total length of one flattened subpath in device pixels.
+fn polyline_length(pts: &[[f64; 2]], closed: bool) -> f64 {
+    let mut total: f64 = pts
+        .windows(2)
+        .map(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]))
+        .sum();
+    if closed && let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+        total += (first[0] - last[0]).hypot(first[1] - last[1]);
+    }
+    total
 }
 
 fn flatten_ops_to_subpaths(
@@ -837,7 +1088,8 @@ fn append_stroked_subpath(
     closed: bool,
     half_w: f64,
     stroke: &SvgStroke,
-    builder: &mut PathBuilder,
+    [start_cap, end_cap]: [SvgLineCap; 2],
+    outline: &mut Outline,
 ) -> Option<()> {
     if pts.len() < 2 {
         return Some(());
@@ -886,9 +1138,9 @@ fn append_stroked_subpath(
             let neg_cur = [-normals[i][0], -normals[i][1]];
             add_join(clean[i], neg_cur, neg_prev, half_w, stroke, &mut inner);
         }
-        emit_poly_ring(&outer, builder)?;
+        outline.ring(&outer)?;
         inner.reverse();
-        emit_poly_ring(&inner, builder)?;
+        outline.ring(&inner)?;
         return Some(());
     }
     let mut ring = Vec::new();
@@ -897,7 +1149,7 @@ fn append_stroked_subpath(
         [-dirs[0][0], -dirs[0][1]],
         normals[0],
         half_w,
-        stroke.line_cap,
+        start_cap,
         &mut ring,
     );
     for i in 1..clean.len() - 1 {
@@ -917,7 +1169,7 @@ fn append_stroked_subpath(
         dirs[last_seg],
         [-normals[last_seg][0], -normals[last_seg][1]],
         half_w,
-        stroke.line_cap,
+        end_cap,
         &mut ring,
     );
     for i in (1..clean.len() - 1).rev() {
@@ -925,7 +1177,7 @@ fn append_stroked_subpath(
         let neg_prev = [-normals[i - 1][0], -normals[i - 1][1]];
         add_join(clean[i], neg_cur, neg_prev, half_w, stroke, &mut ring);
     }
-    emit_poly_ring(&ring, builder)
+    outline.ring(&ring)
 }
 
 fn add_cap(

@@ -1972,11 +1972,7 @@ fn standalone_svg_style_element_applies_class_and_cascade_rules() -> TestResult 
                 Some((ae_layout::SvgPaint::Solid(color), _, _)) => Some(color.to_u8_rgba()),
                 _ => None,
             },
-            ae_layout::SvgDraw::Fill(fill) => match fill.paint {
-                ae_layout::SvgPaint::Solid(color) => Some(color.to_u8_rgba()),
-                ae_layout::SvgPaint::Linear(_) => None,
-            },
-            ae_layout::SvgDraw::Text(_) => None,
+            _ => None,
         })
         .collect();
     assert_eq!(

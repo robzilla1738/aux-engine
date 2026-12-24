@@ -313,6 +313,7 @@ fn unresolved_background_value_is_counted_not_approximated() -> TestResult {
             unresolved_outlines: 0,
             image_items: 0,
             svg_surface_pixels: 0,
+            svg_output: 0,
             unsupported_svg_surfaces: 0,
             unresolved_images: 0,
             column_rule_items: 0,

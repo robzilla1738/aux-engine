@@ -51,6 +51,13 @@ fn find_renderer() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Err("ae-renderer binary not found next to test executable".into())
 }
 
+fn self_signed_config(cn: &str, extensions: &str) -> String {
+    format!(
+        "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n\
+         [dn]\nCN = {cn}\n[ext]\n{extensions}"
+    )
+}
+
 fn start_https_and_http_servers()
 -> Result<(u16, u16, Arc<rustls::ClientConfig>), Box<dyn std::error::Error>> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -58,9 +65,22 @@ fn start_https_and_http_servers()
     std::fs::create_dir_all(&dir)?;
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
+    let config_path = dir.join("openssl.cnf");
+    std::fs::write(
+        &config_path,
+        self_signed_config(
+            "localhost",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\n\
+             basicConstraints=critical,CA:FALSE\n\
+             keyUsage=critical,digitalSignature,keyEncipherment\n\
+             extendedKeyUsage=serverAuth\n",
+        ),
+    )?;
     let status = Command::new("openssl")
         .args([
             "req",
+            "-config",
+            &config_path.to_string_lossy(),
             "-x509",
             "-newkey",
             "rsa:2048",
@@ -71,16 +91,6 @@ fn start_https_and_http_servers()
             &cert_path.to_string_lossy(),
             "-days",
             "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost,IP:127.0.0.1",
-            "-addext",
-            "basicConstraints=critical,CA:FALSE",
-            "-addext",
-            "keyUsage=critical,digitalSignature,keyEncipherment",
-            "-addext",
-            "extendedKeyUsage=serverAuth",
         ])
         .status()?;
     assert!(status.success(), "openssl cert generation failed");

@@ -135,30 +135,47 @@ fn parse_manifest(manifest: &str) -> (Vec<Dep>, Vec<Dep>, bool) {
         let Some((workspace, rest)) = dependency_path(&path) else {
             continue;
         };
-        let Some(key_name) = rest.first() else {
-            continue;
-        };
         let entries = if workspace {
             &mut workspace_deps
         } else {
             &mut deps
         };
-        let entry = dependency_entry(entries, key_name, line_no);
-        match rest.get(1).map(String::as_str) {
-            None => {
-                if let Some(package) = inline_field(value, "package") {
-                    entry.package = Some(package.to_owned());
-                }
-                if inline_field(value, "workspace") == Some("true") {
-                    entry.workspace = true;
+        if rest.is_empty() {
+            if let Some(fields) = inline_table_fields(value) {
+                for (segments, field_value) in fields {
+                    let Some(name) = segments.first() else {
+                        continue;
+                    };
+                    let entry = dependency_entry(entries, name, line_no);
+                    apply_entry_field(entry, segments.get(1).map(String::as_str), &field_value);
                 }
             }
-            Some("package") => entry.package = Some(unquoted(value).to_owned()),
-            Some("workspace") => entry.workspace = unquoted(value) == "true",
-            Some(_) => {}
+            continue;
         }
+        let Some(key_name) = rest.first() else {
+            continue;
+        };
+        let entry = dependency_entry(entries, key_name, line_no);
+        apply_entry_field(entry, rest.get(1).map(String::as_str), value);
     }
     (deps, workspace_deps, owns_workspace)
+}
+
+fn apply_entry_field(entry: &mut Dep, field: Option<&str>, value: &str) {
+    match field {
+        None => {
+            if let Some(fields) = inline_table_fields(value) {
+                for (segments, field_value) in fields {
+                    if segments.len() == 1 {
+                        apply_entry_field(entry, Some(segments[0].as_str()), &field_value);
+                    }
+                }
+            }
+        }
+        Some("package") => entry.package = Some(unquoted(value).to_owned()),
+        Some("workspace") => entry.workspace = unquoted(value) == "true",
+        Some(_) => {}
+    }
 }
 
 fn workspace_packages(workspace_deps: &[Dep]) -> BTreeMap<String, String> {
@@ -248,13 +265,59 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches(['"', '\''])
 }
 
-/// A scalar field of an inline table such as `{ package = "x", path = "y" }`.
-fn inline_field<'a>(value: &'a str, wanted: &str) -> Option<&'a str> {
-    let fields = value.strip_prefix('{')?.trim_end_matches('}');
-    fields.split(',').find_map(|field| {
+/// Splits `input` at top-level `delimiter` characters, respecting quoted
+/// strings and nested inline tables/arrays.
+fn split_top_level(input: &str, delimiter: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0_usize;
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in input.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if open == '"' && character == '\\' {
+                escaped = true;
+            } else if character == open {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '{' | '[' | '(' => depth = depth.saturating_add(1),
+            '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            _ if character == delimiter && depth == 0 => {
+                parts.push(&input[start..index]);
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+/// Fields of an inline table such as `{ package = "x", path = "y" }` as
+/// `(key segments, raw value)` pairs.
+fn inline_table_fields(value: &str) -> Option<Vec<(Vec<String>, String)>> {
+    let trimmed = value.trim();
+    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    let mut fields = Vec::new();
+    for field in split_top_level(inner, ',') {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
         let (key, value) = field.split_once('=')?;
-        (key.trim() == wanted).then(|| unquoted(value))
-    })
+        let segments = key_segments(key.trim());
+        if segments.is_empty() {
+            return None;
+        }
+        fields.push((segments, value.trim().to_owned()));
+    }
+    Some(fields)
 }
 
 #[cfg(test)]
@@ -323,6 +386,74 @@ ae-css = []
             names,
             ["ae-kernel", "ae-js-vm", "ae-gc", "ae-net", "ae-page"]
         );
+    }
+
+    #[test]
+    fn inline_dependency_tables_and_entries_are_audited() {
+        let direct = r#"
+dependencies = { engine = { package = "ae-kernel", path = "../../crates/ae-kernel" }, embed = { package = "ae-embed" } }
+"#;
+        let names: Vec<_> = forbidden_ae_deps(direct)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(names, ["ae-kernel"]);
+
+        let root = r#"
+[workspace]
+dependencies = {  kernel = { package = "ae-kernel", path = "crates/ae-kernel" }, embed = { package = "ae-embed" } }
+"#;
+        let root_workspace = workspace_packages(&parse_manifest(root).1);
+        let app = r"
+[dependencies]
+kernel = { workspace = true }
+embed = { workspace = true }
+";
+        let names: Vec<_> = forbidden_ae_deps_with(app, &root_workspace)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(names, ["ae-kernel"]);
+
+        let app_inline = r#"
+dependencies = { kernel = { workspace = true }, embed = { workspace = true }, ae-net = "0.1" }
+"#;
+        let names: Vec<_> = forbidden_ae_deps_with(app_inline, &root_workspace)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(names, ["ae-kernel", "ae-net"]);
+
+        let allowed = r#"
+dependencies = { embed = { package = "ae-embed" }, other = { package = "rune" } }
+"#;
+        assert_eq!(forbidden_ae_deps(allowed), Vec::<(usize, String)>::new());
+    }
+
+    #[test]
+    fn audit_resolves_inline_root_workspace_dependencies() -> Result<(), String> {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|err| err.to_string())?
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("xtask-boundary-inline-{unique}"));
+        let app = temp.join("apps/bad-app");
+        fs::create_dir_all(&app).map_err(|err| err.to_string())?;
+        fs::write(
+            temp.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"apps/bad-app\"]\ndependencies = { engine = { package = \"ae-kernel\", path = \"crates/ae-kernel\" } }\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            app.join("Cargo.toml"),
+            "dependencies = { engine = { workspace = true } }\n[package]\nname = \"bad\"\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let violations = audit_app_boundaries(&temp)?;
+        let _ = fs::remove_dir_all(&temp);
+        assert_eq!(violations.len(), 1, "violations: {violations:?}");
+        assert!(violations[0].contains("ae-kernel"), "{violations:?}");
+        Ok(())
     }
 
     #[test]

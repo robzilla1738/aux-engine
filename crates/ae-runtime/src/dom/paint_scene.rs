@@ -9,10 +9,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
+use ae_css::parse_component_values_str;
 use ae_css::values::ValueContext;
 use ae_dom::{Document, DomError, SlotAssignments};
 use ae_layout::{Fragment, FragmentKind, FragmentTree};
-use ae_paint::{DisplayListBuilder, HitTestScene};
+use ae_paint::{DisplayListBuilder, HitTestScene, fragment_slot};
 use ae_raster::Point;
 use ae_render_tree::StyleMap;
 use ae_style::{ComputedStyle, PropertyValue};
@@ -723,4 +724,37 @@ fn first_line_text_color(
         slot = ctx.document.parent(current).ok().flatten();
     }
     None
+}
+
+/// Replaces the transform properties of each fragment named in `transforms`
+/// with its SMIL-animated outer SVG matrix.
+pub fn apply_svg_root_transforms<S: std::hash::BuildHasher>(
+    styles: &mut ae_paint::StyleMap,
+    transforms: &HashMap<NodeSlot, [f64; 6], S>,
+    tree: &FragmentTree,
+) {
+    if transforms.is_empty() {
+        return;
+    }
+    let mut index = 0u32;
+    let mut stack = vec![&tree.root];
+    while let Some(fragment) = stack.pop() {
+        let slot = fragment_slot(index);
+        index = index.saturating_add(1);
+        if let Some(node) = fragment.node
+            && let Some(matrix) = transforms.get(&node)
+            && let Some(style) = styles.get_mut(&slot)
+        {
+            let style = Arc::make_mut(style);
+            style.properties.remove("transform");
+            let [m0, m1, m2, m3, m4, m5] = *matrix;
+            style.properties.insert(
+                "transform",
+                PropertyValue::Tokens(parse_component_values_str(&format!(
+                    "matrix({m0}, {m1}, {m2}, {m3}, {m4}, {m5})"
+                ))),
+            );
+        }
+        stack.extend(fragment.children.iter().rev());
+    }
 }

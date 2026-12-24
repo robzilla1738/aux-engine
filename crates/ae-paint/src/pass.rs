@@ -16,7 +16,7 @@ const MIN_GROUP_PIXELS: f64 = 4096.0;
 
 /// What one lowering holds in rasterized groups.
 #[derive(Debug)]
-pub(crate) struct FilterPass {
+pub(crate) struct SurfaceBudget {
     limit: f64,
     retained: f64,
     #[cfg(test)]
@@ -27,7 +27,7 @@ pub(crate) struct FilterPass {
     deepest_layers: f64,
 }
 
-impl FilterPass {
+impl SurfaceBudget {
     /// The budget of a scene of `width` by `height` device pixels.
     pub(crate) fn new(width: u32, height: u32) -> Self {
         Self {
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn a_group_that_does_not_fit_is_scaled_down_not_dropped() {
-        let mut pass = FilterPass::new(100, 100);
+        let mut pass = SurfaceBudget::new(100, 100);
         assert!((pass.fit(1.0e6, 0) - 1.0).abs() < f32::EPSILON);
         // Past half of what is left, both sides shrink to fit that half.
         let factor = pass.fit(4.0 * MIN_RETAINED_PIXELS, 0);
@@ -159,14 +159,14 @@ mod tests {
 
     #[test]
     fn a_large_scene_holds_four_times_itself() {
-        let pass = FilterPass::new(8192, 8192);
+        let pass = SurfaceBudget::new(8192, 8192);
         assert!((pass.fit(2.0 * 8192.0 * 8192.0, 0) - 1.0).abs() < f32::EPSILON);
         assert!(pass.fit(2.1 * 8192.0 * 8192.0, 0) < 1.0);
     }
 
     #[test]
     fn fit_reserves_one_minimum_group_for_each_remaining_surface() {
-        let pass = FilterPass::with_limit(1_000_000.0);
+        let pass = SurfaceBudget::with_limit(1_000_000.0);
         let free = pass.fit(1_000_000.0, 0);
         let reserved = pass.fit(1_000_000.0, 4);
         assert!(reserved < free, "{reserved} !< {free}");
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn nested_layers_share_the_remaining_budget_and_keep_one_pixel() {
-        let mut pass = FilterPass::with_limit(1_000_000.0);
+        let mut pass = SurfaceBudget::with_limit(1_000_000.0);
         pass.hold(400_000.0);
         // Half of what is left, 300 000 pixels, shared by 30 layers.
         let factor = pass.fit_layers(1_000_000.0, 30.0);

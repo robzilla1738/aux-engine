@@ -655,18 +655,6 @@ fn length(value: &ComponentValue, reference: f32, ctx: &ValueContext) -> Option<
     length_percentage_px(&parsed, reference, ctx)
 }
 
-/// Resolves an absolute `<length>` (no percentages), for properties where they are invalid.
-fn absolute_length(value: &ComponentValue, ctx: &ValueContext) -> Option<f32> {
-    match LengthPercentage::parse(std::slice::from_ref(value)).ok()? {
-        LengthPercentage::Percentage(_) => None,
-        other @ (LengthPercentage::Length(_, _) | LengthPercentage::Calc(_)) => {
-            let mut abs_ctx = *ctx;
-            abs_ctx.percentage_basis = None;
-            finite(other.resolve(&abs_ctx)?)
-        }
-    }
-}
-
 /// Resolves a parsed `<length-percentage>` against `reference`.
 fn length_percentage_px(
     value: &LengthPercentage,

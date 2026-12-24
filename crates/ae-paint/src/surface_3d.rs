@@ -25,7 +25,7 @@ use ae_raster::{
 use crate::PaintError;
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, ImageTile, PaintPropertyTrees};
 use crate::lower::{DecorationCache, TextProvider, isolation_layers, lower_surface};
-use crate::pass::FilterPass;
+use crate::pass::SurfaceBudget;
 use crate::properties::{
     ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect, GroupMask,
     Matrix4, ScrollNodeId, TransformNodeId, TransformTree,
@@ -33,7 +33,7 @@ use crate::properties::{
 
 /// Surfaces nested deeper than this composite in place, bounding recursion on
 /// adversarial documents; their nested effect layers are scaled by the
-/// [`FilterPass`] pixel budget.
+/// [`SurfaceBudget`] pixel budget.
 const MAX_SURFACE_DEPTH: u32 = 32;
 /// How far past its own size a surface is rasterized to stay sharp where the
 /// projection magnifies it, and how coarse where it shrinks.
@@ -96,7 +96,7 @@ pub(crate) fn flatten_planes(
     trees: &PaintPropertyTrees,
     layers: &HashSet<EffectNodeId>,
     extent: SceneExtent,
-    pass: &mut FilterPass,
+    pass: &mut SurfaceBudget,
     text: &mut dyn TextProvider,
     lines: &mut DecorationCache,
 ) -> Result<Option<Flattened>, PaintError> {
@@ -593,7 +593,7 @@ fn render(
     trees: &PaintPropertyTrees,
     working: &mut PaintPropertyTrees,
     extent: SceneExtent,
-    pass: &mut FilterPass,
+    pass: &mut SurfaceBudget,
     text: &mut dyn TextProvider,
     lines: &mut DecorationCache,
 ) -> Result<Vec<DisplayItem>, PaintError> {
@@ -804,7 +804,7 @@ fn rasterize_tile(
     trees: &PaintPropertyTrees,
     (width, height): (u32, u32),
     scale: f32,
-    pass: &mut FilterPass,
+    pass: &mut SurfaceBudget,
     text: &mut dyn TextProvider,
     lines: &mut DecorationCache,
 ) -> Result<Image, PaintError> {
@@ -855,7 +855,7 @@ fn flatten_inner(
     area: Rect,
     tiles: &[(Rect, f32)],
     depth: u32,
-    pass: &mut FilterPass,
+    pass: &mut SurfaceBudget,
     text: &mut dyn TextProvider,
     lines: &mut DecorationCache,
 ) -> Result<DisplayList, PaintError> {

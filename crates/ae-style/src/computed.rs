@@ -888,27 +888,18 @@ impl PropertyValue {
     pub fn serialize(&self) -> String {
         match self {
             Self::Keyword(k) => k.clone(),
-            Self::Color(c) => {
-                let [red, green, blue, alpha] = c.to_u8_rgba();
-                if alpha == 255 {
-                    format!("rgb({red}, {green}, {blue})")
-                } else {
-                    format!("rgba({red}, {green}, {blue}, {alpha})")
-                }
-            }
+            // Spec: CSS Color 4 §16.1.1 — a byte alpha uses the shortest
+            // two- or three-digit fraction that maps back to the same byte.
+            Self::Color(c) => ae_css::color::serialize_cssom_rgba(*c),
             Self::DynamicColor(color) => {
                 if matches!(color, ae_css::color::CssColor::CurrentColor) {
                     return "currentcolor".to_owned();
                 }
                 // Debugging serialization resolves against opaque black; layout
                 // and paint always see the Pass-4-resolved `Color` instead.
-                let resolved = color.resolve(Rgba::from_u8(0, 0, 0, 255), false);
-                let [red, green, blue, alpha] = resolved.to_u8_rgba();
-                if alpha == 255 {
-                    format!("rgb({red}, {green}, {blue})")
-                } else {
-                    format!("rgba({red}, {green}, {blue}, {alpha})")
-                }
+                ae_css::color::serialize_cssom_rgba(
+                    color.resolve(Rgba::from_u8(0, 0, 0, 255), false),
+                )
             }
             Self::Number(n) => format!("{n}"),
             Self::Percentage(p) => format!("{p}%"),
@@ -1086,6 +1077,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "content" => "normal",
         "cursor" => "auto",
         "isolation" => "auto",
+        "image-orientation" => "from-image",
         "top" | "right" | "bottom" | "left" => "auto",
         "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
         | "inline-size" | "block-size" | "min-inline-size" | "min-block-size"
@@ -2540,6 +2532,23 @@ fn single_keyword(values: &[ComponentValue]) -> Option<String> {
 mod tests {
     use super::*;
     use ae_css::parser::parse_component_values_str;
+
+    #[test]
+    fn byte_alpha_serializes_as_the_shortest_fraction_that_round_trips() {
+        // Spec: CSS Color 4 §16.1.1.
+        for (alpha, text) in [
+            (0, "rgba(1, 2, 3, 0)"),
+            (1, "rgba(1, 2, 3, 0.004)"),
+            (51, "rgba(1, 2, 3, 0.2)"),
+            (127, "rgba(1, 2, 3, 0.498)"),
+            (128, "rgba(1, 2, 3, 0.5)"),
+            (254, "rgba(1, 2, 3, 0.996)"),
+            (255, "rgb(1, 2, 3)"),
+        ] {
+            let color = PropertyValue::Color(Rgba::from_u8(1, 2, 3, alpha));
+            assert_eq!(color.serialize(), text);
+        }
+    }
 
     #[test]
     fn var_substitution_is_recursive_with_fallback() {

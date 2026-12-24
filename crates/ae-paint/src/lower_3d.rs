@@ -6,11 +6,12 @@
 use std::sync::Arc;
 
 use ae_raster::{
-    DisplayCommand, FillRule, GradientKind, Image, LayerFilter, LinearColor, Path, Point,
-    Projection, Rect,
+    AffineTransform, DisplayCommand, FillRule, GradientKind, Image, LayerFilter, LinearColor, Path,
+    Point, Projection, Rect,
 };
 
 use crate::PaintError;
+use crate::builder::{FilterPass, FilteredContent, lower_filtered_local};
 use crate::display::{DisplayItem, DisplayItemKind, PaintPropertyTrees};
 use crate::lower::{ColorTransfer, DirectPaint, TextProvider, scale_opacity, transfer_color};
 use crate::properties::{Matrix4, TransformNodeId};
@@ -98,6 +99,7 @@ pub(crate) fn item_local_rect(item: &DisplayItem) -> Option<Rect> {
         DisplayItemKind::FillPath { path, .. } | DisplayItemKind::FillGradient { path, .. } => {
             path.control_bounds()
         }
+        DisplayItemKind::Filtered(content) => content.bounds(),
         DisplayItemKind::GlyphRun(_)
         | DisplayItemKind::ClippedTextBackground { .. }
         | DisplayItemKind::AlphaMaskedGroup { .. } => None,
@@ -760,8 +762,155 @@ fn emit_kind_3d(
                 filter: LayerFilter::None,
             });
         }
+        DisplayItemKind::Filtered(content) => {
+            emit_filtered_3d(scene, content, scene_w, scene_h, text, commands)?;
+        }
     }
     Ok(())
+}
+
+/// Projects an SVG filtered group in 3D: its filter runs in the group's local
+/// plane, and each resulting tile is sampled through the plane homography.
+/// Falls back to projecting the unfiltered content when the filter cannot run,
+/// matching the 2D lowering's never-drop behavior.
+#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+fn emit_filtered_3d(
+    scene: &SceneItem3d<'_>,
+    content: &FilteredContent,
+    scene_w: u32,
+    scene_h: u32,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let direct = if scene.transfers.is_empty() {
+        scene.opacity
+    } else {
+        1.0
+    };
+    let mut body = Vec::new();
+    if let Some(bounds) = content.bounds() {
+        if let Some((width, height, transform)) = local_filter_view(bounds, scene.scale_f32) {
+            let mut filters = FilterPass::new(width, height);
+            if let Some(tiles) = lower_filtered_local(content, transform, &mut filters) {
+                for (rect, image) in tiles {
+                    let local_rect = Rect {
+                        x0: bounds.x0 + rect.x0 / scene.scale_f32,
+                        y0: bounds.y0 + rect.y0 / scene.scale_f32,
+                        x1: bounds.x0 + rect.x1 / scene.scale_f32,
+                        y1: bounds.y0 + rect.y1 / scene.scale_f32,
+                    };
+                    if local_rect.is_empty() {
+                        continue;
+                    }
+                    let image_opacity = direct * content_opacity(content);
+                    let tile_scene = SceneItem3d {
+                        orig_idx: scene.orig_idx,
+                        item: scene.item,
+                        world: scene.world,
+                        scale_f32: scene.scale_f32,
+                        opacity: image_opacity,
+                        clip: scene.clip,
+                        transfers: Vec::new(),
+                        poly: Vec::new(),
+                        split: false,
+                    };
+                    if let Some(command) = project_image(
+                        &tile_scene,
+                        (scene_w, scene_h),
+                        &image,
+                        local_rect,
+                        local_rect,
+                        false,
+                    ) {
+                        body.push(command);
+                    }
+                }
+                emit_transferred(scene, body, commands);
+                return Ok(());
+            }
+        }
+    } else {
+        return Ok(());
+    }
+    let (layers, [x, y], element_opacity) = content.unfiltered();
+    let world = scene
+        .world
+        .multiply(Matrix4::translation(x as f32, y as f32, 0.0));
+    let fallback = SceneItem3d {
+        orig_idx: scene.orig_idx,
+        item: scene.item,
+        world,
+        scale_f32: scene.scale_f32,
+        opacity: direct * element_opacity,
+        clip: scene.clip,
+        transfers: Vec::new(),
+        poly: Vec::new(),
+        split: false,
+    };
+    for layer in layers {
+        emit_kind_3d(&fallback, layer, scene_w, scene_h, text, &mut body)?;
+    }
+    emit_transferred(scene, body, commands);
+    Ok(())
+}
+
+fn content_opacity(content: &FilteredContent) -> f32 {
+    content.unfiltered().2
+}
+
+/// Wraps projected body commands in the item's direct color-transfer layers.
+fn emit_transferred(
+    scene: &SceneItem3d<'_>,
+    body: Vec<DisplayCommand>,
+    commands: &mut Vec<DisplayCommand>,
+) {
+    if body.is_empty() {
+        return;
+    }
+    if scene.transfers.is_empty() {
+        commands.extend(body);
+        return;
+    }
+    for _ in &scene.transfers {
+        commands.push(DisplayCommand::BeginLayer);
+    }
+    commands.extend(body);
+    for (index, transfer) in scene.transfers.iter().enumerate() {
+        commands.push(DisplayCommand::EndLayer {
+            opacity: if index + 1 == scene.transfers.len() {
+                scene.opacity
+            } else {
+                1.0
+            },
+            filter: transfer.layer_filter(),
+        });
+    }
+}
+
+/// The local rasterizing view of a filtered group at device `scale`.
+fn local_filter_view(bounds: Rect, scale: f32) -> Option<(u32, u32, AffineTransform)> {
+    let s = f64::from(scale);
+    if !(s > 0.0 && s.is_finite()) {
+        return None;
+    }
+    let width = (f64::from(bounds.width()) * s).ceil();
+    let height = (f64::from(bounds.height()) * s).ceil();
+    if !(width >= 1.0 && height >= 1.0)
+        || width > f64::from(u32::MAX)
+        || height > f64::from(u32::MAX)
+    {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let e = (-f64::from(bounds.x0) * s) as f32;
+    #[allow(clippy::cast_possible_truncation)]
+    let f = (-f64::from(bounds.y0) * s) as f32;
+    if !e.is_finite() || !f.is_finite() {
+        return None;
+    }
+    let transform = AffineTransform::new(scale, 0.0, 0.0, scale, e, f).ok()?;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some((width as u32, height as u32, transform))
 }
 
 /// The command drawing `image` over `area` of the item's plane, one copy

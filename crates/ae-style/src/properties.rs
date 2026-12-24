@@ -712,6 +712,8 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         // Spec: CSS Compositing 1 §3.1 — `isolation: auto | isolate`.
         "isolation" => (Keywords(&["auto", "isolate"]), full),
         "forced-color-adjust" => (Keywords(&["auto", "none"]), full),
+        // Spec: CSS Images 3 §5.3.
+        "image-orientation" => (Keywords(&["from-image", "none"]), full),
         "image-rendering" => (
             Keywords(&["auto", "crisp-edges", "pixelated", "smooth"]),
             full,
@@ -956,6 +958,9 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
         }
         "isolation" => is_single_ident_in(trimmed, &["auto", "isolate"]),
         "display" => validate_display(trimmed),
+        "filter" | "-webkit-filter" | "backdrop-filter" | "-webkit-backdrop-filter" => {
+            ae_css::filter::parse_filter_value_list(trimmed).is_some()
+        }
         "reading-order" => is_integer(trimmed) || is_resolvable_integer_calc(trimmed),
         "display-visibility" => is_single_ident_in(trimmed, &["normal", "none"]),
         "reading-flow" => is_single_ident_in(
@@ -1739,6 +1744,7 @@ const EFFECTFUL_PROPERTIES: &[&str] = &[
     "height",
     "hue-rotate",
     "hyphens",
+    "image-orientation",
     "inline-size",
     "inset",
     "inset-block",
@@ -1943,6 +1949,25 @@ mod tests {
             "style,paint",
         ] {
             assert!(!valid("contain", value), "{value}");
+        }
+    }
+
+    #[test]
+    fn filter_declarations_outside_the_grammar_are_rejected() {
+        // Spec: Filter Effects 1 §5.
+        for name in ["filter", "backdrop-filter", "-webkit-backdrop-filter"] {
+            for value in [
+                "none",
+                "blur(2px)",
+                "url(#f) grayscale(50%)",
+                "var(--f)",
+                "inherit",
+            ] {
+                assert!(valid(name, value), "{name}: {value}");
+            }
+            for value in ["alpha(opacity=50)", "blur(2)", "blur(-1px)", "none none"] {
+                assert!(!valid(name, value), "{name}: {value}");
+            }
         }
     }
 

@@ -99,6 +99,13 @@ fn to_rgba(samples: &[u8], channels: usize, rgba_len: usize) -> Result<Vec<u8>, 
     Ok(rgba)
 }
 
+/// The Exif orientation of a JPEG stream, from its headers alone.
+pub(crate) fn exif_orientation(input: &[u8]) -> Option<u8> {
+    let mut decoder = Decoder::new(input);
+    decoder.read_info().ok()?;
+    orientation_from_tiff(decoder.exif_data()?)
+}
+
 /// Reads Exif orientation (`0x0112`) from a big- or little-endian TIFF header.
 ///
 /// Returns `None` when the tag is absent, has another type, or holds a value
@@ -337,6 +344,23 @@ mod tests {
             assert_eq!((image.width(), image.height()), (*width, *height));
             let flattened: Vec<u8> = pixels.iter().flatten().copied().collect();
             assert_eq!(image.rgba(), flattened);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_stored_arrangement_reverses_every_orientation() -> Result<(), CodecError> {
+        let source: Vec<u8> = (0..24).collect();
+        for orientation in 1..=8 {
+            let shown = orient(2, 3, source.clone(), orientation)?;
+            let stored = crate::stored_arrangement(
+                shown.width(),
+                shown.height(),
+                shown.rgba().to_vec(),
+                orientation,
+            )?;
+            assert_eq!((stored.width(), stored.height()), (2, 3), "{orientation}");
+            assert_eq!(stored.rgba(), source.as_slice(), "{orientation}");
         }
         Ok(())
     }

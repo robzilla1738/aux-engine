@@ -20,6 +20,7 @@ mod pass;
 pub mod properties;
 mod surface_3d;
 
+pub use builder::FilteredContent;
 pub use builder::decorators::{DecoratedRun, TextDecorators};
 pub use builder::effects::{
     AnimatedLocalTransform, AnimatedPropertyHandles, resolve_animated_property_values,
@@ -32,13 +33,13 @@ pub use builder::text::{
 };
 pub use builder::{
     BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,
-    rasterize_svg_draws,
+    rasterize_svg_draws, rasterize_svg_draws_with_images,
 };
 pub use cache::{CacheVersion, CachedBoxDisplayItems, DisplayListCache};
 pub use display::{
     DisplayItem, DisplayItemKind, DisplayList, HitTestRegion, HitTestResult, HitTestScene,
     ImagePaintStore, ImageTile, PaintPropertyTrees, ScrollContainerInfo, UrlResolver, hit_test,
-    region_visual_rect,
+    ignores_image_orientation, region_visual_rect,
 };
 pub use lower::{
     DecorationCache, DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,

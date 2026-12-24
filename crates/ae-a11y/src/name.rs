@@ -127,7 +127,7 @@ struct Walk<'a> {
     /// Root is a heading; nested heading descendants are skipped in content.
     heading_root: bool,
     /// `aria-owns` target -> owner pairs in source order.
-    reparented: Vec<(u32, u32)>,
+    reparented: &'a [(u32, u32)],
     /// The node the computation started from.
     root: u32,
 }
@@ -262,7 +262,6 @@ fn run(
         .unwrap_or_default();
     let heading_root =
         role_in_context(forest, id).is_some_and(|role| matches!(role, Role::Heading { .. }));
-    let reparented = forest.reparented().to_vec();
     let mut walk = Walk {
         hop_visited: Vec::new(),
         consulted: Vec::new(),
@@ -272,7 +271,7 @@ fn run(
         exclusion: None,
         action_targets,
         heading_root,
-        reparented,
+        reparented: forest.reparented(),
         root: id,
     };
     let mut frames = vec![Frame::fresh(id, entry)];
@@ -1269,9 +1268,9 @@ fn content_children(forest: &Forest<'_>, id: u32, walk: &Walk<'_>) -> Vec<u32> {
             children.push(*child);
         }
     }
-    for (target, owner) in &walk.reparented {
-        if *owner == id && !children.contains(target) {
-            children.push(*target);
+    for &(target, owner) in walk.reparented {
+        if owner == id && !children.contains(&target) {
+            children.push(target);
         }
     }
     children

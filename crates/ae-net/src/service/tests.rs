@@ -389,6 +389,13 @@ fn cancel_resets_h2_stream_within_5ms() -> Result<(), Box<dyn std::error::Error>
     let rst_ms = rst_at.duration_since(start).as_secs_f64() * 1000.0;
     assert_eq!(code, ERROR_CANCEL);
     assert!(rst_ms <= 5.0, "H2 RST_STREAM exceeded 5 ms: {rst_ms:.3}ms");
+    // The RST reaches the peer before the reactor finishes dropping its
+    // bookkeeping for the cancelled load; give the in-process bookkeeping a
+    // bounded moment to settle before checking it.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while service.active_loads() != 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(service.active_loads(), 0);
     server
         .join()

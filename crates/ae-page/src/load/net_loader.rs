@@ -461,7 +461,7 @@ fn apply_load_event(
             }
             Some(Ok(ReadyBody {
                 content_type: content_type_of_headers(&head.headers),
-                body: std::mem::take(&mut active.body),
+                body: Arc::new(std::mem::take(&mut active.body)),
                 final_url: head.url,
             }))
         }
@@ -762,7 +762,7 @@ impl std::error::Error for NetworkError {}
 pub(crate) enum Slot {
     Ready {
         content_type: Option<String>,
-        body: Vec<u8>,
+        body: Arc<Vec<u8>>,
         final_url: String,
     },
     Failed(ResourceFailure),
@@ -866,7 +866,7 @@ impl SharedSubresourceCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.get(key) {
-            Some(Slot::Ready { body, .. }) => Some(body.clone()),
+            Some(Slot::Ready { body, .. }) => Some(body.as_ref().clone()),
             Some(Slot::Failed(_)) | None => None,
         }
     }
@@ -884,7 +884,7 @@ impl SharedSubresourceCache {
         match guard.get(key) {
             Some(Slot::Ready {
                 body, content_type, ..
-            }) => Some((body.clone(), content_type.clone())),
+            }) => Some((body.as_ref().clone(), content_type.clone())),
             Some(Slot::Failed(_)) | None => None,
         }
     }
@@ -947,7 +947,7 @@ impl SharedSubresourceCache {
         &self,
         key: String,
         content_type: Option<String>,
-        body: Vec<u8>,
+        body: Arc<Vec<u8>>,
         final_url: String,
     ) {
         self.insert(
@@ -1234,7 +1234,7 @@ impl NetLoader {
                 })?;
             return Ok(ReadyBody {
                 content_type: Some(mime),
-                body,
+                body: Arc::new(body),
                 final_url: key,
             });
         }
@@ -1481,7 +1481,7 @@ impl NetLoader {
                     final_url,
                 } => Ok(ReadyBody {
                     content_type: content_type.clone(),
-                    body: body.clone(),
+                    body: Arc::clone(body),
                     final_url: final_url.clone(),
                 }),
                 Slot::Failed(failure) => Err(failure.clone()),
@@ -1542,7 +1542,8 @@ impl NetLoader {
 #[derive(Clone)]
 pub(crate) struct ReadyBody {
     pub(crate) content_type: Option<String>,
-    pub(crate) body: Vec<u8>,
+    /// Shared with the subresource cache; reading never copies the body.
+    pub(crate) body: Arc<Vec<u8>>,
     pub(crate) final_url: String,
 }
 
@@ -1641,7 +1642,7 @@ impl PageLoader for NetLoader {
     }
 
     fn read_bytes(&self, href: &str) -> Option<Vec<u8>> {
-        Some(self.read_accepted(href, binary_mime)?.body)
+        Some(self.read_accepted(href, binary_mime)?.body.as_ref().clone())
     }
 
     fn read_decoded_image(&self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
@@ -2296,7 +2297,7 @@ pub(crate) fn fetch_body(
     }
     Ok(ReadyBody {
         content_type: content_type_of(&response),
-        body: response.body,
+        body: Arc::new(response.body),
         final_url: response.url,
     })
 }
@@ -2760,6 +2761,51 @@ mod tests {
         }
         let text = String::from_utf8_lossy(&buffer);
         text.split_whitespace().nth(1).unwrap_or("/").to_owned()
+    }
+
+    #[test]
+    fn cached_bodies_are_shared_without_copying() -> TestResult {
+        use std::sync::Arc;
+
+        let base = "http://127.0.0.1:9/";
+        let key = "http://127.0.0.1:9/shared.css";
+        let content = vec![b'x'; 64 * 1024];
+        let cache = super::SharedSubresourceCache::new();
+        cache.insert_ready(
+            key.to_owned(),
+            Some("text/css".to_owned()),
+            Arc::new(content.clone()),
+            key.to_owned(),
+        );
+        assert_eq!(cache.cached_body(key).as_deref(), Some(content.as_slice()));
+        let profile = super::NetworkProfile::default_profile()?.clone();
+        let loader = super::NetLoader::open_with_profile(
+            base,
+            NetworkPolicy::default(),
+            Some(cache.clone()),
+            profile,
+        )?;
+        let first = loader
+            .cached(key)
+            .ok_or("shared entry missed")?
+            .map_err(|failure| format!("{failure:?}"))?;
+        let second = loader
+            .cached(key)
+            .ok_or("shared entry missed")?
+            .map_err(|failure| format!("{failure:?}"))?;
+        assert_eq!(first.body.as_slice(), content.as_slice());
+        assert!(
+            Arc::ptr_eq(&first.body, &second.body),
+            "cached reads copied the body"
+        );
+        let in_render = loader.in_render.borrow();
+        let super::Slot::Ready { body, .. } =
+            in_render.get(key).ok_or("not cached for the render")?
+        else {
+            return Err("shared entry failed".into());
+        };
+        assert!(Arc::ptr_eq(&first.body, body));
+        Ok(())
     }
 
     #[test]

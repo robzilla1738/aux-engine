@@ -379,6 +379,22 @@ pub fn element_at_point(
     unretargeted_element_from_point_in(&scene, viewport, document, x, y)
 }
 
+/// The element at a viewport point in an already-built hit-test scene.
+///
+/// Spec: CSSOM View §5.
+///
+/// # Errors
+/// Returns a host error when the scene query or document root lookup fails.
+pub fn element_from_hit_scene(
+    scene: &HitTestScene,
+    viewport: (f64, f64),
+    document: &Document,
+    x: f64,
+    y: f64,
+) -> Result<Option<NodeSlot>, DomHostError> {
+    unretargeted_element_from_point_in(scene, viewport, document, x, y)
+}
+
 /// The elements under a viewport point, front-most first, ending with the root
 /// element.
 ///

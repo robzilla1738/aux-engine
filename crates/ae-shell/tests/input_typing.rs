@@ -169,3 +169,40 @@ fn enter_submits_a_form_unless_canceled() -> TestResult {
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn shell_typing_respects_readonly_maxlength_and_caret() -> TestResult {
+    let mut browser =
+        open("<input id=r readonly value=ro><input id=m maxlength=2><input id=c value=abc>")?;
+    let click_row = |browser: &mut InteractiveBrowser, row: f32| -> TestResult {
+        let y = row * 50.0 + 20.0;
+        let _ = browser.pointer_down(50.0, y, 1)?;
+        let _ = browser.pointer_up(50.0, y)?;
+        let _ = log(browser)?;
+        Ok(())
+    };
+    click_row(&mut browser, 0.0)?;
+    let _ = browser.type_into_focused("xy")?;
+    assert_eq!(
+        eval(&mut browser, "document.getElementById('r').value")?,
+        "ro"
+    );
+    click_row(&mut browser, 1.0)?;
+    let _ = browser.type_into_focused("abcd")?;
+    assert_eq!(
+        eval(&mut browser, "document.getElementById('m').value")?,
+        "ab"
+    );
+    click_row(&mut browser, 2.0)?;
+    let _ = eval(
+        &mut browser,
+        "var c=document.getElementById('c'); c.focus(); c.setSelectionRange(1,1); 1",
+    )?;
+    let _ = browser.type_into_focused("Z")?;
+    assert_eq!(
+        eval(&mut browser, "document.getElementById('c').value")?,
+        "aZbc"
+    );
+    browser.shutdown()?;
+    Ok(())
+}

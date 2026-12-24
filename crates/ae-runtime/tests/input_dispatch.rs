@@ -472,3 +472,41 @@ fn links_and_focusables_come_from_the_live_tree() -> Result<(), String> {
     assert_eq!(stops[2].slot, input);
     Ok(())
 }
+
+#[test]
+fn pointer_up_activation_follows_click_not_pointerup_or_mouseup() -> Result<(), String> {
+    for canceled in ["pointerup", "mouseup"] {
+        let (doc, link, _input, _btn) = sample_doc()?;
+        let mut disp = InputDispatcher::new();
+        let mut sink = RecordingSink::default();
+        let down = pointer_ev(NativePointerAction::Down, 10.0, 20.0, 0, 1);
+        let out = disp.dispatch_pointer(&mut sink, &doc, Some(link), &down)?;
+        assert!(out.allowed, "{canceled}: down");
+        sink.cancel_next = Some(canceled.to_owned());
+        sink.events.clear();
+        let up = pointer_ev(NativePointerAction::Up, 10.0, 20.0, 0, 1);
+        let out = disp.dispatch_pointer(&mut sink, &doc, Some(link), &up)?;
+        assert!(
+            out.allowed,
+            "{canceled}: up cancellation must not cancel activation"
+        );
+        assert_eq!(out.activation_target, Some(link), "{canceled}");
+        assert!(
+            sink.events.iter().any(|event| event.0 == "click"),
+            "{canceled}: click still fires: {:?}",
+            sink.events
+        );
+    }
+
+    let (doc, link, _input, _btn) = sample_doc()?;
+    let mut disp = InputDispatcher::new();
+    let mut sink = RecordingSink::default();
+    let down = pointer_ev(NativePointerAction::Down, 10.0, 20.0, 0, 1);
+    let _ = disp.dispatch_pointer(&mut sink, &doc, Some(link), &down)?;
+    sink.cancel_next = Some("click".to_owned());
+    let up = pointer_ev(NativePointerAction::Up, 10.0, 20.0, 0, 1);
+    let out = disp.dispatch_pointer(&mut sink, &doc, Some(link), &up)?;
+    assert!(!out.allowed, "a canceled click suppresses activation");
+    assert_eq!(out.activation_target, None);
+    Ok(())
+}

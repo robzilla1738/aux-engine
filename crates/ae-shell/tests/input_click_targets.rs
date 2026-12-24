@@ -494,3 +494,165 @@ fn a_page_of_five_thousand_elements_opens_and_takes_pointer_moves() -> TestResul
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn pseudo_element_backdrops_take_the_pointer_for_their_origin() -> TestResult {
+    let mut browser = open(
+        "<style>#m::before{content:'';position:fixed;left:0;top:0;width:800px;height:600px;background:rgba(0,0,0,.9);z-index:5}         #box{position:fixed;left:300px;top:300px;width:100px;height:100px;z-index:6}</style>         <form action=/delete><button id=del>delete</button></form><input type=checkbox id=c>         <a id=l href=/leave>leave</a><div id=m><div id=box>modal</div></div>",
+    )?;
+    assert_eq!(
+        eval(&mut browser, "document.elementFromPoint(50,20).id")?,
+        "m"
+    );
+    let outcome = gesture(&mut browser, 0, 0)?;
+    assert_eq!(outcome.navigation, None);
+    let seen = log(&mut browser)?;
+    assert!(seen.contains("click@m"), "{seen}");
+    assert!(!seen.contains("click@del"), "{seen}");
+    assert_eq!(
+        eval(&mut browser, "document.getElementById('c').checked")?,
+        "false"
+    );
+    assert_eq!(
+        eval(&mut browser, "document.elementFromPoint(350,350).id")?,
+        "box"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn javascript_links_run_on_a_trusted_click() -> TestResult {
+    let mut browser = open(
+        "<a id=v href='javascript:void(0)'>void</a>         <a id=r href='javascript:window.RAN=(window.RAN||0)+1'>run</a>         <a id=o href='javascript:void(0)' onclick='window.OC=1'>oc</a>         <a id=p href='javascript:void(0)' onclick='return false'>p</a>         <a id=sp href='JavaScript:;'><span style='display:block;height:40px'>s</span></a>",
+    )?;
+    let outcome = gesture(&mut browser, 0, 0)?;
+    assert_eq!(outcome.navigation, None);
+    assert_eq!(eval(&mut browser, "window.RAN||0")?, "0");
+    let outcome = gesture(&mut browser, 1, 1)?;
+    assert_eq!(outcome.navigation, None);
+    assert_eq!(eval(&mut browser, "window.RAN||0")?, "1");
+    let outcome = gesture(&mut browser, 2, 2)?;
+    assert_eq!(outcome.navigation, None);
+    assert_eq!(eval(&mut browser, "window.OC||0")?, "1");
+    let outcome = gesture(&mut browser, 3, 3)?;
+    assert_eq!(outcome.navigation, None);
+    assert_eq!(eval(&mut browser, "window.RAN||0")?, "1");
+    let outcome = gesture(&mut browser, 4, 4)?;
+    assert_eq!(outcome.navigation, None);
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn prevent_default_on_release_does_not_cancel_activation() -> TestResult {
+    for stage in ["pointerup", "mouseup"] {
+        let mut browser = open(&format!(
+            "<a id=l href=/gone>go</a><form action=/sent><button id=s>send</button></form>             <input id=c type=checkbox><script>addEventListener('{stage}',             function(e){{e.preventDefault();}});</script>"
+        ))?;
+        let outcome = gesture(&mut browser, 0, 0)?;
+        assert_eq!(
+            outcome.navigation,
+            Some(ClickNavigation::Load(
+                "https://example.test/gone".to_owned()
+            )),
+            "{stage}"
+        );
+        let _ = log(&mut browser)?;
+        let outcome = gesture(&mut browser, 1, 1)?;
+        assert!(
+            matches!(
+                &outcome.navigation,
+                Some(ClickNavigation::Load(url))
+                    if url.starts_with("https://example.test/sent")
+            ),
+            "{stage}: {:?}",
+            outcome.navigation
+        );
+        let _ = gesture(&mut browser, 2, 2)?;
+        assert_eq!(
+            eval(&mut browser, "document.getElementById('c').checked")?,
+            "true",
+            "{stage}"
+        );
+        browser.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_button_without_a_form_in_a_link_follows_the_link() -> TestResult {
+    let mut browser = open(
+        "<a id=l href=/inside style='display:block;width:200px;height:80px'>         <button id=b style='display:block;width:200px;height:80px'>go</button></a>",
+    )?;
+    let outcome = gesture(&mut browser, 0, 0)?;
+    assert_eq!(
+        outcome.navigation,
+        Some(ClickNavigation::Load(
+            "https://example.test/inside".to_owned()
+        ))
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn wheel_scroll_keeps_hover_and_click_on_the_same_link() -> TestResult {
+    use std::fmt::Write as _;
+    let mut body = String::new();
+    for index in 0..40 {
+        let _ = write!(
+            body,
+            "<a id=l{index} href=/n{index} style='margin:0'>{index}</a>"
+        );
+    }
+    let mut browser = open(&body)?;
+    let frame = browser.root_frame();
+    let _ = browser.submit_pointer(
+        frame,
+        ae_kernel::PointerKind::Wheel,
+        300.0,
+        300.0,
+        0.0,
+        400.0,
+        0,
+        0,
+        0,
+    )?;
+    settle(&mut browser)?;
+    let hover = browser.pointer_move(50.0, 10.0, false)?;
+    assert_eq!(
+        hover.hovered_link.as_deref(),
+        Some("https://example.test/n10")
+    );
+    let _ = browser.pointer_down(50.0, 10.0, 1)?;
+    let up = browser.pointer_up(50.0, 10.0)?;
+    assert_eq!(
+        up.navigation,
+        Some(ClickNavigation::Load("https://example.test/n10".to_owned()))
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn returning_false_from_onsubmit_cancels_navigation() -> TestResult {
+    let mut browser = open(
+        "<form action=/blocked onsubmit='return false'><button id=s>blocked</button></form>\
+         <form action=/allowed><button id=t>allowed</button></form>",
+    )?;
+    let outcome = gesture(&mut browser, 0, 0)?;
+    assert_eq!(outcome.navigation, None);
+    let outcome = gesture(&mut browser, 1, 1)?;
+    assert!(
+        matches!(
+            &outcome.navigation,
+            Some(ClickNavigation::Load(url))
+                if url.starts_with("https://example.test/allowed")
+        ),
+        "{:?}",
+        outcome.navigation
+    );
+    browser.shutdown()?;
+    Ok(())
+}

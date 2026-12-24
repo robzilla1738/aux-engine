@@ -43,6 +43,7 @@ fn a_found_hit_carries_id_tag_link_and_root_relative_bounds() {
         FrameId::new(2),
         ProcessId::new(3),
         (15.0, 25.0),
+        (12.0, 20.0),
         (100.0, 200.0),
         None,
         &info,
@@ -60,6 +61,7 @@ fn a_found_hit_carries_id_tag_link_and_root_relative_bounds() {
         (110.0, 220.0, 30.0, 40.0)
     );
     assert_eq!((hit.frame_content_x, hit.frame_content_y), (15.0, 25.0));
+    assert_eq!((hit.frame_viewport_x, hit.frame_viewport_y), (12.0, 20.0));
 }
 
 #[test]
@@ -75,6 +77,7 @@ fn a_missing_hit_reports_nothing_and_resolves_no_link() {
     let hit = dom_hit_from(
         FrameId::new(1),
         ProcessId::new(1),
+        (0.0, 0.0),
         (0.0, 0.0),
         (0.0, 0.0),
         None,

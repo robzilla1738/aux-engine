@@ -1047,6 +1047,7 @@ pub(super) fn dom_hit_from(
     frame_id: FrameId,
     process_id: ProcessId,
     content: (f32, f32),
+    viewport: (f32, f32),
     origin: (f32, f32),
     element: Option<NodeSlot>,
     info: &ae_kernel::HitTargetInfo,
@@ -1077,6 +1078,8 @@ pub(super) fn dom_hit_from(
         bounds_in_root,
         frame_content_x: content.0,
         frame_content_y: content.1,
+        frame_viewport_x: viewport.0,
+        frame_viewport_y: viewport.1,
     }
 }
 

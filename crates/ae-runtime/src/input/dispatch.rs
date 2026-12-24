@@ -351,9 +351,9 @@ impl InputDispatcher {
         let released = ancestors(doc, target);
         let captured = self.capture.active_target(event.pointer_id);
         let pressed = self.pressed.remove(&(event.pointer_id, event.button));
-        let ptr_ok = sink.pointer_event(target, "pointerup", event, None, true, true)?;
-        let mouse_ok = if event.is_primary {
-            sink.mouse_event(
+        let _ = sink.pointer_event(target, "pointerup", event, None, true, true)?;
+        if event.is_primary {
+            let _ = sink.mouse_event(
                 target,
                 "mouseup",
                 x,
@@ -365,10 +365,11 @@ impl InputDispatcher {
                 None,
                 true,
                 true,
-            )?
-        } else {
-            ptr_ok
-        };
+            )?;
+        }
+        // Only `click` decides whether the gesture activates and whether the
+        // host may run its default action; `pointerup`/`mouseup` cancellation
+        // does not cancel a later `click` or its activation.
         let mut click_ok = true;
         // A press in another document, or one whose whole chain has left the
         // tree, has no common ancestor and therefore no click.
@@ -427,7 +428,7 @@ impl InputDispatcher {
             let _ = sink.pointer_event(lost, "lostpointercapture", event, None, true, false)?;
             outcome.capture_transitions += 1;
         }
-        outcome.allowed = ptr_ok && mouse_ok && click_ok;
+        outcome.allowed = click_ok;
         Ok(())
     }
 

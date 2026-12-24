@@ -33,8 +33,8 @@ use ae_page::render::{
 };
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
-use ae_runtime::dom::element_at_point;
-use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
+use ae_runtime::dom::paint_scene::{HitTestScene, hit_test_scene};
+use ae_runtime::dom::{AdoptedSheetMap, element_from_hit_scene, node_handle, node_slot};
 use ae_runtime::input::{
     InputDispatcher, InputEventSink, InputModifiers, NativeCompositionAction,
     NativeCompositionEvent, NativeKeyAction, NativeKeyEvent, NativePointerAction,
@@ -146,6 +146,27 @@ impl std::fmt::Display for PageError {
     }
 }
 
+/// Key of the renderer's cached hit-test scene: everything a scene depends on
+/// that can change without rebuilding the `Page`.
+#[derive(Debug, Clone, PartialEq)]
+struct HitSceneKey {
+    epoch: u64,
+    resource_revision: u64,
+    tree_version: u64,
+    scroll: (i32, i32),
+    element_scrolls: HashMap<NodeSlot, (f32, f32)>,
+    hovered: Option<NodeSlot>,
+    focused: Option<NodeSlot>,
+    transition_time_bits: u64,
+}
+
+/// One cached paint-order hit-test scene and the state it was built from.
+#[derive(Debug)]
+struct CachedHitScene {
+    key: HitSceneKey,
+    scene: Arc<HitTestScene>,
+}
+
 /// One live document bound to one view generation.
 #[derive(Debug)]
 pub(crate) struct Page {
@@ -169,6 +190,9 @@ pub(crate) struct Page {
     /// Target of the `click` the last pointer release fired, waiting for the
     /// host to run its activation.
     clicked: Option<NodeSlot>,
+    /// Paint-order hit-test scene shared by pointer moves, clicks and
+    /// `elementFromPoint`-style queries until the document changes.
+    hit_scene: Option<CachedHitScene>,
 }
 
 impl Page {
@@ -200,6 +224,7 @@ impl Page {
             previous: None,
             input: InputDispatcher::new(),
             clicked: None,
+            hit_scene: None,
         })
     }
 
@@ -319,6 +344,7 @@ impl Page {
             previous: None,
             input: InputDispatcher::new(),
             clicked: None,
+            hit_scene: None,
         };
         let image = page.render()?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -578,22 +604,13 @@ impl Page {
     /// # Errors
     /// Returns [`PageError`] when layout or document inspection fails.
     pub(crate) fn hit_test(&mut self, x: f32, y: f32) -> Result<Option<HitDescriptor>, PageError> {
+        let Some(hit) = self.hit_test_viewport(x, y)? else {
+            return Ok(None);
+        };
         let Some(document) = self.embed.document() else {
             return Err(PageError::new("page has no live document"));
         };
-        let (styles, fragment) = self.live_layout(&document)?;
-        let hit = element_at_point(
-            &document,
-            &styles,
-            &fragment,
-            self.css_viewport(),
-            f64::from(x),
-            f64::from(y),
-        )
-        .map_err(|err| PageError::new(err.to_string()))?;
-        let Some(hit) = hit else {
-            return Ok(None);
-        };
+        let (_styles, fragment) = self.live_layout(&document)?;
         let link = closest_link_slot(&document, hit);
         let target = link.as_ref().map_or(hit, |(slot, _)| *slot);
         let href = match link {
@@ -686,19 +703,7 @@ impl Page {
             .document_ref()
             .ok_or_else(|| PageError::new("page has no live document"))?;
         let before_epoch = self.embed.dom_mutation_epoch();
-        let hit_target = {
-            let document = doc_ref.borrow();
-            let (styles, fragment) = self.live_layout(&document)?;
-            element_at_point(
-                &document,
-                &styles,
-                &fragment,
-                self.css_viewport(),
-                f64::from(x),
-                f64::from(y),
-            )
-            .map_err(|err| PageError::new(err.to_string()))?
-        };
+        let hit_target = self.hit_test_viewport(x, y)?;
         let mods = InputModifiers::from_bits(modifiers);
         self.clicked = None;
         if pointer == PointerKind::Down {
@@ -1310,17 +1315,19 @@ impl Page {
                                 // DOM single-activation-target behavior (checkbox/radio
                                 // checkedness, form submit event, summary toggle).
                                 if document.is_submitter(slot)? {
-                                    // The click requested submission; a
-                                    // canceled `submit` event stops it.
-                                    if accepted.is_none()
-                                        || accepted != document.form_owner(slot)?
-                                    {
-                                        return Ok(ActivationResult::None);
+                                    // A form-less button has no submission action; keep
+                                    // looking for an enclosing link. A button with a form
+                                    // owner wins over that link, and a canceled `submit`
+                                    // event stops it.
+                                    if let Some(owner) = document.form_owner(slot)? {
+                                        if accepted != Some(owner) {
+                                            return Ok(ActivationResult::None);
+                                        }
+                                        return match document.form_submission(slot)? {
+                                            Some(submission) => to_activation(submission),
+                                            None => Ok(ActivationResult::None),
+                                        };
                                     }
-                                    return match document.form_submission(slot)? {
-                                        Some(submission) => to_activation(submission),
-                                        None => Ok(ActivationResult::None),
-                                    };
                                 }
                                 if let Some((href, target)) = link_target_at(document, slot)? {
                                     let href = against_base_element(document, href);
@@ -1553,6 +1560,62 @@ impl Page {
     fn css_viewport(&self) -> (f64, f64) {
         let options = render_options(self.width, self.height, self.scale_milli);
         (options.viewport_width, options.viewport_height)
+    }
+
+    /// The element at viewport point `(x, y)`, reusing the cached paint-order
+    /// hit-test scene while the document, resources, and scroll state hold.
+    fn hit_test_viewport(&mut self, x: f32, y: f32) -> Result<Option<NodeSlot>, PageError> {
+        let viewport = self.css_viewport();
+        let key = self.hit_scene_key()?;
+        if let Some(cached) = self.hit_scene.as_ref()
+            && cached.key == key
+        {
+            let scene = Arc::clone(&cached.scene);
+            let document = self
+                .embed
+                .document()
+                .ok_or_else(|| PageError::new("page has no live document"))?;
+            return element_from_hit_scene(&scene, viewport, &document, f64::from(x), f64::from(y))
+                .map_err(|err| PageError::new(err.to_string()));
+        }
+        let (scene, key) = {
+            let document = self
+                .embed
+                .document()
+                .ok_or_else(|| PageError::new("page has no live document"))?;
+            let (styles, fragment) = self.live_layout(&document)?;
+            let scene = hit_test_scene(&document, &styles, &fragment)
+                .map_err(|err| PageError::new(err.to_string()))?;
+            let key = self.hit_scene_key()?;
+            (Arc::new(scene), key)
+        };
+        let hit = {
+            let document = self
+                .embed
+                .document()
+                .ok_or_else(|| PageError::new("page has no live document"))?;
+            element_from_hit_scene(&scene, viewport, &document, f64::from(x), f64::from(y))
+                .map_err(|err| PageError::new(err.to_string()))?
+        };
+        self.hit_scene = Some(CachedHitScene { key, scene });
+        Ok(hit)
+    }
+
+    fn hit_scene_key(&self) -> Result<HitSceneKey, PageError> {
+        let document = self
+            .embed
+            .document()
+            .ok_or_else(|| PageError::new("page has no live document"))?;
+        Ok(HitSceneKey {
+            epoch: self.embed.dom_mutation_epoch(),
+            resource_revision: self.render_cache.borrow().resource_revision(),
+            tree_version: document.tree_version(),
+            scroll: document.scroll_offset(),
+            element_scrolls: document.element_scroll_offsets().clone(),
+            hovered: document.hovered_element(),
+            focused: document.focused_element(),
+            transition_time_bits: document.transition_time_ms().to_bits(),
+        })
     }
 
     fn live_layout(
@@ -2350,6 +2413,36 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
         Ok((page, report.image.pixels))
+    }
+
+    /// The cached paint-order hit scene follows DOM mutations and scrolling.
+    #[test]
+    fn cached_hit_scene_tracks_scroll_and_style_mutation() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><body style='margin:0'>             <div id=a style='width:100px;height:40px'></div>             <div id=b style='width:100px;height:40px'></div>             <div style='height:1200px'></div></body>",
+        )?;
+        let hit_id = |page: &mut super::Page| -> Result<String, Box<dyn std::error::Error>> {
+            Ok(page
+                .hit_test(50.0, 20.0)
+                .map_err(|error| error.to_string())?
+                .map(|hit| hit.dom_id)
+                .unwrap_or_default())
+        };
+        assert_eq!(hit_id(&mut page)?, "a");
+        assert_eq!(
+            hit_id(&mut page)?,
+            "a",
+            "second query uses the cached scene"
+        );
+        let _ = page.scroll(0, 40).map_err(|error| error.to_string())?;
+        assert_eq!(hit_id(&mut page)?, "b", "scroll rebuilds the scene");
+        let _ = page.scroll(0, 0).map_err(|error| error.to_string())?;
+        let _ = page
+            .evaluate("document.getElementById('b').style.marginTop='-40px'; 1")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(hit_id(&mut page)?, "b", "style mutation rebuilds the scene");
+        Ok(())
     }
 
     /// The frame the window holds is the ring's, which a repaint changes only

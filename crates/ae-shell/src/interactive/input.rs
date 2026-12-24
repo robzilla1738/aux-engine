@@ -48,6 +48,7 @@ impl InteractiveBrowser {
             frame_id,
             target.process_id,
             (target.content_x, target.content_y),
+            (target.viewport_x, target.viewport_y),
             (origin.x, origin.y),
             element,
             &info,
@@ -186,11 +187,7 @@ impl InteractiveBrowser {
         click_count: u8,
         modifiers: u8,
     ) -> Result<PointerStep, InteractionError> {
-        let (scroll_x, scroll_y) = self.frame_scroll(hit.frame_id)?;
-        #[allow(clippy::cast_precision_loss)]
-        let x = hit.frame_content_x - scroll_x as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let y = hit.frame_content_y - scroll_y as f32;
+        let (x, y) = (hit.frame_viewport_x, hit.frame_viewport_y);
         let request = self.submit_pointer(
             hit.frame_id,
             pointer,

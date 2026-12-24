@@ -70,7 +70,7 @@ use ae_js_vm::{
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 pub use hit_test::{
     AdoptedSheetMap, AnimationLayoutImpact, DocumentView, FileDocumentView, OfflineView,
-    classify_animation_layout_impact, element_at_point,
+    classify_animation_layout_impact, element_at_point, element_from_hit_scene,
 };
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;

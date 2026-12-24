@@ -1838,4 +1838,16 @@ mod tests {
         assert_eq!(blob_file_count(&dir.path)?, 0);
         Ok(())
     }
+    #[test]
+    fn a_missing_wal_blob_is_reported_not_silently_dropped() -> Result<(), KvError> {
+        let dir = TempDir::new("missing-blob");
+        let mut store = DurableStore::create(&dir.path)?;
+        let big = vec![0x55u8; 8_192];
+        put(&mut store, b"k", &big)?;
+        drop(store);
+        let blob_path = blob::blob_path(&dir.path, 1);
+        fs::remove_file(&blob_path).map_err(|e| io_error(&e))?;
+        assert_eq!(DurableStore::open(&dir.path).err(), Some(KvError::Corrupt));
+        Ok(())
+    }
 }

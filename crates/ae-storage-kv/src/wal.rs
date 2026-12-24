@@ -244,7 +244,7 @@ pub(crate) fn replay_segments(
 
         while offset < file_len {
             let remaining = file_len - offset;
-            let Some((frame, consumed)) = read_next_frame(&mut file, remaining, store_id) else {
+            let Some((frame, consumed)) = read_next_frame(&mut file, remaining, store_id)? else {
                 torn = true;
                 break;
             };
@@ -256,21 +256,15 @@ pub(crate) fn replay_segments(
             if frame.revision != want {
                 return Err(KvError::Corrupt);
             }
-            // Verify external blobs for tail WAL frames before accepting the
-            // frame, so a relaxed-mode crash mid-blob recovers to the prior
-            // committed prefix instead of failing on open.
-            let mut blobs_intact = true;
+            // A valid frame whose external blob is missing or fails its
+            // checksum is damage, not a torn tail: report it instead of
+            // silently dropping the transaction.
             for op in &frame.ops {
                 if let WalOp::PutBlob(_, blob_ref) = op
                     && !verify_blob(dir, *blob_ref)?
                 {
-                    blobs_intact = false;
-                    break;
+                    return Err(KvError::Corrupt);
                 }
-            }
-            if !blobs_intact {
-                torn = true;
-                break;
             }
             expected_rev = frame.revision;
             on_frame(frame)?;
@@ -349,69 +343,104 @@ fn read_next_frame(
     file: &mut File,
     remaining: u64,
     expected_store_id: u64,
-) -> Option<(WalFrame, u64)> {
-    let min_frame = u64::try_from(FRAME_HEADER_LEN + 4).ok()?;
+) -> Result<Option<(WalFrame, u64)>, KvError> {
+    let min_frame = u64::try_from(FRAME_HEADER_LEN + 4).map_err(|_| KvError::LengthOverflow)?;
     if remaining < min_frame {
-        return None;
+        return Ok(None);
     }
     let mut header = [0u8; FRAME_HEADER_LEN];
-    file.read_exact(&mut header).ok()?;
+    if file.read_exact(&mut header).is_err() {
+        return Ok(None);
+    }
+    // Trailing bytes after the last frame (or a torn header) are ignored as
+    // an incomplete tail, as before.
     if header.get(0..4) != Some(FRAME_MAGIC.as_slice()) {
-        return None;
+        return Ok(None);
     }
-    let store_id = u64::from_le_bytes(header.get(4..12)?.try_into().ok()?);
+    let store_id = u64::from_le_bytes(
+        header
+            .get(4..12)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(KvError::Corrupt)?,
+    );
     if store_id != expected_store_id {
-        return None;
+        return Ok(None);
     }
-    let revision = u64::from_le_bytes(header.get(12..20)?.try_into().ok()?);
-    let payload_len_u32 = u32::from_le_bytes(header.get(20..24)?.try_into().ok()?);
-    let payload_len = usize::try_from(payload_len_u32).ok()?;
-    let total_u64 = min_frame.checked_add(u64::from(payload_len_u32))?;
+    let revision = u64::from_le_bytes(
+        header
+            .get(12..20)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(KvError::Corrupt)?,
+    );
+    let payload_len_u32 = u32::from_le_bytes(
+        header
+            .get(20..24)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(KvError::Corrupt)?,
+    );
+    let payload_len = usize::try_from(payload_len_u32).map_err(|_| KvError::Corrupt)?;
+    let total_u64 = min_frame
+        .checked_add(u64::from(payload_len_u32))
+        .ok_or(KvError::LengthOverflow)?;
     if remaining < total_u64 || payload_len < 4 {
-        return None;
+        return Ok(None);
     }
 
     let mut payload_and_crc = vec![0u8; payload_len + 4];
-    file.read_exact(&mut payload_and_crc).ok()?;
-    let payload = payload_and_crc.get(..payload_len)?;
-    let stored_crc = u32::from_le_bytes(payload_and_crc.get(payload_len..)?.try_into().ok()?);
+    file.read_exact(&mut payload_and_crc)
+        .map_err(|error| io_error(&error))?;
+    let payload = payload_and_crc.get(..payload_len).ok_or(KvError::Corrupt)?;
+    let stored_crc = u32::from_le_bytes(
+        payload_and_crc
+            .get(payload_len..)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(KvError::Corrupt)?,
+    );
     let computed_crc = crate::checksum::crc32c_parts(&[&header, payload]);
     if stored_crc != computed_crc {
-        return None;
+        return Err(KvError::Corrupt);
     }
 
-    let op_count = u32::from_le_bytes(payload.get(0..4)?.try_into().ok()?);
-    let mut rest = payload.get(4..)?;
-    let mut ops = Vec::with_capacity(usize::try_from(op_count).ok()?.min(rest.len()));
+    let op_count = u32::from_le_bytes(
+        payload
+            .get(0..4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(KvError::Corrupt)?,
+    );
+    let mut rest = payload.get(4..).ok_or(KvError::Corrupt)?;
+    let capacity = usize::try_from(op_count)
+        .map_err(|_| KvError::Corrupt)?
+        .min(rest.len());
+    let mut ops = Vec::with_capacity(capacity);
     for _ in 0..op_count {
-        let (&tag, next) = rest.split_first()?;
+        let (&tag, next) = rest.split_first().ok_or(KvError::Corrupt)?;
         rest = next;
         match tag {
             OP_DELETE => {
-                let (key, next) = read_bytes(rest)?;
+                let (key, next) = read_bytes(rest).ok_or(KvError::Corrupt)?;
                 ops.push(WalOp::Delete(key));
                 rest = next;
             }
             OP_PUT_INLINE => {
-                let (key, next) = read_bytes(rest)?;
-                let (value, next) = read_bytes(next)?;
+                let (key, next) = read_bytes(rest).ok_or(KvError::Corrupt)?;
+                let (value, next) = read_bytes(next).ok_or(KvError::Corrupt)?;
                 ops.push(WalOp::PutInline(key, value));
                 rest = next;
             }
             OP_PUT_BLOB => {
-                let (key, next) = read_bytes(rest)?;
-                let ref_bytes = next.get(..BLOB_REF_LEN)?;
-                let blob_ref = BlobRef::decode(ref_bytes).ok()?;
+                let (key, next) = read_bytes(rest).ok_or(KvError::Corrupt)?;
+                let ref_bytes = next.get(..BLOB_REF_LEN).ok_or(KvError::Corrupt)?;
+                let blob_ref = BlobRef::decode(ref_bytes)?;
                 ops.push(WalOp::PutBlob(key, blob_ref));
-                rest = next.get(BLOB_REF_LEN..)?;
+                rest = next.get(BLOB_REF_LEN..).ok_or(KvError::Corrupt)?;
             }
-            _ => return None,
+            _ => return Err(KvError::Corrupt),
         }
     }
     if !rest.is_empty() {
-        return None;
+        return Err(KvError::Corrupt);
     }
-    Some((WalFrame { revision, ops }, total_u64))
+    Ok(Some((WalFrame { revision, ops }, total_u64)))
 }
 
 fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), KvError> {

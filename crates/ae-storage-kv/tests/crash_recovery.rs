@@ -157,7 +157,8 @@ fn run_wal_crash_sweep(iterations: usize) -> Result<(), KvError> {
         let target = work_dir.path.join(rel);
 
         let mut mutated = orig_bytes.clone();
-        match rng.range(4) {
+        let mutation = rng.range(4);
+        match mutation {
             0 => {
                 // Truncate at arbitrary byte offset.
                 let cut = rng.range(mutated.len().saturating_add(1));
@@ -185,18 +186,25 @@ fn run_wal_crash_sweep(iterations: usize) -> Result<(), KvError> {
         }
         fs::write(&target, &mutated).map_err(|e| KvError::Io(e.to_string()))?;
 
-        let reopened = DurableStore::open(&work_dir.path).map_err(|err| {
-            KvError::Io(format!(
-                "crash iter {iter} failed to recover cleanly: {err}"
-            ))
-        })?;
-        let state = read_all_pairs(&reopened);
-        assert!(
-            is_committed_prefix(&history, &state),
-            "crash iter {iter} recovered invalid non-prefix state (rev={})",
-            reopened.revision()
-        );
-        drop(reopened);
+        match DurableStore::open(&work_dir.path) {
+            Ok(reopened) => {
+                let state = read_all_pairs(&reopened);
+                assert!(
+                    is_committed_prefix(&history, &state),
+                    "crash iter {iter} recovered invalid non-prefix state (rev={})",
+                    reopened.revision()
+                );
+            }
+            Err(KvError::Corrupt) if mutation == 1 => {
+                // A bit flip in a complete frame is reported, not silently
+                // truncated into a shorter history.
+            }
+            Err(err) => {
+                return Err(KvError::Io(format!(
+                    "crash iter {iter} failed to recover cleanly: {err}"
+                )));
+            }
+        }
 
         // Restore original WAL file for next crash point.
         fs::write(&target, orig_bytes).map_err(|e| KvError::Io(e.to_string()))?;

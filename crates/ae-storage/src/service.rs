@@ -219,14 +219,25 @@ impl StorageService {
     /// # Errors
     /// Returns [`StorageError::Corrupt`], [`StorageError::Busy`], or [`StorageError::Io`].
     pub fn open(profile_dir: &Path, total_quota: u64) -> Result<Self, StorageError> {
-        std::fs::create_dir_all(profile_dir.join(BUCKETS_DIR))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
+        std::fs::create_dir_all(profile_dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        let buckets_dir = profile_dir.join(BUCKETS_DIR);
         let registry_dir = profile_dir.join(REGISTRY_DIR);
         let registry = if registry_dir.join("data.db").exists() {
             DurableStore::open(&registry_dir)?
+        } else if registry_dir.exists() {
+            return Err(StorageError::Corrupt);
         } else {
+            if buckets_dir.is_dir()
+                && std::fs::read_dir(&buckets_dir)
+                    .map_err(|e| StorageError::Io(e.to_string()))?
+                    .next()
+                    .is_some()
+            {
+                return Err(StorageError::Corrupt);
+            }
             DurableStore::create_with_options(&registry_dir, DurableOptions::default())?
         };
+        std::fs::create_dir_all(&buckets_dir).map_err(|e| StorageError::Io(e.to_string()))?;
 
         let mut service = Self {
             total_quota,
@@ -289,6 +300,11 @@ impl StorageService {
             return Ok(());
         }
         let dir_name = key.storage_dir_name();
+        if let Some(root) = self.profile_dir.as_deref()
+            && root.join(BUCKETS_DIR).join(&dir_name).exists()
+        {
+            return Err(StorageError::Corrupt);
+        }
         let store = open_bucket_store(
             self.profile_dir.as_deref(),
             key,
@@ -330,6 +346,13 @@ impl StorageService {
         key: &StorageBucketKey,
     ) -> Result<Option<StorageSnapshot>, StorageError> {
         let Some(entry) = self.buckets.get_mut(key) else {
+            // A store directory that the registry does not know is damage, not
+            // an empty bucket; never let a fresh database open over it.
+            if let Some(root) = self.profile_dir.as_deref()
+                && root.join(BUCKETS_DIR).join(key.storage_dir_name()).exists()
+            {
+                return Err(StorageError::Corrupt);
+            }
             return Ok(None);
         };
         if entry.store.is_none() {
@@ -815,6 +838,8 @@ fn open_bucket_store(
     let dir = root.join(BUCKETS_DIR).join(dir_name);
     let partition = if dir.join("data.db").exists() {
         DurablePartition::open(&dir)?
+    } else if dir.exists() {
+        return Err(StorageError::Corrupt);
     } else {
         DurablePartition::create(&dir, key.partition, per_bucket_quota)?
     };
@@ -1114,6 +1139,62 @@ mod tests {
         assert!(matches!(err, Err(StorageError::QuotaExceeded { .. })));
         assert_eq!(svc.estimate(&ka)?.usage, a_before);
         assert_eq!(svc.estimate(&kb)?.usage, b_before);
+        Ok(())
+    }
+    #[test]
+    fn missing_profile_files_are_reported_as_corrupt() -> Result<(), StorageError> {
+        let write_one = |svc: &mut StorageService| -> Result<(), StorageError> {
+            let area = WebStorageArea::local(b"default".to_vec())?;
+            let k = key(1, "a.example", "https://a.example", "default")?;
+            let mut tx = svc.begin(&k, TxMode::ReadWrite, 64 * 1024)?;
+            tx.web_storage_set_with_quota(
+                &area,
+                &"v".encode_utf16().collect::<Vec<_>>(),
+                &"value".encode_utf16().collect::<Vec<_>>(),
+                64 * 1024,
+            )?;
+            svc.commit(&k, tx)?;
+            svc.sync_all()
+        };
+
+        // A registry directory without its data file is damage.
+        let dir_a = TempDir::new("missing-registry-data");
+        let mut svc = StorageService::open(&dir_a.0, 1024 * 1024)?;
+        write_one(&mut svc)?;
+        drop(svc);
+        fs::remove_file(dir_a.0.join(REGISTRY_DIR).join("data.db"))
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        assert!(matches!(
+            StorageService::open(&dir_a.0, 1024 * 1024),
+            Err(StorageError::Corrupt)
+        ));
+
+        // A missing registry next to existing buckets is damage.
+        let dir_b = TempDir::new("missing-registry");
+        let mut svc = StorageService::open(&dir_b.0, 1024 * 1024)?;
+        write_one(&mut svc)?;
+        drop(svc);
+        fs::remove_dir_all(dir_b.0.join(REGISTRY_DIR))
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        assert!(matches!(
+            StorageService::open(&dir_b.0, 1024 * 1024),
+            Err(StorageError::Corrupt)
+        ));
+
+        // A bucket directory whose data file disappeared reports corrupt when
+        // opened, instead of becoming an empty bucket.
+        let dir_c = TempDir::new("missing-bucket-data");
+        let mut svc = StorageService::open(&dir_c.0, 1024 * 1024)?;
+        write_one(&mut svc)?;
+        drop(svc);
+        let bucket = key(1, "a.example", "https://a.example", "default")?;
+        let bucket_dir = dir_c.0.join(BUCKETS_DIR).join(bucket.storage_dir_name());
+        fs::remove_file(bucket_dir.join("data.db")).map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut reopened = StorageService::open(&dir_c.0, 1024 * 1024)?;
+        assert!(matches!(
+            reopened.try_snapshot(&bucket),
+            Err(StorageError::Corrupt)
+        ));
         Ok(())
     }
 }

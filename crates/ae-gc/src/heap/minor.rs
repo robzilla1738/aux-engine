@@ -134,6 +134,9 @@ impl GcHeap {
     /// The collector performs discovery before moving so allocation failure aborts before any
     /// object bytes or Trusted Space records are relocated.
     ///
+    /// This moves young cells only; a pending major sweep frees its dead cells but
+    /// leaves old-space compaction to [`GcHeap::compact_old_space`].
+    ///
     /// Host-driven in-eval safepoint: `stack_roots` are live interpreter-stack
     /// capabilities (registers, environments, argument stacks) that are not
     /// otherwise rooted. They participate in young-generation discovery exactly
@@ -150,8 +153,10 @@ impl GcHeap {
         stack_roots: &mut [CompressedPtr],
     ) -> Result<MinorGcStats, GcError> {
         self.flush_orphaned_dom_slots();
+        // The scavenge needs the dead cells gone. It must not compact: see
+        // `evacuate_immix_block`.
         if self.pending_major_sweep.is_some() {
-            self.sweep_major()?;
+            self.free_dead_cells(usize::MAX)?;
         }
         let stw_start = Instant::now();
         let pause_guard = self.satb.pause_guard();
@@ -205,6 +210,7 @@ impl GcHeap {
             self.nursery.reset_to_space_after_aborted_scavenge();
             return Err(err);
         }
+        self.relocation_epoch = self.relocation_epoch.saturating_add(1);
         let forwarding = &evacuation.forwarding;
         for slot in stack_roots {
             *slot = forwarding.resolve(*slot);

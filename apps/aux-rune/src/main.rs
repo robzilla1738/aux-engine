@@ -10,149 +10,42 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(target_os = "macos")]
 mod app;
+#[cfg(target_os = "macos")]
 mod ax;
+#[cfg(target_os = "macos")]
 mod chrome;
+#[cfg(target_os = "macos")]
+mod desktop;
+#[cfg(target_os = "macos")]
 mod driver;
+#[cfg(target_os = "macos")]
 mod engine;
+#[cfg(target_os = "macos")]
 mod host;
+#[cfg(target_os = "macos")]
 mod objc;
+#[cfg(target_os = "macos")]
 mod page_view;
+#[cfg(target_os = "macos")]
 mod pages;
+#[cfg(target_os = "macos")]
 mod second;
+#[cfg(target_os = "macos")]
 mod shell;
+#[cfg(target_os = "macos")]
 mod timing;
 
-use rune::{AppSpec, Tx};
-
-use app::App;
-
+#[cfg(target_os = "macos")]
 fn main() {
-    std::panic::set_hook(Box::new(|info| {
-        eprintln!("PANIC: {info}");
-    }));
-    AppSpec {
-        scenes: &[],
-        poll: Some(poll),
-        ..AppSpec::without_init("Aux ⇄ Rune controls", (1100.0, 760.0), chrome::view)
-    }
-    .with_state(init())
-    .run();
+    desktop::run();
 }
 
-fn init() -> App {
-    App::new().unwrap_or_else(|error| die(&error))
-}
-
-fn die(message: &str) -> ! {
-    eprintln!("aux-rune: {message}");
+/// The window host is AppKit. Linux gets one with RUNE-03 and Windows with
+/// PLAT-01; until then the binary says so instead of failing to link.
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("aux-rune: there is no window host for this platform yet");
     std::process::exit(2);
-}
-
-fn poll(state: &mut App, _dt: f64, tx: &mut Tx) -> bool {
-    let trace = std::env::var_os("AUX_RUNE_TRACE").is_some();
-    if trace {
-        eprintln!("  poll enter");
-    }
-    let dirty = state.pump(tx);
-    if trace {
-        eprintln!("  poll exit");
-    }
-    if state.driver_finished() {
-        after_finish(state, tx);
-        return dirty;
-    }
-    // Real work is answered now; a finished scenario with an animated page waits for the display.
-    if state.needs_frame() {
-        tx.request_poll();
-    } else if state.shell().wants_display_frame() {
-        // A shown page steps its own animation from the display frame, not a timer.
-        tx.wake_after(std::time::Duration::ZERO);
-    } else if !state.driver_finished() {
-        tx.request_poll();
-    }
-    dirty
-}
-
-/// Runs once after the scenario: evidence, then the AX dump served by the live run loop.
-fn after_finish(state: &mut App, tx: &mut Tx) {
-    if !state.afterwards_started() {
-        state.start_afterwards();
-        write_evidence(state);
-        if std::env::var_os("AUX_RUNE_TRACE").is_some() {
-            let shell = state.shell();
-            let tab = shell.active();
-            eprintln!(
-                "  ax-ready: active={:?} handles={} view_a11y={:?}",
-                tab,
-                tab.and_then(|tab| shell.pane(tab))
-                    .map_or(0, |pane| pane.a11y().len()),
-                tab.map(|tab| state.a11y_children(tab))
-            );
-        }
-    }
-    tx.request_poll();
-    let grown = state.frames_since_afterwards();
-    if let Ok(path) = std::env::var("AUX_RUNE_AX_DUMP")
-        && grown == 30
-    {
-        // Wait a few frames so the accessibility server has synced the published tree.
-        std::thread::spawn(move || {
-            // The accessibility server fills the tree as the run loop serves it: retry briefly.
-            let mut best = String::new();
-            for _ in 0..12 {
-                let mut text = String::from("depth,element\n");
-                for line in ax::dump() {
-                    text.push_str(&format!("{},{}\n", line.depth, line.text.replace(',', ";")));
-                }
-                if text.lines().count() > best.lines().count() {
-                    best = text;
-                }
-                if best.lines().count() > 3 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
-            }
-            match std::fs::write(&path, best) {
-                Ok(()) => eprintln!("aux-rune: AX tree written to {path}"),
-                Err(error) => eprintln!("aux-rune: cannot write {path}: {error}"),
-            }
-        });
-    }
-    let hold = std::env::var_os("AUX_RUNE_HOLD").is_some();
-    if grown > 180 && !hold {
-        finish(state);
-    }
-}
-
-fn write_evidence(state: &mut App) {
-    let report = {
-        let driver = std::mem::take(state.driver_mut());
-        let report = driver.report(state);
-        *state.driver_mut() = driver;
-        report
-    };
-    match std::env::var("AUX_RUNE_EVIDENCE") {
-        Ok(path) => {
-            if let Err(error) = std::fs::write(&path, &report) {
-                eprintln!("aux-rune: cannot write {path}: {error}");
-            } else {
-                eprintln!("aux-rune: evidence written to {path}");
-            }
-        }
-        Err(_) => println!("{report}"),
-    }
-    eprintln!("aux-rune: evidence done");
-}
-
-/// Reports the tally and exits with the failure count.
-fn finish(state: &mut App) -> ! {
-    let (passed, failed) = state.driver_mut().tally();
-    eprintln!(
-        "aux-rune: {passed} checks, {failed} failed; {} presented, {} rejected, {} stale events",
-        state.shell().paints(),
-        state.shell().rejected_frames(),
-        state.shell().stale_events()
-    );
-    std::process::exit(i32::from(failed > 0))
 }

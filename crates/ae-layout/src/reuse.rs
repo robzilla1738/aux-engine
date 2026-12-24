@@ -16,7 +16,8 @@ use ae_base::NodeSlot;
 use ae_base::fast_hash::{FastHashMap, FastHashState};
 use ae_style::computed::ComputedStyle;
 use ae_text::{
-    BaseDirection, FontQuery, FontSet, ShapedText, UnicodeBidi, shape_text_with_settings,
+    BaseDirection, FontQuery, FontSet, PackedShape, ShapedText, UnicodeBidi,
+    shape_text_with_settings,
 };
 
 use crate::block::LaidBox;
@@ -69,7 +70,6 @@ impl<K: Eq + Hash + Copy, V> Generations<K, V> {
 }
 
 struct ShapeEntry {
-    text: String,
     families: Vec<String>,
     weight: u16,
     italic: bool,
@@ -80,18 +80,13 @@ struct ShapeEntry {
     lang: Option<String>,
     variations: Vec<(String, u32)>,
     features: Vec<([u8; 4], u32)>,
-    shaped: Arc<ShapedText>,
+    /// Packed, because this is what a page holds between its layouts.
+    shaped: PackedShape,
 }
 
 impl ShapeEntry {
-    fn new(
-        text: &str,
-        query: &FontQuery,
-        features: &BTreeMap<[u8; 4], u32>,
-        shaped: Arc<ShapedText>,
-    ) -> Self {
+    fn new(query: &FontQuery, features: &BTreeMap<[u8; 4], u32>, shaped: PackedShape) -> Self {
         Self {
-            text: text.to_owned(),
             families: query.families.clone(),
             weight: query.weight,
             italic: query.italic,
@@ -162,7 +157,7 @@ fn entry_matches(
     query: &FontQuery,
     features: &BTreeMap<[u8; 4], u32>,
 ) -> bool {
-    entry.text == text
+    entry.shaped.text() == text
         && entry.weight == query.weight
         && entry.italic == query.italic
         && entry.stretch_bits == query.stretch.to_bits()
@@ -372,6 +367,7 @@ impl std::fmt::Debug for LayoutReuse {
         formatter
             .debug_struct("LayoutReuse")
             .field("shapes", &store.shapes.current.len())
+            .field("shape_bytes", &self.retained_shape_bytes())
             .field("boxes", &store.boxes.current.len())
             .field("laid", &store.laid.current.len())
             .finish()
@@ -379,6 +375,17 @@ impl std::fmt::Debug for LayoutReuse {
 }
 
 impl LayoutReuse {
+    /// Heap bytes of the shaping results kept for the next layout.
+    #[must_use]
+    pub fn retained_shape_bytes(&self) -> usize {
+        let store = self.shared.borrow();
+        [&store.shapes.current, &store.shapes.previous]
+            .iter()
+            .flat_map(|table| table.values().flatten())
+            .map(|entry| entry.shaped.heap_bytes())
+            .sum()
+    }
+
     /// Starts one layout over `fonts` of a tree that borrows `styles`.
     ///
     /// A box with a style outside `styles` is laid out afresh: nothing would keep
@@ -502,12 +509,12 @@ impl LayoutReuse {
         if let Some(entry) = find_in_buckets(&mut store.shapes, hash, |entry: &ShapeEntry| {
             entry_matches(entry, text, query, features)
         }) {
-            return Ok(Arc::clone(&entry.shaped));
+            return Ok(Arc::new(entry.shaped.unpack()));
         }
-        let shaped = Arc::new(shape_text_with_settings(text, query, fonts, features)?);
-        let entry = ShapeEntry::new(text, query, features, Arc::clone(&shaped));
+        let shaped = shape_text_with_settings(text, query, fonts, features)?;
+        let entry = ShapeEntry::new(query, features, PackedShape::pack(&shaped));
         store.shapes.current.entry(hash).or_default().push(entry);
-        Ok(shaped)
+        Ok(Arc::new(shaped))
     }
 }
 

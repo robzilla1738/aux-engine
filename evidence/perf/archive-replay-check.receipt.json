@@ -1,0 +1,68 @@
+{
+  "aa": null,
+  "argv": [
+    "tools/perf/archive/page_archive.py",
+    "check",
+    "--archive",
+    "/tmp/arch-evidence",
+    "--profile",
+    "3g-fast",
+    "--out",
+    "/tmp/evidence/archive-replay-check.json"
+  ],
+  "binarySha256": "612eca4e3c4c480b2bdf716f25b299fc18ba19bee065796bf9d819b01425cb21",
+  "buildProfile": "script",
+  "corpus": {
+    "digest": "6ab75826cd96f4475f6cc34ca2b72f80d837dfe17ab368919287eb86c4b6281c",
+    "name": "self-made-https-fixture",
+    "patchDigest": null,
+    "revision": null
+  },
+  "counts": {
+    "crash": 0,
+    "error": 0,
+    "executed": 5,
+    "fail": 0,
+    "manual": 0,
+    "pass": 5,
+    "skip": 0,
+    "timeout": 0,
+    "total": 5,
+    "unrun": 0
+  },
+  "design": null,
+  "dirty": false,
+  "endedAt": "2026-12-23T04:41:03Z",
+  "engineSha": "71a2630e27bcdad080eb60685509535c30d8dfc7",
+  "estimate": null,
+  "gate": "perf-lab/archive-replay",
+  "host": {
+    "cpu": "AMD EPYC 9355P 32-Core Processor",
+    "governor": null,
+    "gpu": null,
+    "kernel": "7.0.0-44-generic",
+    "os": "linux",
+    "ramBytes": 16763166720,
+    "virtualized": true
+  },
+  "processModel": "proxy",
+  "rawSamples": {
+    "path": "archive-replay-check.json",
+    "sha256": "ed3be0c1d42eddc32eca638f9df4d509343108dac66e11bf0aa313919c03aee1"
+  },
+  "reference": null,
+  "runId": "2026-12-23T04:41:03Z-71a2630e",
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "rustflags": null,
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": null,
+    "inventoryCount": 5,
+    "kind": "full"
+  },
+  "startedAt": "2026-12-23T04:41:03Z",
+  "timeoutMs": null,
+  "tolerance": null,
+  "toolSha": "71a2630e27bcdad080eb60685509535c30d8dfc7",
+  "treeHash": "5839190649083684be1f110d9d9e74aebe6806c5"
+}

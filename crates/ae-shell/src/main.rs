@@ -41,6 +41,7 @@ use ae_embed::sdk::{
 use ae_embed::{ABI_VERSION, EmbedError};
 use ae_shell::{ProcessLauncher, locate_renderer_binary, replay_canonical_journey};
 
+mod perf_lab_cmd;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod window_journey;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -50,6 +51,7 @@ const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs 
                      eval <expression> | snapshot <html-file> | \
                      window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] [--profile-dir <dir>] [--allow-unsandboxed-web] | \
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin>] [--window] [--json] | \
+                     perf-lab --url <url> [--tabs N] [--renderer <bin>] [--hold] | \
                      webdriver [--host <ip>] [--port <n>]]";
 
 fn main() -> ExitCode {
@@ -95,7 +97,7 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, Str
         let first = collected.first().and_then(|s| s.to_str());
         if !matches!(
             first,
-            Some("open" | "demo-tabs" | "eval" | "snapshot" | "window" | "replay")
+            Some("open" | "demo-tabs" | "eval" | "snapshot" | "window" | "replay" | "perf-lab")
         ) {
             return command_window(collected);
         }
@@ -114,6 +116,7 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, Str
         "snapshot" => command_snapshot(iter),
         "window" => command_window(iter),
         "replay" => command_replay(iter),
+        "perf-lab" => perf_lab_cmd::run(iter),
         "webdriver" => ae_shell_headless::webdriver_backend::run_webdriver_cli(iter, "aux"),
         other => Err(format!("unknown command {other}\n{USAGE}")),
     }

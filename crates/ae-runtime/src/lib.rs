@@ -389,6 +389,7 @@ impl WindowProxy {
     /// have crossed their adaptive high-water thresholds, then ratchets both
     /// thresholds to `max(after * 2, initial)`.
     pub fn maybe_collect_major(&mut self) {
+        self.compact_after_script();
         let stats = self.realm.heap_stats();
         if !self.major_gc_needed(&stats) {
             return;
@@ -400,6 +401,14 @@ impl WindowProxy {
             {
                 self.ratchet_major_gc_thresholds();
             }
+        }
+    }
+
+    /// Compacts what a scavenge inside a script had to leave in place. It is not a
+    /// sweep step: the major GC pacing does not change with it.
+    fn compact_after_script(&mut self) {
+        if self.realm.is_compaction_pending() {
+            let _ = self.realm.compact_old_space();
         }
     }
 
@@ -420,6 +429,7 @@ impl WindowProxy {
     /// Advances split major GC phases incrementally during timers, animation frames,
     /// events, and event-loop turns without stalling the page on a full sweep.
     pub fn step_major_gc(&mut self) {
+        self.compact_after_script();
         if self.realm.is_major_sweep_pending() {
             let stats = self.realm.heap_stats();
             let batch = if self.is_major_gc_urgent(&stats) {
@@ -473,6 +483,7 @@ impl WindowProxy {
     /// Uses idle time to finish any active major GC cycle or lazy sweep, or start
     /// a cycle when heap occupancy or external bytes crossed threshold.
     pub fn run_idle_gc(&mut self) {
+        self.compact_after_script();
         if self.realm.is_major_sweep_pending() {
             if let Ok((true, _)) = self.realm.sweep_major_step(usize::MAX) {
                 self.ratchet_major_gc_thresholds();

@@ -482,6 +482,11 @@ impl<'gc> Registers<'gc> {
         &self.values
     }
 
+    /// All slots, for a safepoint to rewrite in place.
+    pub(crate) fn slots_mut(&mut self) -> &mut [Val<'gc>] {
+        &mut self.values
+    }
+
     /// Heap capabilities of the tagged slots in slot order: the precise root
     /// set a safepoint publishes for this frame. Raw spill slots are excluded
     /// by position, never by inspecting their word.

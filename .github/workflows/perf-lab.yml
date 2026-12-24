@@ -17,7 +17,7 @@ env:
 
 jobs:
   perf-lab:
-    name: Pinned lab (${{ matrix.name }})
+    name: Hosted smoke (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     concurrency:
       # Serialize captures for each runner class across workflow runs.
@@ -36,6 +36,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Ubuntu 24.04 denies unprivileged user namespaces, which the engine's
+      # sandbox is built on.
+      - name: Allow the sandbox on the Linux runner
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -49,12 +55,19 @@ jobs:
           cargo build --release \
             -p ae-testing --bin perf_lab --bin perf_harness \
             -p ae-shell-headless --bin ae-shell-headless \
+            -p ae-shell --bin ae-shell \
             -p ae-renderer --bin ae-renderer
 
-      - name: Run the lab with startup and spare assignment budgets
-        run: ./target/release/perf_lab --out target/perf-lab-report.json --enforce
+      # Shared machines back no claim, so product targets are reported here and
+      # judged on the pinned hosts (docs/perf-lab.md). A lab that cannot run fails.
+      - name: Run the lab and report every gate
+        run: |
+          ./target/release/perf_lab --out target/perf-lab-report.json
+          python3 -B tools/ci/perf_smoke.py target/perf-lab-report.json --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Ratchet local workload against committed baseline
+        # Its own check: run it when the lab step above has failed, too.
+        if: ${{ !cancelled() }}
         run: |
           ./target/release/perf_harness \
             --out target/perf-local.json \

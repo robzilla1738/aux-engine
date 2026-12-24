@@ -1438,13 +1438,7 @@ impl Realm {
         let document_ready_state = self.document_ready_state;
         let allow_cross_origin_navigation = self.allow_cross_origin_navigation;
         let mut pending_navigation = self.pending_navigation.take();
-        let gc_epoch = {
-            let stats = self.heap.stats();
-            stats
-                .minor_collections
-                .saturating_add(stats.major_collections)
-                .saturating_add(1)
-        };
+        let gc_epoch = self.heap.relocation_epoch();
         let performance = self.performance.clone();
         let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
         let mut idb = Some(std::mem::take(&mut self.idb));
@@ -1988,6 +1982,20 @@ impl Realm {
             self.release_dead_buffers();
         }
         Ok((finished, stats))
+    }
+
+    /// Returns `true` when an eval finished a sweep and left old-space blocks to compact.
+    #[must_use]
+    pub fn is_compaction_pending(&self) -> bool {
+        self.heap.is_compaction_pending()
+    }
+
+    /// Compacts the old-space blocks an eval had to leave in place.
+    ///
+    /// # Errors
+    /// Propagates collector errors.
+    pub fn compact_old_space(&mut self) -> Result<(), VmError> {
+        self.heap.compact_old_space().map(|_| ()).map_err(host_gc)
     }
 
     /// Returns `true` when a concurrent SATB major cycle is currently active.
@@ -2918,9 +2926,9 @@ pub(crate) struct Interp<'gc> {
     pub(crate) interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Counter throttling `eval_deadline` clock reads to once per 4,096 checks.
     pub(crate) deadline_tick: u16,
-    /// Monotonic GC collection generation (`minor_collections + major_collections + 1`)
-    /// used to invalidate object-pointer caches (such as `Map`/`Set` object-key
-    /// hash buckets) lazily after any moving collection.
+    /// The heap's [`ae_gc::GcHeap::relocation_epoch`], refreshed after every
+    /// safepoint. Object-address caches (such as `Map`/`Set` object-key hash
+    /// buckets) are rebuilt lazily when it has moved on.
     pub(crate) gc_epoch: u64,
     /// Optional cooperative wall-clock deadline checked between independent
     /// macrotasks and animation-frame callbacks.

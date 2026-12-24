@@ -2,8 +2,9 @@ use super::{
     ActivationResult, ActivationTarget, CaretMove, ClickNavigation, ClickOutcome, DomError, DomHit,
     DomOp, DomResult, EditableOp, FocusAction, FocusTarget, FrameId, HoverOutcome,
     InteractionError, InteractiveBrowser, NodeSlot, PointerDownOutcome, PointerDownState,
-    PointerStep, SelectionOp, SelectionOutcome, ViewportRenderer, activation_form_navigation,
-    broker, dom_hit_from, handle_from_slot, input_edit, resolve_click_navigation, slot_from_handle,
+    PointerStep, SelectionOp, SelectionOutcome, TextSource, ViewportRenderer,
+    activation_form_navigation, broker, dom_hit_from, handle_from_slot, input_edit,
+    resolve_click_navigation, slot_from_handle,
 };
 
 impl InteractiveBrowser {
@@ -423,7 +424,7 @@ impl InteractiveBrowser {
             });
         };
         let frame_id = hit.frame_id;
-        let has_drag_selection = dragging && !self.child_state(frame_id)?.selected_text.is_empty();
+        let has_drag_selection = dragging && self.child_state(frame_id)?.has_selected_text;
         if has_drag_selection {
             return Ok(ClickOutcome {
                 hit,
@@ -465,8 +466,9 @@ impl InteractiveBrowser {
         let state = self.child_state(frame_id)?;
         let focused = state.focused_handle.and_then(slot_from_handle);
         if focused == Some(element) && state.focused_is_text_entry {
+            let value = self.read_child_text(frame_id, TextSource::FocusedValue)?;
             let edit = self.control_edits.entry((frame_id, element)).or_default();
-            edit.sync_with_dom(&state.focused_value);
+            edit.sync_with_dom(&value);
             if click_count >= 2 {
                 edit.select_all();
                 return Ok(true);
@@ -1119,7 +1121,8 @@ impl InteractiveBrowser {
         if !state.focused_is_text_entry {
             return Ok(None);
         }
-        Ok(Some((slot, state.focused_value, state.focused_is_password)))
+        let value = self.read_child_text(frame_id, TextSource::FocusedValue)?;
+        Ok(Some((slot, value, state.focused_is_password)))
     }
 
     pub(super) fn write_control_value(

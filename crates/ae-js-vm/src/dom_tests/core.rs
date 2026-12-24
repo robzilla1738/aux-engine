@@ -739,6 +739,64 @@ fn dom_node_value_rules_match_the_interface() -> Result<(), VmError> {
     Ok(())
 }
 #[test]
+fn window_named_properties_cover_canonical_numeric_ids() -> Result<(), VmError> {
+    let mut realm = realm()?;
+    let mut dom = TestDom::new();
+    let _body = dom.add_skeleton();
+    realm.install_dom(Box::new(dom))?;
+    eval(
+        &mut realm,
+        "var zero = document.createElement('div');
+         zero.setAttribute('id', '0');
+         document.body.appendChild(zero);
+         var mid = document.createElement('div');
+         mid.setAttribute('id', '123');
+         document.body.appendChild(mid);
+         var edge = document.createElement('div');
+         edge.setAttribute('id', '4294967294');
+         document.body.appendChild(edge);
+         var beyond = document.createElement('div');
+         beyond.setAttribute('id', '4294967295');
+         document.body.appendChild(beyond);
+         var leading = document.createElement('div');
+         leading.setAttribute('id', '01');
+         document.body.appendChild(leading);",
+    )?;
+    for source in [
+        "window[0] === zero && window['0'] === zero && (0 in window) && ('0' in window)",
+        "window[123] === mid && window['123'] === mid && (123 in window)",
+        "window[4294967294] === edge && (4294967294 in window)",
+        "window[4294967295] === beyond && (4294967295 in window)",
+        "window['01'] === leading && ('01' in window)",
+        "window[7] === undefined && !(7 in window)",
+        "window[-1] === undefined && !(-1 in window)",
+        "!window.hasOwnProperty('0') && Object.getOwnPropertyDescriptor(window, '0') === undefined",
+        "window[0] = 'own';
+         var ownShadow = window[0] === 'own' && (0 in window);
+         delete window[0];
+         ownShadow && window[0] === zero",
+        "Window.prototype[123] = 'proto';
+         var protoShadow = window[123] === 'proto' && !window.hasOwnProperty('123');
+         delete Window.prototype[123];
+         protoShadow && window[123] === mid",
+    ] {
+        assert_eval(&mut realm, source, "true")?;
+    }
+    eval(&mut realm, "zero.id = 'renamed-zero'")?;
+    assert_eval(
+        &mut realm,
+        "window[0] === undefined && !(0 in window) && window['renamed-zero'] === zero",
+        "true",
+    )?;
+    eval(&mut realm, "zero.id = '999'")?;
+    assert_eval(
+        &mut realm,
+        "window[999] === zero && (999 in window) && window['renamed-zero'] === undefined",
+        "true",
+    )?;
+    Ok(())
+}
+#[test]
 fn dom_window_aliases_and_node_constants() -> Result<(), VmError> {
     let mut realm = realm()?;
     let mut dom = TestDom::new();

@@ -392,7 +392,6 @@ impl GpuService {
         let mut child = spawn_sandboxed_child(&self.binary, SandboxProfile::Gpu)?;
         let host_pid = child.child.id();
         let raw = child.channel.recv_raw_within(self.timeout)?;
-        while child.channel.take_fd().is_some() {}
         let resp = decode_response(&raw)?;
         let GpuResponse::Ready {
             sandbox_enforced,
@@ -676,7 +675,6 @@ impl GpuService {
                 live.child.channel.send_raw(&encoded)?;
             }
             let raw = live.child.channel.recv_raw_within(self.timeout)?;
-            while live.child.channel.take_fd().is_some() {}
             let _ = live.sandbox_enforced;
             decode_response(&raw)
         })();

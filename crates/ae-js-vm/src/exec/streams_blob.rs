@@ -1746,6 +1746,24 @@ impl<'gc> Interp<'gc> {
         Ok(Some(first))
     }
 
+    /// Returns the delivery credit held by queued chunks that are being
+    /// dropped, so the producer can finish or discard what it was sending.
+    fn rs_credit_queued(&mut self, ctrl: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let queue = self.get_str(ctrl, "\0queue")?;
+        let len = self.length_of_array_like(queue)? as usize;
+        let mut total = 0usize;
+        for index in 0..len {
+            let entry = self.get_str(queue, &index.to_string())?;
+            let credit = self.number_property(entry, "2")?;
+            if credit > 0.0 && credit.is_finite() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let bytes = credit as usize;
+                total = total.saturating_add(bytes);
+            }
+        }
+        self.credit_fetch_stream(ctrl, total)
+    }
+
     fn rs_internal_close(&mut self, stream: Val<'gc>) -> Result<(), Fail<'gc>> {
         if self.string_property(stream, "\0state")? != "readable" {
             return Ok(());
@@ -1778,6 +1796,7 @@ impl<'gc> Interp<'gc> {
         self.set_str(stream, "\0state", errored_str, true)?;
         self.set_str(stream, "\0storedError", err, true)?;
         let ctrl = self.get_str(stream, "\0controller")?;
+        self.rs_credit_queued(ctrl)?;
         let fresh_q = self.new_array()?;
         self.set_str(ctrl, "\0queue", fresh_q, true)?;
         self.set_str(ctrl, "\0queueTotalSize", Val::number(0.0), true)?;
@@ -1829,6 +1848,7 @@ impl<'gc> Interp<'gc> {
             vm.rs_internal_close(stream_root.get(vm))?;
             let ctrl = vm.get_str(stream_root.get(vm), "\0controller")?;
             let ctrl_root = vm.root_native(ctrl);
+            vm.rs_credit_queued(ctrl_root.get(vm))?;
             let fresh_q = vm.new_array()?;
             vm.set_str(ctrl_root.get(vm), "\0queue", fresh_q, true)?;
             vm.set_str(
@@ -2109,6 +2129,7 @@ impl<'gc> Interp<'gc> {
                 let chunk = vm.get_str(entry_root.get(vm), "0")?;
                 let chunk_root = vm.root_native(chunk);
                 let c_size = vm.number_property(entry_root.get(vm), "1")?;
+                let credit = vm.number_property(entry_root.get(vm), "2")?;
                 let prev_total = vm.number_property(ctrl_root.get(vm), "\0queueTotalSize")?;
                 vm.set_str(
                     ctrl_root.get(vm),
@@ -2116,6 +2137,11 @@ impl<'gc> Interp<'gc> {
                     Val::number((prev_total - c_size).max(0.0)),
                     true,
                 )?;
+                if credit > 0.0 && credit.is_finite() {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let bytes = credit as usize;
+                    vm.credit_fetch_stream(ctrl_root.get(vm), bytes)?;
+                }
                 let close_req = vm.get_str(ctrl_root.get(vm), "\0closeRequested")?;
                 let q_empty = vm.length_of_array_like(queue_root.get(vm))? == 0.0;
                 if vm.as_bool(close_req) == Some(true) && q_empty {
@@ -2205,6 +2231,18 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         chunk: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.rs_ctrl_enqueue_with_credit(this, chunk, 0)
+    }
+
+    /// Enqueues `chunk` and holds `credit` bytes of producer delivery credit
+    /// until a read returns the chunk (or the queue is dropped).
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn rs_ctrl_enqueue_with_credit(
+        &mut self,
+        this: Val<'gc>,
+        chunk: Val<'gc>,
+        credit: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.rs_ctrl_cell(this)?;
         let ctrl = Val::from_cell(cell);
         if !self.rs_ctrl_can_close_or_enqueue(ctrl)? {
@@ -2219,6 +2257,7 @@ impl<'gc> Interp<'gc> {
                     let res = self.sb_iter_result(chunk, false)?;
                     self.async_resolve_result(p_cell, res)?;
                 }
+                self.credit_fetch_stream(ctrl, credit)?;
                 self.rs_ctrl_call_pull_if_needed(ctrl)?;
                 return Ok(Val::undef());
             }
@@ -2253,6 +2292,7 @@ impl<'gc> Interp<'gc> {
         let entry = self.new_array()?;
         self.set_str(entry, "0", chunk, true)?;
         self.set_str(entry, "1", Val::number(chunk_size), true)?;
+        self.set_str(entry, "2", Val::number(credit as f64), true)?;
         let queue = self.get_str(ctrl, "\0queue")?;
         self.array_push_val(queue, entry)?;
         let prev_total = self.number_property(ctrl, "\0queueTotalSize")?;

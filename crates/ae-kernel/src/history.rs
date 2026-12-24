@@ -14,6 +14,10 @@ use ae_url::{Url, UrlError};
 
 const HISTORY_CAP: usize = 50;
 
+/// Markup one tab keeps for instant back and forward restores (256 MiB). Past
+/// it, the entries farthest from the current one load again instead.
+const CACHED_MARKUP_BYTES: usize = 256 << 20;
+
 /// Reasons a document must not enter the back-forward cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BfcachePolicy {
@@ -238,6 +242,47 @@ impl SessionHistory {
     #[must_use]
     pub fn can_go_forward(&self) -> bool {
         self.index + 1 < self.entries.len()
+    }
+
+    /// Whether the current entry is still waiting for its document.
+    #[must_use]
+    pub const fn awaits_load(&self) -> bool {
+        self.active.snapshot.is_none()
+    }
+
+    /// Names the URL the awaited document of the current entry really has, for
+    /// example after a redirect.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::Url`] when `url` does not parse, or
+    /// [`HistoryError::InvalidState`] when no document is awaited.
+    pub fn retarget_load(&mut self, url: &str) -> Result<HistoryOutcome, HistoryError> {
+        if !self.awaits_load() {
+            return Err(HistoryError::InvalidState);
+        }
+        let url = Url::parse(url).map_err(HistoryError::Url)?.href();
+        self.entries[self.index].url.clone_from(&url);
+        Ok(HistoryOutcome::Load {
+            index: self.index,
+            url,
+        })
+    }
+
+    /// Whether moving `delta` entries stays on the current document.
+    #[must_use]
+    pub fn traversal_stays(&self, delta: isize) -> bool {
+        signed_index(self.index, delta)
+            .and_then(|index| self.entries.get(index))
+            .is_some_and(|entry| entry.document_id == self.entries[self.index].document_id)
+    }
+
+    /// Whether navigating to `url` only changes the fragment of this document.
+    #[must_use]
+    pub fn navigation_stays(&self, url: &str) -> bool {
+        match (self.current_url(), Url::parse(url)) {
+            (Ok(current), Ok(next)) => fragment_change(&current, &next),
+            _ => false,
+        }
     }
 
     /// Events fired so far, in order.
@@ -534,6 +579,7 @@ impl SessionHistory {
         let persisted = eligible && snapshot.is_some();
         if persisted {
             self.entries[self.index].cache = snapshot;
+            self.trim_cache(CACHED_MARKUP_BYTES);
         }
         self.entries[self.index].policy = self.active.policy;
         self.events.push(HistoryEvent::PageHide {
@@ -541,6 +587,28 @@ impl SessionHistory {
             document_id,
         });
         persisted
+    }
+
+    /// Drops cached documents, farthest from the current entry first, until
+    /// their markup fits `budget`.
+    fn trim_cache(&mut self, budget: usize) {
+        let size = |entry: &Entry| entry.cache.as_ref().map_or(0, |cache| cache.body.len());
+        let mut total: usize = self.entries.iter().map(size).sum();
+        while total > budget {
+            let current = self.index;
+            let Some(entry) = self
+                .entries
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, entry)| entry.cache.is_some())
+                .max_by_key(|(index, _)| index.abs_diff(current))
+                .map(|(_, entry)| entry)
+            else {
+                return;
+            };
+            total = total.saturating_sub(size(entry));
+            entry.cache = None;
+        }
     }
 
     fn discard_active(&mut self) {
@@ -683,6 +751,42 @@ mod tests {
             unload_listener: true,
             no_store: false,
         }
+    }
+
+    #[test]
+    fn cached_markup_is_bounded_and_dropped_entries_load_again() -> Result<(), HistoryError> {
+        let mut history = SessionHistory::start("https://a.test/0", page("zero"), eligible())?;
+        for index in 1..4 {
+            let _ = history.navigate(
+                &format!("https://a.test/{index}"),
+                NavigateDisposition::Allow,
+            )?;
+            history.commit_load(page("body"), eligible())?;
+        }
+        history.trim_cache(8);
+        assert_eq!(history.cached_document(0), None);
+        assert!(history.cached_document(1).is_some());
+        assert!(history.cached_document(2).is_some());
+
+        for _ in 0..2 {
+            assert!(!history.awaits_load());
+            let _ = history.back(NavigateDisposition::Allow)?;
+        }
+        assert!(matches!(
+            history.back(NavigateDisposition::Allow)?,
+            HistoryOutcome::Load { index: 0, .. }
+        ));
+        assert!(history.awaits_load());
+        let _ = history.retarget_load("https://a.test/moved")?;
+        history.commit_load(page("again"), eligible())?;
+        assert_eq!(history.current().url, "https://a.test/moved");
+        assert_eq!(
+            history.entries().len(),
+            4,
+            "a reloaded entry is not a new one"
+        );
+        assert!(history.retarget_load("https://a.test/x").is_err());
+        Ok(())
     }
 
     #[test]

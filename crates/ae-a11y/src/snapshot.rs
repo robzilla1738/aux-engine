@@ -464,6 +464,10 @@ pub(crate) struct Forest<'a> {
     pub(crate) roots: Vec<u32>,
     pub(crate) order: Vec<u32>,
     element_ids: BTreeMap<String, u32>,
+    /// Visible `<label>` elements in tree order, for repeated name lookups.
+    labels: Vec<u32>,
+    /// Visible `aria-owns` target -> owner edges in document order.
+    reparented: Vec<(u32, u32)>,
 }
 
 impl<'a> Forest<'a> {
@@ -544,7 +548,7 @@ impl<'a> Forest<'a> {
             }
             element_ids.entry(value.to_owned()).or_insert(*id);
         }
-        Self {
+        let mut forest = Self {
             nodes: &snapshot.nodes,
             by_id,
             children,
@@ -553,7 +557,20 @@ impl<'a> Forest<'a> {
             roots,
             order,
             element_ids,
-        }
+            labels: Vec::new(),
+            reparented: Vec::new(),
+        };
+        forest.labels = forest
+            .order
+            .iter()
+            .copied()
+            .filter(|id| {
+                forest.node(*id).is_some_and(|node| local_eq(node, "label"))
+                    && !forest.is_hidden(*id)
+            })
+            .collect();
+        forest.reparented = crate::name::resolve_reparented(&forest);
+        forest
     }
 
     pub(crate) fn node(&self, id: u32) -> Option<&SnapshotNode> {
@@ -566,6 +583,10 @@ impl<'a> Forest<'a> {
 
     pub(crate) fn element_id(&self, id: &str) -> Option<u32> {
         self.element_ids.get(id).copied()
+    }
+
+    pub(crate) fn reparented(&self) -> &[(u32, u32)] {
+        &self.reparented
     }
 
     pub(crate) fn parent_of(&self, id: u32) -> Option<u32> {
@@ -675,13 +696,10 @@ impl<'a> Forest<'a> {
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
         let mut labels = Vec::new();
-        for candidate in &self.order {
+        for candidate in &self.labels {
             let Some(label) = self.node(*candidate) else {
                 continue;
             };
-            if !local_eq(label, "label") || self.is_hidden(*candidate) {
-                continue;
-            }
             let for_target = attribute(label, "for").map(str::to_owned);
             if let Some(target) = for_target {
                 if element_id.as_deref() == Some(target.as_str()) {

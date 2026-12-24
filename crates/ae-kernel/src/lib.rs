@@ -1762,6 +1762,8 @@ fn stub_dom_result(op: &ae_ipc_schema::DomOp) -> ae_ipc_schema::DomResult {
             pending_animation_events: false,
             next_wake_deadline_ms: Some(*now_ms),
             title: String::new(),
+            history_index: 0,
+            history_length: 1,
         }),
         DomOp::Selection(_) => DomResult::Selection(ae_ipc_schema::SelectionReport {
             changed: true,

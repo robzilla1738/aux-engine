@@ -90,6 +90,15 @@ impl DocumentView for LiveView {
         .map_err(host_error)
     }
 
+    fn load_linked_stylesheet(
+        &self,
+        document: &Document,
+        owner: NodeSlot,
+    ) -> Result<Option<bool>, DomHostError> {
+        let mut cache = self.cache.borrow_mut();
+        cache.load_linked_stylesheet(&self.options, document, owner)
+    }
+
     fn layout(&self, document: &Document) -> Result<(StyleMap, ae_layout::Fragment), DomHostError> {
         self.layout_with_cssom(document, &HashMap::new(), &AdoptedSheetMap::new())
     }
@@ -276,6 +285,8 @@ pub(crate) struct Page {
     source: ResourceSource,
     /// Whether the last frame showed a running CSS animation.
     animating: bool,
+    /// Last reported load state of each `<img>`: its URL key and success.
+    image_states: HashMap<NodeSlot, (String, bool)>,
 }
 
 impl Page {
@@ -307,6 +318,7 @@ impl Page {
             previous: None,
             source: ResourceSource::default(),
             animating: false,
+            image_states: HashMap::new(),
         })
     }
 
@@ -437,8 +449,10 @@ impl Page {
             previous: None,
             source,
             animating: false,
+            image_states: HashMap::new(),
         };
         let image = page.render()?;
+        page.fire_initial_link_events()?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok((
             page,
@@ -638,24 +652,27 @@ impl Page {
     /// Returns [`PageError`] when the tick or the subsequent paint fails.
     pub(crate) fn tick(&mut self, now_ms: u64) -> Result<TickReport, PageError> {
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        // Whether anything was running before the clock advanced decides
+        // whether this tick still owes a frame: a transition or animation that
+        // ends exactly on this tick must paint its final state once.
+        let was_running = self.animating || self.active_dom_animations();
         let report = self
             .embed
             .tick_detailed(now)
             .map_err(|err| PageError::new(err.to_string()))?;
         let callbacks_ran = report.ran_callbacks;
         let dom_mutations = u32::from(report.dom_or_style_mutated);
-        // CSS animations advance with the clock alone, so the last frame saying
-        // that one is running is reason enough for the next frame.
-        let animating = self.animating;
-        let active_dom_animations = animating || self.active_dom_animations();
-        // A callback that touched no observable document/style/scroll/canvas
-        // state and left no running transition or animation cannot change the
-        // frame, so skip the raster and full present for it.
-        let image = if dom_mutations > 0 || animating || (callbacks_ran && active_dom_animations) {
+        // CSS transitions and animations advance with the clock alone, so a
+        // running one is reason enough for the next frame even with no DOM
+        // mutation and no callback. A callback that touched nothing only
+        // needs a frame if it left an animation running.
+        let running_after_tick = self.animating || self.active_dom_animations();
+        let image = if dom_mutations > 0 || was_running || (callbacks_ran && running_after_tick) {
             Some(self.render()?)
         } else {
             None
         };
+        let active_dom_animations = self.animating || self.active_dom_animations();
         Ok(TickReport {
             dom_mutations,
             image,
@@ -1155,6 +1172,7 @@ impl Page {
     pub(crate) fn dom(&mut self, op: DomOp) -> Result<DomResult, PageError> {
         match op {
             DomOp::State { now_ms } => {
+                let animating = self.animating;
                 let mut state = DocumentState {
                     scroll_x: 0,
                     scroll_y: 0,
@@ -1174,6 +1192,8 @@ impl Page {
                     pending_animation_events: false,
                     next_wake_deadline_ms: None,
                     title: String::new(),
+                    history_index: 0,
+                    history_length: 1,
                 };
                 self.embed
                     .with_document_mut(|document| -> Result<(), DomError> {
@@ -1215,7 +1235,9 @@ impl Page {
                             MAX_EXPR_BYTES,
                         );
                         state.hovered_handle = document.hovered_element().map(node_handle);
-                        state.active_transitions = document.has_active_transitions();
+                        // CSS animations also advance with the timeline, so
+                        // the host needs to keep ticking while one is running.
+                        state.active_transitions = document.has_active_transitions() || animating;
                         state.pending_animation_events =
                             document.has_pending_transition_or_animation_events();
                         state.title = document_title(document).map_or_else(String::new, |title| {
@@ -1226,6 +1248,12 @@ impl Page {
                     .map_err(|err| PageError::new(err.to_string()))?;
                 state.selected_fragments = self.selection_highlight_count()?;
                 state.next_wake_deadline_ms = self.embed.next_wake_deadline_ms(now_ms);
+                let (history_index, history_length) = self
+                    .embed
+                    .history_position()
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                state.history_index = history_index;
+                state.history_length = history_length;
                 Ok(DomResult::State(state))
             }
             DomOp::Focus(action) => {
@@ -1604,6 +1632,7 @@ impl Page {
                             url: truncate_wire(&pending.url, MAX_STRING_BYTES),
                             replace: pending.replace,
                             reload: pending.reload,
+                            history_delta: pending.history_delta,
                         });
                 Ok(DomResult::Navigation { pending })
             }
@@ -1666,13 +1695,101 @@ impl Page {
         let live = render_live_document_view_cached(&document, &options, &mut cache)
             .map_err(|err| PageError::new(err.to_string()))?;
         drop(cache);
+        drop(document);
         self.animating = live.has_active_animations;
+        let image_loads = live.image_loads;
+        self.fire_image_loads(&image_loads);
         Ok(Image {
             width: live.image.width,
             height: live.image.height,
             pixels: live.image.pixels,
             damage: DamageRect::full(live.image.width, live.image.height),
         })
+    }
+
+    /// Reports image and stylesheet loads that settled since the last pass.
+    fn fire_image_loads(&mut self, loads: &[(NodeSlot, String, bool)]) {
+        let current: HashMap<NodeSlot, (String, bool)> = loads
+            .iter()
+            .map(|(slot, key, loaded)| (*slot, (key.clone(), *loaded)))
+            .collect();
+        let mut changed: Vec<(NodeSlot, bool)> = current
+            .iter()
+            .filter(|(slot, state)| self.image_states.get(slot) != Some(*state))
+            .map(|(slot, (_, loaded))| (*slot, *loaded))
+            .collect();
+        changed.sort_by_key(|(slot, _)| (slot.raw_index(), slot.generation()));
+        self.image_states.clone_from(&current);
+        for (slot, loaded) in changed {
+            let result = if loaded {
+                self.embed.fire_element_load(slot)
+            } else {
+                self.embed.fire_element_error(slot)
+            };
+            if let Err(error) = result {
+                self.script_errors.push(error.to_string());
+            }
+        }
+    }
+
+    fn fire_initial_link_events(&mut self) -> Result<(), PageError> {
+        let links = {
+            let Some(document) = self.embed.document() else {
+                return Ok(());
+            };
+            let mut links = Vec::new();
+            document
+                .visit_shadow_including_elements(|slot, _| {
+                    if document.element_namespace_uri(slot)? != Some("http://www.w3.org/1999/xhtml")
+                        || document.element_local_name(slot)? != "link"
+                    {
+                        return Ok(());
+                    }
+                    let Some(rel) = document.attribute(slot, "rel")? else {
+                        return Ok(());
+                    };
+                    let mut stylesheet = false;
+                    for token in rel.split_ascii_whitespace() {
+                        if token.eq_ignore_ascii_case("alternate") {
+                            return Ok(());
+                        }
+                        if token.eq_ignore_ascii_case("stylesheet") {
+                            stylesheet = true;
+                        }
+                    }
+                    if stylesheet {
+                        links.push(slot);
+                    }
+                    Ok(())
+                })
+                .map_err(|err| PageError::new(err.to_string()))?;
+            links
+        };
+        let options = self
+            .source
+            .options(self.width, self.height, self.scale_milli);
+        for slot in links {
+            let loaded = {
+                let Some(document) = self.embed.document() else {
+                    break;
+                };
+                let mut cache = self.render_cache.borrow_mut();
+                cache
+                    .load_linked_stylesheet(&options, &document, slot)
+                    .map_err(|error| PageError::new(error.to_string()))?
+            };
+            if let Some(loaded) = loaded {
+                let result = if loaded {
+                    self.embed.fire_element_load(slot)
+                } else {
+                    self.embed.fire_element_error(slot)
+                };
+                if let Err(error) = result {
+                    self.script_errors.push(error.to_string());
+                }
+            }
+        }
+        Ok(())
     }
 }
 

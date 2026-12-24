@@ -564,6 +564,8 @@ pub struct LiveFrame {
     /// Whether any element carried a running CSS animation at this sample, so
     /// an interactive host knows it must keep presenting frames.
     pub has_active_animations: bool,
+    /// Whether each `<img>` slot's selected source loaded, with its URL key.
+    pub image_loads: Vec<(NodeSlot, String, bool)>,
 }
 
 /// Document-space live layout and resolved resources prepared with a retained
@@ -779,6 +781,30 @@ impl LiveRenderCache {
         Ok(())
     }
 
+    /// Fetches one connected `<link rel="stylesheet">` through the live
+    /// loader, returning whether its bytes were available.
+    ///
+    /// # Errors
+    /// Returns a host error when the loader or the element cannot be read.
+    pub fn load_linked_stylesheet(
+        &mut self,
+        base: &RenderOptions,
+        document: &Document,
+        owner: NodeSlot,
+    ) -> Result<Option<bool>, ae_runtime::dom::DomHostError> {
+        self.sync_loader(base)
+            .map_err(|error| ae_runtime::dom::DomHostError::Host(error.to_string()))?;
+        let Some(loader) = self.opened.as_mut().and_then(OpenedLoader::as_page) else {
+            return Ok(None);
+        };
+        let Some(request) = ae_runtime::dom::stylesheets::link_request_for_element(document, owner)
+            .map_err(|error| ae_runtime::dom::DomHostError::Host(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(loader.load(&request).is_some()))
+    }
+
     fn update_resource_revision(&mut self, signature: u64) -> u64 {
         if self.last_resource_signature != Some(signature) {
             self.last_resource_signature = Some(signature);
@@ -804,7 +830,7 @@ pub fn render_live_document_view_cached(
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
     let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
-    let (image, layout_root, scrollable_height, diagnostics, resource_sig) =
+    let (image, layout_root, scrollable_height, diagnostics, resource_sig, image_loads) =
         rasterize_document_image_with_glyph_cache(
             document,
             &options,
@@ -824,6 +850,7 @@ pub fn render_live_document_view_cached(
         content_height: scrollable_height,
         scroll,
         has_active_animations: diagnostics.active_animations > 0,
+        image_loads,
     })
 }
 
@@ -1033,6 +1060,7 @@ pub fn render_live_document_view(
         content_height: scrollable_height,
         scroll,
         has_active_animations: diagnostics.active_animations > 0,
+        image_loads: Vec::new(),
     })
 }
 

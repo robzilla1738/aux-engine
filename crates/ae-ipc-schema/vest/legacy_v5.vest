@@ -131,6 +131,8 @@ legacy_document_state = {
     pending_animation_events: u8 | { 0..=1 },
     next_wake_deadline_ms: { present: u8, val: choose(present) { 0 => empty, 1 => u64le } },
     title: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>,
+    history_index: u32le,
+    history_length: u32le,
 }
 
 legacy_focus_req = {
@@ -193,6 +195,7 @@ legacy_pending_navigation = {
     url: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>,
     replace: u8 | { 0..=1 },
     reload: u8 | { 0..=1 },
+    history_delta: u32le,
 }
 
 legacy_focus_action = {

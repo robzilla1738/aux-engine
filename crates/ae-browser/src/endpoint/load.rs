@@ -83,7 +83,7 @@ pub(super) struct Asked {
 /// The parts of a wire request the protocol reads.
 pub(super) struct AskedRequest {
     url: String,
-    method: &'static str,
+    method: String,
     mode: &'static str,
     credentials: &'static str,
     redirect: &'static str,
@@ -112,7 +112,7 @@ impl Asked {
         Ok(Self {
             request: AskedRequest {
                 url: url.serialize(true),
-                method: method_name(request.method),
+                method: method_name(&request.method)?,
                 mode: match request.mode {
                     wire::RequestMode::Cors => "cors",
                     wire::RequestMode::NoCors => "no-cors",
@@ -146,7 +146,7 @@ impl Asked {
         let request = self.request;
         FetchHopState {
             url: request.url,
-            method: request.method.to_owned(),
+            method: request.method.clone(),
             mode: request.mode.to_owned(),
             credentials: request.credentials.to_owned(),
             redirect: request.redirect.to_owned(),
@@ -234,8 +234,8 @@ const fn destination(destination: wire::RequestDestination) -> RequestDestinatio
     }
 }
 
-const fn method_name(method: wire::HttpMethod) -> &'static str {
-    match method {
+fn method_name(method: &wire::HttpMethod) -> Result<String, Stop> {
+    let fixed = match method {
         wire::HttpMethod::Get => "GET",
         wire::HttpMethod::Head => "HEAD",
         wire::HttpMethod::Post => "POST",
@@ -243,5 +243,15 @@ const fn method_name(method: wire::HttpMethod) -> &'static str {
         wire::HttpMethod::Delete => "DELETE",
         wire::HttpMethod::Options => "OPTIONS",
         wire::HttpMethod::Patch => "PATCH",
-    }
+        wire::HttpMethod::Custom(token) => {
+            let forbidden = token.eq_ignore_ascii_case("CONNECT")
+                || token.eq_ignore_ascii_case("TRACE")
+                || token.eq_ignore_ascii_case("TRACK");
+            if !is_valid_header_name(token) || forbidden {
+                return Err(Stop::refused("invalid HTTP method token"));
+            }
+            return Ok(token.clone());
+        }
+    };
+    Ok(fixed.to_owned())
 }

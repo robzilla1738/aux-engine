@@ -285,7 +285,7 @@ impl Hostile {
     fn start(claim: &Claim, load_id: LoadId, body: bool) -> wire::ClientToNetwork {
         let request = wire::RequestDescriptor {
             url: claim.url.clone(),
-            method: claim.method,
+            method: claim.method.clone(),
             headers: claim
                 .headers
                 .iter()

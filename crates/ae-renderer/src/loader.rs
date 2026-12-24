@@ -266,9 +266,15 @@ fn request_to_wire(desc: &RequestDescriptor) -> Result<wire::RequestDescriptor, 
         "OPTIONS" => wire::HttpMethod::Options,
         "PATCH" => wire::HttpMethod::Patch,
         other => {
-            return Err(ClientError::Transport(format!(
-                "the loader endpoint has no '{other}' method"
-            )));
+            let forbidden = other.eq_ignore_ascii_case("CONNECT")
+                || other.eq_ignore_ascii_case("TRACE")
+                || other.eq_ignore_ascii_case("TRACK");
+            if !ae_fetch::is_valid_header_name(other) || forbidden {
+                return Err(ClientError::Transport(format!(
+                    "invalid HTTP request method '{other}'"
+                )));
+            }
+            wire::HttpMethod::Custom(other.to_owned())
         }
     };
     let headers = desc

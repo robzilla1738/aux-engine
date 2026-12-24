@@ -502,6 +502,8 @@ pub(crate) struct PageImages {
     pub(crate) shape_images: ae_layout::ShapeImageMap,
     /// Paint store: shared pixels plus slot/URL resolution.
     pub(crate) paint: ae_paint::ImagePaintStore,
+    /// Whether each `<img>` slot's selected source loaded, with its URL key.
+    pub(crate) img_loads: Vec<(NodeSlot, String, bool)>,
 }
 
 /// Whether the decoder supports an image MIME type on `<picture><source type>`.
@@ -736,11 +738,17 @@ pub(crate) fn load_page_images(
             shape_images.insert(slot, mask);
         }
     }
+    let mut img_loads: Vec<(NodeSlot, String, bool)> = by_slot
+        .iter()
+        .map(|(&slot, key)| (slot, key.clone(), intrinsic.contains_key(&slot)))
+        .collect();
+    img_loads.sort_by_key(|(slot, _, _)| (slot.raw_index(), slot.generation()));
     let mut canvas = collect_canvas_bitmaps(document);
     canvas.retain(|slot, _| !by_slot.contains_key(slot));
     Ok(PageImages {
         intrinsic,
         shape_images,
+        img_loads,
         paint: ae_paint::ImagePaintStore {
             by_url: pixels,
             by_slot,

@@ -457,6 +457,7 @@ impl ViewportRenderer {
             content_height: last.content_height,
             scroll: last.scroll,
             has_active_animations: last.has_active_animations,
+            image_loads: Vec::new(),
         };
         self.last_damage_report.render_us =
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);

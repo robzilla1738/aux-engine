@@ -604,6 +604,10 @@ pub struct LegacyDocumentState {
     pub next_wake_deadline_ms: Option<i64>,
     /// Field `title`.
     pub title: String,
+    /// Field `history_index`.
+    pub history_index: u32,
+    /// Field `history_length`.
+    pub history_length: u32,
 }
 
 impl LegacyDocumentState {
@@ -644,6 +648,8 @@ impl LegacyDocumentState {
             None => w.write_u8(0),
         }
         w.write_str(&self.title, MAX_STRING_BYTES)?;
+        w.write_u32(self.history_index);
+        w.write_u32(self.history_length);
         Ok(())
     }
     pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
@@ -678,11 +684,13 @@ impl LegacyDocumentState {
                 other => return Err(WireError::UnknownVariant(other)),
             },
             title: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            history_index: r.read_u32()?,
+            history_length: r.read_u32()?,
         })
     }
     pub(crate) fn trace(&self) -> String {
         format!(
-            "LegacyDocumentState {{ scroll_x={}, scroll_y={}, focused_handle={}, focused_id={}, focused_tag={}, focused_input_type={}, focused_has_link={}, focused_is_password={}, focused_is_text_entry={}, focused_is_editable={}, focused_value={}, selected_text={}, selected_fragments={}, hovered_handle={}, active_transitions={}, pending_animation_events={}, next_wake_deadline_ms={}, title={} }}",
+            "LegacyDocumentState {{ scroll_x={}, scroll_y={}, focused_handle={}, focused_id={}, focused_tag={}, focused_input_type={}, focused_has_link={}, focused_is_password={}, focused_is_text_entry={}, focused_is_editable={}, focused_value={}, selected_text={}, selected_fragments={}, hovered_handle={}, active_transitions={}, pending_animation_events={}, next_wake_deadline_ms={}, title={}, history_index={}, history_length={} }}",
             format!("{}", &self.scroll_x),
             format!("{}", &self.scroll_y),
             match &self.focused_handle {
@@ -709,7 +717,9 @@ impl LegacyDocumentState {
                 Some(item) => format!("Some({})", format!("{}", item)),
                 None => "None".to_owned(),
             },
-            trace_str(&self.title)
+            trace_str(&self.title),
+            format!("{}", &self.history_index),
+            format!("{}", &self.history_length)
         )
     }
 }
@@ -1100,6 +1110,8 @@ pub struct LegacyPendingNavigation {
     pub replace: bool,
     /// Field `reload`.
     pub reload: bool,
+    /// Field `history_delta`.
+    pub history_delta: i32,
 }
 
 impl LegacyPendingNavigation {
@@ -1107,6 +1119,7 @@ impl LegacyPendingNavigation {
         w.write_str(&self.url, MAX_STRING_BYTES)?;
         w.write_bool(self.replace);
         w.write_bool(self.reload);
+        w.write_i32(self.history_delta);
         Ok(())
     }
     pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
@@ -1114,14 +1127,16 @@ impl LegacyPendingNavigation {
             url: r.read_str(MAX_STRING_BYTES)?.to_owned(),
             replace: r.read_bool()?,
             reload: r.read_bool()?,
+            history_delta: r.read_i32()?,
         })
     }
     pub(crate) fn trace(&self) -> String {
         format!(
-            "LegacyPendingNavigation {{ url={}, replace={}, reload={} }}",
+            "LegacyPendingNavigation {{ url={}, replace={}, reload={}, history_delta={} }}",
             trace_str(&self.url),
             format!("{}", &self.replace),
-            format!("{}", &self.reload)
+            format!("{}", &self.reload),
+            format!("{}", &self.history_delta)
         )
     }
 }
@@ -4796,6 +4811,8 @@ mod generated_tests {
                     pending_animation_events: true,
                     next_wake_deadline_ms: Some(-6),
                     title: "sample".to_owned(),
+                    history_index: 3,
+                    history_length: 3,
                 }),
             },
         ])

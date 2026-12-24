@@ -198,6 +198,17 @@ enum Waiter {
         x: i32,
         y: i32,
     },
+    /// A history traversal waiting to hear the child's current stack position.
+    HistoryProbe {
+        id: NavigationId,
+        delta: i32,
+        tx: ResultSender<NavigationId>,
+    },
+    /// A same-document history traversal running in the child.
+    HistoryStep {
+        id: NavigationId,
+        tx: ResultSender<NavigationId>,
+    },
 }
 
 /// An input event on its way through the page.
@@ -638,6 +649,10 @@ impl View {
                         .notify(Notice::ContextMenu(ContextMenuRequest { target, x, y }));
                 }
             }
+            Waiter::HistoryProbe { id, delta, tx } => {
+                self.history_probe_answer(id, delta, tx, result);
+            }
+            Waiter::HistoryStep { id, tx } => self.history_step_answer(id, tx, result),
         }
     }
 
@@ -960,5 +975,7 @@ fn empty_document_state() -> DocumentState {
         pending_animation_events: false,
         next_wake_deadline_ms: None,
         title: String::new(),
+        history_index: 0,
+        history_length: 1,
     }
 }

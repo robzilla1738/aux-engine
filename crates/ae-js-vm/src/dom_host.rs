@@ -21,6 +21,8 @@ pub struct PendingLocationNavigation {
     pub replace: bool,
     /// `true` for `location.reload()`.
     pub reload: bool,
+    /// Nonzero when a history traversal leaves this document's history stack.
+    pub history_delta: i32,
 }
 
 /// Spec: WHATWG HTML §4.2.4.11 ("Link type `stylesheet`").

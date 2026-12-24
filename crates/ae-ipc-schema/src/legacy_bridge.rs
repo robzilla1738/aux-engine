@@ -250,6 +250,8 @@ fn to_dom_result(result: &DomResult) -> v5::LegacyDomResult {
             pending_animation_events: s.pending_animation_events,
             next_wake_deadline_ms: s.next_wake_deadline_ms,
             title: s.title.clone(),
+            history_index: s.history_index,
+            history_length: s.history_length,
         }),
         DomResult::Focus {
             focused,
@@ -306,6 +308,7 @@ fn to_dom_result(result: &DomResult) -> v5::LegacyDomResult {
                 url: p.url.clone(),
                 replace: p.replace,
                 reload: p.reload,
+                history_delta: p.history_delta,
             }))
         }
     }
@@ -332,6 +335,8 @@ fn from_dom_result(result: v5::LegacyDomResult) -> Result<DomResult, WireError> 
             pending_animation_events: s.pending_animation_events,
             next_wake_deadline_ms: s.next_wake_deadline_ms,
             title: s.title,
+            history_index: s.history_index,
+            history_length: s.history_length,
         }),
         v5::LegacyDomResult::Focus(f) => DomResult::Focus {
             focused: f.focused,
@@ -380,6 +385,7 @@ fn from_dom_result(result: v5::LegacyDomResult) -> Result<DomResult, WireError> 
                 url: p.url,
                 replace: p.replace,
                 reload: p.reload,
+                history_delta: p.history_delta,
             }),
         },
     })

@@ -224,6 +224,8 @@ fn bmp(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 pub(crate) struct Server {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
+    /// Methods of requests that arrived, with their paths.
+    methods: Arc<Mutex<Vec<(String, String)>>>,
     /// Paths that arrived with a cookie.
     cookies: Arc<Mutex<Vec<String>>>,
 }
@@ -236,6 +238,8 @@ impl Server {
         let port = listener.local_addr()?.port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let method_record = Arc::clone(&methods);
         let cookies = Arc::new(Mutex::new(Vec::new()));
         let cookie_record = Arc::clone(&cookies);
         let answer = Arc::new(answer);
@@ -243,13 +247,19 @@ impl Server {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let record = Arc::clone(&record);
+                let method_record = Arc::clone(&method_record);
                 let cookie_record = Arc::clone(&cookie_record);
                 let answer = Arc::clone(&answer);
                 std::thread::spawn(move || {
                     let text = read_request(&mut stream);
-                    let path = text.split(' ').nth(1).unwrap_or_default().to_owned();
+                    let mut words = text.split(' ');
+                    let method = words.next().unwrap_or_default().to_owned();
+                    let path = words.next().unwrap_or_default().to_owned();
                     if let Ok(mut seen) = record.lock() {
                         seen.push(path.clone());
+                    }
+                    if let Ok(mut seen) = method_record.lock() {
+                        seen.push((method, path.clone()));
                     }
                     if text.to_ascii_lowercase().contains("\r\ncookie:")
                         && let Ok(mut cookies) = cookie_record.lock()
@@ -276,6 +286,7 @@ impl Server {
         Ok(Self {
             port,
             seen,
+            methods,
             cookies,
         })
     }
@@ -294,6 +305,13 @@ impl Server {
         self.seen
             .lock()
             .is_ok_and(|seen| seen.iter().any(|request| request == path))
+    }
+
+    pub(crate) fn saw_method(&self, method: &str, path: &str) -> bool {
+        self.methods.lock().is_ok_and(|seen| {
+            seen.iter()
+                .any(|(seen_method, seen_path)| seen_method == method && seen_path == path)
+        })
     }
 }
 

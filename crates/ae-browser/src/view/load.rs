@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use ae_ipc_schema::{DomOp, DomResult};
 use ae_kernel::DocumentLoader;
 use ae_net::partition::NetworkPartitionKey;
 use ae_page::load::net_loader::NetworkProfile;
@@ -15,7 +16,7 @@ use super::{
     IsolatedSession, IsolationMode, LOAD_DEADLINE, LoadEvent, Navigation, NavigationId,
     NavigationRequest, NewWindowRequest, Notice, Outcome, PageState, PendingNavigation, Rendering,
     Reply, ResultSender, Url, Verdict, View, ViewCommand, Waiter, empty_document_state, endpoint,
-    failed, fetch_document, is_fragment_navigation, site_of, system_font_bundle,
+    failed, fetch_document, is_fragment_navigation, site_of, system_font_bundle, unexpected,
 };
 
 impl View {
@@ -158,6 +159,86 @@ impl View {
         delta: i32,
         tx: ResultSender<NavigationId>,
     ) {
+        if delta == 0 || self.session.is_none() {
+            return self.traverse_document(id, delta, tx);
+        }
+        let now = i64::try_from(self.page_time()).unwrap_or(i64::MAX);
+        let submitted = self.submit(|session, trace| {
+            session.submit_dom(
+                session.root_frame(),
+                DomOp::State { now_ms: now },
+                trace,
+                Instant::now(),
+            )
+        });
+        match submitted {
+            Ok(request_id) => {
+                self.waiting
+                    .insert(request_id, Waiter::HistoryProbe { id, delta, tx });
+            }
+            Err(error) => tx.send(Err(error)),
+        }
+    }
+
+    /// Checks the child's session history before choosing between a
+    /// same-document traversal and a document load.
+    pub(super) fn history_probe_answer(
+        &mut self,
+        id: NavigationId,
+        delta: i32,
+        tx: ResultSender<NavigationId>,
+        result: Result<Outcome, EmbedError>,
+    ) {
+        let state = match result {
+            Ok(Outcome::Dom(DomResult::State(state))) => state,
+            other => {
+                tx.send(Err(unexpected(other)));
+                return;
+            }
+        };
+        self.set_document_state(state);
+        let target = i64::from(self.document.history_index) + i64::from(delta);
+        let stays = target >= 0 && target < i64::from(self.document.history_length);
+        if !stays {
+            self.traverse_document(id, delta, tx);
+            return;
+        }
+        let script = format!("(function(){{history.go({delta});return String(location.href);}})()");
+        let submitted = self.submit(|session, trace| {
+            session.submit_eval(session.root_frame(), &script, trace, Instant::now())
+        });
+        match submitted {
+            Ok(request_id) => {
+                self.waiting
+                    .insert(request_id, Waiter::HistoryStep { id, tx });
+            }
+            Err(error) => tx.send(Err(error)),
+        }
+    }
+
+    /// Presents the result of a same-document history traversal.
+    pub(super) fn history_step_answer(
+        &mut self,
+        id: NavigationId,
+        tx: ResultSender<NavigationId>,
+        result: Result<Outcome, EmbedError>,
+    ) {
+        match result {
+            Ok(Outcome::Eval(outcome)) => {
+                if let Some(frame) = &outcome.frame {
+                    self.present(frame);
+                }
+                self.last_change = Instant::now();
+                self.set_location(&outcome.value);
+                tx.send(Ok(id));
+                self.refresh_state();
+            }
+            other => tx.send(Err(unexpected(other))),
+        }
+    }
+
+    /// Steps through the browser's document history.
+    fn traverse_document(&mut self, id: NavigationId, delta: i32, tx: ResultSender<NavigationId>) {
         match self.history_entry(delta) {
             Some((position, request)) => self.ask_about(Navigation {
                 id,
@@ -192,6 +273,11 @@ impl View {
     /// Follows what the page's own script asked for.
     pub(super) fn page_navigates(&mut self, pending: &PendingNavigation) {
         let id = self.next_navigation();
+        if pending.history_delta != 0 {
+            let (_, tx) = crate::contract::PendingResult::pair();
+            self.traverse(id, pending.history_delta, tx);
+            return;
+        }
         if pending.reload {
             let (_, tx) = crate::contract::PendingResult::pair();
             self.traverse(id, 0, tx);

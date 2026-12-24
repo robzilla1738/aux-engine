@@ -464,6 +464,8 @@ fuzz_target!(|data: &[u8]| {
                                 Some(cur.u64().cast_signed())
                             },
                             title: cur.string(4096),
+                            history_index: cur.u32(),
+                            history_length: cur.u32(),
                         },
                     ),
                     1 => ae_ipc_schema::generated::legacy_v5::LegacyDomResult::Focus(
@@ -551,6 +553,7 @@ fuzz_target!(|data: &[u8]| {
                                     url: cur.string(4096),
                                     replace: (cur.byte() & 1) != 0,
                                     reload: (cur.byte() & 1) != 0,
+                                    history_delta: cur.u32().cast_signed(),
                                 },
                             )
                         },

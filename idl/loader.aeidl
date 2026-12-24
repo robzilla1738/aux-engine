@@ -8,6 +8,8 @@ import types;
 interface Loader @id(3) @version(1) {
     /// Maximum UTF-8 bytes in a request or redirect URL.
     const MAX_URL_BYTES = 65536;
+    /// Maximum UTF-8 bytes in an HTTP method token.
+    const MAX_METHOD_BYTES = 256;
     /// Maximum UTF-8 bytes in a single HTTP header name.
     const MAX_HEADER_NAME_BYTES = 256;
     /// Maximum UTF-8 bytes in a single HTTP header value.
@@ -45,6 +47,8 @@ interface Loader @id(3) @version(1) {
         Options = 5,
         /// `PATCH`.
         Patch = 6,
+        /// Any other valid HTTP method token.
+        Custom(string[MAX_METHOD_BYTES]) = 7,
     }
 
     /// Fetch request destination.

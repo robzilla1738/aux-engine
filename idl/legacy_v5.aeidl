@@ -114,6 +114,8 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
         pending_animation_events: bool,
         next_wake_deadline_ms: option<i64>,
         title: string[MAX_STRING_BYTES],
+        history_index: u32,
+        history_length: u32,
     }
 
     struct LegacyFocusReq {
@@ -176,6 +178,7 @@ interface LegacyV5 @id(13) @version(5) @legacy_header {
         url: string[MAX_STRING_BYTES],
         replace: bool,
         reload: bool,
+        history_delta: i32,
     }
 
     enum LegacyFocusAction {

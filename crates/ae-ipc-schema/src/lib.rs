@@ -401,6 +401,10 @@ pub struct DocumentState {
     pub next_wake_deadline_ms: Option<i64>,
     /// Document title text, empty when absent.
     pub title: String,
+    /// Current index in the same-document session history stack.
+    pub history_index: u32,
+    /// Number of entries in the same-document session history stack.
+    pub history_length: u32,
 }
 
 /// Focus operation sent to the child document.
@@ -544,6 +548,8 @@ pub struct PendingNavigation {
     pub replace: bool,
     /// Whether `location.reload` requested a reload.
     pub reload: bool,
+    /// Nonzero when `history.back`/`forward`/`go` crosses this document's stack.
+    pub history_delta: i32,
 }
 
 /// One contenteditable edit command.
@@ -1805,6 +1811,8 @@ mod tests {
                     pending_animation_events: false,
                     next_wake_deadline_ms: Some(100),
                     title: "Example".to_owned(),
+                    history_index: 0,
+                    history_length: 1,
                 }),
             },
             RendererToKernel::DomDone {
@@ -1880,6 +1888,7 @@ mod tests {
                         url: "https://example.org/next".to_owned(),
                         replace: false,
                         reload: true,
+                        history_delta: 0,
                     }),
                 },
             },

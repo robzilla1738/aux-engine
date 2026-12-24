@@ -699,6 +699,22 @@ impl Realm {
         Ok(())
     }
 
+    /// The current same-document session history position and length.
+    ///
+    /// # Errors
+    /// Returns [`VmError`] when the interpreter cannot read the realm state.
+    pub fn history_position(&mut self) -> Result<(u32, u32), VmError> {
+        self.with_interp(|vm| {
+            let (index, length) = vm
+                .history_position_inner()
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            Ok((
+                u32::try_from(index).unwrap_or(u32::MAX),
+                u32::try_from(length).unwrap_or(u32::MAX),
+            ))
+        })
+    }
+
     /// Sets the embedder base URL that relative `new URL(input)` resolves
     /// against (WHATWG URL §6.1.1, "base URL"). An empty string clears it, and
     /// every `URL` and `URLSearchParams` object later created observes it.

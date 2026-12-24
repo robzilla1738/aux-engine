@@ -804,6 +804,14 @@ impl Session {
         self.realm.has_animation_event_listeners()
     }
 
+    /// The current same-document session history position and length.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot read its history state.
+    pub fn history_position(&mut self) -> Result<(u32, u32), SessionError> {
+        self.realm.history_position().map_err(SessionError::Realm)
+    }
+
     /// Dispatches a batch of CSS `@keyframes` animation lifecycle events
     /// (`animationstart`, `animationiteration`, `animationend`,
     /// `animationcancel`) in a single interpreter epoch (CSS Animations 1 §4.2).

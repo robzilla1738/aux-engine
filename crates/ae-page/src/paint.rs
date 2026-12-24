@@ -206,7 +206,7 @@ pub(crate) fn rasterize_document_image(
     frames: &HashMap<NodeSlot, LoadedFrame>,
     caches: &mut PageRenderCaches,
 ) -> Result<(ae_raster::Image, PhysicalRect, f64, RenderDiagnostics), RenderError> {
-    let (image, layout_root, scrollable_height, diagnostics, _) =
+    let (image, layout_root, scrollable_height, diagnostics, _, _) =
         rasterize_document_image_with_glyph_cache(document, base, loader, frames, caches, None)?;
     Ok((image, layout_root, scrollable_height, diagnostics))
 }
@@ -219,7 +219,17 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
     frames: &HashMap<NodeSlot, LoadedFrame>,
     caches: &mut PageRenderCaches,
     glyph_cache: Option<&mut Option<GlyphText>>,
-) -> Result<(ae_raster::Image, PhysicalRect, f64, RenderDiagnostics, u64), RenderError> {
+) -> Result<
+    (
+        ae_raster::Image,
+        PhysicalRect,
+        f64,
+        RenderDiagnostics,
+        u64,
+        Vec<(NodeSlot, String, bool)>,
+    ),
+    RenderError,
+> {
     let (layout, scroll) = layout_with_clamped_scroll(document, base, loader, frames, caches)?;
     let PageLayout {
         cascade,
@@ -268,6 +278,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         frames,
         caches.brokered_fonts.as_ref(),
     )?;
+    let image_loads = std::mem::take(&mut image_store.img_loads);
     let resource_sig = compute_resource_signature(
         &cascade,
         &fonts,
@@ -390,6 +401,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         scrollable_height,
         diagnostics,
         resource_sig,
+        image_loads,
     ))
 }
 /// Set of rendered Unicode scalar values present in a document and its CSS

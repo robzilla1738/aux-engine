@@ -1197,3 +1197,219 @@ fn a_panicking_delegate_does_not_stop_later_callbacks() -> TestResult {
     );
     Ok(())
 }
+
+fn wait_for_pixel_change(
+    sink: &support::Sink,
+    x: usize,
+    y: usize,
+    initial: [u8; 3],
+) -> Result<[u8; 3], Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let frame = sink.last()?;
+        let pixel = pixel(&frame, x, y)?;
+        if pixel != initial {
+            return Ok(pixel);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("pixel at ({x}, {y}) stayed {initial:?} for 10s").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn css_keyframe_animations_advance_without_callbacks() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, sink) = fixture.view()?;
+    navigate(
+        &view,
+        "data:text/html,<style>@keyframes fade{from{opacity:1}to{opacity:0}}\
+         body{margin:0;background:rgb(255,255,255)}\
+         div{width:100px;height:100px;background:rgb(255,0,0);\
+         animation:fade 2000ms linear infinite alternate}</style><body><div></div></body>",
+    )?;
+    let initial = {
+        let frame = sink.last()?;
+        pixel(&frame, 10, 10)?
+    };
+    assert!(
+        initial[0] == 255 && initial[1] < 128 && initial[2] < 128,
+        "the red box is painted before the animation finishes: {initial:?}"
+    );
+    let changed = wait_for_pixel_change(&sink, 10, 10, initial)?;
+    assert_ne!(changed, initial, "a CSS animation advances the frame");
+    Ok(())
+}
+
+#[test]
+fn css_transitions_repaint_as_the_timeline_advances() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, sink) = fixture.view()?;
+    navigate(
+        &view,
+        "data:text/html,<body style=\"margin:0;background:rgb(255,255,255)\">\
+         <div id=box style=\"width:100px;height:100px;background:rgb(255,0,0);\
+         transition:opacity 2000ms linear\"></div></body>",
+    )?;
+    let initial = [255, 0, 0];
+    let frame = sink.last()?;
+    assert_eq!(pixel(&frame, 10, 10)?, initial);
+    evaluate(&view, "document.getElementById('box').style.opacity = '0'")?;
+    let changed = wait_for_pixel_change(&sink, 10, 10, initial)?;
+    assert_ne!(changed, initial, "a CSS transition repaints while it runs");
+    Ok(())
+}
+
+#[test]
+fn custom_http_methods_reach_the_server() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/page" => Response::html("<!doctype html><title>methods</title>"),
+        "/method" => Response::new("text/plain", "custom ok"),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/page"))?;
+    evaluate(
+        &view,
+        "fetch('/method', { method: 'PROPFIND' })\
+           .then(r => r.text())\
+           .then(t => globalThis.METHOD = t, e => globalThis.METHOD = 'error:' + e);",
+    )?;
+    assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+    assert_eq!(evaluate(&view, "globalThis.METHOD")?, "custom ok");
+    assert!(
+        server.saw_method("PROPFIND", "/method"),
+        "the custom method reached the server"
+    );
+    Ok(())
+}
+
+fn history_server() -> Result<Server, Box<dyn std::error::Error>> {
+    Server::start(|path| match path {
+        "/one" => Response::html(
+            "<!doctype html><title>one</title><body><script>globalThis.DOC = 'one';</script></body>",
+        ),
+        "/two" => Response::html(
+            "<!doctype html><title>two</title><body><script>globalThis.DOC = 'two';\
+             globalThis.POPS = []; addEventListener('popstate', () => POPS.push(location.pathname));\
+             </script></body>",
+        ),
+        _ => Response::missing(),
+    })
+}
+
+#[test]
+fn back_after_push_state_traverses_the_same_document_first() -> TestResult {
+    let server = history_server()?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/one"))?;
+    assert_eq!(evaluate(&view, "globalThis.DOC")?, "one");
+    navigate(&view, &server.url("/two"))?;
+    assert_eq!(evaluate(&view, "globalThis.DOC")?, "two");
+    evaluate(&view, "history.pushState({ route: 'a' }, '', '/two/a')")?;
+    assert_eq!(evaluate(&view, "location.pathname")?, "/two/a");
+
+    let back = view.go_back();
+    within(Duration::from_secs(30), move || back.wait())??;
+    assert_eq!(evaluate(&view, "location.pathname")?, "/two");
+    assert_eq!(evaluate(&view, "globalThis.DOC")?, "two");
+    assert_eq!(evaluate(&view, "globalThis.POPS.join()")?, "/two");
+
+    let forward = view.go_forward();
+    within(Duration::from_secs(30), move || forward.wait())??;
+    assert_eq!(evaluate(&view, "location.pathname")?, "/two/a");
+    assert_eq!(evaluate(&view, "globalThis.DOC")?, "two");
+
+    let back = view.go_back();
+    within(Duration::from_secs(30), move || back.wait())??;
+    let back = view.go_back();
+    within(Duration::from_secs(30), move || back.wait())??;
+    assert_eq!(evaluate(&view, "location.pathname")?, "/one");
+    assert_eq!(evaluate(&view, "globalThis.DOC")?, "one");
+    assert_eq!(evaluate(&view, "document.title")?, "one");
+    Ok(())
+}
+
+#[test]
+fn page_history_back_moves_through_same_document_and_document_entries() -> TestResult {
+    let server = history_server()?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/one"))?;
+    navigate(&view, &server.url("/two"))?;
+    evaluate(&view, "history.back()")?;
+    assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+    assert_eq!(evaluate(&view, "location.pathname")?, "/one");
+    assert_eq!(evaluate(&view, "globalThis.DOC")?, "one");
+
+    navigate(&view, &server.url("/two"))?;
+    evaluate(&view, "history.pushState({}, '', '/two/a')")?;
+    evaluate(&view, "history.back()")?;
+    assert_eq!(evaluate(&view, "location.pathname")?, "/two");
+    assert_eq!(evaluate(&view, "globalThis.DOC")?, "two");
+    assert_eq!(evaluate(&view, "globalThis.POPS.join()")?, "/two");
+    Ok(())
+}
+
+#[test]
+fn images_and_stylesheets_fire_load_and_error_events() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/page" => Response::html(
+            "<!doctype html><head><script>globalThis.EVENTS = [];</script>\
+             <link id=oklink rel=stylesheet href=/sheet.css \
+               onload=\"EVENTS.push('link-load')\" onerror=\"EVENTS.push('link-bad')\">\
+             <link id=badlink rel=stylesheet href=/missing.css \
+               onload=\"EVENTS.push('link-wrong')\" onerror=\"EVENTS.push('link-error')\">\
+             </head><body style=margin:0>\
+             <img id=okimg src=/dot.png onload=\"EVENTS.push('img-load')\" onerror=\"EVENTS.push('img-bad')\">\
+             <img id=badimg src=/missing.png onload=\"EVENTS.push('img-wrong')\" onerror=\"EVENTS.push('img-error')\">\
+             </body>",
+        ),
+        "/sheet.css" => Response::new("text/css", "body{color:rgb(0,0,0)}"),
+        "/dot.png" => Response::png([0, 0, 255, 255]),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/page"))?;
+    evaluate(
+        &view,
+        "var d = document.createElement('img');\
+         d.src = '/dot.png';\
+         d.onload = () => EVENTS.push('dyn-img-load');\
+         d.onerror = () => EVENTS.push('dyn-img-bad');\
+         document.body.appendChild(d);\
+         var l = document.createElement('link');\
+         l.rel = 'stylesheet';\
+         l.href = '/missing.css';\
+         l.onload = () => EVENTS.push('dyn-link-wrong');\
+         l.onerror = () => EVENTS.push('dyn-link-error');\
+         document.head.appendChild(l);",
+    )?;
+    assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+    let events = evaluate(&view, "EVENTS.join(',')")?;
+    for expected in [
+        "img-load",
+        "img-error",
+        "link-load",
+        "link-error",
+        "dyn-img-load",
+        "dyn-link-error",
+    ] {
+        assert!(events.contains(expected), "missing {expected}: {events}");
+    }
+    for wrong in [
+        "img-bad",
+        "img-wrong",
+        "link-bad",
+        "link-wrong",
+        "dyn-img-bad",
+        "dyn-link-wrong",
+    ] {
+        assert!(!events.contains(wrong), "unexpected {wrong}: {events}");
+    }
+    Ok(())
+}

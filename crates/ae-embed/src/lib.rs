@@ -417,6 +417,41 @@ impl Embed {
         self.storage_runtime = runtime;
     }
 
+    /// Fires a trusted `load` event at `slot`, as a fetched subresource does.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Session`] when the event dispatch or a handler
+    /// fails.
+    pub fn fire_element_load(&mut self, slot: NodeSlot) -> Result<(), EmbedError> {
+        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+        let result = self
+            .session
+            .fire_element_load(node_handle(slot))
+            .map_err(EmbedError::Session);
+        self.session.set_instruction_fuel(u64::MAX);
+        if self.script_loader.0.is_some() {
+            let _ = self.drain_dynamic_scripts();
+        } else {
+            let _ = self.drain_dynamic_links();
+        }
+        result
+    }
+
+    /// Fires a trusted `error` event at `slot`, as a failed subresource does.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Session`] when the event dispatch or a handler
+    /// fails.
+    pub fn fire_element_error(&mut self, slot: NodeSlot) -> Result<(), EmbedError> {
+        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+        let result = self
+            .session
+            .fire_element_error(node_handle(slot))
+            .map_err(EmbedError::Session);
+        self.session.set_instruction_fuel(u64::MAX);
+        result
+    }
+
     /// Returns the active Web Storage context for this session, if a URL base
     /// has been installed.
     #[must_use]
@@ -1129,6 +1164,14 @@ impl Embed {
             let _ = self.drain_dynamic_links();
         }
         Ok(allowed)
+    }
+
+    /// The current same-document session history position and length.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the realm cannot read its history state.
+    pub fn history_position(&mut self) -> Result<(u32, u32), EmbedError> {
+        self.session.history_position().map_err(EmbedError::Session)
     }
 
     /// Traverses the realm's same-document `window.history` session stack by
@@ -2646,6 +2689,7 @@ mod tests {
                 url: "https://app.example/next".to_owned(),
                 replace: false,
                 reload: false,
+                history_delta: 0,
             })
         );
         assert_eq!(embed.take_pending_navigation(), None);
@@ -2663,6 +2707,7 @@ mod tests {
                 url: "https://docs.example/guide".to_owned(),
                 replace: true,
                 reload: false,
+                history_delta: 0,
             })
         );
 
@@ -2676,6 +2721,7 @@ mod tests {
                 url: "https://app.example/next".to_owned(),
                 replace: true,
                 reload: true,
+                history_delta: 0,
             })
         );
         Ok(())

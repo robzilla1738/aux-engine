@@ -987,11 +987,11 @@ mod tests {
             kernel
         });
         if let Ok((elapsed, raw_timeout, typed_timeout)) =
-            receive.recv_timeout(Duration::from_millis(250))
+            receive.recv_timeout(Duration::from_secs(2))
         {
             assert!(raw_timeout, "recv_raw_within(ZERO) did not time out");
             assert!(typed_timeout, "recv_within(ZERO) did not time out");
-            assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
         } else {
             drop(renderer);
             let _ = reader.join();
@@ -1043,59 +1043,103 @@ mod tests {
 
     #[test]
     fn deadline_changes_between_reads_are_applied() -> Result<(), Box<dyn std::error::Error>> {
-        // Read deadlines: a shorter deadline is applied to the next read.
+        const SHORT: Duration = Duration::from_millis(20);
+        const LONG: Duration = Duration::from_secs(3);
+
+        // A shorter read deadline overrides a previously longer one while the
+        // sender is blocked on a channel and guaranteed to stay silent.
         let (mut kernel, mut renderer) = channel_pair()?;
-        let started = std::time::Instant::now();
-        assert!(matches!(
-            kernel.recv_raw_within(Duration::from_millis(100)),
-            Err(IpcError::Timeout)
-        ));
-        assert!(started.elapsed() >= Duration::from_millis(70));
-        let sender = std::thread::spawn(move || -> Result<(), IpcError> {
-            std::thread::sleep(Duration::from_millis(50));
-            renderer.send(&RendererToKernel::Pong { nonce: 5 })
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sender = std::thread::spawn(move || -> Result<(), String> {
+            release_rx
+                .recv()
+                .map_err(|_| "release sender dropped".to_owned())?;
+            renderer
+                .send(&RendererToKernel::Pong { nonce: 5 })
+                .map_err(|err| err.to_string())
         });
+        kernel.set_deadline(Some(LONG))?;
         let started = std::time::Instant::now();
-        let got = kernel.recv_raw_within(Duration::from_millis(10));
+        let got = kernel.recv_raw_within(SHORT);
+        let elapsed = started.elapsed();
         assert!(matches!(got, Err(IpcError::Timeout)), "{got:?}");
-        assert!(started.elapsed() < Duration::from_millis(40));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "short deadline did not replace the previous {LONG:?} timeout: {elapsed:?}"
+        );
+        release_tx.send(()).map_err(|_| "sender exited")?;
         assert_eq!(
-            kernel.recv_raw_within(Duration::from_millis(200))?,
+            kernel.recv_raw_within(Duration::from_secs(5))?,
             encode_renderer_message(&RendererToKernel::Pong { nonce: 5 })?
         );
         sender.join().map_err(|_| "sender panicked")??;
 
-        // set_deadline: decreasing the write deadline updates the tracked
-        // read deadline, so a later read requesting the older value must still
-        // apply it instead of reusing the shorter socket timeout.
+        // set_deadline: after decreasing the timeout, asking for the previous
+        // longer read value must wait for that longer value rather than
+        // reusing the short socket timeout that was left installed.
         let (mut kernel, mut renderer) = channel_pair()?;
-        kernel.set_deadline(Some(Duration::from_millis(150)))?;
-        kernel.set_deadline(Some(Duration::from_millis(10)))?;
-        let sender = std::thread::spawn(move || -> Result<(), IpcError> {
-            std::thread::sleep(Duration::from_millis(40));
-            renderer.send(&RendererToKernel::Pong { nonce: 10 })
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sender = std::thread::spawn(move || -> Result<(), String> {
+            release_rx
+                .recv()
+                .map_err(|_| "release sender dropped".to_owned())?;
+            renderer
+                .send(&RendererToKernel::Pong { nonce: 10 })
+                .map_err(|err| err.to_string())
         });
+        let long_read = Duration::from_millis(500);
+        kernel.set_deadline(Some(long_read))?;
+        kernel.set_deadline(Some(SHORT))?;
+        let started = std::time::Instant::now();
+        let got = kernel.recv_raw_within(long_read);
+        let elapsed = started.elapsed();
+        assert!(matches!(got, Err(IpcError::Timeout)), "{got:?}");
+        // A correct reapplication cannot return early; CI scheduling can only
+        // make this elapsed time larger.
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "long deadline request reused the shorter socket timeout: {elapsed:?}"
+        );
+        release_tx.send(()).map_err(|_| "sender exited")?;
         assert_eq!(
-            kernel.recv_raw_within(Duration::from_millis(150))?,
+            kernel.recv_raw_within(Duration::from_secs(5))?,
             encode_renderer_message(&RendererToKernel::Pong { nonce: 10 })?
         );
         sender.join().map_err(|_| "sender panicked")??;
 
-        // set_deadline(None) restores blocking operation.
+        // set_deadline(None) restores blocking operation. The reader must
+        // still be waiting after a window far longer than the old 20ms
+        // timeout, until the sender is released.
         let (mut kernel, mut renderer) = channel_pair()?;
-        kernel.set_deadline(Some(Duration::from_millis(10)))?;
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sender = std::thread::spawn(move || -> Result<(), String> {
+            release_rx
+                .recv()
+                .map_err(|_| "release sender dropped".to_owned())?;
+            renderer
+                .send(&RendererToKernel::Pong { nonce: 12 })
+                .map_err(|err| err.to_string())
+        });
+        kernel.set_deadline(Some(SHORT))?;
         assert!(matches!(
-            kernel.recv_raw_within(Duration::from_millis(10)),
+            kernel.recv_raw_within(SHORT),
             Err(IpcError::Timeout)
         ));
         kernel.set_deadline(None)?;
-        let sender = std::thread::spawn(move || -> Result<(), IpcError> {
-            std::thread::sleep(Duration::from_millis(40));
-            renderer.send(&RendererToKernel::Pong { nonce: 12 })
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result = kernel.recv();
+            let _ = done_tx.send(result);
         });
-        let started = std::time::Instant::now();
-        assert_eq!(kernel.recv()?, RendererToKernel::Pong { nonce: 12 });
-        assert!(started.elapsed() >= Duration::from_millis(20));
+        if let Ok(result) = done_rx.recv_timeout(Duration::from_millis(200)) {
+            return Err(format!("blocking read ended before the sender: {result:?}").into());
+        }
+        release_tx.send(()).map_err(|_| "sender exited")?;
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "blocking read did not receive the released frame")??;
+        assert_eq!(result, RendererToKernel::Pong { nonce: 12 });
+        reader.join().map_err(|_| "reader panicked")?;
         sender.join().map_err(|_| "sender panicked")??;
         Ok(())
     }

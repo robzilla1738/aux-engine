@@ -961,12 +961,10 @@ impl DurableStore {
             self.frozen_overlays.push(previous);
         }
         for op in ops {
-            let old_len = match &op {
-                WalOp::Delete(key) | WalOp::PutInline(key, _) | WalOp::PutBlob(key, _) => self
-                    .current_value_len(key)
-                    .ok()
-                    .flatten()
-                    .map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX)),
+            let old = match &op {
+                WalOp::Delete(key) | WalOp::PutInline(key, _) | WalOp::PutBlob(key, _) => {
+                    self.current_value_len(key)
+                }
             };
             let (key, value) = match op {
                 WalOp::Delete(key) => (key, OverlayValue::Delete),
@@ -978,7 +976,12 @@ impl DurableStore {
                     (key, OverlayValue::Put(StoredValue::Blob(blob_ref)))
                 }
             };
-            self.account_overlay_op(&key, &value);
+            let old_len = old
+                .as_ref()
+                .ok()
+                .and_then(|len| *len)
+                .map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX));
+            self.account_overlay_op(&key, &value, &old);
             let value_bytes = match &value {
                 OverlayValue::Delete => old_len,
                 OverlayValue::Put(StoredValue::Inline(bytes)) => bytes.len(),
@@ -998,8 +1001,13 @@ impl DurableStore {
     /// Keeps the logical byte count current as one entry is replaced, so reading
     /// it never walks the overlay. A failed lookup leaves the count marked
     /// stale, and [`Self::bytes`] recomputes it.
-    fn account_overlay_op(&mut self, key: &[u8], value: &OverlayValue) {
-        let Ok(old) = self.current_value_len(key) else {
+    fn account_overlay_op(
+        &mut self,
+        key: &[u8],
+        value: &OverlayValue,
+        old: &Result<Option<u64>, KvError>,
+    ) {
+        let Ok(old) = old else {
             self.overlay_dirty_bytes_cache = true;
             return;
         };
@@ -1007,7 +1015,7 @@ impl DurableStore {
         if let Some(old_len) = old {
             self.cached_logical_bytes = self
                 .cached_logical_bytes
-                .saturating_sub(key_len.saturating_add(old_len));
+                .saturating_sub(key_len.saturating_add(*old_len));
         }
         if let OverlayValue::Put(new) = value {
             self.cached_logical_bytes = self
@@ -1877,6 +1885,137 @@ mod tests {
         assert_eq!(blob_file_count(&dir.path)?, 0);
         Ok(())
     }
+    fn wal_segment_paths(dir: &Path) -> Result<Vec<PathBuf>, KvError> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|error| io_error(&error))? {
+            let entry = entry.map_err(|error| io_error(&error))?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with("wal-")
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+            {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn seed_forty_frames(dir: &TempDir) -> Result<(), KvError> {
+        let opts = DurableOptions {
+            wal_segment_bytes: 4_096,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir.path, opts)?;
+        for i in 0..40u32 {
+            let mut value = vec![0x61u8; 320];
+            value[0] = u8::try_from(i).unwrap_or(0);
+            put(&mut store, &i.to_be_bytes(), &value)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_length_in_a_non_final_segment_is_corrupt() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-nonfinal-len");
+        seed_forty_frames(&dir)?;
+        let segments = wal_segment_paths(&dir.path)?;
+        assert!(segments.len() >= 2, "expected multiple WAL segments");
+        assert!(
+            fs::metadata(&segments[1]).map_err(|e| io_error(&e))?.len() > 0,
+            "expected a later non-empty segment"
+        );
+        let mut raw = fs::read(&segments[0]).map_err(|e| io_error(&e))?;
+        let last_frame = raw
+            .windows(4)
+            .enumerate()
+            .filter(|(_, magic)| *magic == b"AEW2")
+            .map(|(at, _)| at)
+            .next_back()
+            .ok_or(KvError::Corrupt)?;
+        raw[last_frame + 20..last_frame + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&segments[0], &raw).map_err(|e| io_error(&e))?;
+        let later_len = fs::metadata(&segments[1]).map_err(|e| io_error(&e))?.len();
+        assert_eq!(DurableStore::open(&dir.path).err(), Some(KvError::Corrupt));
+        assert_eq!(
+            fs::metadata(&segments[1]).map_err(|e| io_error(&e))?.len(),
+            later_len
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_clean_rotation_with_an_empty_trailing_segment_reopens() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-empty-tail");
+        let opts = DurableOptions {
+            wal_segment_bytes: 4_096,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir.path, opts)?;
+        let value = vec![3u8; 3_000];
+        put(&mut store, b"a", &value)?;
+        put(&mut store, b"b", &value)?;
+        drop(store);
+        let segments = wal_segment_paths(&dir.path)?;
+        assert!(segments.len() >= 2, "expected rotation to create a segment");
+        let last = segments.last().ok_or(KvError::Corrupt)?;
+        assert_eq!(
+            fs::metadata(last).map_err(|e| io_error(&e))?.len(),
+            0,
+            "rotation leaves an empty active segment"
+        );
+        let mut reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.revision(), 2);
+        assert_eq!(
+            reopened.snapshot().try_get(b"a")?.as_deref(),
+            Some(value.as_slice())
+        );
+        put(&mut reopened, b"c", b"inline")?;
+        drop(reopened);
+        let again = DurableStore::open(&dir.path)?;
+        assert_eq!(again.revision(), 3);
+        assert_eq!(
+            again.snapshot().try_get(b"b")?.as_deref(),
+            Some(value.as_slice())
+        );
+        assert_eq!(
+            again.snapshot().try_get(b"c")?.as_deref(),
+            Some(b"inline".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_final_segment_before_an_empty_segment_recovers_the_prefix() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-torn-with-empty");
+        let opts = DurableOptions {
+            wal_segment_bytes: 4_096,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir.path, opts)?;
+        let value = vec![4u8; 4_096];
+        put(&mut store, b"a", &value)?;
+        drop(store);
+        let segments = wal_segment_paths(&dir.path)?;
+        assert!(segments.len() >= 2, "expected an empty rotated segment");
+        let first = &segments[0];
+        let original = fs::read(first).map_err(|e| io_error(&e))?;
+        let mut torn = original.clone();
+        torn.extend_from_slice(&original[..12]);
+        fs::write(first, &torn).map_err(|e| io_error(&e))?;
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.revision(), 1);
+        assert_eq!(
+            reopened.snapshot().try_get(b"a")?.as_deref(),
+            Some(value.as_slice())
+        );
+        Ok(())
+    }
+
     #[test]
     fn deleting_a_large_blob_counts_toward_the_checkpoint_threshold() -> Result<(), KvError> {
         let dir = TempDir::new("delete-charge");

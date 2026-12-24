@@ -757,8 +757,8 @@ impl<'gc> Interp<'gc> {
                 };
                 if cut {
                     self.idb.cut = true;
-                    let _ = self.idb_checkpoint();
                 }
+                let _ = self.idb_checkpoint();
                 return Err(fail);
             }
         }

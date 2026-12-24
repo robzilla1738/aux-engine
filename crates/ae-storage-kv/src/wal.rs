@@ -214,7 +214,11 @@ pub(crate) fn remove_segments_before(dir: &Path, keep_from_segment: u64) -> Resu
 }
 
 /// Streams valid WAL frames after `checkpoint_rev` in ascending segment order,
-/// truncating any torn tail frame and deleting segments after a torn segment.
+/// truncating a torn tail frame only in the final non-empty segment (later
+/// empty segments are removed). An incomplete or invalid record followed by a
+/// non-empty segment is reported as [`KvError::Corrupt`], not silently
+/// truncated: rotation only starts a new segment after the previous frame was
+/// written in full, so later committed data cannot follow a torn record.
 ///
 /// Returns `(active_segment_id, last_recovered_revision)`.
 pub(crate) fn replay_segments(
@@ -272,6 +276,22 @@ pub(crate) fn replay_segments(
         }
 
         if torn {
+            // A later non-empty segment holds committed history: an
+            // incomplete/invalid trailing record here is corruption, not a
+            // torn append. Empty later segments come from a clean rotation.
+            let mut later_non_empty = false;
+            for &later_id in &segments[seg_idx + 1..] {
+                let len = fs::metadata(segment_path(dir, later_id))
+                    .map_err(|error| io_error(&error))?
+                    .len();
+                if len > 0 {
+                    later_non_empty = true;
+                    break;
+                }
+            }
+            if later_non_empty {
+                return Err(KvError::Corrupt);
+            }
             file.set_len(offset).map_err(|error| io_error(&error))?;
             if strict_sync {
                 file.sync_data().map_err(|error| io_error(&error))?;
@@ -405,8 +425,16 @@ fn read_next_frame(
         let mut tail = vec![0u8; tail_len];
         file.read_exact(&mut tail)
             .map_err(|error| io_error(&error))?;
-        if (0..tail.len()).any(|start| valid_frame_at(&tail, start, expected_store_id)) {
-            return Err(KvError::Corrupt);
+        let mut search = 0usize;
+        while let Some(offset) = tail.get(search..).and_then(|rest| {
+            rest.windows(FRAME_MAGIC.len())
+                .position(|bytes| bytes == FRAME_MAGIC)
+        }) {
+            let start = search.saturating_add(offset);
+            if valid_frame_at(&tail, start, expected_store_id) {
+                return Err(KvError::Corrupt);
+            }
+            search = start.saturating_add(1);
         }
         return Ok(None);
     }

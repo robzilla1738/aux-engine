@@ -14,8 +14,9 @@ use ae_storage::{StorageBucketKey, idb_wire};
 /// How long a page with nothing outstanding waits before its first poll for
 /// other pages' effects; repeated empty polls double the wait up to the cap.
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
-/// Longest wait between idle polls.
-const MAX_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+/// Longest wait between idle polls; bounds how long a versionchange or blocked
+/// event from another page waits for an otherwise quiet event loop.
+const MAX_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The blocking channel to a database server: the embedder's to its storage
 /// process, or a renderer's to the browser process.
@@ -411,6 +412,7 @@ mod tests {
         }
         let page = &thread.pages[&1];
         assert_eq!(page.poll_interval, MAX_POLL_INTERVAL);
+        assert!(MAX_POLL_INTERVAL <= Duration::from_millis(250));
         thread.accept(Reply {
             page: 1,
             events: Vec::new(),

@@ -751,8 +751,14 @@ impl<'gc> Interp<'gc> {
     pub(super) fn drain_microtasks(&mut self) -> Result<(), Fail<'gc>> {
         while let Some(job) = self.microtasks.pop_front() {
             if let Err(fail) = self.run_microtask(job) {
-                self.idb.cut = true;
-                let _ = self.idb_checkpoint();
+                let cut = match &fail {
+                    Fail::Host(_) => true,
+                    Fail::Throw(value) => self.is_stack_overflow_value(*value),
+                };
+                if cut {
+                    self.idb.cut = true;
+                    let _ = self.idb_checkpoint();
+                }
                 return Err(fail);
             }
         }

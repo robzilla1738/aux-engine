@@ -1166,6 +1166,31 @@ fn deleting_a_database_reclaims_its_blob_files() -> TestResult {
                 .any(|event| matches!(event, Event::Deleted { .. })),
             "{events:?}"
         );
+        // The alternate meta page still points at the deleted database's
+        // tree; one further checkpoint overwrites it and reclaims the blob.
+        assert!(blob_files(&dir.join("buckets"))? <= 1);
+        let next_db = page.open(&mut service, "next", 1, Vec::new())?;
+        page.send(
+            &mut service,
+            vec![Command::Close {
+                connection: next_db,
+            }],
+        );
+        let _ = page.take(&mut service);
+        let next_delete = page.id();
+        page.send(
+            &mut service,
+            vec![Command::DeleteDatabase {
+                request: next_delete,
+                name: name("next"),
+            }],
+        );
+        let events = page.take(&mut service);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Deleted { .. }))
+        );
         assert_eq!(blob_files(&dir.join("buckets"))?, 0);
         drop(service);
 

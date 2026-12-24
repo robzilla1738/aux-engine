@@ -380,6 +380,9 @@ pub struct DurableStore {
     /// Blob ids written since the last checkpoint was started.
     overlay_blobs: Vec<u64>,
     dead_blobs: VecDeque<(u64, u64)>,
+    /// Blobs written and superseded inside the overlay; they never reached a
+    /// tree page, so only pinned snapshots can still need them.
+    superseded_blobs: VecDeque<(u64, u64)>,
     checkpoints: u64,
     pending_checkpoint: Option<IncrementalCheckpoint>,
     /// True during `open_with_options` replay so checkpoints never truncate or
@@ -439,6 +442,7 @@ impl DurableStore {
             unsynced_blobs: Vec::new(),
             overlay_blobs: Vec::new(),
             dead_blobs: VecDeque::new(),
+            superseded_blobs: VecDeque::new(),
             checkpoints: 0,
             pending_checkpoint: None,
             replaying: false,
@@ -499,6 +503,7 @@ impl DurableStore {
             unsynced_blobs: Vec::new(),
             overlay_blobs: Vec::new(),
             dead_blobs: VecDeque::new(),
+            superseded_blobs: VecDeque::new(),
             checkpoints: 0,
             pending_checkpoint: None,
             replaying: true,
@@ -820,6 +825,14 @@ impl DurableStore {
         }
         let mut used = std::collections::BTreeSet::new();
         btree_file::collect_blob_ids(&self.pager, self.meta.root_page, &mut used)?;
+        if let Some(stale) = self.pager.stale_meta(&self.meta) {
+            btree_file::collect_blob_ids(&self.pager, stale.root_page, &mut used)?;
+        }
+        // Blobs still queued for reclamation may be referenced by pinned
+        // snapshot overlays as well as older tree roots.
+        used.extend(self.dead_blobs.iter().map(|(_, blob_id)| *blob_id));
+        used.extend(self.superseded_blobs.iter().map(|(_, blob_id)| *blob_id));
+        used.extend(self.overlay_blobs.iter().copied());
         let root = self.dir.join("blobs");
         if !root.is_dir() {
             return Ok(());
@@ -948,6 +961,13 @@ impl DurableStore {
             self.frozen_overlays.push(previous);
         }
         for op in ops {
+            let old_len = match &op {
+                WalOp::Delete(key) | WalOp::PutInline(key, _) | WalOp::PutBlob(key, _) => self
+                    .current_value_len(key)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX)),
+            };
             let (key, value) = match op {
                 WalOp::Delete(key) => (key, OverlayValue::Delete),
                 WalOp::PutInline(key, value) => {
@@ -960,7 +980,7 @@ impl DurableStore {
             };
             self.account_overlay_op(&key, &value);
             let value_bytes = match &value {
-                OverlayValue::Delete => 0,
+                OverlayValue::Delete => old_len,
                 OverlayValue::Put(StoredValue::Inline(bytes)) => bytes.len(),
                 OverlayValue::Put(StoredValue::Blob(blob_ref)) => {
                     usize::try_from(blob_ref.len).unwrap_or(usize::MAX)
@@ -1134,7 +1154,7 @@ impl DurableStore {
             self.dead_blobs.push_back((self.meta.tx_id, blob_id));
         }
         for blob_id in state.superseded_blobs {
-            self.dead_blobs.push_back((self.meta.tx_id, blob_id));
+            self.superseded_blobs.push_back((self.meta.tx_id, blob_id));
         }
 
         // Only `state.captured_layers` are dropped; any writes that arrived
@@ -1155,15 +1175,25 @@ impl DurableStore {
     }
 
     fn reclaim_dead_blobs(&mut self) {
-        // A snapshot pinned before the checkpoint that freed a blob may still
-        // read it; once every live snapshot is at or past that checkpoint the
-        // blob can go.
-        let safe_tx = self.pager.pinned.oldest();
+        // A blob removed from the tree may still be referenced by the
+        // alternate meta page (meta.tx_id - 1) or a pinned snapshot; keep it
+        // until both are past the checkpoint that freed it.
+        let pinned = self.pager.pinned.oldest();
+        let safe_tx = self.meta.tx_id.saturating_sub(1).min(pinned);
         while let Some(&(freed_at, blob_id)) = self.dead_blobs.front() {
             if freed_at > safe_tx {
                 break;
             }
             self.dead_blobs.pop_front();
+            let _ = blob::remove_blob(&self.dir, blob_id);
+        }
+        // Overlay-superseded blobs were never in a tree root; only pinned
+        // snapshot overlays can reference them.
+        while let Some(&(freed_at, blob_id)) = self.superseded_blobs.front() {
+            if freed_at > pinned {
+                break;
+            }
+            self.superseded_blobs.pop_front();
             let _ = blob::remove_blob(&self.dir, blob_id);
         }
     }
@@ -1830,14 +1860,41 @@ mod tests {
         tx.remove(b"k")?;
         store.commit(tx)?;
         store.compact()?;
-        assert_eq!(blob_file_count(&dir.path)?, 0);
+        // The alternate meta page still points at the tree that used the
+        // blob, so one more checkpoint is needed before it can be removed.
+        assert_eq!(blob_file_count(&dir.path)?, 1);
         assert_eq!(store.snapshot().try_get(b"k")?, None);
+        put(&mut store, b"keep", b"inline")?;
+        store.compact()?;
+        assert_eq!(blob_file_count(&dir.path)?, 0);
         drop(store);
         let reopened = DurableStore::open(&dir.path)?;
         assert_eq!(reopened.snapshot().try_get(b"k")?, None);
+        assert_eq!(
+            reopened.snapshot().try_get(b"keep")?.as_deref(),
+            Some(b"inline".as_slice())
+        );
         assert_eq!(blob_file_count(&dir.path)?, 0);
         Ok(())
     }
+    #[test]
+    fn deleting_a_large_blob_counts_toward_the_checkpoint_threshold() -> Result<(), KvError> {
+        let dir = TempDir::new("delete-charge");
+        let opts = DurableOptions {
+            checkpoint_threshold_bytes: 64 * 1024,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir.path, opts)?;
+        let big = vec![9u8; 50_000];
+        put(&mut store, b"k", &big)?;
+        assert_eq!(store.stats()?.checkpoints, 0);
+        let mut tx = store.transaction();
+        tx.remove(b"k")?;
+        store.commit(tx)?;
+        assert!(store.stats()?.checkpoints >= 1);
+        Ok(())
+    }
+
     #[test]
     fn a_missing_wal_blob_is_reported_not_silently_dropped() -> Result<(), KvError> {
         let dir = TempDir::new("missing-blob");
@@ -1848,6 +1905,107 @@ mod tests {
         let blob_path = blob::blob_path(&dir.path, 1);
         fs::remove_file(&blob_path).map_err(|e| io_error(&e))?;
         assert_eq!(DurableStore::open(&dir.path).err(), Some(KvError::Corrupt));
+        Ok(())
+    }
+    fn wal_path(dir: &Path) -> PathBuf {
+        dir.join("wal-0000000000000001.log")
+    }
+
+    fn write_three_commits(dir: &TempDir) -> Result<(), KvError> {
+        let mut store = DurableStore::create(&dir.path)?;
+        let value = vec![7u8; 120];
+        put(&mut store, b"a", &value)?;
+        put(&mut store, b"b", &value)?;
+        put(&mut store, b"c", &value)?;
+        drop(store);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_keeps_blobs_needed_by_a_pinned_snapshot() -> Result<(), KvError> {
+        let dir = TempDir::new("compact-pinned");
+        let mut store = DurableStore::create(&dir.path)?;
+        let first = vec![1u8; 8_192];
+        let second = vec![2u8; 8_192];
+        put(&mut store, b"k", &first)?;
+        store.compact()?;
+        let snapshot = store.snapshot();
+        put(&mut store, b"k", &second)?;
+        store.compact()?;
+        assert_eq!(snapshot.try_get(b"k")?, Some(first));
+        assert_eq!(store.snapshot().try_get(b"k")?, Some(second));
+        Ok(())
+    }
+
+    #[test]
+    fn meta_fallback_keeps_blobs_freed_by_the_latest_checkpoint() -> Result<(), KvError> {
+        let dir = TempDir::new("meta-fallback-blob");
+        let mut store = DurableStore::create(&dir.path)?;
+        let first = vec![1u8; 8_192];
+        let second = vec![2u8; 8_192];
+        put(&mut store, b"k", &first)?;
+        store.compact()?;
+        put(&mut store, b"k", &second)?;
+        store.compact()?;
+        let slot = usize::try_from(store.meta.tx_id % 2).map_err(|_| KvError::Corrupt)?;
+        drop(store);
+        let data_path = dir.path.join(DATA_FILE);
+        let mut raw = fs::read(&data_path).map_err(|e| io_error(&e))?;
+        raw[slot * PAGE_SIZE + 10] ^= 0xff;
+        fs::write(&data_path, &raw).map_err(|e| io_error(&e))?;
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.snapshot().try_get(b"k")?, Some(first));
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_wal_headers_are_reported_as_corrupt() -> Result<(), KvError> {
+        for (label, offset, bytes) in [
+            ("magic", 0usize, [0xffu8, 0x00, 0x00, 0x00]),
+            ("store id", 4usize, [0xffu8, 0, 0, 0]),
+            ("length", 20usize, [0xffu8, 0xff, 0xff, 0xff]),
+        ] {
+            let dir = TempDir::new("wal-header");
+            write_three_commits(&dir)?;
+            let path = wal_path(&dir.path);
+            let mut raw = fs::read(&path).map_err(|e| io_error(&e))?;
+            raw.get_mut(offset..offset + bytes.len())
+                .ok_or(KvError::Corrupt)?
+                .copy_from_slice(&bytes);
+            fs::write(&path, &raw).map_err(|e| io_error(&e))?;
+            assert_eq!(
+                DurableStore::open(&dir.path).err(),
+                Some(KvError::Corrupt),
+                "{label}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_flipped_wal_payload_byte_is_reported_as_corrupt() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-payload");
+        write_three_commits(&dir)?;
+        let path = wal_path(&dir.path);
+        let mut raw = fs::read(&path).map_err(|e| io_error(&e))?;
+        raw[40] ^= 0x01;
+        fs::write(&path, &raw).map_err(|e| io_error(&e))?;
+        assert_eq!(DurableStore::open(&dir.path).err(), Some(KvError::Corrupt));
+        Ok(())
+    }
+
+    #[test]
+    fn an_incomplete_trailing_frame_recovers_the_committed_prefix() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-torn-tail");
+        write_three_commits(&dir)?;
+        let path = wal_path(&dir.path);
+        let raw = fs::read(&path).map_err(|e| io_error(&e))?;
+        fs::write(&path, &raw[..raw.len() - 5]).map_err(|e| io_error(&e))?;
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.revision(), 2);
+        assert!(reopened.snapshot().try_get(b"a")?.is_some());
+        assert!(reopened.snapshot().try_get(b"b")?.is_some());
+        assert!(reopened.snapshot().try_get(b"c")?.is_none());
         Ok(())
     }
 }

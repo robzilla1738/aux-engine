@@ -344,18 +344,27 @@ fn read_next_frame(
     remaining: u64,
     expected_store_id: u64,
 ) -> Result<Option<(WalFrame, u64)>, KvError> {
-    let min_frame = u64::try_from(FRAME_HEADER_LEN + 4).map_err(|_| KvError::LengthOverflow)?;
-    if remaining < min_frame {
+    let header_len = u64::try_from(FRAME_HEADER_LEN).map_err(|_| KvError::LengthOverflow)?;
+    let min_frame = header_len.checked_add(4).ok_or(KvError::LengthOverflow)?;
+    if remaining == 0 {
+        return Ok(None);
+    }
+    if remaining < header_len {
+        let prefix_len = usize::try_from(remaining).map_err(|_| KvError::Corrupt)?;
+        let mut prefix = vec![0u8; prefix_len];
+        file.read_exact(&mut prefix)
+            .map_err(|error| io_error(&error))?;
+        let magic_len = prefix_len.min(FRAME_MAGIC.len());
+        if prefix.get(..magic_len) != Some(&FRAME_MAGIC[..magic_len]) {
+            return Err(KvError::Corrupt);
+        }
         return Ok(None);
     }
     let mut header = [0u8; FRAME_HEADER_LEN];
-    if file.read_exact(&mut header).is_err() {
-        return Ok(None);
-    }
-    // Trailing bytes after the last frame (or a torn header) are ignored as
-    // an incomplete tail, as before.
+    file.read_exact(&mut header)
+        .map_err(|error| io_error(&error))?;
     if header.get(0..4) != Some(FRAME_MAGIC.as_slice()) {
-        return Ok(None);
+        return Err(KvError::Corrupt);
     }
     let store_id = u64::from_le_bytes(
         header
@@ -364,7 +373,7 @@ fn read_next_frame(
             .ok_or(KvError::Corrupt)?,
     );
     if store_id != expected_store_id {
-        return Ok(None);
+        return Err(KvError::Corrupt);
     }
     let revision = u64::from_le_bytes(
         header
@@ -372,17 +381,33 @@ fn read_next_frame(
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or(KvError::Corrupt)?,
     );
+    if revision == 0 {
+        return Err(KvError::Corrupt);
+    }
     let payload_len_u32 = u32::from_le_bytes(
         header
             .get(20..24)
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or(KvError::Corrupt)?,
     );
+    if payload_len_u32 < 4 {
+        return Err(KvError::Corrupt);
+    }
     let payload_len = usize::try_from(payload_len_u32).map_err(|_| KvError::Corrupt)?;
     let total_u64 = min_frame
         .checked_add(u64::from(payload_len_u32))
         .ok_or(KvError::LengthOverflow)?;
-    if remaining < total_u64 || payload_len < 4 {
+    if remaining < total_u64 {
+        // A record that stops at the end of the segment is a torn trailing
+        // write unless complete valid frames follow inside those bytes (which
+        // means a damaged length field rather than a short write).
+        let tail_len = usize::try_from(remaining - header_len).map_err(|_| KvError::Corrupt)?;
+        let mut tail = vec![0u8; tail_len];
+        file.read_exact(&mut tail)
+            .map_err(|error| io_error(&error))?;
+        if (0..tail.len()).any(|start| valid_frame_at(&tail, start, expected_store_id)) {
+            return Err(KvError::Corrupt);
+        }
         return Ok(None);
     }
 
@@ -400,47 +425,98 @@ fn read_next_frame(
     if stored_crc != computed_crc {
         return Err(KvError::Corrupt);
     }
+    let ops = parse_payload(payload).ok_or(KvError::Corrupt)?;
+    Ok(Some((WalFrame { revision, ops }, total_u64)))
+}
 
-    let op_count = u32::from_le_bytes(
-        payload
-            .get(0..4)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(KvError::Corrupt)?,
-    );
-    let mut rest = payload.get(4..).ok_or(KvError::Corrupt)?;
-    let capacity = usize::try_from(op_count)
-        .map_err(|_| KvError::Corrupt)?
-        .min(rest.len());
+fn parse_payload(payload: &[u8]) -> Option<Vec<WalOp>> {
+    let op_count = u32::from_le_bytes(payload.get(0..4)?.try_into().ok()?);
+    let mut rest = payload.get(4..)?;
+    let capacity = usize::try_from(op_count).ok()?.min(rest.len());
     let mut ops = Vec::with_capacity(capacity);
     for _ in 0..op_count {
-        let (&tag, next) = rest.split_first().ok_or(KvError::Corrupt)?;
+        let (&tag, next) = rest.split_first()?;
         rest = next;
         match tag {
             OP_DELETE => {
-                let (key, next) = read_bytes(rest).ok_or(KvError::Corrupt)?;
+                let (key, next) = read_bytes(rest)?;
                 ops.push(WalOp::Delete(key));
                 rest = next;
             }
             OP_PUT_INLINE => {
-                let (key, next) = read_bytes(rest).ok_or(KvError::Corrupt)?;
-                let (value, next) = read_bytes(next).ok_or(KvError::Corrupt)?;
+                let (key, next) = read_bytes(rest)?;
+                let (value, next) = read_bytes(next)?;
                 ops.push(WalOp::PutInline(key, value));
                 rest = next;
             }
             OP_PUT_BLOB => {
-                let (key, next) = read_bytes(rest).ok_or(KvError::Corrupt)?;
-                let ref_bytes = next.get(..BLOB_REF_LEN).ok_or(KvError::Corrupt)?;
-                let blob_ref = BlobRef::decode(ref_bytes)?;
+                let (key, next) = read_bytes(rest)?;
+                let ref_bytes = next.get(..BLOB_REF_LEN)?;
+                let blob_ref = BlobRef::decode(ref_bytes).ok()?;
                 ops.push(WalOp::PutBlob(key, blob_ref));
-                rest = next.get(BLOB_REF_LEN..).ok_or(KvError::Corrupt)?;
+                rest = next.get(BLOB_REF_LEN..)?;
             }
-            _ => return Err(KvError::Corrupt),
+            _ => return None,
         }
     }
-    if !rest.is_empty() {
-        return Err(KvError::Corrupt);
+    rest.is_empty().then_some(ops)
+}
+
+fn valid_frame_at(data: &[u8], start: usize, expected_store_id: u64) -> bool {
+    let Some(bytes) = data.get(start..) else {
+        return false;
+    };
+    if bytes.len() < FRAME_HEADER_LEN + 4 {
+        return false;
     }
-    Ok(Some((WalFrame { revision, ops }, total_u64)))
+    let Some(header) = bytes.get(..FRAME_HEADER_LEN) else {
+        return false;
+    };
+    if header.get(0..4) != Some(FRAME_MAGIC.as_slice()) {
+        return false;
+    }
+    let Some(store) = header.get(4..12).and_then(|b| b.try_into().ok()) else {
+        return false;
+    };
+    if u64::from_le_bytes(store) != expected_store_id {
+        return false;
+    }
+    let Some(payload_len) = header
+        .get(20..24)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        return false;
+    };
+    if payload_len < 4 {
+        return false;
+    }
+    let Ok(payload_len) = usize::try_from(payload_len) else {
+        return false;
+    };
+    let Some(total) = FRAME_HEADER_LEN
+        .checked_add(payload_len)
+        .and_then(|n| n.checked_add(4))
+    else {
+        return false;
+    };
+    let Some(frame) = bytes.get(..total) else {
+        return false;
+    };
+    let Some(payload) = frame.get(FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload_len) else {
+        return false;
+    };
+    let Some(stored_crc) = frame
+        .get(FRAME_HEADER_LEN + payload_len..)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        return false;
+    };
+    if stored_crc != crate::checksum::crc32c_parts(&[header, payload]) {
+        return false;
+    }
+    parse_payload(payload).is_some()
 }
 
 fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), KvError> {

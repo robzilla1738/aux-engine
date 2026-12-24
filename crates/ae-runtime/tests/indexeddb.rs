@@ -364,3 +364,35 @@ fn a_throwing_upgrade_listener_aborts_the_upgrade() -> TestResult {
     assert_eq!(page.eval("window.__again")?.value, "true");
     Ok(())
 }
+
+#[test]
+fn an_uncaught_top_level_exception_still_commits_the_task() -> TestResult {
+    let storage = storage();
+    let mut page = page_of(&storage)?;
+    page.eval(
+        "var log = []; \
+         var open = indexedDB.open('events'); \
+         open.onupgradeneeded = () => open.result.createObjectStore('s'); \
+         open.onsuccess = () => { window.db = open.result; };",
+    )?;
+    settle(&mut page)?;
+    let cut = page.eval(
+        "var t = db.transaction('s', 'readwrite'); \
+         t.oncomplete = () => log.push('complete'); \
+         t.onabort = () => log.push('abort'); \
+         t.objectStore('s').put(1, 'k'); \
+         throw new Error('top-level');",
+    );
+    assert!(cut.is_err(), "the script threw");
+    settle(&mut page)?;
+    assert_eq!(page.eval("log.join()")?.value, "complete");
+    let mut reader = page_of(&storage)?;
+    reader.eval(
+        "var out = ''; var r = indexedDB.open('events'); \
+         r.onsuccess = () => { var c = r.result.transaction('s').objectStore('s').count(); \
+           c.onsuccess = () => { out = String(c.result); }; };",
+    )?;
+    settle(&mut reader)?;
+    assert_eq!(reader.eval("out")?.value, "1");
+    Ok(())
+}

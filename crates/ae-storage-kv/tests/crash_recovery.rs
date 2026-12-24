@@ -195,9 +195,10 @@ fn run_wal_crash_sweep(iterations: usize) -> Result<(), KvError> {
                     reopened.revision()
                 );
             }
-            Err(KvError::Corrupt) if mutation == 1 => {
-                // A bit flip in a complete frame is reported, not silently
-                // truncated into a shorter history.
+            Err(KvError::Corrupt) if mutation != 0 => {
+                // A bit flip or invalid trailing bytes are reported, not
+                // silently truncated into a shorter history. Pure truncation
+                // at a trailing frame boundary must still recover the prefix.
             }
             Err(err) => {
                 return Err(KvError::Io(format!(

@@ -300,6 +300,7 @@ impl StorageService {
                     key,
                     &entry.meta.dir_name,
                     entry.meta.per_bucket_quota,
+                    false,
                 )?;
                 entry.meta.cached_usage = opened.used();
                 entry.store = Some(opened);
@@ -317,6 +318,7 @@ impl StorageService {
             key,
             &dir_name,
             per_bucket_quota,
+            true,
         )?;
         let clock = self.next_clock();
         let meta = BucketMeta {
@@ -368,6 +370,7 @@ impl StorageService {
                 key,
                 &entry.meta.dir_name,
                 entry.meta.per_bucket_quota,
+                false,
             )?;
             entry.meta.cached_usage = opened.used();
             entry.store = Some(opened);
@@ -690,6 +693,7 @@ impl StorageService {
                 key,
                 &entry.meta.dir_name,
                 entry.meta.per_bucket_quota,
+                false,
             )?;
             entry.store = Some(opened);
         }
@@ -839,6 +843,7 @@ fn open_bucket_store(
     key: &StorageBucketKey,
     dir_name: &str,
     per_bucket_quota: u64,
+    create: bool,
 ) -> Result<BucketStore, StorageError> {
     let Some(root) = profile_dir else {
         return Ok(BucketStore::Memory(Partition::new(
@@ -849,7 +854,7 @@ fn open_bucket_store(
     let dir = root.join(BUCKETS_DIR).join(dir_name);
     let partition = if dir.join("data.db").exists() {
         DurablePartition::open(&dir)?
-    } else if dir.exists() {
+    } else if dir.exists() || !create {
         return Err(StorageError::Corrupt);
     } else {
         DurablePartition::create(&dir, key.partition, per_bucket_quota)?
@@ -1285,6 +1290,48 @@ mod tests {
                 .any(|event| matches!(event, crate::idb::Event::Committed { txn: 4 }))
         );
         assert!(svc.registry_syncs > before);
+        Ok(())
+    }
+    #[test]
+    fn clear_bucket_keeps_a_blob_for_a_pinned_snapshot() -> Result<(), StorageError> {
+        let dir = TempDir::new("clear-pinned");
+        let mut svc = StorageService::open(&dir.0, 1024 * 1024)?;
+        let key = key(1, "a.example", "https://a.example", "default")?;
+        let area = WebStorageArea::local(b"default".to_vec())?;
+        let name: Vec<u16> = "k".encode_utf16().collect();
+        let value: Vec<u16> = "v".repeat(20_000).encode_utf16().collect();
+        let mut tx = svc.begin(&key, TxMode::ReadWrite, 64 * 1024)?;
+        tx.web_storage_set_with_quota(&area, &name, &value, 64 * 1024)?;
+        svc.commit(&key, tx)?;
+        let snapshot = svc.try_snapshot(&key)?.ok_or(StorageError::Corrupt)?;
+        svc.clear_bucket(&key)?;
+        assert_eq!(snapshot.web_storage_get(&area, &name)?, Some(value));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_bucket_directory_is_reported_as_corrupt() -> Result<(), StorageError> {
+        let dir = TempDir::new("missing-bucket-dir");
+        let mut svc = StorageService::open(&dir.0, 1024 * 1024)?;
+        let key = key(1, "a.example", "https://a.example", "default")?;
+        let area = WebStorageArea::local(b"default".to_vec())?;
+        let mut tx = svc.begin(&key, TxMode::ReadWrite, 64 * 1024)?;
+        tx.web_storage_set_with_quota(
+            &area,
+            &"k".encode_utf16().collect::<Vec<_>>(),
+            &"value".encode_utf16().collect::<Vec<_>>(),
+            64 * 1024,
+        )?;
+        svc.commit(&key, tx)?;
+        svc.sync_all()?;
+        drop(svc);
+        let bucket_dir = dir.0.join(BUCKETS_DIR).join(key.storage_dir_name());
+        fs::remove_dir_all(&bucket_dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut reopened = StorageService::open(&dir.0, 1024 * 1024)?;
+        assert!(matches!(
+            reopened.try_snapshot(&key),
+            Err(StorageError::Corrupt)
+        ));
         Ok(())
     }
 }

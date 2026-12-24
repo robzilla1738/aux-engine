@@ -382,6 +382,7 @@ impl DurablePartition {
             .map(|(k, _)| k)
             .collect();
         if keys.is_empty() {
+            self.store.compact()?;
             return Ok(0);
         }
         let mut tx = self.store.transaction();
@@ -539,6 +540,41 @@ mod durable_partition_tests {
         let ro = opened.begin(TxMode::ReadOnly);
         assert_eq!(ro.read().get(b"a"), Some(b"second".to_vec()));
         assert_eq!(ro.read().get(b"b"), Some(Vec::new()));
+        Ok(())
+    }
+    fn blob_files(dir: &Path) -> usize {
+        fn walk(path: &Path, count: &mut usize) {
+            let Ok(entries) = fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, count);
+                } else if path.extension().is_some_and(|ext| ext == "blob") {
+                    *count += 1;
+                }
+            }
+        }
+        let mut count = 0;
+        walk(dir, &mut count);
+        count
+    }
+
+    #[test]
+    fn evict_reclaims_blobs_even_when_no_keys_remain() -> Result<(), StorageError> {
+        let dir = TempDir::new();
+        let mut durable = DurablePartition::create(&dir.0, StoragePartitionId::new(1), 1_000_000)?;
+        let mut tx = durable.begin(TxMode::ReadWrite);
+        tx.put_raw(b"big", &vec![7u8; 8_192])?;
+        durable.commit(tx)?;
+        let mut tx = durable.begin(TxMode::ReadWrite);
+        tx.apply([(b"big".to_vec(), None)].into())?;
+        durable.commit(tx)?;
+        assert_eq!(durable.used(), 0);
+        assert!(blob_files(&dir.0) > 0);
+        durable.evict()?;
+        assert_eq!(blob_files(&dir.0), 0);
         Ok(())
     }
 }

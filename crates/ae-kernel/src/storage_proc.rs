@@ -303,14 +303,11 @@ impl StorageProcessClient {
         commands: Vec<u8>,
     ) -> Result<(Vec<u8>, bool), KernelError> {
         let result = self.idb_round_trip(scope, page, commands);
-        // A broken transport leaves the channel out of step: start over. A
-        // request that never reached the child (too large to encode) or a
-        // protocol error in one reply does not, and must not restart the
-        // shared process.
-        if matches!(
-            result,
-            Err(KernelError::Ipc(IpcError::Closed | IpcError::Io(_)))
-        ) {
+        // A broken transport or window leaves the channel out of step: start
+        // over. A request that never reached the child (too large to encode,
+        // or an invalid scope) is rejected before the exchange and must not
+        // restart the shared process.
+        if matches!(result, Err(KernelError::Ipc(_))) {
             self.restart()?;
         }
         result
@@ -329,7 +326,7 @@ impl StorageProcessClient {
             page,
             batch: commands,
         })
-        .map_err(|err| KernelError::Ipc(IpcError::Wire(err)))?;
+        .map_err(|_| KernelError::ProtocolViolation("database batch could not be encoded"))?;
         let envelope = scope.encode_with_payload(&encoded.bytes)?;
         match self.exchange(&envelope)? {
             StorageToClient::IdbEvents { events, more, .. } => Ok((events, more)),

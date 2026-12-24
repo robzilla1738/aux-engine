@@ -796,7 +796,12 @@ impl<'gc> Interp<'gc> {
             Err(fail) => return Err(self.fail_to_vm(fail)),
         };
         let script_result = self.run_loop();
-        if script_result.is_err() {
+        let cut = match &script_result {
+            Ok(()) => false,
+            Err(Fail::Host(_)) => true,
+            Err(Fail::Throw(value)) => self.is_stack_overflow_value(*value),
+        };
+        if cut {
             self.idb.cut = true;
         }
         let mut preserved = self.returned.take().unwrap_or_else(Val::undef);

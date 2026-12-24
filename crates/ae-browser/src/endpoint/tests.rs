@@ -871,7 +871,16 @@ fn a_renderer_has_only_so_many_loads_at_once_whatever_it_calls_them() -> TestRes
     first.send(wire::ClientToNetwork::Cancel {
         load_id: LoadId::new(1).ok_or("no load id")?,
     })?;
-    until("the next one started", || server.seen().len() == 257)
+    // Keep reading the second renderer's replies: its endpoint can only start
+    // the waiting load once it is not blocked handing over earlier heads.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while server.seen().len() != 257 {
+        if std::time::Instant::now() >= deadline {
+            return Err("still not the next one started".into());
+        }
+        let _ = second.channel.recv_raw_within(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 #[test]

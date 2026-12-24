@@ -183,10 +183,16 @@ fn stall(
         }
         Ok(renderer)
     });
+    let arrived = answer.len().div_ceil(MAX_CHUNK_BYTES).saturating_sub(1) * MAX_CHUNK_BYTES;
     let arriving = Instant::now();
-    while handle.bulk.held_bytes() < ANSWER_BYTES && arriving.elapsed().as_secs() < 10 {
+    while handle.bulk.received_bytes() < arrived && arriving.elapsed().as_secs() < 10 {
         assert!(handle.try_take()?.is_none(), "the answer is not whole yet");
     }
+    assert!(
+        handle.bulk.received_bytes() >= arrived,
+        "only {} of {arrived} bytes arrived",
+        handle.bulk.received_bytes()
+    );
     let renderer = sender.join().map_err(|_| "sender")??;
     assert!(handle.bulk.held_bytes() >= ANSWER_BYTES);
     Ok((renderer, answer))

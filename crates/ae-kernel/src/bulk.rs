@@ -165,6 +165,12 @@ impl BulkLedger {
             .map_or(0, Vec::capacity)
     }
 
+    /// Bytes of the answer that have arrived so far.
+    #[cfg(test)]
+    pub(crate) fn received_bytes(&self) -> usize {
+        self.stream.as_ref().map_or(0, |stream| stream.received)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_stall_deadline(&mut self, deadline: Duration) {
         self.stall_deadline = deadline;

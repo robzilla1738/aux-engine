@@ -27,12 +27,10 @@ import {
   TYPED_VALUE_EXPRESSION,
 } from "./cdp-oracle.ts";
 import { loadJourneyManifest, type PinnedJourneySpec } from "./journey-lab.ts";
-import { asObject, parseJsonValue } from "./json-schema.ts";
+import { asNumber, asObject, parseJsonValue, type JsonObject, type JsonValue } from "./json-schema.ts";
 import { decodePng, encodePng, type RgbaImage } from "./png-codec.ts";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-
-type Fields = Record<string, unknown>;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((done) => setTimeout(done, ms));
@@ -45,12 +43,14 @@ async function until<T>(
   probe: () => Promise<T | undefined>,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
-  for (;;) {
+  async function poll(): Promise<T> {
     const found = await probe();
     if (found !== undefined) return found;
     if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs} ms: ${what}`);
     await sleep(100);
+    return poll();
   }
+  return poll();
 }
 
 /** One running aux-rune and its automation channel. */
@@ -88,7 +88,7 @@ class Window {
     return new Window(app, socket, dir);
   }
 
-  async ask(request: Fields): Promise<Fields> {
+  async ask(request: JsonObject): Promise<JsonObject> {
     const line = await new Promise<string>((done) => {
       this.answers.push(done);
       this.socket.write(`${JSON.stringify(request)}\n`);
@@ -97,7 +97,7 @@ class Window {
     return answer;
   }
 
-  async command(request: Fields): Promise<Fields> {
+  async command(request: JsonObject): Promise<JsonObject> {
     const answer = await this.ask(request);
     if (answer.ok !== true) {
       throw new Error(`${String(request.cmd)}: ${String(answer.error)}`);
@@ -106,7 +106,7 @@ class Window {
   }
 
   /** The value `expression` has in the page. */
-  async evaluate(expression: string): Promise<unknown> {
+  async evaluate(expression: string): Promise<JsonValue | undefined> {
     const answer = await this.command({
       cmd: "evaluate",
       source: `JSON.stringify(${expression})`,
@@ -115,15 +115,17 @@ class Window {
     return value === "undefined" ? undefined : parseJsonValue(value);
   }
 
-  async object(expression: string): Promise<Fields> {
-    return asObject(await this.evaluate(expression), "page value");
+  async object(expression: string): Promise<JsonObject> {
+    const value = await this.evaluate(expression);
+    if (value === undefined) throw new Error("page value is undefined");
+    return asObject(value, "page value");
   }
 
-  async state(): Promise<Fields> {
+  async state(): Promise<JsonObject> {
     return await this.command({ cmd: "state" });
   }
 
-  async tab(): Promise<Fields> {
+  async tab(): Promise<JsonObject> {
     return asObject((await this.state()).tab, "tab");
   }
 
@@ -131,7 +133,7 @@ class Window {
    * Waits for a document committed after `commits` to finish loading; with
    * `url`, for the one that was asked for under it.
    */
-  async loaded(commits: number, timeoutMs: number, url?: string): Promise<Fields> {
+  async loaded(commits: number, timeoutMs: number, url?: string): Promise<JsonObject> {
     return await until(`${url ?? "the page"} to load`, timeoutMs, async () => {
       const tab = await this.tab();
       if (url !== undefined && tab.requested !== url) return undefined;
@@ -142,7 +144,7 @@ class Window {
     });
   }
 
-  async navigate(url: string, timeoutMs = 30_000): Promise<Fields> {
+  async navigate(url: string, timeoutMs = 30_000): Promise<JsonObject> {
     const before = Number((await this.tab()).commits);
     await this.command({ cmd: "navigate", url });
     return await this.loaded(before, timeoutMs, url);
@@ -306,9 +308,13 @@ async function serveFixtures(): Promise<{ server: Server; port: number }> {
     response.end(readFileSync(join(root, name)));
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const address = server.address();
-  if (address === null || typeof address === "string") throw new Error("no fixture port");
-  return { server, port: address.port };
+  const address = asObject(
+    parseJsonValue(JSON.stringify(server.address()) ?? "null", "fixture address"),
+    "fixture address",
+  );
+  const port = asNumber(address.port, "fixture port");
+  if (!Number.isInteger(port) || port <= 0) throw new Error("no fixture port");
+  return { server, port };
 }
 
 function check(condition: boolean, detail: string): [boolean, string] {

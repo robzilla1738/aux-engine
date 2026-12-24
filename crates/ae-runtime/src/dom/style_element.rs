@@ -343,6 +343,16 @@ impl<'a> StyleElement<'a> {
         false
     }
 
+    /// Whether the element is actually disabled (WHATWG HTML §4.10.18.5).
+    ///
+    /// Only the disableable HTML elements can be disabled. A disabled
+    /// `fieldset` bars its form-control descendants except those in its first
+    /// `legend` child; a disabled `optgroup` bars its `option` children.
+    #[must_use]
+    pub fn is_actually_disabled(&self) -> bool {
+        self.html() && DISABLEABLE.contains(&self.local_name()) && self.actually_disabled()
+    }
+
     /// Whether `descendant` is in this fieldset's first `legend` subtree, the one region a
     /// disabled fieldset does not bar (WHATWG HTML §4.10.18.5).
     fn legend_exempts(&self, descendant: NodeSlot) -> bool {

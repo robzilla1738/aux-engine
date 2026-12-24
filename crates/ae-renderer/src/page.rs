@@ -33,7 +33,7 @@ use ae_page::render::{
 };
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
-use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
+use ae_runtime::dom::{AdoptedSheetMap, StyleElement, node_handle, node_slot};
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
 ///
@@ -649,12 +649,7 @@ impl Page {
                 .element_local_name(slot)
                 .map_err(|err| PageError::new(err.to_string()))?
                 .to_ascii_lowercase();
-            if matches!(tag.as_str(), "button" | "input" | "select" | "textarea")
-                && doc
-                    .attribute(slot, "disabled")
-                    .map_err(|err| PageError::new(err.to_string()))?
-                    .is_some()
-            {
+            if StyleElement::new(&doc, slot).is_actually_disabled() {
                 continue;
             }
             if doc
@@ -2502,6 +2497,42 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(10),
             "focus scan took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_fieldset_optgroup_and_option_are_not_focus_stops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><body>
+            <fieldset id="fs-on" tabindex="0"><legend>on</legend></fieldset>
+            <fieldset id="fs-off" disabled tabindex="0"><legend>off</legend></fieldset>
+            <fieldset id="fs-wrap" disabled>
+                <legend><button id="legend-ok">l</button></legend>
+                <button id="barred-btn">b</button>
+            </fieldset>
+            <select id="sel" multiple>
+                <optgroup id="og-on" tabindex="0" label="on">
+                    <option id="opt-on" tabindex="0">one</option>
+                </optgroup>
+                <optgroup id="og-off" disabled tabindex="0" label="off">
+                    <option id="opt-off-option" tabindex="0">two</option>
+                </optgroup>
+                <option id="opt-off" disabled tabindex="0">three</option>
+            </select>
+        </body>"#;
+        let (mut page, _) = loaded(html)?;
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        let labels: Vec<&str> = stops.iter().map(|stop| stop.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "fieldset#fs-on",
+                "button#legend-ok",
+                "select#sel",
+                "optgroup#og-on",
+                "option#opt-on"
+            ]
         );
         Ok(())
     }

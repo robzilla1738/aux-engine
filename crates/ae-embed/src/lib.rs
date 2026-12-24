@@ -2129,9 +2129,33 @@ mod tests {
             .load_html(
                 r#"<!doctype html><html><body>
                   <button id="target">b</button>
+                  <div id="0">zero</div>
+                  <div id="123">one-two-three</div>
+                  <div id="4294967294">edge</div>
+                  <div id="4294967295">non-index</div>
+                  <div id="01">leading</div>
+                  <div id="dup">first</div>
+                  <div id="dup">second</div>
                   <script>
-                    window.__named =
-                      window.target === document.getElementById('target');
+                    window.__named = [
+                      window.target === document.getElementById('target'),
+                      window[0] === document.getElementById('0'),
+                      window['0'] === document.getElementById('0'),
+                      (0 in window),
+                      window[123] === document.getElementById('123'),
+                      (123 in window),
+                      window[4294967294] === document.getElementById('4294967294'),
+                      (4294967294 in window),
+                      window[4294967295] === document.getElementById('4294967295'),
+                      (4294967295 in window),
+                      window['01'] === document.getElementById('01'),
+                      ('01' in window),
+                      window[-1] === undefined,
+                      !(-1 in window),
+                      window[7] === undefined,
+                      !(7 in window),
+                      window.dup === document.getElementById('dup')
+                    ].join(',');
                   </script>
                 </body></html>"#,
             )
@@ -2144,29 +2168,56 @@ mod tests {
             embed
                 .eval_js("String(window.__named)")
                 .map_err(|e| e.to_string())?,
-            "true"
+            vec!["true"; 17].join(",")
         );
-        assert_eq!(
-            embed
-                .eval_js("window.target === document.getElementById('target')")
-                .map_err(|e| e.to_string())?,
-            "true"
-        );
-        embed
-            .eval_js("document.getElementById('target').id = 'renamed'")
-            .map_err(|e| e.to_string())?;
-        assert_eq!(
-            embed
-                .eval_js("typeof window.target")
-                .map_err(|e| e.to_string())?,
-            "undefined"
-        );
-        assert_eq!(
-            embed
-                .eval_js("window.renamed === document.getElementById('renamed')")
-                .map_err(|e| e.to_string())?,
-            "true"
-        );
+        for source in [
+            "String(window.target === document.getElementById('target'))",
+            "String(window[0] === document.getElementById('0'))",
+            "String(window['0'] === document.getElementById('0'))",
+            "String(0 in window)",
+            "String(window[123] === document.getElementById('123'))",
+            "String(123 in window)",
+            "String(window[4294967294] === document.getElementById('4294967294'))",
+            "String(4294967294 in window)",
+            "String(window[4294967295] === document.getElementById('4294967295'))",
+            "String(4294967295 in window)",
+            "String(window['01'] === document.getElementById('01'))",
+            "String('01' in window)",
+            "String(window[-1] === undefined && !(-1 in window))",
+            "String(window[7] === undefined && !(7 in window))",
+            "String(window.dup === document.getElementById('dup'))",
+            // HTML puts named properties on the named-properties object, not as
+            // own properties of the global.
+            "String(!window.hasOwnProperty('0') && Object.getOwnPropertyDescriptor(window, '0') === undefined)",
+            // An own property shadows named access and deleting it restores it.
+            "window[123] = 'shadow'; String(window[123] === 'shadow' && 123 in window)",
+            "delete window[123]; String(window[123] === document.getElementById('123'))",
+            // An inherited property also shadows named access.
+            "Window.prototype[123] = 'proto'; String(window[123] === 'proto' && !window.hasOwnProperty('123'))",
+            "delete Window.prototype[123]; String(window[123] === document.getElementById('123'))",
+            // Renaming an id updates named access immediately, including
+            // between two canonical numeric names.
+            "var zero = document.getElementById('0'); zero.id = 'renamed-zero'; String(window[0] === undefined && !(0 in window) && window['renamed-zero'] === zero)",
+            "zero.id = '999'; String(window[999] === zero && (999 in window) && window['renamed-zero'] === undefined)",
+            "zero.id = '0'; String(window[0] === zero && (0 in window))",
+            // Document order wins for duplicate ids and follows renames and
+            // removals.
+            "var firstDup = document.getElementById('dup'); firstDup.id = 'dup-first'; String(window.dup === document.getElementById('dup') && window.dup.textContent === 'second')",
+            "firstDup.id = 'dup'; String(window.dup === firstDup && window.dup.textContent === 'first')",
+            "firstDup.remove(); String(window.dup !== firstDup && window.dup.textContent === 'second')",
+            "var lastDup = document.getElementById('dup'); lastDup.remove(); String(typeof window.dup === 'undefined' && !('dup' in window))",
+            // Dynamically inserted, renamed, and removed elements are live.
+            "var made = document.createElement('div'); made.id = '77'; String(window[77] === undefined && !(77 in window))",
+            "document.body.appendChild(made); String(window[77] === made && (77 in window))",
+            "made.id = '88'; String(window[77] === undefined && !(77 in window) && window[88] === made)",
+            "made.remove(); String(typeof window[88] === 'undefined' && !(88 in window))",
+        ] {
+            assert_eq!(
+                embed.eval_js(source).map_err(|e| e.to_string())?,
+                "true",
+                "{source}"
+            );
+        }
         Ok(())
     }
 

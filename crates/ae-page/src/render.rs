@@ -76,13 +76,13 @@
 //! - `document.currentScript` is the executing element during classic script
 //!   evaluation (parser-inserted or dynamic) and `null` afterwards. A completed
 //!   load fires `load` on the element; an unreadable source fires `error`.
-//! - Before those scripts, again before the load event, and again before
-//!   animation frames, each element `id` is copied onto `window` when that
-//!   property is still free (WHATWG HTML §7.3.3, named access on the `Window`
-//!   object). After the scripts, `window.onload` or a `<body onload>` attribute
-//!   runs, then a `load` event is dispatched. `document.write` during these
-//!   scripts is not implemented. Module graphs, import maps, and an
-//!   out-of-order `async` ready queue are not implemented.
+//! - Live document element ids resolve as `window` named properties during
+//!   classic and dynamic scripts as well as after DOM mutations (WHATWG HTML
+//!   §7.3.3, named access on the `Window` object). After the scripts,
+//!   `window.onload` or a `<body onload>` attribute runs, then a `load` event
+//!   is dispatched. `document.write` during these scripts is not implemented.
+//!   Module graphs, import maps, and an out-of-order `async` ready queue are
+//!   not implemented.
 //!   XHTML documents use the same post-parse script lifecycle; incremental
 //!   parser-blocking execution is not implemented for text/html.
 //! - Linked stylesheets use the file or network loader. Without a loader,
@@ -1450,6 +1450,85 @@ mod tests {
             viewport_width: width,
             ..RenderOptions::default()
         }
+    }
+
+    #[test]
+    fn render_html_window_named_access_covers_canonical_numeric_ids() -> TestResult {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="0">zero</div>
+            <div id="123">one-two-three</div>
+            <div id="4294967294">edge</div>
+            <div id="4294967295">non-index</div>
+            <script>
+              (function () {
+                var ok = window[0] === document.getElementById('0')
+                  && (0 in window)
+                  && window[123] === document.getElementById('123')
+                  && (123 in window)
+                  && window[4294967294] === document.getElementById('4294967294')
+                  && (4294967294 in window)
+                  && window[4294967295] === document.getElementById('4294967295')
+                  && (4294967295 in window)
+                  && window[7] === undefined && !(7 in window);
+                document.getElementById('0').id = 'renamed-zero';
+                ok = ok && window[0] === undefined && !(0 in window)
+                  && window['renamed-zero'] === document.getElementById('renamed-zero');
+                var made = document.createElement('div');
+                made.id = '77';
+                ok = ok && typeof window[77] === 'undefined' && !(77 in window);
+                document.body.appendChild(made);
+                ok = ok && window[77] === made && (77 in window);
+                made.remove();
+                ok = ok && typeof window[77] === 'undefined' && !(77 in window);
+                if (!ok) throw new Error('numeric window named access failed');
+                console.log('numeric-window-named-ok');
+              })();
+            </script>
+        </body></html>"#;
+        let rendered = render_html(html, &options(200.0))?;
+        assert_eq!(
+            rendered.diagnostics.script_errors, 0,
+            "{:?}",
+            rendered.script_error_messages
+        );
+        assert_eq!(rendered.diagnostics.scripts_executed, 1);
+        assert!(
+            rendered
+                .console_messages
+                .iter()
+                .any(|message| message.contains("numeric-window-named-ok")),
+            "{:?}",
+            rendered.console_messages
+        );
+
+        let xhtml = r#"<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<div id="0">zero</div>
+<div id="123">one-two-three</div>
+<script type="text/javascript"><![CDATA[
+if (window[0] !== document.getElementById('0')
+    || window[123] !== document.getElementById('123')
+    || !(123 in window)) {
+  throw new Error('xhtml numeric window named access failed');
+}
+console.log('xhtml-numeric-window-named-ok');
+]]></script>
+</body></html>"#;
+        let xhtml_rendered = render_xhtml(xhtml, &options(200.0))?;
+        assert_eq!(
+            xhtml_rendered.diagnostics.script_errors, 0,
+            "{:?}",
+            xhtml_rendered.script_error_messages
+        );
+        assert!(
+            xhtml_rendered
+                .console_messages
+                .iter()
+                .any(|message| message.contains("xhtml-numeric-window-named-ok")),
+            "{:?}",
+            xhtml_rendered.console_messages
+        );
+        Ok(())
     }
 
     #[test]

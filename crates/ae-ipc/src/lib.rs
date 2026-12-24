@@ -713,11 +713,13 @@ mod tests {
         let length = u32::try_from(frame.len())?.to_le_bytes();
         let framed: Vec<u8> = length.into_iter().chain(frame).collect();
         let descriptors = [sent.as_raw_fd(), sent.as_raw_fd()];
+        // Set the timeout before the peer closes: macOS rejects a receive
+        // timeout change on a Unix stream whose peer is already gone.
+        watched.set_read_timeout(Some(Duration::from_secs(2)))?;
         shm::send_fds(&renderer.wire.stream, &framed, &descriptors)?;
         drop(sent);
         kernel.recv_raw()?;
         // End of file means no copy of the other end is left open anywhere.
-        watched.set_read_timeout(Some(Duration::from_secs(2)))?;
         assert_eq!(watched.read(&mut [0])?, 0);
         Ok(())
     }

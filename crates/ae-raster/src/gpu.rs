@@ -1831,6 +1831,7 @@ impl HybridRasterizer {
                 | DisplayCommand::GlyphRun { .. }
                 | DisplayCommand::Image { .. }
                 | DisplayCommand::RepeatedImage { .. }
+                | DisplayCommand::ProjectedImage { .. }
                 | DisplayCommand::BeginLayer
                 | DisplayCommand::EndLayer { .. }
                 | DisplayCommand::EndBlendLayer { .. }
@@ -3719,7 +3720,8 @@ fn compute_layer_bounds(
             | DisplayCommand::BackdropFilter { .. }
             | DisplayCommand::GlyphRun { .. }
             | DisplayCommand::Image { .. }
-            | DisplayCommand::RepeatedImage { .. }) => {
+            | DisplayCommand::RepeatedImage { .. }
+            | DisplayCommand::ProjectedImage { .. }) => {
                 if let Some(top) = stack.last_mut() {
                     let (b, is_bf) = match other {
                         DisplayCommand::SolidRect { rect, color, clip } => (

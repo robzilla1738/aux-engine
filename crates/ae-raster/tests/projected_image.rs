@@ -91,6 +91,9 @@ fn skipping_hidden_pixels_leaves_the_picture_unchanged() -> TestResult {
             step % 6 == 5,
         )?);
     }
+    // An image with transparent pixels is not opaque even at opacity 1.
+    let hollow = checker(0, 60)?;
+    commands.push(plane(&hollow, (20.0, 30.0), 0.004, 1.0, None, false)?);
     // Opaque planes on top that hide whole tiles and cut others.
     commands.push(plane(&opaque, (10.0, 10.0), 0.001, 1.0, None, false)?);
     commands.push(plane(&opaque, (50.5, 70.25), -0.003, 1.0, None, false)?);
@@ -111,8 +114,34 @@ fn the_plane_behind_the_viewer_is_not_painted() -> TestResult {
         projection.depth = [-1.0, 0.0, 60.0];
     }
     let drawn = CpuRasterizer::new().rasterize(&scene(vec![command])?)?;
-    assert_ne!(drawn.pixel(70, 40), Some([255, 255, 255, 255]));
+    assert_ne!(drawn.pixel(79, 40), Some([255, 255, 255, 255]));
+    // Pixel 80 shows plane x = 60.5, behind the viewer: its centre is negative.
+    assert_eq!(drawn.pixel(80, 40), Some([255, 255, 255, 255]));
     assert_eq!(drawn.pixel(90, 40), Some([255, 255, 255, 255]));
+    Ok(())
+}
+
+#[test]
+fn an_opaque_plane_hides_nothing_outside_its_visible_part() -> TestResult {
+    let lower = checker(u8::MAX, 20)?;
+    let upper = checker(u8::MAX, 200)?;
+    let mut bottom = plane(&lower, (10.0, 10.0), 0.0, 1.0, None, false)?;
+    let mut top = plane(&upper, (20.0, 20.0), 0.0, 1.0, None, false)?;
+    for command in [&mut bottom, &mut top] {
+        if let DisplayCommand::ProjectedImage { projection, .. } = command {
+            projection.area = Rect::new(0.0, 0.0, 120.0, 90.0)?;
+            projection.tile = projection.area;
+        }
+    }
+    if let DisplayCommand::ProjectedImage { projection, .. } = &mut top {
+        // Only the left half of the top plane is in front of the viewer.
+        projection.depth = [-1.0, 0.0, 60.0];
+    }
+    let scene = scene(vec![bottom, top])?;
+    assert_eq!(
+        FastCpuRasterizer::new().rasterize(&scene)?,
+        CpuRasterizer::new().rasterize(&scene)?
+    );
     Ok(())
 }
 

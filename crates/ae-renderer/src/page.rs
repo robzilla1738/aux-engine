@@ -1905,6 +1905,7 @@ fn element_border_box(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
                 | ae_layout::FragmentKind::Flex
                 | ae_layout::FragmentKind::Grid
                 | ae_layout::FragmentKind::Table
+                | ae_layout::FragmentKind::TableRowGroup
                 | ae_layout::FragmentKind::TableRow
                 | ae_layout::FragmentKind::TableCell
                 | ae_layout::FragmentKind::Math

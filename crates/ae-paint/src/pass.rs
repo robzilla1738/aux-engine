@@ -1,8 +1,10 @@
 //! What one lowering of a display list may hold in rasterized groups.
 //!
 //! A group a filter or mask processes is drawn into images before the scene is
-//! rasterized. The budget bounds the pixels held at one time; a group that
-//! does not fit is drawn at a lower resolution, never left out.
+//! rasterized, and a scene that lowers nested effect layers holds one surface
+//! per layer while it draws. The budget bounds the pixels held at one time; a
+//! group or scene that does not fit is drawn at a lower resolution, never left
+//! out.
 //!
 //! Spec: Filter Effects 1 §5.
 
@@ -17,6 +19,12 @@ const MIN_GROUP_PIXELS: f64 = 4096.0;
 pub(crate) struct FilterPass {
     limit: f64,
     retained: f64,
+    #[cfg(test)]
+    peak: f64,
+    #[cfg(test)]
+    work: f64,
+    #[cfg(test)]
+    deepest_layers: f64,
 }
 
 impl FilterPass {
@@ -25,6 +33,24 @@ impl FilterPass {
         Self {
             limit: (4.0 * f64::from(width) * f64::from(height)).max(MIN_RETAINED_PIXELS),
             retained: 0.0,
+            #[cfg(test)]
+            peak: 0.0,
+            #[cfg(test)]
+            work: 0.0,
+            #[cfg(test)]
+            deepest_layers: 1.0,
+        }
+    }
+
+    /// A pass with `limit` pixels of budget, for tests that prove the bounds.
+    #[cfg(test)]
+    pub(crate) fn with_limit(limit: f64) -> Self {
+        Self {
+            limit,
+            retained: 0.0,
+            peak: 0.0,
+            work: 0.0,
+            deepest_layers: 1.0,
         }
     }
 
@@ -39,6 +65,24 @@ impl FilterPass {
     /// Counts `pixels` that stay held.
     pub(crate) fn hold(&mut self, pixels: f64) {
         self.retained += pixels;
+        #[cfg(test)]
+        {
+            self.peak = self.peak.max(self.retained);
+        }
+    }
+
+    /// The factor, at most one, to scale a raster of `pixels` pixels whose
+    /// scene composites `layers` nested layers by. A scene of nested layers
+    /// keeps one surface per layer while it is drawn; half of what is left is
+    /// shared between them, never shrinking a scene below one pixel.
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn fit_layers(&self, pixels: f64, layers: f64) -> f32 {
+        let share = (self.limit - self.retained).max(0.0) * 0.5;
+        let target = (share / layers.max(1.0)).max(1.0);
+        if pixels <= target {
+            return 1.0;
+        }
+        (target / pixels).sqrt().min(1.0) as f32
     }
 
     /// The pixels held now, to return to once later rasters are dropped.
@@ -49,6 +93,40 @@ impl FilterPass {
     /// Forgets what was held since [`Self::held`] returned `mark`.
     pub(crate) fn release_to(&mut self, mark: f64) {
         self.retained = mark;
+    }
+
+    /// Accounts for one rasterization of `pixels` pixels holding `layers`
+    /// nested effect layers.
+    pub(crate) fn charge(&mut self, pixels: f64, layers: f64) {
+        #[cfg(test)]
+        {
+            self.work += pixels * layers;
+            self.deepest_layers = self.deepest_layers.max(layers);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (&mut *self, pixels, layers);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> f64 {
+        self.limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_held(&self) -> f64 {
+        self.peak
+    }
+
+    #[cfg(test)]
+    pub(crate) fn work(&self) -> f64 {
+        self.work
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deepest_layers(&self) -> f64 {
+        self.deepest_layers
     }
 }
 
@@ -76,5 +154,21 @@ mod tests {
         let pass = FilterPass::new(8192, 8192);
         assert!((pass.fit(2.0 * 8192.0 * 8192.0) - 1.0).abs() < f32::EPSILON);
         assert!(pass.fit(2.1 * 8192.0 * 8192.0) < 1.0);
+    }
+
+    #[test]
+    fn nested_layers_share_the_remaining_budget_and_keep_one_pixel() {
+        let mut pass = FilterPass::with_limit(1_000_000.0);
+        pass.hold(400_000.0);
+        // Half of what is left, 300 000 pixels, shared by 30 layers.
+        let factor = pass.fit_layers(1_000_000.0, 30.0);
+        assert!((factor - 0.1).abs() < 1.0e-5, "{factor}");
+        // A single layer that already fits is never enlarged.
+        assert!((pass.fit_layers(100_000.0, 2.0) - 1.0).abs() < f32::EPSILON);
+        // An exhausted budget still keeps one pixel per layer.
+        pass.hold(600_000.0);
+        assert!((pass.fit_layers(1_000_000.0, 10.0) - 0.001).abs() < 1.0e-5);
+        pass.release_to(0.0);
+        assert!((pass.fit_layers(1_000_000.0, 2.0) - 0.5).abs() < f32::EPSILON);
     }
 }

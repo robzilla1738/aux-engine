@@ -32,8 +32,8 @@ use crate::flow::EPS;
 use crate::flow::content_width_spec;
 use crate::flow::relative_shift;
 use crate::flow::shift_fragment;
-use crate::fragment::Fragment;
 use crate::fragment::PhysicalRect;
+use crate::fragment::{Fragment, FragmentKind};
 use crate::inline;
 use crate::inline::InlineBody;
 use crate::inline::InlineItem;
@@ -1263,6 +1263,32 @@ impl MixedInlineFlow<'_, '_> {
     }
 }
 
+/// Wraps the block fragments just placed for a split inline in one boundary
+/// fragment carrying the inline element's identity and style. Paint installs
+/// the inline element's transform context there, so its DOM descendants are
+/// flattened at the inline element even though the box tree splits around
+/// them (CSS Transforms 2 §4, CSS 2.2 §9.2.1.1).
+fn wrap_inline_boundary(state: &mut FlowState, before: usize, node: &ElementNode<'_>) {
+    let Some(slot) = node.node else {
+        return;
+    };
+    if state.children.len() <= before {
+        return;
+    }
+    let children = state.children.split_off(before);
+    let mut rect = children[0].rect;
+    for child in &children[1..] {
+        let x = rect.x.min(child.rect.x);
+        let y = rect.y.min(child.rect.y);
+        let right = (rect.x + rect.width).max(child.rect.x + child.rect.width);
+        let bottom = (rect.y + rect.height).max(child.rect.y + child.rect.height);
+        rect = PhysicalRect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0));
+    }
+    let mut wrapper = Fragment::new(FragmentKind::InlineBoundary, rect, Some(slot));
+    wrapper.children = children;
+    state.children.push(wrapper);
+}
+
 /// Flattens an inline element that contains in-flow block-level boxes.
 ///
 /// Spec: CSS 2.2 §9.2.1.1 — leading and trailing inline content joins the open
@@ -1346,6 +1372,7 @@ fn push_mixed_inline<'a>(
                         flow.exclusions,
                         flow.state,
                     )?;
+                    wrap_inline_boundary(flow.state, before, node);
                     record_new_fragments(track_relative, &mut rel_bounds, flow.state, before);
                     if flow.state.break_token.is_some() {
                         break;
@@ -1353,6 +1380,7 @@ fn push_mixed_inline<'a>(
                 } else if inline_contains_block(nested, &inherited.child(&used))? {
                     let before = flow.state.children.len();
                     push_mixed_inline(nested, origin, &child_path, flow, &groups)?;
+                    wrap_inline_boundary(flow.state, before, node);
                     record_new_fragments(track_relative, &mut rel_bounds, flow.state, before);
                     if flow.state.break_token.is_some() {
                         break;

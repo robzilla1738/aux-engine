@@ -832,8 +832,10 @@ impl Recorder<'_> {
                     let mut children_suppressed = suppressed;
                     let mut child_scroll_container = active_scroll_container;
 
-                    if matches!(fragment.kind, FragmentKind::Effect)
-                        && let Some(style) = style
+                    if matches!(
+                        fragment.kind,
+                        FragmentKind::Effect | FragmentKind::InlineBoundary
+                    ) && let Some(style) = style
                     {
                         // `::first-line` can give one line's fragment of the
                         // box another `currentcolor`, so it is part of the key.
@@ -939,6 +941,7 @@ impl Recorder<'_> {
                             })
                             .or_else(|| paint_rect(fragment.rect));
                         if !children_suppressed
+                            && matches!(fragment.kind, FragmentKind::Effect)
                             && targets_originating_element(fragment)
                             && let Some(dom_node) = fragment.node
                             && let Some(rect) = inline_bounds
@@ -1174,7 +1177,7 @@ impl Recorder<'_> {
                             grids.push(box_decoration::SharedGridLines::collect(fragment));
                             (Some(grids.len() - 1), true)
                         }
-                        FragmentKind::TableRow => (grid_idx, false),
+                        FragmentKind::TableRowGroup | FragmentKind::TableRow => (grid_idx, false),
                         _ => (None, false),
                     };
                     let child_is_flex_or_grid_item =
@@ -2010,6 +2013,7 @@ fn is_box(kind: &FragmentKind) -> bool {
         | FragmentKind::Flex
         | FragmentKind::Grid
         | FragmentKind::Table
+        | FragmentKind::TableRowGroup
         | FragmentKind::TableRow
         | FragmentKind::TableCell
         | FragmentKind::Math => true,
@@ -2018,7 +2022,8 @@ fn is_box(kind: &FragmentKind) -> bool {
         | FragmentKind::Text
         | FragmentKind::MathRule
         | FragmentKind::ColumnRule
-        | FragmentKind::Effect => false,
+        | FragmentKind::Effect
+        | FragmentKind::InlineBoundary => false,
     }
 }
 

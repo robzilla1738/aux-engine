@@ -945,7 +945,10 @@ fn emit_bevel_border(
 fn is_collapsing_table(kind: &FragmentKind, computed: &ComputedStyle) -> bool {
     let table_box = matches!(
         kind,
-        FragmentKind::Table | FragmentKind::TableRow | FragmentKind::TableCell
+        FragmentKind::Table
+            | FragmentKind::TableRowGroup
+            | FragmentKind::TableRow
+            | FragmentKind::TableCell
     );
     table_box
         && matches!(

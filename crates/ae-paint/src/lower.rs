@@ -449,7 +449,7 @@ fn lower_with(
 
 /// [`lower_display_list_with_text_scaled`] for a scene `depth` 3D surfaces
 /// inside the page's.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn lower_surface(
     (width, height): (u32, u32),
     device_scale: f64,
@@ -2388,6 +2388,143 @@ mod tests {
         let scene = lower_display_list(100, 100, LinearColor::WHITE, &list, &trees)
             .map_err(|err| err.to_string())?;
         assert_eq!(scene.commands.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn deeply_nested_3d_groups_stay_within_the_filter_budget() -> Result<(), String> {
+        const STACK_BYTES: usize = 8 * 1024 * 1024;
+        std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn(move || {
+                ae_base::stack::declare_thread(STACK_BYTES);
+                nested_3d_budget_case()
+            })
+            .map_err(|err| err.to_string())?
+            .join()
+            .map_err(|_| "8 MiB nested 3D budget test panicked".to_owned())?
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn nested_3d_budget_case() -> Result<(), String> {
+        use ae_css::parse_component_values_str;
+        use ae_layout::{ConstraintSpace, ElementNode, FragmentTree, Node, layout};
+        use ae_style::computed::{ComputedStyle, compute_value};
+        use ae_text::{FontSet, builtin_face};
+
+        use crate::builder::{DisplayListBuilder, StyleMap, fragment_slot};
+        use crate::lower::{DecorationCache, NoText, lower_surface};
+        use crate::pass::FilterPass;
+
+        fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
+            let mut properties = ae_style::PropertyMap::default();
+            for (name, value) in pairs {
+                properties.insert(
+                    *name,
+                    compute_value(name, &parse_component_values_str(value)),
+                );
+            }
+            ComputedStyle {
+                properties,
+                had_invalid_var: false,
+                ..ComputedStyle::default()
+            }
+        }
+
+        const DEPTH: usize = 48;
+        let root_style = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+        let group = styles(&[
+            ("display", "block"),
+            ("width", "80px"),
+            ("height", "80px"),
+            ("background-color", "rgba(0, 0, 255, 0.1)"),
+            ("filter", "blur(0.01px)"),
+            ("transform", "perspective(500px) rotateY(1deg)"),
+        ]);
+        let mut child = Node::Element(ElementNode {
+            name: "div",
+            style: &group,
+            node: None,
+            first_line: None,
+            marker: None,
+            children: Vec::new(),
+        });
+        for _ in 0..DEPTH {
+            child = Node::Element(ElementNode {
+                name: "div",
+                style: &group,
+                node: None,
+                first_line: None,
+                marker: None,
+                children: vec![child],
+            });
+        }
+        let root = ElementNode {
+            name: "html",
+            style: &root_style,
+            node: None,
+            first_line: None,
+            marker: None,
+            children: vec![child],
+        };
+        let fonts = FontSet::new(vec![builtin_face().map_err(|err| err.to_string())?]);
+        let tree: FragmentTree = layout(&root, &fonts, &ConstraintSpace::horizontal(80.0))
+            .map_err(|err| err.to_string())?
+            .fragment_tree;
+        let mut fragments = Vec::new();
+        let mut stack = vec![&tree.root];
+        while let Some(fragment) = stack.pop() {
+            fragments.push(fragment);
+            stack.extend(fragment.children.iter());
+        }
+        let mut map = StyleMap::default();
+        for index in 0..fragments.len() {
+            let slot = fragment_slot(u32::try_from(index).map_err(|err| err.to_string())?);
+            let style = if index == 0 { &root_style } else { &group };
+            map.insert(slot, Arc::new(style.clone()));
+        }
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let trees = builder.properties().clone();
+        let mut pass = FilterPass::with_limit(300_000.0);
+        let mut lines = DecorationCache::default();
+        let scene = lower_surface(
+            (80, 80),
+            1.0,
+            LinearColor::WHITE,
+            &list,
+            &trees,
+            0,
+            &mut pass,
+            &mut NoText,
+            &mut lines,
+        )
+        .map_err(|err| err.to_string())?;
+        assert!(
+            !scene.commands.is_empty(),
+            "nested content must still paint"
+        );
+        let bound = pass.limit();
+        assert!(
+            pass.deepest_layers() >= 2.0,
+            "the nesting past the surface limit must lower as nested layers"
+        );
+        assert!(
+            pass.peak_held() <= bound,
+            "held planes exceeded the budget: {} > {bound}",
+            pass.peak_held()
+        );
+        assert!(
+            pass.work() <= bound,
+            "nested layer work exceeded the budget: {} > {bound}",
+            pass.work()
+        );
+        assert!(
+            pass.work() >= pass.peak_held(),
+            "charged work {} is below the held planes {}",
+            pass.work(),
+            pass.peak_held()
+        );
         Ok(())
     }
 }

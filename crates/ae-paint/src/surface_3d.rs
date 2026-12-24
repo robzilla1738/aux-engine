@@ -24,7 +24,7 @@ use ae_raster::{
 
 use crate::PaintError;
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, ImageTile, PaintPropertyTrees};
-use crate::lower::{TextProvider, isolation_layers, lower_surface};
+use crate::lower::{DecorationCache, TextProvider, isolation_layers, lower_surface};
 use crate::pass::FilterPass;
 use crate::properties::{
     ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect, GroupMask,
@@ -32,7 +32,8 @@ use crate::properties::{
 };
 
 /// Surfaces nested deeper than this composite in place, bounding recursion on
-/// adversarial documents.
+/// adversarial documents; their nested effect layers are scaled by the
+/// [`FilterPass`] pixel budget.
 const MAX_SURFACE_DEPTH: u32 = 32;
 /// How far past its own size a surface is rasterized to stay sharp where the
 /// projection magnifies it, and how coarse where it shrinks.
@@ -97,6 +98,7 @@ pub(crate) fn flatten_planes(
     extent: SceneExtent,
     pass: &mut FilterPass,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
 ) -> Result<Option<Flattened>, PaintError> {
     if extent.depth >= MAX_SURFACE_DEPTH
         || trees.transforms.is_all_2d()
@@ -141,7 +143,7 @@ pub(crate) fn flatten_planes(
             drop_group_filter(&mut surface)?;
         }
         items.extend(render(
-            &group, surface, shadow, trees, working, extent, pass, text,
+            &group, surface, shadow, trees, working, extent, pass, text, lines,
         )?);
         if shadow.is_some() {
             items.extend(source_over_shadow(&group, trees)?);
@@ -583,7 +585,7 @@ fn graft_effects(
 
 /// Rasterizes the surface into the image planes that stand for the group, or
 /// for its `shadow` alone; none when nothing of them can be seen.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render(
     group: &Group<'_>,
     mut surface: Surface,
@@ -593,6 +595,7 @@ fn render(
     extent: SceneExtent,
     pass: &mut FilterPass,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
 ) -> Result<Vec<DisplayItem>, PaintError> {
     // How far a pixel of the planes reaches into the source, and where the
     // planes lie relative to it.
@@ -633,7 +636,11 @@ fn render(
     for (_, scale) in &mut tiles {
         *scale *= factor;
     }
+    // The planes this surface will return are held while the inner groups are
+    // drawn, so reserve them before recursing.
     let mark = pass.held();
+    let own_pixels = pixels * f64::from(factor) * f64::from(factor);
+    pass.hold(own_pixels);
     let source = translate(
         region,
         Point {
@@ -648,7 +655,24 @@ fn render(
         extent.depth,
         pass,
         text,
+        lines,
     )?;
+    // Groups past the nesting limit (or plain 2D groups inside the surface)
+    // lower in place into one scene with a layer per nested effect. A layer
+    // keeps a surface of the whole scene while it is drawn, so shrink this
+    // scene's tiles until its layers fit the remaining pixel budget.
+    let nested_layers = max_nested_layers(&list, &surface.trees)?;
+    let mut own_pixels = own_pixels;
+    if nested_layers > 1.0 {
+        let layer_factor = pass.fit_layers(own_pixels, nested_layers);
+        if layer_factor < 1.0 {
+            for (_, scale) in &mut tiles {
+                *scale *= layer_factor;
+            }
+            own_pixels *= f64::from(layer_factor) * f64::from(layer_factor);
+        }
+    }
+    pass.charge(own_pixels, nested_layers);
     let mut planes = Vec::with_capacity(tiles.len());
     let mut origin = Point { x: 0.0, y: 0.0 };
     for (tile, scale) in tiles {
@@ -673,7 +697,7 @@ fn render(
             x: padded.x0,
             y: padded.y0,
         };
-        let mut pixels = rasterize_tile(&list, &surface.trees, padded, scale, pass, text)?;
+        let mut pixels = rasterize_tile(&list, &surface.trees, padded, scale, pass, text, lines)?;
         if let Some(shadow) = shadow {
             pixels = cast(pixels, shadow, scale)?;
         }
@@ -696,7 +720,7 @@ fn render(
     }
     // The planes inside go with the list; these stay.
     pass.release_to(mark);
-    pass.hold(pixels * f64::from(factor) * f64::from(factor));
+    pass.hold(own_pixels);
     Ok(planes)
 }
 
@@ -708,6 +732,7 @@ fn rasterize_tile(
     scale: f32,
     pass: &mut FilterPass,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
 ) -> Result<Image, PaintError> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let scene = lower_surface(
@@ -720,6 +745,7 @@ fn rasterize_tile(
         MAX_SURFACE_DEPTH,
         pass,
         text,
+        lines,
     )?;
     CpuRasterizer::new()
         .rasterize(&scene)
@@ -758,6 +784,7 @@ fn flatten_inner(
     depth: u32,
     pass: &mut FilterPass,
     text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
 ) -> Result<DisplayList, PaintError> {
     let list = DisplayList {
         items: std::mem::take(&mut surface.items),
@@ -777,11 +804,32 @@ fn flatten_inner(
         depth: depth + 1,
     };
     let layers = isolation_layers(&list, &surface.trees)?;
-    let Some(inner) = flatten_planes(&list, &surface.trees, &layers, extent, pass, text)? else {
+    let Some(inner) = flatten_planes(&list, &surface.trees, &layers, extent, pass, text, lines)?
+    else {
         return Ok(list);
     };
     surface.trees = inner.trees;
     Ok(inner.list)
+}
+
+/// The most effect layers one item of `list` opens while it is lowered.
+fn max_nested_layers(list: &DisplayList, trees: &PaintPropertyTrees) -> Result<f64, PaintError> {
+    let layers = isolation_layers(list, trees)?;
+    if layers.is_empty() {
+        return Ok(1.0);
+    }
+    let mut most = 1usize;
+    for item in &list.items {
+        let count = trees
+            .effects
+            .chain_ids_to_root(item.effect)?
+            .into_iter()
+            .filter(|id| layers.contains(id))
+            .count();
+        most = most.max(count);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    Ok(most as f64)
 }
 
 /// Halves `rect` until each part rasterizes within one tile at the resolution

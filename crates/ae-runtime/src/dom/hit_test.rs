@@ -1249,6 +1249,7 @@ fn border_box(fragment: &Fragment) -> Option<NodeSlot> {
                 | FragmentKind::Flex
                 | FragmentKind::Grid
                 | FragmentKind::Table
+                | FragmentKind::TableRowGroup
                 | FragmentKind::TableRow
                 | FragmentKind::TableCell
                 | FragmentKind::Math

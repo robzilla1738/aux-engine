@@ -174,9 +174,14 @@ pub(super) struct SharedGridLines {
 
 impl SharedGridLines {
     pub(super) fn collect(table: &Fragment) -> Self {
-        let boxes = table
-            .children
-            .iter()
+        let rows = table.children.iter().flat_map(|child| {
+            if matches!(child.kind, FragmentKind::TableRowGroup) {
+                child.children.iter()
+            } else {
+                std::slice::from_ref(child).iter()
+            }
+        });
+        let boxes = rows
             .filter(|row| matches!(row.kind, FragmentKind::TableRow))
             .flat_map(|row| std::iter::once(row).chain(&row.children))
             .filter_map(|fragment| BoxRect::from_physical(fragment.rect))
@@ -262,7 +267,10 @@ pub(super) fn emit_box(
     });
     let rect = fieldset.map_or(rect, |(border, _)| border);
     let rect = match (&fragment.kind, grid) {
-        (FragmentKind::TableRow | FragmentKind::TableCell, Some(lines)) => lines.align(rect),
+        (
+            FragmentKind::TableRowGroup | FragmentKind::TableRow | FragmentKind::TableCell,
+            Some(lines),
+        ) => lines.align(rect),
         _ => rect,
     };
     let corners = resolve_corners(computed, rect, diagnostics);

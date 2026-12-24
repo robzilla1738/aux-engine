@@ -639,6 +639,7 @@ impl DisplayScene {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_command(command: &DisplayCommand) -> Result<(), RasterError> {
     match command {
         DisplayCommand::SolidRect { rect, clip, .. } => {
@@ -968,7 +969,8 @@ fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> 
             | DisplayCommand::BackdropFilter { .. }
             | DisplayCommand::GlyphRun { .. }
             | DisplayCommand::Image { .. }
-            | DisplayCommand::RepeatedImage { .. } => {}
+            | DisplayCommand::RepeatedImage { .. }
+            | DisplayCommand::ProjectedImage { .. } => {}
         }
     }
     if stack.is_empty() {

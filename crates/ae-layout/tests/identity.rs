@@ -367,3 +367,89 @@ fn slot_generation_is_preserved() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// A table row group keeps its own box around its rows with the group
+/// element's slot, so a flat row group stays a 3D rendering-context boundary
+/// (CSS Transforms 2 §4).
+#[test]
+fn table_row_group_is_a_box_with_its_element_slot() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("width", "400px")]);
+    let table_style = styles(&[("display", "table"), ("width", "100px")]);
+    let group_style = styles(&[("display", "table-row-group")]);
+    let row_style = styles(&[("display", "table-row")]);
+    let cell_style = styles(&[("display", "table-cell"), ("width", "100px")]);
+    let cell = owned("td", &cell_style, Some(slot(5)), vec![Node::Text("x")]);
+    let row = owned("tr", &row_style, Some(slot(4)), vec![Node::Element(cell)]);
+    let group = owned(
+        "tbody",
+        &group_style,
+        Some(slot(3)),
+        vec![Node::Element(row)],
+    );
+    let table = owned(
+        "table",
+        &table_style,
+        Some(slot(2)),
+        vec![Node::Element(group)],
+    );
+    let root = owned(
+        "html",
+        &root_style,
+        Some(slot(1)),
+        vec![Node::Element(table)],
+    );
+    let all = laid(&root)?;
+    let group = all
+        .iter()
+        .find(|fragment| fragment.kind == FragmentKind::TableRowGroup)
+        .ok_or("missing table row group fragment")?;
+    assert_eq!(group.node, Some(slot(3)));
+    assert!(
+        group
+            .children
+            .iter()
+            .any(|child| child.kind == FragmentKind::TableRow && child.node == Some(slot(4)))
+    );
+    Ok(())
+}
+
+/// A non-replaced inline split around a block child keeps one boundary
+/// fragment carrying the inline element's slot around that block (CSS 2.2
+/// §9.2.1.1, CSS Transforms 2 §4).
+#[test]
+fn split_inline_wraps_its_block_child_in_a_boundary_fragment() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("width", "400px")]);
+    let inline_style = styles(&[("display", "inline")]);
+    let block_style = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "100px"),
+        ("transform", "rotateX(-90deg)"),
+    ]);
+    let block = owned("div", &block_style, Some(slot(3)), vec![]);
+    let inline = owned(
+        "span",
+        &inline_style,
+        Some(slot(2)),
+        vec![Node::Element(block)],
+    );
+    let root = owned(
+        "html",
+        &root_style,
+        Some(slot(1)),
+        vec![Node::Element(inline)],
+    );
+    let all = laid(&root)?;
+    let boundary = all
+        .iter()
+        .find(|fragment| fragment.kind == FragmentKind::InlineBoundary)
+        .ok_or("missing inline boundary fragment")?;
+    assert_eq!(boundary.node, Some(slot(2)));
+    assert!(
+        boundary
+            .children
+            .iter()
+            .any(|child| child.kind == FragmentKind::Block && child.node == Some(slot(3)))
+    );
+    Ok(())
+}

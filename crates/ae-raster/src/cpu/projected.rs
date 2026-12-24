@@ -442,8 +442,9 @@ mod tests {
             opacity: 1.0,
             clip: None,
         };
-        // A tile well inside the plane, and one the plane's edge crosses.
-        for (left, width) in [(8, 16), (90, 16)] {
+        // A tile starting at the plane's left edge, one well inside the
+        // plane, and one the plane's right edge crosses.
+        for (left, width) in [(0, 16), (8, 16), (90, 16)] {
             let mut tile = LayerSurface::new(
                 PixelBounds::new(left, 8, left + width, 24),
                 crate::color::PremulLinearColor::from_straight(LinearColor::WHITE),
@@ -458,13 +459,23 @@ mod tests {
                 &mut SrgbBlender::new(),
                 &mut occlusion,
             )?;
-            if left < 50 {
-                assert!(occlusion.row_floor.iter().all(|&floor| floor == 2));
-            } else {
-                // All but the pixel kept clear of the solved edge at x = 100.
-                let row = &occlusion.floor[..16];
-                assert!(row[..9].iter().all(|&floor| floor == 2), "{row:?}");
-                assert!(row[10..].iter().all(|&floor| floor == 0), "{row:?}");
+            match left {
+                0 => {
+                    // One pixel inside the solved left edge at x = 0.
+                    let row = &occlusion.floor[..16];
+                    assert_eq!(row[0], 0, "{row:?}");
+                    assert!(row[1..].iter().all(|&floor| floor == 2), "{row:?}");
+                }
+                8 => {
+                    assert!(occlusion.row_floor.iter().all(|&floor| floor == 2));
+                }
+                _ => {
+                    // One pixel short of the solved right edge at x = 100.
+                    let row = &occlusion.floor[..16];
+                    assert!(row[..9].iter().all(|&floor| floor == 2), "{row:?}");
+                    assert!(row[9..].iter().all(|&floor| floor == 0), "{row:?}");
+                    assert!(occlusion.row_floor.iter().all(|&floor| floor == 0));
+                }
             }
         }
         Ok(())

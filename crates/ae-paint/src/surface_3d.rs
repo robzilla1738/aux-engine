@@ -632,14 +632,13 @@ fn render(
                 .insert_full(effect, 1.0, FilterEffect::None, node.blend_mode, None)?;
     }
     let pixels = tile_pixels(&tiles);
-    let factor = pass.fit(pixels);
-    for (_, scale) in &mut tiles {
-        *scale *= factor;
-    }
+    let remaining_surfaces = MAX_SURFACE_DEPTH.saturating_sub(extent.depth);
+    let factor = pass.fit(pixels, remaining_surfaces);
+    scale_tiles(&mut tiles, factor, spread, offset)?;
     // The planes this surface will return are held while the inner groups are
     // drawn, so reserve them before recursing.
     let mark = pass.held();
-    let own_pixels = pixels * f64::from(factor) * f64::from(factor);
+    let mut own_pixels = tile_pixels(&tiles);
     pass.hold(own_pixels);
     let source = translate(
         region,
@@ -662,14 +661,11 @@ fn render(
     // keeps a surface of the whole scene while it is drawn, so shrink this
     // scene's tiles until its layers fit the remaining pixel budget.
     let nested_layers = max_nested_layers(&list, &surface.trees)?;
-    let mut own_pixels = own_pixels;
     if nested_layers > 1.0 {
         let layer_factor = pass.fit_layers(own_pixels, nested_layers);
         if layer_factor < 1.0 {
-            for (_, scale) in &mut tiles {
-                *scale *= layer_factor;
-            }
-            own_pixels *= f64::from(layer_factor) * f64::from(layer_factor);
+            scale_tiles(&mut tiles, layer_factor, spread, offset)?;
+            own_pixels = tile_pixels(&tiles);
         }
     }
     pass.charge(own_pixels, nested_layers);
@@ -697,7 +693,16 @@ fn render(
             x: padded.x0,
             y: padded.y0,
         };
-        let mut pixels = rasterize_tile(&list, &surface.trees, padded, scale, pass, text, lines)?;
+        let (width, height) = tile_raster_dimensions(padded)?;
+        let mut pixels = rasterize_tile(
+            &list,
+            &surface.trees,
+            (width, height),
+            scale,
+            pass,
+            text,
+            lines,
+        )?;
         if let Some(shadow) = shadow {
             pixels = cast(pixels, shadow, scale)?;
         }
@@ -724,19 +729,87 @@ fn render(
     Ok(planes)
 }
 
+/// `tile` moved by `offset` and widened by `spread`, on whole CSS pixels.
+fn tile_padded(tile: Rect, spread: f32, offset: Point) -> Rect {
+    padded_area(
+        translate(
+            tile,
+            Point {
+                x: -offset.x,
+                y: -offset.y,
+            },
+        ),
+        spread,
+    )
+}
+
+/// The whole CSS-pixel raster dimensions of `area`.
+fn tile_raster_dimensions(area: Rect) -> Result<(u32, u32), PaintError> {
+    let width = area.width();
+    let height = area.height();
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err(PaintError::Validation(
+            "surface tile raster area must be positive and finite".into(),
+        ));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (width, height) = (width as u32, height as u32);
+    if width == 0 || height == 0 {
+        return Err(PaintError::Validation(
+            "surface tile raster area is smaller than one pixel".into(),
+        ));
+    }
+    Ok((width, height))
+}
+
+/// The smallest device scale that keeps both sides of `area` at one pixel
+/// after scene rounding (`scale_dimension` rounds each side nearest).
+#[allow(clippy::cast_possible_truncation)]
+fn minimum_tile_scale(area: Rect) -> Result<f32, PaintError> {
+    let (width, height) = tile_raster_dimensions(area)?;
+    let axis = |dim: u32| -> f32 {
+        let mut scale = (0.5 / f64::from(dim)) as f32;
+        if f64::from(scale) * f64::from(dim) < 0.5 {
+            scale = f32::from_bits(scale.to_bits() + 1);
+        }
+        scale
+    };
+    Ok(axis(width).max(axis(height)))
+}
+
+/// Scales every tile by `factor`, never below the scale whose raster still
+/// has one pixel on each side. A uniform area budget can otherwise round a
+/// wide or tall tile down to zero on its short side.
+fn scale_tiles(
+    tiles: &mut [(Rect, f32)],
+    factor: f32,
+    spread: f32,
+    offset: Point,
+) -> Result<(), PaintError> {
+    for (tile, scale) in tiles {
+        let minimum = minimum_tile_scale(tile_padded(*tile, spread, offset))?;
+        let scaled = *scale * factor;
+        *scale = if scaled.is_finite() && scaled > 0.0 {
+            scaled.max(minimum)
+        } else {
+            minimum
+        };
+    }
+    Ok(())
+}
+
 /// Rasterizes the part of a flattened surface that `area` holds.
 fn rasterize_tile(
     list: &DisplayList,
     trees: &PaintPropertyTrees,
-    area: Rect,
+    (width, height): (u32, u32),
     scale: f32,
     pass: &mut FilterPass,
     text: &mut dyn TextProvider,
     lines: &mut DecorationCache,
 ) -> Result<Image, PaintError> {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let scene = lower_surface(
-        (area.width() as u32, area.height() as u32),
+        (width, height),
         f64::from(scale),
         LinearColor::TRANSPARENT,
         list,
@@ -1086,5 +1159,63 @@ fn union(a: Rect, b: Rect) -> Rect {
         y0: a.y0.min(b.y0),
         x1: a.x1.max(b.x1),
         y1: a.y1.max(b.y1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::scale_dimension;
+
+    #[test]
+    fn minimum_tile_scale_keeps_both_rounded_dimensions() -> Result<(), PaintError> {
+        for (width, height) in [
+            (1.0_f32, 1.0_f32),
+            (6000.0, 400.0),
+            (400.0, 6000.0),
+            (31.0, 1.0),
+            (1.0, 31.0),
+        ] {
+            let area = Rect::from_xywh(0.0, 0.0, width, height)
+                .map_err(|err| PaintError::Raster(err.to_string()))?;
+            let scale = minimum_tile_scale(area)?;
+            let (device_w, device_h) = tile_raster_dimensions(area)?;
+            let scaled_w = scale_dimension(device_w, f64::from(scale))?;
+            let scaled_h = scale_dimension(device_h, f64::from(scale))?;
+            assert!(scaled_w >= 1, "{width}x{height}: {scaled_w}");
+            assert!(scaled_h >= 1, "{width}x{height}: {scaled_h}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_tile_dimensions_are_rejected() -> Result<(), PaintError> {
+        let zero = Rect::from_xywh(0.0, 0.0, 0.0, 4.0)
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        assert!(tile_raster_dimensions(zero).is_err());
+        let subpixel = Rect::from_xywh(0.0, 0.0, 0.5, 4.0)
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        assert!(tile_raster_dimensions(subpixel).is_err());
+        let negative = Rect {
+            x0: 2.0,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 4.0,
+        };
+        assert!(tile_raster_dimensions(negative).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scale_tiles_clamps_a_tiny_factor_to_one_pixel_per_side() -> Result<(), PaintError> {
+        let tile = Rect::from_xywh(0.0, 0.0, 6000.0, 1.0)
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        let mut tiles = [(tile, 4.0_f32)];
+        scale_tiles(&mut tiles, 1.0e-9, 1.0, Point { x: 0.0, y: 0.0 })?;
+        let padded = tile_padded(tiles[0].0, 1.0, Point { x: 0.0, y: 0.0 });
+        let (width, height) = tile_raster_dimensions(padded)?;
+        assert!(scale_dimension(width, f64::from(tiles[0].1))? >= 1);
+        assert!(scale_dimension(height, f64::from(tiles[0].1))? >= 1);
+        Ok(())
     }
 }

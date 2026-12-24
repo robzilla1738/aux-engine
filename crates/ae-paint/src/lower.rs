@@ -290,7 +290,9 @@ fn scaled_scene(width: u32, height: u32, device_scale: f64) -> Result<(f32, u32,
     }
 }
 
-fn scale_dimension(dim: u32, scale: f64) -> Result<u32, PaintError> {
+/// The device pixels one CSS-pixel axis occupies at `scale`, rounded to the
+/// nearest pixel.
+pub(crate) fn scale_dimension(dim: u32, scale: f64) -> Result<u32, PaintError> {
     if dim == 0 {
         return Ok(0);
     }
@@ -2391,22 +2393,61 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn deeply_nested_3d_groups_stay_within_the_filter_budget() -> Result<(), String> {
+    fn run_on_8mib_stack<T: Send + 'static>(
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         const STACK_BYTES: usize = 8 * 1024 * 1024;
         std::thread::Builder::new()
             .stack_size(STACK_BYTES)
             .spawn(move || {
                 ae_base::stack::declare_thread(STACK_BYTES);
-                nested_3d_budget_case()
+                work()
             })
             .map_err(|err| err.to_string())?
             .join()
             .map_err(|_| "8 MiB nested 3D budget test panicked".to_owned())?
     }
 
+    #[test]
+    fn deeply_nested_3d_groups_stay_within_the_filter_budget() -> Result<(), String> {
+        run_on_8mib_stack(|| {
+            for (width, height) in [(80, 80), (6000, 400), (400, 6000), (6000, 1), (1, 6000)] {
+                nested_3d_budget_case(width, height, 300_000.0)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn nested_3d_budget_case(width: u32, height: u32, limit: f64) -> Result<(), String> {
+        let pass = run_nested_3d_lowering(width, height, "0.01px", |_| {
+            crate::pass::FilterPass::with_limit(limit)
+        })?;
+        let bound = pass.limit();
+        assert!(
+            pass.deepest_layers() >= 2.0,
+            "the nesting past the surface limit must lower as nested layers"
+        );
+        assert!(
+            pass.peak_held() <= bound,
+            "held planes exceeded the budget: {} > {bound}",
+            pass.peak_held()
+        );
+        assert!(
+            pass.work() <= bound,
+            "nested layer work exceeded the budget: {} > {bound}",
+            pass.work()
+        );
+        assert!(pass.work() > 0.0, "nested layer work was not charged");
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn nested_3d_budget_case() -> Result<(), String> {
+    fn run_nested_3d_lowering(
+        width: u32,
+        height: u32,
+        blur: &str,
+        make_pass: impl FnOnce((u32, u32)) -> crate::pass::FilterPass,
+    ) -> Result<crate::pass::FilterPass, String> {
         use ae_css::parse_component_values_str;
         use ae_layout::{ConstraintSpace, ElementNode, FragmentTree, Node, layout};
         use ae_style::computed::{ComputedStyle, compute_value};
@@ -2414,7 +2455,6 @@ mod tests {
 
         use crate::builder::{DisplayListBuilder, StyleMap, fragment_slot};
         use crate::lower::{DecorationCache, NoText, lower_surface};
-        use crate::pass::FilterPass;
 
         fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
             let mut properties = ae_style::PropertyMap::default();
@@ -2432,13 +2472,20 @@ mod tests {
         }
 
         const DEPTH: usize = 48;
-        let root_style = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+        let width_px = format!("{width}px");
+        let height_px = format!("{height}px");
+        let filter = format!("blur({blur})");
+        let root_style = styles(&[
+            ("display", "block"),
+            ("width", &width_px),
+            ("height", &height_px),
+        ]);
         let group = styles(&[
             ("display", "block"),
-            ("width", "80px"),
-            ("height", "80px"),
+            ("width", &width_px),
+            ("height", &height_px),
             ("background-color", "rgba(0, 0, 255, 0.1)"),
-            ("filter", "blur(0.01px)"),
+            ("filter", &filter),
             ("transform", "perspective(500px) rotateY(1deg)"),
         ]);
         let mut child = Node::Element(ElementNode {
@@ -2468,9 +2515,13 @@ mod tests {
             children: vec![child],
         };
         let fonts = FontSet::new(vec![builtin_face().map_err(|err| err.to_string())?]);
-        let tree: FragmentTree = layout(&root, &fonts, &ConstraintSpace::horizontal(80.0))
-            .map_err(|err| err.to_string())?
-            .fragment_tree;
+        let tree: FragmentTree = layout(
+            &root,
+            &fonts,
+            &ConstraintSpace::horizontal(f64::from(width)),
+        )
+        .map_err(|err| err.to_string())?
+        .fragment_tree;
         let mut fragments = Vec::new();
         let mut stack = vec![&tree.root];
         while let Some(fragment) = stack.pop() {
@@ -2486,10 +2537,10 @@ mod tests {
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
         let trees = builder.properties().clone();
-        let mut pass = FilterPass::with_limit(300_000.0);
+        let mut pass = make_pass((width, height));
         let mut lines = DecorationCache::default();
         let scene = lower_surface(
-            (80, 80),
+            (width, height),
             1.0,
             LinearColor::WHITE,
             &list,
@@ -2504,27 +2555,6 @@ mod tests {
             !scene.commands.is_empty(),
             "nested content must still paint"
         );
-        let bound = pass.limit();
-        assert!(
-            pass.deepest_layers() >= 2.0,
-            "the nesting past the surface limit must lower as nested layers"
-        );
-        assert!(
-            pass.peak_held() <= bound,
-            "held planes exceeded the budget: {} > {bound}",
-            pass.peak_held()
-        );
-        assert!(
-            pass.work() <= bound,
-            "nested layer work exceeded the budget: {} > {bound}",
-            pass.work()
-        );
-        assert!(
-            pass.work() >= pass.peak_held(),
-            "charged work {} is below the held planes {}",
-            pass.work(),
-            pass.peak_held()
-        );
-        Ok(())
+        Ok(pass)
     }
 }

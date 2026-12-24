@@ -55,10 +55,15 @@ impl FilterPass {
     }
 
     /// The factor, at most one, to scale each side of rasters totalling
-    /// `pixels` by. One group takes at most half of what is left.
+    /// `pixels` by. One group takes at most half of what is left after keeping
+    /// one minimum group for each of `remaining_surfaces` nested surfaces still
+    /// to lower, so the per-group floor can never push held planes past the
+    /// budget.
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn fit(&self, pixels: f64) -> f32 {
-        let share = ((self.limit - self.retained) * 0.5).max(MIN_GROUP_PIXELS);
+    pub(crate) fn fit(&self, pixels: f64, remaining_surfaces: u32) -> f32 {
+        let reserve = f64::from(remaining_surfaces) * MIN_GROUP_PIXELS;
+        let available = (self.limit - self.retained - reserve).max(0.0);
+        let share = ((available * 0.5).max(MIN_GROUP_PIXELS.min(available))).min(available);
         (share / pixels).sqrt().min(1.0) as f32
     }
 
@@ -74,7 +79,8 @@ impl FilterPass {
     /// The factor, at most one, to scale a raster of `pixels` pixels whose
     /// scene composites `layers` nested layers by. A scene of nested layers
     /// keeps one surface per layer while it is drawn; half of what is left is
-    /// shared between them, never shrinking a scene below one pixel.
+    /// shared between them. Callers keep every raster at least one pixel on
+    /// each side after scaling.
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn fit_layers(&self, pixels: f64, layers: f64) -> f32 {
         let share = (self.limit - self.retained).max(0.0) * 0.5;
@@ -137,23 +143,35 @@ mod tests {
     #[test]
     fn a_group_that_does_not_fit_is_scaled_down_not_dropped() {
         let mut pass = FilterPass::new(100, 100);
-        assert!((pass.fit(1.0e6) - 1.0).abs() < f32::EPSILON);
+        assert!((pass.fit(1.0e6, 0) - 1.0).abs() < f32::EPSILON);
         // Past half of what is left, both sides shrink to fit that half.
-        let factor = pass.fit(4.0 * MIN_RETAINED_PIXELS);
+        let factor = pass.fit(4.0 * MIN_RETAINED_PIXELS, 0);
         assert!((factor - 0.353_55).abs() < 1.0e-4, "{factor}");
         let mark = pass.held();
         pass.hold(2.0 * MIN_RETAINED_PIXELS);
-        let exhausted = pass.fit(4.0 * MIN_GROUP_PIXELS);
-        assert!((exhausted - 0.5).abs() < f32::EPSILON, "{exhausted}");
+        // An exhausted budget hands out no more pixels; the caller's tile floor
+        // keeps each raster one pixel on each side.
+        let exhausted = pass.fit(4.0 * MIN_GROUP_PIXELS, 0);
+        assert!(exhausted == 0.0, "{exhausted}");
         pass.release_to(mark);
-        assert!((pass.fit(1.0e6) - 1.0).abs() < f32::EPSILON);
+        assert!((pass.fit(1.0e6, 0) - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]
     fn a_large_scene_holds_four_times_itself() {
         let pass = FilterPass::new(8192, 8192);
-        assert!((pass.fit(2.0 * 8192.0 * 8192.0) - 1.0).abs() < f32::EPSILON);
-        assert!(pass.fit(2.1 * 8192.0 * 8192.0) < 1.0);
+        assert!((pass.fit(2.0 * 8192.0 * 8192.0, 0) - 1.0).abs() < f32::EPSILON);
+        assert!(pass.fit(2.1 * 8192.0 * 8192.0, 0) < 1.0);
+    }
+
+    #[test]
+    fn fit_reserves_one_minimum_group_for_each_remaining_surface() {
+        let pass = FilterPass::with_limit(1_000_000.0);
+        let free = pass.fit(1_000_000.0, 0);
+        let reserved = pass.fit(1_000_000.0, 4);
+        assert!(reserved < free, "{reserved} !< {free}");
+        let own = 1_000_000.0 * f64::from(reserved).powi(2);
+        assert!(own <= 1_000_000.0 - 4.0 * MIN_GROUP_PIXELS, "{own}");
     }
 
     #[test]
@@ -165,7 +183,8 @@ mod tests {
         assert!((factor - 0.1).abs() < 1.0e-5, "{factor}");
         // A single layer that already fits is never enlarged.
         assert!((pass.fit_layers(100_000.0, 2.0) - 1.0).abs() < f32::EPSILON);
-        // An exhausted budget still keeps one pixel per layer.
+        // An exhausted budget allocates a one-pixel scene; callers keep every
+        // tile at least one pixel per side after scaling.
         pass.hold(600_000.0);
         assert!((pass.fit_layers(1_000_000.0, 10.0) - 0.001).abs() < 1.0e-5);
         pass.release_to(0.0);

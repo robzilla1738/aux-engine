@@ -13,7 +13,9 @@ use crate::service::{StorageBucketKey, StorageService};
 use super::catalog::{
     DATABASE_PREFIX, DatabaseMeta, NEXT_DATABASE_KEY, data_prefixes, database_key, database_name,
 };
-use super::limits::{Accounts, IdbLimits, Usage, event_bytes, handle_of, op_bytes, process_of};
+use super::limits::{
+    Account, Accounts, IdbLimits, Usage, account_of, event_bytes, handle_of, op_bytes,
+};
 use super::proto::{Command, Durability, ErrorKind, Event, Mode, Name, Op};
 use super::records::{OpResult, backend};
 use super::transaction::Transaction;
@@ -183,9 +185,9 @@ impl IdbServer {
         self.outboxes.entry(client).or_default().push(event);
     }
 
-    /// What the pages of one process make the server hold.
-    fn held_by(&self, process: u64) -> Usage {
-        let theirs = |client: u64| process_of(client) == Some(process);
+    /// What the pages of one account make the server hold.
+    fn held_by(&self, account: Account) -> Usage {
+        let theirs = |client: u64| account_of(client) == account;
         let mut held = Usage::default();
         for database in self.databases.values() {
             for _ in database
@@ -216,14 +218,14 @@ impl IdbServer {
         held
     }
 
-    fn within_share(&mut self, process: u64, more: Usage) -> bool {
+    fn within_share(&mut self, account: Account, more: Usage) -> bool {
         let mut accounts = std::mem::take(&mut self.accounts);
-        let admitted = accounts.admit(process, more, || self.held_by(process));
+        let admitted = accounts.admit(account, more, || self.held_by(account));
         self.accounts = accounts;
         admitted
     }
 
-    /// Refuses a command that does not fit the share of its page's process,
+    /// Refuses a command that does not fit the share of its page's account,
     /// with `QuotaExceededError`: the open request fails, or the transaction
     /// aborts and so releases what it held. Returns the databases that may move
     /// now, or `None` for a command to carry out.
@@ -233,18 +235,18 @@ impl IdbServer {
         client: u64,
         command: &Command,
     ) -> Option<Vec<Place>> {
-        let process = process_of(client)?;
+        let account = account_of(client);
         let error = ErrorKind::QuotaExceeded;
         if let Command::Request { txn, op, .. } = command {
             // A request for a transaction that is gone holds nothing.
             let place = Self::place(&self.transactions, (client, *txn), key)?;
-            if self.within_share(process, Usage::request(op)) {
+            if self.within_share(account, Usage::request(op)) {
                 return None;
             }
             self.abort(&place, (client, *txn), Some(error));
             return Some(vec![place]);
         }
-        if self.within_share(process, handle_of(command)?) {
+        if self.within_share(account, handle_of(command)?) {
             return None;
         }
         match command {
@@ -828,23 +830,55 @@ impl IdbServer {
         let Some(database) = self.databases.get(place) else {
             return false;
         };
-        let ready: Vec<Handle> = database
-            .transactions
-            .iter()
-            .enumerate()
-            .filter(|(at, one)| {
-                !database.transactions[..*at]
+        // Transactions are in creation order. Keep the scopes of earlier
+        // unfinished transactions in sets so readiness is one pass over them,
+        // not a scan of every pair.
+        let mut all_scopes: BTreeSet<&[u16]> = BTreeSet::new();
+        let mut writer_scopes: BTreeSet<&[u16]> = BTreeSet::new();
+        let mut earlier_any = false;
+        let mut earlier_version = false;
+        let mut ready = Vec::new();
+        for one in &database.transactions {
+            let ready_now = if one.mode == Mode::VersionChange {
+                !earlier_any
+            } else if earlier_version {
+                false
+            } else if one.mode == Mode::ReadOnly {
+                !one.scope
                     .iter()
-                    .any(|earlier| one.waits_for(earlier))
-            })
-            .map(|(_, one)| (one.client, one.id))
-            .collect();
-        for handle in ready {
-            if self.drive_one(service, place, handle) {
-                return true;
+                    .any(|name| writer_scopes.contains(name.as_slice()))
+            } else {
+                !one.scope
+                    .iter()
+                    .any(|name| all_scopes.contains(name.as_slice()))
+            };
+            if ready_now {
+                ready.push((one.client, one.id));
+            }
+            earlier_any = true;
+            if one.mode == Mode::VersionChange {
+                earlier_version = true;
+            }
+            for name in &one.scope {
+                all_scopes.insert(name.as_slice());
+                if one.mode != Mode::ReadOnly {
+                    writer_scopes.insert(name.as_slice());
+                }
             }
         }
-        false
+        let mut ended = false;
+        for handle in ready {
+            let present = self.databases.get(place).is_some_and(|database| {
+                database
+                    .transactions
+                    .iter()
+                    .any(|one| (one.client, one.id) == handle)
+            });
+            if present && self.drive_one(service, place, handle) {
+                ended = true;
+            }
+        }
+        ended
     }
 
     /// Returns whether the transaction ended.

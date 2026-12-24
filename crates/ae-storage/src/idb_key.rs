@@ -24,6 +24,10 @@ pub const MAX_KEY_GENERATOR_VALUE: u64 = 9_007_199_254_740_992;
 /// Maximum nesting depth permitted for array keys (guards against stack overflow).
 pub const MAX_KEY_DEPTH: usize = 64;
 
+/// Maximum key nodes expanded while converting one value to a key. A shared
+/// sub-array can otherwise expand exponentially with depth.
+const MAX_KEY_NODES: usize = 1 << 16;
+
 const TAG_NUMBER: u8 = 0x10;
 const TAG_DATE: u8 = 0x20;
 const TAG_STRING: u8 = 0x30;
@@ -435,7 +439,8 @@ impl IdbKeyPath {
 /// Returns [`StorageError::InvalidKeyRange`] when `root` is not a valid key.
 pub fn convert_value_to_key(graph: &Graph, root: NodeId) -> Result<IdbKey, StorageError> {
     let mut visiting = Vec::new();
-    convert_node(graph, root, 0, &mut visiting)
+    let mut budget = MAX_KEY_NODES;
+    convert_node(graph, root, 0, &mut visiting, &mut budget)
 }
 
 /// Converts a value for a `multiEntry` index (W3C `IndexedDB` 3.0 §2.11).
@@ -454,11 +459,12 @@ pub fn convert_value_to_multi_entry_keys(
     };
     let mut out = Vec::new();
     let mut visiting = vec![root];
+    let mut budget = MAX_KEY_NODES;
     for entry in entries {
         let ArrayEntry::Value(child) = entry else {
             continue;
         };
-        if let Ok(key) = convert_node(graph, *child, 1, &mut visiting) {
+        if let Ok(key) = convert_node(graph, *child, 1, &mut visiting, &mut budget) {
             out.push(key);
         }
     }
@@ -527,10 +533,12 @@ fn convert_node(
     id: NodeId,
     depth: usize,
     visiting: &mut Vec<NodeId>,
+    budget: &mut usize,
 ) -> Result<IdbKey, StorageError> {
-    if depth > MAX_KEY_DEPTH || visiting.contains(&id) {
+    if depth > MAX_KEY_DEPTH || visiting.contains(&id) || *budget == 0 {
         return Err(StorageError::InvalidKeyRange);
     }
+    *budget -= 1;
     let node = graph.get(id).ok_or(StorageError::InvalidKeyRange)?;
     match node {
         ValueNode::Number(bits) | ValueNode::NumberObject(bits) => {
@@ -570,7 +578,7 @@ fn convert_node(
             let slice = bytes.get(start..end).ok_or(StorageError::InvalidKeyRange)?;
             Ok(IdbKey::Binary(slice.to_vec()))
         }
-        ValueNode::Expando { base, .. } => convert_node(graph, *base, depth, visiting),
+        ValueNode::Expando { base, .. } => convert_node(graph, *base, depth, visiting, budget),
         ValueNode::Array(entries) => {
             visiting.push(id);
             let mut items = Vec::with_capacity(entries.len());
@@ -579,7 +587,7 @@ fn convert_node(
                     visiting.pop();
                     return Err(StorageError::InvalidKeyRange);
                 };
-                match convert_node(graph, *child, depth + 1, visiting) {
+                match convert_node(graph, *child, depth + 1, visiting, budget) {
                     Ok(item) => items.push(item),
                     Err(err) => {
                         visiting.pop();
@@ -1060,6 +1068,41 @@ mod tests {
         assert_eq!(keys, vec![IdbKey::text("rust"), IdbKey::text("wasm")]);
         assert_eq!(IdbKey::number(4.9)?.advance_generator(1), 5);
         assert_eq!(IdbKey::number(2.0)?.advance_generator(5), 5);
+        Ok(())
+    }
+    #[test]
+    fn shared_array_values_have_a_bounded_key_expansion() -> Result<(), StorageError> {
+        let mut graph = Graph::new();
+        let leaf = graph.push(ValueNode::Number(0.0_f64.to_bits()));
+        let mut shared = leaf;
+        for _ in 0..18 {
+            shared = graph.push(ValueNode::Array(vec![
+                ArrayEntry::Value(shared),
+                ArrayEntry::Value(shared),
+            ]));
+        }
+        let root = graph.push(ValueNode::Object(vec![("v".to_owned(), shared)]));
+        let path = IdbKeyPath::parse_single("v")?;
+        assert_eq!(
+            path.evaluate(&graph, root).err(),
+            Some(StorageError::InvalidKeyRange)
+        );
+        // A normal small array key still converts.
+        let mut small = Graph::new();
+        let a = small.push(ValueNode::Number(1.0_f64.to_bits()));
+        let b = small.push(ValueNode::Number(2.0_f64.to_bits()));
+        let arr = small.push(ValueNode::Array(vec![
+            ArrayEntry::Value(a),
+            ArrayEntry::Value(b),
+        ]));
+        let root = small.push(ValueNode::Object(vec![("v".to_owned(), arr)]));
+        assert_eq!(
+            path.evaluate(&small, root)?,
+            Some(IdbKey::array(vec![
+                IdbKey::number(1.0)?,
+                IdbKey::number(2.0)?
+            ])?)
+        );
         Ok(())
     }
 }

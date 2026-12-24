@@ -54,15 +54,6 @@ impl Transaction {
         }
     }
 
-    /// Whether `self` must wait while `earlier` is unfinished.
-    pub(super) fn waits_for(&self, earlier: &Self) -> bool {
-        if self.mode == Mode::VersionChange || earlier.mode == Mode::VersionChange {
-            return true;
-        }
-        let both_read = self.mode == Mode::ReadOnly && earlier.mode == Mode::ReadOnly;
-        !both_read && self.scope.iter().any(|name| earlier.scope.contains(name))
-    }
-
     /// Runs one operation against `committed` plus this transaction's writes.
     pub(super) fn run(&mut self, committed: &Snapshot, name: &[u16], op: Op) -> OpResult<Output> {
         let mode = self.mode;

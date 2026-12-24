@@ -1,7 +1,7 @@
 //! How much the server holds in memory for the pages of one untrusted process.
 //!
 //! A page number carries its process in the upper half. Process `0` is the
-//! embedder itself, whose pages are not bounded here.
+//! embedder itself; each of its pages is bounded on its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,11 +69,19 @@ impl Usage {
     }
 }
 
-/// The process a page belongs to, unless it is the embedder.
-pub(super) const fn process_of(client: u64) -> Option<u64> {
+/// What one admission is counted against: a renderer process, or one page of
+/// the embedder (whose page numbers have no process tag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Account {
+    Process(u64),
+    Page(u64),
+}
+
+/// The account a page number belongs to.
+pub(super) const fn account_of(client: u64) -> Account {
     match client >> 32 {
-        0 => None,
-        process => Some(process),
+        0 => Account::Page(client),
+        process => Account::Process(process),
     }
 }
 
@@ -122,11 +130,11 @@ pub(super) fn event_bytes(event: &Event) -> usize {
 #[derive(Debug, Default)]
 pub(super) struct Accounts {
     pub(super) limits: IdbLimits,
-    /// At least what each process holds: what was admitted since it was last
+    /// At least what each account holds: what was admitted since it was last
     /// counted.
-    running: BTreeMap<u64, Usage>,
+    running: BTreeMap<Account, Usage>,
     /// Refused in this batch: no point counting again before the next one.
-    refused: BTreeSet<u64>,
+    refused: BTreeSet<Account>,
 }
 
 impl Accounts {
@@ -138,18 +146,18 @@ impl Accounts {
     /// and is only asked when the running account would not allow it.
     pub(super) fn admit(
         &mut self,
-        process: u64,
+        account: Account,
         more: Usage,
         held: impl FnOnce() -> Usage,
     ) -> bool {
-        if self.refused.contains(&process) {
+        if self.refused.contains(&account) {
             return false;
         }
-        let running = self.running.entry(process).or_default();
+        let running = self.running.entry(account).or_default();
         if !running.within(more, self.limits) {
             *running = held();
             if !running.within(more, self.limits) {
-                self.refused.insert(process);
+                self.refused.insert(account);
                 return false;
             }
         }

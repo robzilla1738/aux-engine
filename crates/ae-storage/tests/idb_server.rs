@@ -1046,3 +1046,65 @@ fn quota_eviction_keeps_a_bucket_that_a_page_is_using() -> TestResult {
     victim.commit(&mut service, check)?;
     Ok(())
 }
+
+#[test]
+fn an_embedder_page_is_bounded_by_its_own_share() -> TestResult {
+    let mut service = StorageService::in_memory(QUOTA);
+    service.set_idb_limits(IdbLimits {
+        handles: 2,
+        ..IdbLimits::default()
+    });
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(&mut service, "db", 1, vec![store("s", None, false)?])?;
+    let one = page.begin(&mut service, db, &["s"], Mode::ReadOnly);
+    let two = page.begin(&mut service, db, &["s"], Mode::ReadOnly);
+    assert!(page.take(&mut service).contains(&Event::Aborted {
+        txn: two,
+        error: Some(ErrorKind::QuotaExceeded),
+    }));
+    page.commit(&mut service, one)
+}
+
+#[test]
+fn many_readonly_transactions_run_and_commit_in_one_batch() -> TestResult {
+    const COUNT: u64 = 400;
+    let mut service = StorageService::in_memory(QUOTA);
+    let mut page = Page::new("https://idb.example")?;
+    let db = page.open(&mut service, "db", 1, vec![store("s", None, false)?])?;
+    let write = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let _ = page.run(
+        &mut service,
+        write,
+        put("s", object(&[])?, Some(number(1.0)?), true),
+    )?;
+    page.commit(&mut service, write)?;
+    let base = page.id() + 10;
+    let mut commands = Vec::new();
+    for index in 0..COUNT {
+        let txn = base + index;
+        commands.push(Command::Begin {
+            txn,
+            connection: db,
+            scope: vec![name("s")],
+            mode: Mode::ReadOnly,
+            durability: Durability::Default,
+        });
+        commands.push(Command::Request {
+            txn,
+            request: 1,
+            op: count("s"),
+        });
+        commands.push(Command::Commit { txn });
+    }
+    let events = service.idb(&page.key, page.client, commands);
+    let committed = events
+        .iter()
+        .filter(|event| matches!(event, Event::Committed { .. }))
+        .count();
+    let done = events
+        .iter()
+        .filter(|event| matches!(event, Event::Done { .. }))
+        .count();
+    assert_eq!((committed, done), (COUNT as usize, COUNT as usize));
+    Ok(())
+}

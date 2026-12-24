@@ -724,6 +724,64 @@ impl RuntimeDomHost {
                 .unwrap_or_default())
         })
     }
+    pub(super) fn dh_svg_set_current_time(
+        &mut self,
+        svg: u64,
+        seconds: f64,
+    ) -> Result<(), DomHostError> {
+        let (index, _slot) = unpack(svg);
+        self.read_host_at(index, |doc| {
+            doc.set_smil_time_ms(seconds * 1000.0);
+            Ok(())
+        })
+    }
+
+    pub(super) fn dh_svg_current_time(&mut self, svg: u64) -> Result<f64, DomHostError> {
+        let (index, _slot) = unpack(svg);
+        self.read_host_at(index, |doc| Ok(doc.smil_time_ms() / 1000.0))
+    }
+
+    pub(super) fn dh_svg_pause_animations(
+        &mut self,
+        svg: u64,
+        paused: bool,
+    ) -> Result<(), DomHostError> {
+        let (index, _slot) = unpack(svg);
+        self.read_host_at(index, |doc| {
+            doc.set_smil_paused(paused);
+            Ok(())
+        })
+    }
+
+    pub(super) fn dh_svg_animations_paused(&mut self, svg: u64) -> Result<bool, DomHostError> {
+        let (index, _slot) = unpack(svg);
+        self.read_host_at(index, |doc| Ok(doc.smil_paused()))
+    }
+
+    pub(super) fn dh_svg_animation_begin(
+        &mut self,
+        element: u64,
+        offset_ms: f64,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        self.read_host_at(index, |doc| {
+            doc.add_smil_begin_instant(slot, doc.smil_time_ms() + offset_ms);
+            Ok(())
+        })
+    }
+
+    pub(super) fn dh_svg_animation_end(
+        &mut self,
+        element: u64,
+        offset_ms: f64,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        self.read_host_at(index, |doc| {
+            doc.add_smil_end_instant(slot, doc.smil_time_ms() + offset_ms);
+            Ok(())
+        })
+    }
+
     pub(super) fn dh_svg_text_char_count(&mut self, element: u64) -> Result<u32, DomHostError> {
         let (index, slot) = unpack(element);
         if index != 0 {

@@ -135,6 +135,7 @@ fn fill_color(item: &DisplayItem) -> Option<LinearColor> {
         | DisplayItemKind::ClippedTextBackground { .. }
         | DisplayItemKind::AlphaMaskedGroup { .. }
         | DisplayItemKind::RepeatedImage { .. }
+        | DisplayItemKind::Filtered(_)
         | DisplayItemKind::Image(_) => None,
     }
 }
@@ -155,6 +156,7 @@ fn fill_bounds(item: &DisplayItem) -> Option<Rect> {
             let _ = run;
             None
         }
+        DisplayItemKind::Filtered(_) => None,
     }
 }
 
@@ -1132,6 +1134,77 @@ fn rasterize_svg_draws_renders_path_fill_and_stroke() -> TestResult {
     let hollow = closed_img.pixel(12, 12).ok_or("missing hollow pixel")?;
     assert!(edge[3] > 200, "expected opaque closed stroke, got {edge:?}");
     assert_eq!(hollow[3], 0, "expected hollow interior, got {hollow:?}");
+    Ok(())
+}
+
+#[test]
+fn filtered_svg_content_is_hit_testable() -> TestResult {
+    // Spec: Filter Effects 1 §5 and SVG 2 §9.4.3. A filtered group is one
+    // display item; its output stays pickable over the area the filter draws.
+    let slot = ae_base::NodeSlot::new(7, 1);
+    let root_style = styles(&[("padding", "0px")]);
+    let child_style = styles(&[("display", "block"), ("width", "40px"), ("height", "40px")]);
+    let child = ElementNode {
+        node: Some(slot),
+        first_line: None,
+        marker: None,
+        name: "svg",
+        style: &child_style,
+        children: Vec::new(),
+    };
+    let tree = layout_document(&root_style, vec![Node::Element(child)])?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| child_style.clone()))?;
+
+    let filter_children = [ae_layout::SvgNode::new("feOffset", &[], &[])];
+    let filter = ae_layout::SvgNode::new(
+        "filter",
+        &[
+            ("id", "f"),
+            ("filterUnits", "userSpaceOnUse"),
+            ("x", "0"),
+            ("y", "0"),
+            ("width", "30"),
+            ("height", "20"),
+        ],
+        &filter_children,
+    );
+    let defs_children = [filter];
+    let defs = ae_layout::SvgNode::new("defs", &[], &defs_children);
+    let shape = ae_layout::SvgNode::new(
+        "rect",
+        &[
+            ("width", "30"),
+            ("height", "20"),
+            ("fill", "green"),
+            ("filter", "url(#f)"),
+        ],
+        &[],
+    );
+    let root_children = [defs, shape];
+    let svg = ae_layout::SvgNode::new("svg", &[("width", "40"), ("height", "40")], &root_children);
+    let draws = ae_layout::collect_svg_node_draws(&svg, 40.0, 40.0, Rgba::BLACK);
+    let mut store = ae_paint::ImagePaintStore::default();
+    store.svg.insert(slot, draws);
+    let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+    let list = builder.build();
+    assert!(
+        list.items
+            .iter()
+            .any(|item| matches!(item.kind, DisplayItemKind::Filtered(_))),
+        "expected a filtered display item"
+    );
+    let hit = |x: f32, y: f32| hit_test(Point { x, y }, &list, builder.properties());
+    let inside = hit(15.0, 10.0)
+        .map_err(|err| err.to_string())?
+        .ok_or("filtered content is not hit")?;
+    assert!(matches!(
+        list.items[inside.item_index].kind,
+        DisplayItemKind::Filtered(_)
+    ));
+    assert_eq!(inside.node, fragment_slot(1));
+    let beside = hit(35.0, 10.0).map_err(|err| err.to_string())?;
+    assert!(beside.is_none(), "outside the filter region is not hit");
     Ok(())
 }
 

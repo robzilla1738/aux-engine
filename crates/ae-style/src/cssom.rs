@@ -90,6 +90,7 @@ pub const CSSOM_COMPUTED_PROPERTIES: &[&str] = &[
     "grid-template-columns",
     "grid-template-rows",
     "height",
+    "image-orientation",
     "inline-size",
     "inset-block-end",
     "inset-block-start",

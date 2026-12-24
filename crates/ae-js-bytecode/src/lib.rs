@@ -85,6 +85,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn wtf16_length_beyond_the_image_is_a_decode_error() -> Result<(), String> {
+        // `AEJSBC01` magic, main = 0, one constant tagged 4 (Wtf16) whose
+        // count claims `u32::MAX` units with no payload bytes behind it.
+        let mut image = Vec::new();
+        image.extend_from_slice(b"AEJSBC01");
+        image.extend_from_slice(&0u32.to_le_bytes());
+        image.extend_from_slice(&1u32.to_le_bytes());
+        image.push(4);
+        image.extend_from_slice(&u32::MAX.to_le_bytes());
+        if image.len() != 21 {
+            return Err("unexpected synthetic image length".to_owned());
+        }
+        match Program::from_bytes(&image) {
+            Err(error) if error.message.contains("truncated") => Ok(()),
+            other => Err(format!(
+                "malformed Wtf16 length was not rejected: {other:?}"
+            )),
+        }
+    }
+
+    #[test]
+    fn wtf16_constant_round_trips() -> Result<(), String> {
+        let program = Program {
+            constants: vec![Constant::Wtf16(vec![0xD800, 0x0041])],
+            functions: Vec::new(),
+            main: 0,
+        };
+        let decoded = Program::from_bytes(&program.to_bytes()).map_err(|err| err.to_string())?;
+        if decoded != program {
+            return Err("Wtf16 constant did not round-trip".to_owned());
+        }
+        Ok(())
+    }
+
     /// Parses `source` on a roomy thread, then compiles it on one with the
     /// stack a test thread has, so only the compiler can run out.
     fn compile_on_a_small_stack(source: String) -> Result<Result<(), CompileError>, String> {

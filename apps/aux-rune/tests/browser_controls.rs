@@ -3,6 +3,7 @@
 //! views, history controls and recovery. The engine is a recording stand-in, so
 //! what is under test is every rule the model adds to it.
 
+#![cfg(target_os = "macos")]
 #![deny(unsafe_code)]
 // A test that cannot set up its fixture has failed; `expect` is the right report.
 #![allow(clippy::expect_used, clippy::unwrap_used)]

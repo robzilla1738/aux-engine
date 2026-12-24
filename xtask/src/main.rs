@@ -98,26 +98,11 @@ fn host_platform_id() -> String {
 /// Runs the pinned-lab proxies and budget gates (`cargo xtask perf`).
 ///
 /// Spec: Aux Engine SPEC §1 and §23; see `docs/perf-lab.md`. `--enforce`
-/// fails when a measured gate fails; the spare gate is skipped without a
-/// built `ae-renderer` binary and the RSS ratio gate stays pending without
-/// lab-supplied figures.
+/// fails on a gate that fails or cannot be measured. The memory ratio gate
+/// needs `--chrome-bin` and `--chromedriver-bin`.
 fn run_perf(root: &Path) -> Result<(), String> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let mut enforce = false;
-    let mut out = root.join("target/perf-lab-report.json");
-    let mut rest = env::args().skip(2);
-    while let Some(flag) = rest.next() {
-        match flag.as_str() {
-            "--enforce" => enforce = true,
-            "--out" => {
-                let value = rest
-                    .next()
-                    .ok_or_else(|| "cargo xtask perf --out needs a value".to_owned())?;
-                out = root.join(value);
-            }
-            other => return Err(format!("unknown cargo xtask perf argument '{other}'")),
-        }
-    }
+    let lab_args = perf_lab_args(root, env::args().skip(2))?;
     run_step(
         root,
         &cargo,
@@ -126,22 +111,55 @@ fn run_perf(root: &Path) -> Result<(), String> {
             "--release",
             "-p",
             "ae-testing",
+            "-p",
+            "ae-shell",
+            "-p",
+            "ae-renderer",
             "--bin",
             "perf_lab",
+            "--bin",
+            "ae-shell",
+            "--bin",
+            "ae-renderer",
         ],
     )?;
     let bin = target_dir(root)
         .join("release")
         .join(format!("perf_lab{}", env::consts::EXE_SUFFIX));
     let bin_str = bin.display().to_string();
-    let out_str = out.display().to_string();
-    if enforce {
-        run_step(root, &bin_str, &["--out", &out_str, "--enforce"])?;
-    } else {
-        run_step(root, &bin_str, &["--out", &out_str])?;
-    }
-    println!("Perf lab report: {}", out.display());
+    let forwarded: Vec<&str> = lab_args.iter().map(String::as_str).collect();
+    run_step(root, &bin_str, &forwarded)?;
+    println!("Perf lab report: {}", lab_args[1]);
     Ok(())
+}
+
+/// Turns `cargo xtask perf` arguments into `perf_lab` arguments, `--out` and
+/// its value first.
+fn perf_lab_args(
+    root: &Path,
+    args: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>, String> {
+    let mut out = root.join("target/perf-lab-report.json");
+    let mut forwarded = Vec::new();
+    let mut rest = args.into_iter();
+    while let Some(flag) = rest.next() {
+        let mut value = || {
+            rest.next()
+                .ok_or_else(|| format!("cargo xtask perf {flag} needs a value"))
+        };
+        match flag.as_str() {
+            "--enforce" => forwarded.push(flag.clone()),
+            "--out" => out = root.join(value()?),
+            "--chrome-bin" | "--chromedriver-bin" => {
+                let path = value()?;
+                forwarded.extend([flag.clone(), path]);
+            }
+            other => return Err(format!("unknown cargo xtask perf argument '{other}'")),
+        }
+    }
+    let mut lab_args = vec!["--out".to_owned(), out.display().to_string()];
+    lab_args.append(&mut forwarded);
+    Ok(lab_args)
 }
 
 fn run_boundary(root: &Path) -> Result<(), String> {
@@ -1171,8 +1189,10 @@ fn run_step(root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
-        verify_html5lib_report, verify_oracle_report, verify_parse_audit_report,
+        perf_lab_args, verify_html5lib_report, verify_oracle_report, verify_parse_audit_report,
         verify_test262_report, verify_wast_report, verify_wpt_dom_report,
     };
 
@@ -1244,5 +1264,34 @@ mod tests {
             verify_parse_audit_report(r#"{"files":2,"parsedFiles":1,"failures":[]}"#, "wasm-parse")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn perf_forwards_the_reference_browser_to_the_lab() -> Result<(), String> {
+        let args = [
+            "--enforce",
+            "--chrome-bin",
+            "/c/chrome",
+            "--chromedriver-bin",
+            "/c/driver",
+            "--out",
+            "t.json",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            perf_lab_args(Path::new("/w"), args)?,
+            [
+                "--out",
+                "/w/t.json",
+                "--enforce",
+                "--chrome-bin",
+                "/c/chrome",
+                "--chromedriver-bin",
+                "/c/driver"
+            ]
+        );
+        assert!(perf_lab_args(Path::new("/w"), ["--chrome-bin".to_owned()]).is_err());
+        assert!(perf_lab_args(Path::new("/w"), ["--bogus".to_owned()]).is_err());
+        Ok(())
     }
 }

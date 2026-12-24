@@ -594,14 +594,14 @@ impl PropertyMap {
     /// Raw `Arc` target addresses of each group (for sharing/deduplication telemetry).
     #[must_use]
     pub fn group_ptrs(&self) -> [usize; StyleGroupKind::COUNT] {
-        std::array::from_fn(|idx| Arc::as_ptr(&self.groups[idx]) as usize)
+        std::array::from_fn(|idx| Arc::as_ptr(&self.groups[idx]).addr())
     }
 
     #[cfg(test)]
     fn accumulate_unique_heap_bytes(&self, seen_groups: &mut HashSet<usize>) -> usize {
         let mut bytes = 0_usize;
         for group in &self.groups {
-            let ptr = Arc::as_ptr(group) as usize;
+            let ptr = Arc::as_ptr(group).addr();
             if seen_groups.insert(ptr) {
                 bytes += std::mem::size_of::<StyleGroup>() + group.heap_bytes();
             }
@@ -721,7 +721,7 @@ impl PropertyIdSet {
         match &self.0 {
             PropertyIdSetRepr::Empty | PropertyIdSetRepr::Inline { .. } => 0,
             PropertyIdSetRepr::Bitset(words) => {
-                let ptr = Arc::as_ptr(words) as usize;
+                let ptr = Arc::as_ptr(words).addr();
                 if seen_sets.insert(ptr) {
                     std::mem::size_of::<[u64; PROPERTY_BITSET_WORDS]>()
                 } else {
@@ -835,7 +835,7 @@ impl CssomColorTokens {
         let Some(arc) = &self.entries else {
             return 0;
         };
-        let ptr = Arc::as_ptr(arc) as usize;
+        let ptr = Arc::as_ptr(arc).addr();
         if seen_tokens.insert(ptr) {
             std::mem::size_of::<Vec<(PropertyId, Vec<ComponentValue>)>>()
                 + arc.capacity() * std::mem::size_of::<(PropertyId, Vec<ComponentValue>)>()
@@ -3053,7 +3053,7 @@ mod tests {
         let mut seen_tokens = HashSet::new();
         let mut bytes = 0_usize;
         for arc in list {
-            if !seen_arcs.insert(Arc::as_ptr(arc) as usize) {
+            if !seen_arcs.insert(Arc::as_ptr(arc).addr()) {
                 continue;
             }
             bytes += std::mem::size_of::<ComputedStyle>();

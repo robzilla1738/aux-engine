@@ -29,7 +29,10 @@ amount of work (Wikipedia full-page capture), both dimensions are reported.
 > collections, reuse style and layout work between passes, and turn runaway
 > script recursion into a catchable error. The live pages, replay and site lab
 > have not been measured again, so every number below stands as recorded.
-> The phase trace now has 14 phases. See
+> The phase trace now has 14 phases. Two more days of work landed on
+> December 22 and 23, 2026: the sandboxed renderer's fonts and CSSOM, JavaScript,
+> WebAssembly and garbage-collection fixes, a rebuilt performance lab, and packed
+> text storage. See
 > [Changes since these receipts](STATUS.md#changes-since-these-receipts).
 
 ## Gate state at final integration

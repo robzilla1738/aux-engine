@@ -915,10 +915,13 @@ pub fn property_camel_case(name: &str) -> Option<&'static str> {
 
 /// Whether `name` inherits by default according to the generated W3C `webref` registry.
 ///
-/// Spec: CSS Cascading and Inheritance Level 5.
+/// The registry has `white-space` as a shorthand that does not inherit itself.
+/// The cascade stores it whole, so here it inherits as its longhands do.
+///
+/// Spec: CSS Cascading and Inheritance Level 5; CSS Text 4 §3.
 #[must_use]
 pub fn is_inherited_property(name: &str) -> bool {
-    if name.starts_with("--") {
+    if name.starts_with("--") || name.eq_ignore_ascii_case("white-space") {
         return true;
     }
     let lower = name.to_ascii_lowercase();
@@ -2181,6 +2184,8 @@ mod features {
         );
         assert_eq!(super::property_camel_case("float"), Some("cssFloat"));
         assert!(super::is_inherited_property("color"));
+        // Stored whole although the registry has it as a shorthand.
+        assert!(super::is_inherited_property("white-space"));
         assert!(!super::is_inherited_property("display"));
         assert!(super::is_inherited_property("font-variation-settings"));
         assert!(super::is_inherited_property("scrollbar-color"));

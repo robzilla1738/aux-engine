@@ -23,6 +23,8 @@ allow = [
   "Zlib",
   "CC0-1.0",
   "Unlicense",
+  # Mozilla's root certificate list (webpki-root-certs, webpki-roots): data, approved December 23, 2026.
+  "CDLA-Permissive-2.0",
 ]
 
 [bans]

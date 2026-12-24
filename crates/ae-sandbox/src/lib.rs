@@ -515,11 +515,7 @@ pub fn run_sandbox_self_test_for(profile: SandboxProfile, scope: &SandboxScope) 
         failed_checks.push("fork");
     }
 
-    let exec_denied = matches!(
-        Command::new("/bin/sh").args(["-c", "exit 0"]).status(),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied
-    );
-    if !exec_denied {
+    if !exec_was_denied(&Command::new("/bin/sh").args(["-c", "exit 0"]).status()) {
         failed_checks.push("exec");
     }
 
@@ -542,6 +538,18 @@ pub fn run_sandbox_self_test_for(profile: SandboxProfile, scope: &SandboxScope) 
     os_sandbox::check_platform_probes(&mut failed_checks);
 
     SandboxSelfTest { failed_checks }
+}
+
+/// Whether starting `/bin/sh` was refused, so that no program ran.
+///
+/// macOS 26 answers `EPERM`. Under a profile without file access macOS 15
+/// refuses the path lookup first and answers `ENOENT`, although `/bin/sh` is
+/// on its sealed system volume and always there.
+fn exec_was_denied(started: &io::Result<std::process::ExitStatus>) -> bool {
+    started.as_ref().is_err_and(|error| {
+        error.kind() == io::ErrorKind::PermissionDenied
+            || (cfg!(target_os = "macos") && error.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 fn check_fork_blocked() -> bool {
@@ -977,6 +985,26 @@ mod tests {
         STRICT_SEATBELT_PROFILE, SandboxProfile, SandboxScope, macos, seatbelt_profile,
         validate_seatbelt_profile,
     };
+
+    #[test]
+    fn an_exec_counts_as_denied_only_when_no_program_ran() {
+        use std::io;
+        let refused = |kind| Err(io::Error::from(kind));
+        assert!(super::exec_was_denied(&refused(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert_eq!(
+            super::exec_was_denied(&refused(io::ErrorKind::NotFound)),
+            cfg!(target_os = "macos")
+        );
+        assert!(!super::exec_was_denied(&refused(io::ErrorKind::WouldBlock)));
+        for script in ["exit 0", "exit 1"] {
+            let ran = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .status();
+            assert!(!super::exec_was_denied(&ran), "{script}");
+        }
+    }
 
     #[test]
     fn seatbelt_profiles_are_strict_deny_by_default() {

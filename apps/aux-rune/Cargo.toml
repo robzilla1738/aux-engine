@@ -47,9 +47,13 @@ reduced = [
     "rune/native-surface",
 ]
 
-[dependencies]
+# The app talks to the engine only where it has a window host (RUNE-03 adds Linux,
+# PLAT-01 Windows). The portable Rune tests need no engine.
+[target.'cfg(target_os = "macos")'.dependencies]
 # The engine's only entry point: its asynchronous SDK, in this repository.
 ae-embed = { path = "../../crates/ae-embed" }
+
+[dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "37bce000e1c9ca28d52e9135a4959ca07cf39a2c", default-features = false }
 
 [dev-dependencies]

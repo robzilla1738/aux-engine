@@ -1,6 +1,7 @@
 //! Named and manual slot assignment for one immutable view of a DOM tree.
 //! Spec: WHATWG DOM §4.2.2.3–5, WHATWG HTML §4.12.4, CSS Shadow 1 §3.2.5 and §4.1.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use ae_base::NodeSlot;
@@ -99,6 +100,37 @@ impl Document {
     pub fn assigned_slot_node(&self, node: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
         let assignments = SlotAssignments::collect(self, node)?;
         Ok(assignments.assigned_slot(node))
+    }
+
+    /// The parent of `node` in the flat tree: its assigned slot when it is a
+    /// child of a shadow host, and the host for a child of a shadow root.
+    ///
+    /// `slots` is filled from the whole document the first time a slotted node
+    /// is asked about, so one cell serves a walk of an unchanging tree.
+    ///
+    /// Spec: CSS Scoping 1 §3.2 (flat tree).
+    ///
+    /// # Errors
+    /// Returns a DOM error for stale or inconsistent tree links.
+    pub fn flat_tree_parent(
+        &self,
+        node: NodeSlot,
+        slots: &OnceCell<SlotAssignments>,
+    ) -> Result<Option<NodeSlot>, DomError> {
+        let Some(parent) = self.parent(node)? else {
+            return Ok(None);
+        };
+        if let Some(host) = self.shadow_host(parent)? {
+            return Ok(Some(host));
+        }
+        if self.node_type(parent)? == 1 && self.shadow_root_for_rendering(parent)?.is_some() {
+            if let Some(assignments) = slots.get() {
+                return Ok(assignments.assigned_slot(node));
+            }
+            let collected = SlotAssignments::collect(self, self.root())?;
+            return Ok(slots.get_or_init(|| collected).assigned_slot(node));
+        }
+        Ok(Some(parent))
     }
 
     /// Returns `HTMLSlotElement.assignedNodes({ flatten })` for `slot`.

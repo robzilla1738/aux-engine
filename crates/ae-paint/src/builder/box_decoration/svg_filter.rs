@@ -1807,6 +1807,127 @@ fn turbulence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display::{DisplayItem, DisplayList};
+    use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
+
+    fn flood_green_over_red(width: f64, height: f64) -> Result<FilteredContent, String> {
+        let rect =
+            Rect::new(0.0, 0.0, width as f32, height as f32).map_err(|err| err.to_string())?;
+        let red = LinearColor::new(1.0, 0.0, 0.0, 1.0).map_err(|err| err.to_string())?;
+        Ok(FilteredContent {
+            layers: vec![DisplayItemKind::SolidRect { rect, color: red }],
+            pictures: vec![vec![None]],
+            graphs: vec![SvgFilterGraph {
+                region: [0.0, 0.0, width, height],
+                primitives: vec![SvgFilterPrimitive {
+                    kind: SvgFilterKind::Flood {
+                        color: Rgba::new(0.0, 0.5, 0.0, 1.0),
+                    },
+                    subregion: None,
+                    input: SvgFilterInput::SourceGraphic,
+                    input2: SvgFilterInput::SourceGraphic,
+                }],
+                linear_rgb: false,
+            }],
+            origin: [0.0, 0.0],
+            shown: [0.0, 0.0, width, height],
+            opacity: 1.0,
+            depth: 0,
+            cache: Mutex::new(None),
+        })
+    }
+
+    fn bare_red(commands: &[DisplayCommand]) -> bool {
+        matches!(
+            commands,
+            [DisplayCommand::SolidRect { color, .. }] if color.r > 0.99 && color.g < 0.01
+        )
+    }
+
+    #[test]
+    fn filtered_items_past_the_retained_pixel_limit_draw_unfiltered() -> Result<(), String> {
+        let content = Arc::new(flood_green_over_red(512.0, 512.0)?);
+        let trees = crate::display::PaintPropertyTrees::new();
+        let list = |count| DisplayList {
+            items: (0..count)
+                .map(|_| DisplayItem {
+                    node: ae_base::NodeSlot::new(0, 0),
+                    kind: DisplayItemKind::Filtered(Arc::clone(&content)),
+                    transform: TransformNodeId::ROOT,
+                    clip: None,
+                    effect: EffectNodeId::ROOT,
+                    scroll: ScrollNodeId::ROOT,
+                })
+                .collect(),
+        };
+        // 256 tiles of 512x512 pixels equal the retained-pixel floor; the next
+        // one passes it and draws its content bare.
+        let below = crate::lower::lower_display_list(
+            512,
+            512,
+            LinearColor::TRANSPARENT,
+            &list(256),
+            &trees,
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(below.commands.len(), 256);
+        assert!(
+            below
+                .commands
+                .iter()
+                .all(|command| matches!(command, DisplayCommand::Image { .. }))
+        );
+        let past = crate::lower::lower_display_list(
+            512,
+            512,
+            LinearColor::TRANSPARENT,
+            &list(257),
+            &trees,
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(past.commands.len(), 257);
+        let images = past
+            .commands
+            .iter()
+            .filter(|command| matches!(command, DisplayCommand::Image { .. }))
+            .count();
+        assert_eq!(images, 256);
+        assert!(
+            bare_red(&past.commands[256..]),
+            "{:?}",
+            past.commands.last()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_filter_past_the_scene_work_limit_draws_unfiltered() -> Result<(), String> {
+        let mut pass = FilterPass::new(4, 4);
+        pass.work = MAX_SCENE_WORK;
+        let filtered = crate::lower::lower_kinds(
+            &[DisplayItemKind::Filtered(Arc::new(flood_green_over_red(
+                4.0, 4.0,
+            )?))],
+            AffineTransform::IDENTITY,
+            &mut pass,
+        )
+        .map_err(|err| err.to_string())?;
+        assert!(bare_red(&filtered), "{filtered:?}");
+        let mut pass = FilterPass::new(4, 4);
+        let applied = crate::lower::lower_kinds(
+            &[DisplayItemKind::Filtered(Arc::new(flood_green_over_red(
+                4.0, 4.0,
+            )?))],
+            AffineTransform::IDENTITY,
+            &mut pass,
+        )
+        .map_err(|err| err.to_string())?;
+        assert!(
+            matches!(applied.as_slice(), [DisplayCommand::Image { .. }]),
+            "{applied:?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_blurred_impulse_stays_centred_for_odd_and_even_windows() -> Result<(), String> {

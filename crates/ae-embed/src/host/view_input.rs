@@ -79,6 +79,7 @@ impl ViewState {
             }
             InputEvent::PointerCancel => {
                 self.pointer_cancel()?;
+                self.pressed_button = None;
                 self.capture = false;
                 self.record(bus, diag, clock, InputRecord::CaptureReleased);
             }
@@ -107,9 +108,9 @@ impl ViewState {
                 self.record(bus, diag, clock, InputRecord::CompositionCommitted);
             }
             InputEvent::ImeCancel => {
-                let had = self.composition.has_marked_text();
+                let active = self.input.is_composing() || self.composition.has_marked_text();
                 self.composition.unmark_text();
-                if !had {
+                if !active {
                     diag.bump(OutcomeClass::Error);
                     return Err(HostError::Input(InputReject::NoComposition));
                 }
@@ -204,6 +205,7 @@ impl ViewState {
         event.click_count = 1;
         event.sample.pressure = 0.5;
         self.pressed = Some(target);
+        self.pressed_button = Some(button);
         if let Some(outcome) = self.dispatch_mouse(Some(target.to_slot()), &event)? {
             report.prevented = !outcome.allowed;
             if outcome.allowed {
@@ -216,7 +218,10 @@ impl ViewState {
     fn pointer_move(&mut self, x: i32, y: i32) -> Result<(), HostError> {
         let over = self.node_at(x, y)?;
         let mut event = mouse(NativePointerAction::Move, x, y);
-        event.buttons = u16::from(self.pressed.is_some() || self.capture);
+        event.buttons = self.pressed_button.map_or_else(
+            || u16::from(self.capture),
+            |button| buttons_for(button.dom_button()),
+        );
         self.dispatch_mouse(over, &event)?;
         Ok(())
     }
@@ -232,6 +237,7 @@ impl ViewState {
         diag: &mut Diagnostics,
     ) -> Result<(), HostError> {
         let pressed = self.pressed.take();
+        self.pressed_button = None;
         let target = self
             .node_at(x, y)?
             .or_else(|| pressed.or(self.focus).map(HitTarget::to_slot));
@@ -251,6 +257,7 @@ impl ViewState {
 
     fn pointer_cancel(&mut self) -> Result<(), HostError> {
         let target = self.pressed.take().or(self.focus).map(HitTarget::to_slot);
+        self.pressed_button = None;
         self.dispatch_mouse(target, &mouse(NativePointerAction::Cancel, 0, 0))?;
         Ok(())
     }
@@ -367,6 +374,7 @@ impl ViewState {
     }
 
     fn ime_commit(&mut self) -> Result<(), HostError> {
+        let active = self.input.is_composing() || self.composition.has_marked_text();
         let marked = self
             .composition
             .marked_text()
@@ -374,12 +382,13 @@ impl ViewState {
             .flatten()
             .map(str::to_owned);
         self.composition.unmark_text();
-        let Some(text) = marked.filter(|text| !text.is_empty()) else {
+        if !active {
             return Ok(());
-        };
+        }
         if self.focus.is_none() {
             return Err(HostError::Input(InputReject::NoFocus));
         }
+        let text = marked.unwrap_or_default();
         self.composition_event(NativeCompositionAction::Commit, &text)?;
         Ok(())
     }

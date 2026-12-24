@@ -186,6 +186,8 @@ pub(super) struct ViewState {
     pub(super) input: ae_runtime::input::InputDispatcher,
     /// Node the button went down on; the release is delivered to it.
     pub(super) pressed: Option<HitTarget>,
+    /// Button held by the active press, for the pointer-move `buttons` mask.
+    pub(super) pressed_button: Option<super::input::PointerButton>,
     pub(super) shortcuts: BTreeMap<String, ShortcutAction>,
     pub(super) pending: BTreeSet<CommandId>,
     pub(super) active_navigation: Option<ActiveNavigation>,
@@ -239,6 +241,7 @@ impl ViewState {
             capture: false,
             input: ae_runtime::input::InputDispatcher::new(),
             pressed: None,
+            pressed_button: None,
             shortcuts: default_shortcuts(),
             pending: BTreeSet::new(),
             active_navigation: None,

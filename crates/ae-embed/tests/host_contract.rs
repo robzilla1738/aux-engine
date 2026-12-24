@@ -719,6 +719,129 @@ fn host_text_key_and_ime_reach_the_page_as_trusted_events() -> Result<(), HostEr
 }
 
 #[test]
+fn an_empty_ime_composition_still_ends() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let input = node_with_name(&f.host, f.view, "field").ok_or(HostError::Shutdown)?;
+    f.host.evaluate_now(
+        f.view,
+        "window.C=[]; ['compositionstart','compositionend'].forEach(function(name){ \
+           document.addEventListener(name, function(){ C.push(name); }, true); }); 1",
+    )?;
+    f.host.dispatch_input(
+        f.view,
+        InputEvent::Focus {
+            target: Some(input),
+        },
+    )?;
+
+    // Start followed by commit with no marked update.
+    f.host.dispatch_input(f.view, InputEvent::ImeStart)?;
+    f.host.dispatch_input(f.view, InputEvent::ImeCommit)?;
+    assert_eq!(
+        f.host.evaluate_now(f.view, "window.C.join('|')")?,
+        "compositionstart|compositionend"
+    );
+    assert_eq!(read_value(&mut f, "#field"), "");
+
+    // Start -> preedit -> empty preedit -> commit.
+    f.host.evaluate_now(f.view, "window.C=[]; 1")?;
+    f.host.dispatch_input(f.view, InputEvent::ImeStart)?;
+    f.host.dispatch_input(
+        f.view,
+        InputEvent::ImeUpdate {
+            text: "か".to_owned(),
+        },
+    )?;
+    assert_eq!(read_value(&mut f, "#field"), "か");
+    f.host.dispatch_input(
+        f.view,
+        InputEvent::ImeUpdate {
+            text: String::new(),
+        },
+    )?;
+    f.host.dispatch_input(f.view, InputEvent::ImeCommit)?;
+    assert_eq!(
+        f.host.evaluate_now(f.view, "window.C.join('|')")?,
+        "compositionstart|compositionend"
+    );
+    assert_eq!(read_value(&mut f, "#field"), "");
+
+    // Start -> preedit -> empty preedit -> cancel.
+    f.host.evaluate_now(f.view, "window.C=[]; 1")?;
+    f.host.dispatch_input(f.view, InputEvent::ImeStart)?;
+    f.host.dispatch_input(
+        f.view,
+        InputEvent::ImeUpdate {
+            text: "か".to_owned(),
+        },
+    )?;
+    f.host.dispatch_input(
+        f.view,
+        InputEvent::ImeUpdate {
+            text: String::new(),
+        },
+    )?;
+    f.host.dispatch_input(f.view, InputEvent::ImeCancel)?;
+    assert_eq!(
+        f.host.evaluate_now(f.view, "window.C.join('|')")?,
+        "compositionstart|compositionend"
+    );
+    assert_eq!(read_value(&mut f, "#field"), "");
+
+    // Start -> cancel without any update.
+    f.host.evaluate_now(f.view, "window.C=[]; 1")?;
+    f.host.dispatch_input(f.view, InputEvent::ImeStart)?;
+    f.host.dispatch_input(f.view, InputEvent::ImeCancel)?;
+    assert_eq!(
+        f.host.evaluate_now(f.view, "window.C.join('|')")?,
+        "compositionstart|compositionend"
+    );
+    Ok(())
+}
+
+#[test]
+fn pointer_move_reports_the_held_button_mask() -> Result<(), HostError> {
+    let mut f = fixture()?;
+    let input = node_with_name(&f.host, f.view, "field").ok_or(HostError::Shutdown)?;
+    f.host.evaluate_now(
+        f.view,
+        "window.P=[]; document.addEventListener('pointermove', function(e){ P.push(e.buttons); }, true); 1",
+    )?;
+    for (button, expected) in [
+        (host::PointerButton::Primary, 1),
+        (host::PointerButton::Secondary, 2),
+        (host::PointerButton::Middle, 4),
+    ] {
+        f.host.dispatch_input(
+            f.view,
+            InputEvent::PointerDown {
+                target: Some(input),
+                x: 5,
+                y: 5,
+                button,
+            },
+        )?;
+        f.host
+            .dispatch_input(f.view, InputEvent::PointerMove { x: 6, y: 6 })?;
+        assert_eq!(
+            f.host.evaluate_now(f.view, "String(P[P.length-1])")?,
+            expected.to_string(),
+            "held {button:?}"
+        );
+        f.host
+            .dispatch_input(f.view, InputEvent::PointerUp { x: 6, y: 6, button })?;
+        f.host
+            .dispatch_input(f.view, InputEvent::PointerMove { x: 7, y: 7 })?;
+        assert_eq!(
+            f.host.evaluate_now(f.view, "String(P[P.length-1])")?,
+            "0",
+            "after releasing {button:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn pointer_capture_is_exclusive_and_revocable() -> Result<(), HostError> {
     let mut f = fixture()?;
     let second = f.host.create_view(f.partition, None)?;

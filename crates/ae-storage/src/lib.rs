@@ -360,8 +360,16 @@ impl DurablePartition {
         self.store.sync().map_err(StorageError::from)
     }
 
+    /// Flushes the store's overlay and reclaims unreferenced blobs.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Corrupt`] or [`StorageError::Io`].
+    pub fn compact(&mut self) -> Result<(), StorageError> {
+        self.store.compact().map_err(StorageError::from)
+    }
+
     /// Removes every committed record in this durable partition in one atomic
-    /// commit. Returns the encoded bytes removed.
+    /// commit and reclaims its disk space. Returns the encoded bytes removed.
     ///
     /// # Errors
     /// Returns [`StorageError::Corrupt`], [`StorageError::TooLarge`], or [`StorageError::Io`].
@@ -381,6 +389,7 @@ impl DurablePartition {
             let _ = tx.remove(&key)?;
         }
         self.store.commit(tx)?;
+        self.store.compact()?;
         Ok(removed)
     }
 }

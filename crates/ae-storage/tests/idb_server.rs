@@ -1108,3 +1108,70 @@ fn many_readonly_transactions_run_and_commit_in_one_batch() -> TestResult {
     assert_eq!((committed, done), (COUNT as usize, COUNT as usize));
     Ok(())
 }
+
+fn blob_files(dir: &std::path::Path) -> TestResult<usize> {
+    fn walk(path: &std::path::Path, count: &mut usize) -> std::io::Result<()> {
+        if !path.is_dir() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, count)?;
+            } else if path.extension().is_some_and(|ext| ext == "blob") {
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+    let mut count = 0;
+    walk(dir, &mut count)?;
+    Ok(count)
+}
+
+#[test]
+fn deleting_a_database_reclaims_its_blob_files() -> TestResult {
+    let dir = std::env::temp_dir().join(format!(
+        "ae-idb-reclaim-{}-{}",
+        std::process::id(),
+        CLIENTS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let result = (|| -> TestResult {
+        let mut service = StorageService::open(&dir, QUOTA)?;
+        let mut page = Page::new("https://reclaim.example")?;
+        let db = page.open(&mut service, "app", 1, vec![store("s", None, false)?])?;
+        let tx = page.begin(&mut service, db, &["s"], Mode::ReadWrite);
+        let value = string("x".repeat(20_000))?;
+        let _ = page.run(&mut service, tx, put("s", value, Some(number(1.0)?), true))?;
+        page.commit(&mut service, tx)?;
+        assert!(blob_files(&dir.join("buckets"))? > 0);
+
+        page.send(&mut service, vec![Command::Close { connection: db }]);
+        let _ = page.take(&mut service);
+        let request = page.id();
+        page.send(
+            &mut service,
+            vec![Command::DeleteDatabase {
+                request,
+                name: name("app"),
+            }],
+        );
+        let events = page.take(&mut service);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Deleted { .. })),
+            "{events:?}"
+        );
+        assert_eq!(blob_files(&dir.join("buckets"))?, 0);
+        drop(service);
+
+        let reopened = StorageService::open(&dir, QUOTA)?;
+        assert!(reopened.total_usage() <= 16);
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}

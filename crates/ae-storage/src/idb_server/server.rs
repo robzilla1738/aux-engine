@@ -1034,5 +1034,6 @@ fn delete(service: &mut StorageService, place: &Place) -> OpResult<()> {
     for prefix in data_prefixes(meta.id) {
         backend(view.remove_under(&prefix))?;
     }
-    backend(service.idb_commit(&place.0, overlay, false))
+    backend(service.idb_commit(&place.0, overlay, false))?;
+    backend(service.idb_compact(&place.0))
 }

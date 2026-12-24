@@ -92,6 +92,47 @@ struct BranchChild {
     page_id: u64,
 }
 
+/// Collects every external blob id reachable from the tree at `page_id`,
+/// including value blobs and separator/key blobs.
+pub(crate) fn collect_blob_ids(
+    pager: &Pager,
+    page_id: u64,
+    out: &mut std::collections::BTreeSet<u64>,
+) -> Result<(), KvError> {
+    if page_id == 0 {
+        return Ok(());
+    }
+    let page = pager.read_page(page_id)?;
+    let magic = page.get(0..4).ok_or(KvError::Corrupt)?;
+    if magic == MAGIC_LEAF.as_slice() {
+        let count = usize::from(read_u16(page.as_slice(), 6)?);
+        for index in 0..count {
+            let entry = leaf_read_raw_entry(&page, index)?;
+            if entry.is_val_blob {
+                out.insert(BlobRef::decode(&entry.val_bytes)?.id);
+            }
+            if entry.key.is_blob {
+                out.insert(BlobRef::decode(&entry.key.bytes)?.id);
+            }
+        }
+        return Ok(());
+    }
+    if magic != MAGIC_BRANCH.as_slice() {
+        return Err(KvError::Corrupt);
+    }
+    let count = usize::from(read_u16(page.as_slice(), 6)?);
+    for index in 0..count {
+        let sep = branch_read_raw_sep(&page, index)?;
+        if sep.is_blob {
+            out.insert(BlobRef::decode(&sep.bytes)?.id);
+        }
+    }
+    for child in 0..=count {
+        collect_blob_ids(pager, branch_child(&page, child)?, out)?;
+    }
+    Ok(())
+}
+
 /// Point lookup through the bounded page cache.
 pub(crate) fn get(
     pager: &Pager,

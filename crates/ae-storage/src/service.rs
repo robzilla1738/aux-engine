@@ -560,6 +560,18 @@ impl StorageService {
         self.protect_databases(key)
     }
 
+    /// Flushes and reclaims a persistent database bucket's unused disk.
+    pub(crate) fn idb_compact(&mut self, key: &StorageBucketKey) -> Result<(), StorageError> {
+        let bucket = idb_bucket(key);
+        let Some(entry) = self.buckets.get_mut(&bucket) else {
+            return Ok(());
+        };
+        if let Some(BucketStore::Durable(partition)) = entry.store.as_mut() {
+            partition.compact()?;
+        }
+        Ok(())
+    }
+
     /// A persisted bucket's databases are persisted with it.
     fn protect_databases(&mut self, key: &StorageBucketKey) -> Result<(), StorageError> {
         if !self

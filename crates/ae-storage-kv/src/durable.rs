@@ -352,6 +352,9 @@ struct IncrementalCheckpoint {
     entry_delta: i64,
     byte_delta: i64,
     freed_blobs: Vec<u64>,
+    /// Blob ids written in the captured overlay layers and superseded before
+    /// reaching the tree; safe to reclaim once WAL and snapshots cover them.
+    superseded_blobs: Vec<u64>,
     /// Overlay layers captured when this checkpoint began (newest-to-oldest).
     /// Stay readable until `finish_checkpoint` flips `meta.root_page`.
     captured_layers: Vec<Arc<OverlayMap>>,
@@ -374,6 +377,8 @@ pub struct DurableStore {
     overlay_dirty_bytes_cache: bool,
     cached_logical_bytes: u64,
     unsynced_blobs: Vec<u64>,
+    /// Blob ids written since the last checkpoint was started.
+    overlay_blobs: Vec<u64>,
     dead_blobs: VecDeque<(u64, u64)>,
     checkpoints: u64,
     pending_checkpoint: Option<IncrementalCheckpoint>,
@@ -432,6 +437,7 @@ impl DurableStore {
             overlay_dirty_bytes_cache: false,
             cached_logical_bytes: logical_bytes,
             unsynced_blobs: Vec::new(),
+            overlay_blobs: Vec::new(),
             dead_blobs: VecDeque::new(),
             checkpoints: 0,
             pending_checkpoint: None,
@@ -491,6 +497,7 @@ impl DurableStore {
             overlay_dirty_bytes_cache: false,
             cached_logical_bytes: logical_bytes,
             unsynced_blobs: Vec::new(),
+            overlay_blobs: Vec::new(),
             dead_blobs: VecDeque::new(),
             checkpoints: 0,
             pending_checkpoint: None,
@@ -752,28 +759,7 @@ impl DurableStore {
             if self.overlay_is_empty() {
                 return Ok(0);
             }
-            if !self.unsynced_blobs.is_empty() {
-                blob::sync_blob_files(&self.dir, &self.unsynced_blobs)?;
-                self.unsynced_blobs.clear();
-            }
-            let (ops, captured_layers) = self.take_overlay_ops(true);
-            let next_tx = self
-                .meta
-                .tx_id
-                .checked_add(1)
-                .ok_or(KvError::LengthOverflow)?;
-            self.pending_checkpoint = Some(IncrementalCheckpoint {
-                staging_tx_id: next_tx,
-                staging_rev: self.revision,
-                staging_root: self.meta.root_page,
-                alloc_page_count: self.meta.page_count,
-                alloc_free_head: self.meta.free_list_head,
-                entry_delta: 0,
-                byte_delta: 0,
-                freed_blobs: Vec::new(),
-                captured_layers,
-                remaining: ops,
-            });
+            self.begin_checkpoint()?;
         }
 
         let Some(mut state) = self.pending_checkpoint.take() else {
@@ -823,6 +809,48 @@ impl DurableStore {
         self.sync()?;
         self.flush_checkpoint_full()?;
         self.reclaim_dead_blobs();
+        self.sweep_unreferenced_blobs()
+    }
+
+    /// Removes every external blob file the committed tree does not reference.
+    /// Only called after a full checkpoint has emptied the overlay and WAL.
+    fn sweep_unreferenced_blobs(&mut self) -> Result<(), KvError> {
+        if !self.overlay_is_empty() || self.pending_checkpoint.is_some() {
+            return Ok(());
+        }
+        let mut used = std::collections::BTreeSet::new();
+        btree_file::collect_blob_ids(&self.pager, self.meta.root_page, &mut used)?;
+        let root = self.dir.join("blobs");
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for bucket in fs::read_dir(&root).map_err(|error| io_error(&error))? {
+            let bucket = bucket.map_err(|error| io_error(&error))?;
+            let path = bucket.path();
+            if !path.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&path).map_err(|error| io_error(&error))? {
+                let entry = entry.map_err(|error| io_error(&error))?;
+                let file = entry.path();
+                let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(hex) = name.strip_suffix(".blob") else {
+                    continue;
+                };
+                let Ok(id) = u64::from_str_radix(hex, 16) else {
+                    continue;
+                };
+                if !used.contains(&id) {
+                    match fs::remove_file(&file) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(io_error(&error)),
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -926,15 +954,23 @@ impl DurableStore {
                     (key, OverlayValue::Put(StoredValue::Inline(value)))
                 }
                 WalOp::PutBlob(key, blob_ref) => {
+                    self.overlay_blobs.push(blob_ref.id);
                     (key, OverlayValue::Put(StoredValue::Blob(blob_ref)))
                 }
             };
             self.account_overlay_op(&key, &value);
-            self.overlay_bytes = self.overlay_bytes.saturating_add(match &value {
-                OverlayValue::Delete => key.len() + 16,
-                OverlayValue::Put(StoredValue::Inline(bytes)) => key.len() + bytes.len() + 16,
-                OverlayValue::Put(StoredValue::Blob(_)) => key.len() + 36,
-            });
+            let value_bytes = match &value {
+                OverlayValue::Delete => 0,
+                OverlayValue::Put(StoredValue::Inline(bytes)) => bytes.len(),
+                OverlayValue::Put(StoredValue::Blob(blob_ref)) => {
+                    usize::try_from(blob_ref.len).unwrap_or(usize::MAX)
+                }
+            };
+            self.overlay_bytes = self
+                .overlay_bytes
+                .saturating_add(key.len())
+                .saturating_add(value_bytes)
+                .saturating_add(16);
             Arc::make_mut(&mut self.head_overlay).insert(key, value);
         }
     }
@@ -1023,31 +1059,49 @@ impl DurableStore {
         (ops, captured)
     }
 
+    fn begin_checkpoint(&mut self) -> Result<(), KvError> {
+        if !self.unsynced_blobs.is_empty() {
+            blob::sync_blob_files(&self.dir, &self.unsynced_blobs)?;
+            self.unsynced_blobs.clear();
+        }
+        let (ops, captured_layers) = self.take_overlay_ops(true);
+        let next_tx = self
+            .meta
+            .tx_id
+            .checked_add(1)
+            .ok_or(KvError::LengthOverflow)?;
+        let covered = std::mem::take(&mut self.overlay_blobs);
+        let referenced: std::collections::HashSet<u64> = ops
+            .iter()
+            .filter_map(|(_, op)| match op {
+                BatchOp::Put(StoredValue::Blob(blob_ref)) => Some(blob_ref.id),
+                _ => None,
+            })
+            .collect();
+        let superseded_blobs = covered
+            .into_iter()
+            .filter(|id| !referenced.contains(id))
+            .collect();
+        self.pending_checkpoint = Some(IncrementalCheckpoint {
+            staging_tx_id: next_tx,
+            staging_rev: self.revision,
+            staging_root: self.meta.root_page,
+            alloc_page_count: self.meta.page_count,
+            alloc_free_head: self.meta.free_list_head,
+            entry_delta: 0,
+            byte_delta: 0,
+            freed_blobs: Vec::new(),
+            superseded_blobs,
+            captured_layers,
+            remaining: ops,
+        });
+        Ok(())
+    }
+
     fn flush_checkpoint_full(&mut self) -> Result<(), KvError> {
         while self.pending_checkpoint.is_some() || !self.overlay_is_empty() {
             if self.pending_checkpoint.is_none() {
-                if !self.unsynced_blobs.is_empty() {
-                    blob::sync_blob_files(&self.dir, &self.unsynced_blobs)?;
-                    self.unsynced_blobs.clear();
-                }
-                let (ops, _) = self.take_overlay_ops(false);
-                let next_tx = self
-                    .meta
-                    .tx_id
-                    .checked_add(1)
-                    .ok_or(KvError::LengthOverflow)?;
-                self.pending_checkpoint = Some(IncrementalCheckpoint {
-                    staging_tx_id: next_tx,
-                    staging_rev: self.revision,
-                    staging_root: self.meta.root_page,
-                    alloc_page_count: self.meta.page_count,
-                    alloc_free_head: self.meta.free_list_head,
-                    entry_delta: 0,
-                    byte_delta: 0,
-                    freed_blobs: Vec::new(),
-                    captured_layers: Vec::new(),
-                    remaining: ops,
-                });
+                self.begin_checkpoint()?;
             }
             self.checkpoint_step(usize::MAX)?;
         }
@@ -1079,6 +1133,9 @@ impl DurableStore {
         for blob_id in state.freed_blobs {
             self.dead_blobs.push_back((self.meta.tx_id, blob_id));
         }
+        for blob_id in state.superseded_blobs {
+            self.dead_blobs.push_back((self.meta.tx_id, blob_id));
+        }
 
         // Only `state.captured_layers` are dropped; any writes that arrived
         // after this checkpoint began stay live in `head_overlay` /
@@ -1098,11 +1155,10 @@ impl DurableStore {
     }
 
     fn reclaim_dead_blobs(&mut self) {
-        let safe_tx = self
-            .meta
-            .tx_id
-            .saturating_sub(1)
-            .min(self.pager.pinned.oldest());
+        // A snapshot pinned before the checkpoint that freed a blob may still
+        // read it; once every live snapshot is at or past that checkpoint the
+        // blob can go.
+        let safe_tx = self.pager.pinned.oldest();
         while let Some(&(freed_at, blob_id)) = self.dead_blobs.front() {
             if freed_at > safe_tx {
                 break;
@@ -1733,6 +1789,53 @@ mod tests {
         let snap = reopened.snapshot();
         assert_eq!(snap.try_get(b"blob").err(), Some(KvError::Corrupt));
         assert_eq!(snap.get(b"blob"), None);
+        Ok(())
+    }
+    fn blob_file_count(dir: &Path) -> Result<usize, KvError> {
+        let root = dir.join("blobs");
+        let mut count = 0usize;
+        if !root.is_dir() {
+            return Ok(0);
+        }
+        for bucket in fs::read_dir(&root).map_err(|error| io_error(&error))? {
+            let bucket = bucket.map_err(|error| io_error(&error))?;
+            if !bucket.path().is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(bucket.path()).map_err(|error| io_error(&error))? {
+                let entry = entry.map_err(|error| io_error(&error))?;
+                if entry.path().extension().is_some_and(|ext| ext == "blob") {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    #[test]
+    fn overwritten_and_deleted_blobs_are_reclaimed() -> Result<(), KvError> {
+        let dir = TempDir::new("blob-reclaim");
+        let mut store = DurableStore::create(&dir.path)?;
+        let first = vec![1u8; 8_192];
+        let second = vec![2u8; 8_192];
+        put(&mut store, b"k", &first)?;
+        put(&mut store, b"k", &second)?;
+        store.compact()?;
+        assert_eq!(blob_file_count(&dir.path)?, 1);
+        assert_eq!(store.snapshot().try_get(b"k")?, Some(second.clone()));
+        drop(store);
+
+        let mut store = DurableStore::open(&dir.path)?;
+        let mut tx = store.transaction();
+        tx.remove(b"k")?;
+        store.commit(tx)?;
+        store.compact()?;
+        assert_eq!(blob_file_count(&dir.path)?, 0);
+        assert_eq!(store.snapshot().try_get(b"k")?, None);
+        drop(store);
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.snapshot().try_get(b"k")?, None);
+        assert_eq!(blob_file_count(&dir.path)?, 0);
         Ok(())
     }
 }

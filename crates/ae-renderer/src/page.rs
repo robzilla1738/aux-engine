@@ -41,6 +41,12 @@ use ae_runtime::{FetchHost, HostFetchRequest, HostFetchResponse};
 
 use crate::loader::LoaderClient;
 
+/// How many times one render pass repaints after load/error handlers mutate
+/// the document before settling for a single final frame.
+const MAX_LOAD_EVENT_ROUNDS: usize = 8;
+/// Each `<img>` slot's selected source key and whether it loaded.
+type ImageLoads = Vec<(NodeSlot, String, bool)>;
+
 /// A viewport and cascade for style/layout queries issued by page scripts.
 ///
 /// `LiveRenderCache` needs `&mut`, and `DocumentView` hands out `&self`, so the
@@ -397,6 +403,11 @@ impl Page {
             resources.as_ref(),
             options.content_security_policy.clone(),
         );
+        let initial_links = match embed.document() {
+            Some(document) => initial_stylesheet_links(&document)
+                .map_err(|err| PageError::new(err.to_string()))?,
+            None => Vec::new(),
+        };
         let render_cache = Rc::new(RefCell::new(LiveRenderCache::new()));
         if brokered_fonts.is_some() {
             render_cache.borrow_mut().set_brokered_fonts(brokered_fonts);
@@ -433,7 +444,6 @@ impl Page {
         if interrupt.load(Ordering::Acquire) {
             return Err(PageError::new("load cancelled"));
         }
-        let mutated = embed.dom_mutation_epoch() != before_epoch;
 
         let mut page = Self {
             view,
@@ -451,8 +461,8 @@ impl Page {
             animating: false,
             image_states: HashMap::new(),
         };
-        let image = page.render()?;
-        page.fire_initial_link_events()?;
+        let image = page.render_and_settle_initial_links(&initial_links)?;
+        let mutated = page.embed.dom_mutation_epoch() != before_epoch;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok((
             page,
@@ -1681,6 +1691,35 @@ impl Page {
     /// render cache (also backing [`LiveView`]) so parsed sheets, fonts,
     /// frames, container measurements, and glyph masks stay coherent.
     fn render(&mut self) -> Result<Image, PageError> {
+        let mut rounds = 0_usize;
+        loop {
+            let (image, image_loads) = self.paint()?;
+            let before = self.embed.dom_mutation_epoch();
+            self.fire_image_loads(&image_loads);
+            if self.embed.dom_mutation_epoch() == before {
+                return Ok(image);
+            }
+            rounds += 1;
+            if rounds >= MAX_LOAD_EVENT_ROUNDS {
+                return self.paint().map(|(image, _)| image);
+            }
+        }
+    }
+
+    fn render_and_settle_initial_links(
+        &mut self,
+        initial_links: &[(NodeSlot, String)],
+    ) -> Result<Image, PageError> {
+        let mut image = self.render()?;
+        let before_links = self.embed.dom_mutation_epoch();
+        self.fire_initial_link_events(initial_links)?;
+        if self.embed.dom_mutation_epoch() != before_links {
+            image = self.render()?;
+        }
+        Ok(image)
+    }
+
+    fn paint(&mut self) -> Result<(Image, ImageLoads), PageError> {
         let mut options = self
             .source
             .options(self.width, self.height, self.scale_milli);
@@ -1698,13 +1737,15 @@ impl Page {
         drop(document);
         self.animating = live.has_active_animations;
         let image_loads = live.image_loads;
-        self.fire_image_loads(&image_loads);
-        Ok(Image {
-            width: live.image.width,
-            height: live.image.height,
-            pixels: live.image.pixels,
-            damage: DamageRect::full(live.image.width, live.image.height),
-        })
+        Ok((
+            Image {
+                width: live.image.width,
+                height: live.image.height,
+                pixels: live.image.pixels,
+                damage: DamageRect::full(live.image.width, live.image.height),
+            },
+            image_loads,
+        ))
     }
 
     /// Reports image and stylesheet loads that settled since the last pass.
@@ -1732,57 +1773,34 @@ impl Page {
         }
     }
 
-    fn fire_initial_link_events(&mut self) -> Result<(), PageError> {
-        let links = {
-            let Some(document) = self.embed.document() else {
-                return Ok(());
-            };
-            let mut links = Vec::new();
-            document
-                .visit_shadow_including_elements(|slot, _| {
-                    if document.element_namespace_uri(slot)? != Some("http://www.w3.org/1999/xhtml")
-                        || document.element_local_name(slot)? != "link"
-                    {
-                        return Ok(());
-                    }
-                    let Some(rel) = document.attribute(slot, "rel")? else {
-                        return Ok(());
-                    };
-                    let mut stylesheet = false;
-                    for token in rel.split_ascii_whitespace() {
-                        if token.eq_ignore_ascii_case("alternate") {
-                            return Ok(());
-                        }
-                        if token.eq_ignore_ascii_case("stylesheet") {
-                            stylesheet = true;
-                        }
-                    }
-                    if stylesheet {
-                        links.push(slot);
-                    }
-                    Ok(())
-                })
-                .map_err(|err| PageError::new(err.to_string()))?;
-            links
-        };
+    fn fire_initial_link_events(
+        &mut self,
+        initial_links: &[(NodeSlot, String)],
+    ) -> Result<(), PageError> {
         let options = self
             .source
             .options(self.width, self.height, self.scale_milli);
-        for slot in links {
+        for (slot, href) in initial_links {
             let loaded = {
                 let Some(document) = self.embed.document() else {
                     break;
                 };
+                let current = stylesheet_link_href(&document, *slot).ok().flatten();
+                if current.as_deref() != Some(href.as_str()) {
+                    // Script-inserted or modified links have their own queued
+                    // load task; only links present before scripts fire here.
+                    continue;
+                }
                 let mut cache = self.render_cache.borrow_mut();
                 cache
-                    .load_linked_stylesheet(&options, &document, slot)
+                    .load_linked_stylesheet(&options, &document, *slot)
                     .map_err(|error| PageError::new(error.to_string()))?
             };
             if let Some(loaded) = loaded {
                 let result = if loaded {
-                    self.embed.fire_element_load(slot)
+                    self.embed.fire_element_load(*slot)
                 } else {
-                    self.embed.fire_element_error(slot)
+                    self.embed.fire_element_error(*slot)
                 };
                 if let Err(error) = result {
                     self.script_errors.push(error.to_string());
@@ -1791,6 +1809,46 @@ impl Page {
         }
         Ok(())
     }
+}
+
+fn initial_stylesheet_links(document: &Document) -> Result<Vec<(NodeSlot, String)>, DomError> {
+    let mut links = Vec::new();
+    document.visit_shadow_including_elements(|slot, _| {
+        if let Some(href) = stylesheet_link_href(document, slot)? {
+            links.push((slot, href));
+        }
+        Ok(())
+    })?;
+    Ok(links)
+}
+
+fn stylesheet_link_href(document: &Document, slot: NodeSlot) -> Result<Option<String>, DomError> {
+    if document.element_namespace_uri(slot)? != Some("http://www.w3.org/1999/xhtml")
+        || document.element_local_name(slot)? != "link"
+    {
+        return Ok(None);
+    }
+    let Some(rel) = document.attribute(slot, "rel")? else {
+        return Ok(None);
+    };
+    let mut stylesheet = false;
+    for token in rel.split_ascii_whitespace() {
+        if token.eq_ignore_ascii_case("alternate") {
+            return Ok(None);
+        }
+        if token.eq_ignore_ascii_case("stylesheet") {
+            stylesheet = true;
+        }
+    }
+    if !stylesheet {
+        return Ok(None);
+    }
+    Ok(Some(
+        document
+            .attribute(slot, "href")?
+            .unwrap_or_default()
+            .to_owned(),
+    ))
 }
 
 /// Result of one child pointer dispatch.

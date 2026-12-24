@@ -1474,3 +1474,88 @@ fn images_and_stylesheets_fire_load_and_error_events() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn image_and_stylesheet_handlers_repaint_the_delivered_frame() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/load" => Response::html(
+            "<!doctype html><body style=\"margin:0;background:rgb(255,255,255)\">\
+             <img src=/dot.png width=20 height=20 \
+             onload=\"document.body.style.background='rgb(255,0,0)'\"></body>",
+        ),
+        "/error" => Response::html(
+            "<!doctype html><body style=\"margin:0;background:rgb(255,255,255)\">\
+             <img src=/missing.png width=20 height=20 \
+             onerror=\"document.body.style.background='rgb(0,0,255)'\"></body>",
+        ),
+        "/link" => Response::html(
+            "<!doctype html><link rel=stylesheet href=/sheet.css \
+             onload=\"document.body.style.background='rgb(0,255,0)'\">\
+             <body style=\"margin:0\">link</body>",
+        ),
+        "/link-error" => Response::html(
+            "<!doctype html><link rel=stylesheet href=/missing.css \
+             onerror=\"document.body.style.background='rgb(255,0,255)'\">\
+             <body style=\"margin:0\">link</body>",
+        ),
+        "/sheet.css" => Response::new("text/css", "body{margin:0;background:rgb(255,255,255)}"),
+        "/dot.png" => Response::png([0, 0, 255, 255]),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, sink) = fixture.view()?;
+    navigate(&view, &server.url("/load"))?;
+    assert_eq!(
+        pixel(&sink.last()?, 100, 100)?,
+        [255, 0, 0],
+        "image load handler style mutation is in the delivered frame"
+    );
+    navigate(&view, &server.url("/error"))?;
+    assert_eq!(
+        pixel(&sink.last()?, 100, 100)?,
+        [0, 0, 255],
+        "image error handler style mutation is in the delivered frame"
+    );
+    navigate(&view, &server.url("/link"))?;
+    assert_eq!(
+        pixel(&sink.last()?, 100, 100)?,
+        [0, 255, 0],
+        "stylesheet load handler style mutation is in the delivered frame"
+    );
+    navigate(&view, &server.url("/link-error"))?;
+    assert_eq!(
+        pixel(&sink.last()?, 100, 100)?,
+        [255, 0, 255],
+        "stylesheet error handler style mutation is in the delivered frame"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_script_inserted_stylesheet_fires_one_load_event() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/page" => Response::html(
+            "<!doctype html><head><script>\
+             globalThis.LINK_EVENTS = [];\
+             var l = document.createElement('link');\
+             l.rel = 'stylesheet';\
+             l.href = '/sheet.css';\
+             l.onload = function () { LINK_EVENTS.push('load'); };\
+             l.onerror = function () { LINK_EVENTS.push('error'); };\
+             document.head.appendChild(l);\
+             </script></head><body>link</body>",
+        ),
+        "/sheet.css" => Response::new("text/css", "body{margin:0}"),
+        _ => Response::missing(),
+    })?;
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(&view, &server.url("/page"))?;
+    assert!(view.perform(AgentAction::WaitIdle).wait()?.ok);
+    assert_eq!(
+        evaluate(&view, "LINK_EVENTS.join(',')")?,
+        "load",
+        "the script-inserted stylesheet receives one load event"
+    );
+    Ok(())
+}

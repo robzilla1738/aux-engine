@@ -96,13 +96,16 @@ impl HeadlessWebDriverBackend {
         let join = thread::Builder::new()
             .name("ae-wd-browser".to_owned())
             .stack_size(ae_base::stack::PAGE_THREAD_BYTES)
-            .spawn(move || match SessionWorker::new() {
-                Ok(mut worker) => {
-                    let _ = ready_tx.send(Ok(()));
-                    worker.run(rx);
-                }
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err));
+            .spawn(move || {
+                ae_base::stack::declare_thread(ae_base::stack::PAGE_THREAD_BYTES);
+                match SessionWorker::new() {
+                    Ok(mut worker) => {
+                        let _ = ready_tx.send(Ok(()));
+                        worker.run(rx);
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                    }
                 }
             })
             .map_err(|e| {

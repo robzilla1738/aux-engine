@@ -278,7 +278,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
     let (width, height) = canvas_size(layout_root, scrollable_height, base, scroll)?;
 
     let paint_span = phase_trace::span(Phase::Paint);
-    let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles, document);
+    let (paint_styles, keying, decorators) = paint_styles(&laid.fragment_tree, &styles, document);
     let mut builder =
         DisplayListBuilder::with_images(&laid.fragment_tree, &paint_styles, &image_store.paint);
     if let Some(root) = laid.fragment_tree.root.node
@@ -291,6 +291,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
     }
     configure_builder(&mut builder, document, &styles, &laid.fragment_tree)
         .map_err(RenderError::Html)?;
+    builder.set_text_decorators(decorators);
     let display_list = builder.build();
     let mut local_text;
     let text = if let Some(slot) = glyph_cache {

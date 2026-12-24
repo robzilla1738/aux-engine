@@ -37,7 +37,9 @@ use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, ExclusionSpace, FloatSide};
 use crate::flow::{EPS, near, shift_fragment};
-use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate};
+use crate::fragment::{
+    FaceIndex, Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate,
+};
 use crate::token::BreakToken;
 use crate::tree::{ElementNode, Node};
 use crate::used::{
@@ -108,7 +110,8 @@ impl EdgeSpan {
 /// physical horizontal margin, border, and padding totals. `span` marks the
 /// first and last in-flow item of the inline so fragmented edges are applied
 /// once across line breaks. `rtl` selects which physical side is the
-/// inline-start/end edge.
+/// inline-start/end edge. `cloned` marks `box-decoration-break: clone`, whose
+/// edges wrap every line fragment (CSS Fragmentation 3 §5.4).
 #[derive(Clone)]
 pub(crate) struct RelEdge {
     pub path: Vec<usize>,
@@ -117,6 +120,7 @@ pub(crate) struct RelEdge {
     pub right: f64,
     pub span: EdgeSpan,
     pub rtl: bool,
+    pub cloned: bool,
     pub margin_left: f64,
     pub pad_left: f64,
     pub pad_right: f64,
@@ -1041,14 +1045,7 @@ fn push_shaped_text(
         &text.used.features,
         cache,
     )?;
-    let main_shaped = build_shaped_run(
-        &prepared,
-        &shaped.clusters,
-        text.used,
-        fonts,
-        cache,
-        *prev_char,
-    );
+    let main_shaped = build_shaped_run(&prepared, shaped, text.used, fonts, cache, *prev_char);
     *prev_char = prepared.chars().last();
     let mut run = Run::new(false, false, None);
     run.node = text.node;
@@ -1084,14 +1081,7 @@ fn push_shaped_text(
             cache,
         )?;
         run.first_line = Some(FirstLineRun {
-            shaped: build_shaped_run(
-                &prepared,
-                &fl_shaped.clusters,
-                first_line.used,
-                fonts,
-                cache,
-                None,
-            ),
+            shaped: build_shaped_run(&prepared, fl_shaped, first_line.used, fonts, cache, None),
             font_size: first_line.used.font_size,
             line_height: first_line.used.line_height,
             align: first_line.align,
@@ -1103,29 +1093,35 @@ fn push_shaped_text(
 
 fn build_shaped_run(
     prepared: &str,
-    raw_clusters: &[Cluster],
+    shaped: Arc<ae_text::ShapedText>,
     used: &UsedStyle,
     fonts: &FontSet,
     cache: Option<&LayoutCache>,
     prev_run_char: Option<char>,
 ) -> ShapedRun {
-    let mut clusters = raw_clusters.to_vec();
+    // A cache hit unpacks its own copy, which becomes the run's.
+    let mut clusters = Arc::unwrap_or_clone(shaped).clusters;
     let n = clusters.len();
     let mut autospace_before = vec![0.0; n];
-    let mut emphasis_ok = vec![false; n];
+    // Empty unless emphasis marks are asked for.
+    let mut emphasis_ok = Vec::new();
     let mut hyphen_break_before = vec![false; n];
-    let (skip_sp, skip_punct, skip_sym, skip_narrow) = used.emphasis_skip;
-    let skip_opts = ae_text::EmphasisSkip {
-        spaces: skip_sp,
-        punctuation: skip_punct,
-        symbols: skip_sym,
-        narrow: skip_narrow,
-    };
+    let skip_opts =
+        used.emphasis_skip.map(
+            |(spaces, punctuation, symbols, narrow)| ae_text::EmphasisSkip {
+                spaces,
+                punctuation,
+                symbols,
+                narrow,
+            },
+        );
     let mut prev_ch = prev_run_char;
     let mut prev_was_soft_hyphen = false;
     for (i, cluster) in clusters.iter_mut().enumerate() {
         let slice = prepared.get(cluster.start..cluster.end).unwrap_or("");
-        emphasis_ok[i] = !cluster.is_newline && !ae_text::should_skip_emphasis(slice, skip_opts);
+        if let Some(skip) = skip_opts {
+            emphasis_ok.push(!cluster.is_newline && !ae_text::should_skip_emphasis(slice, skip));
+        }
         let cur_ch = slice.chars().next();
         if let (Some(p), Some(c)) = (prev_ch, cur_ch)
             && !cluster.is_newline
@@ -1316,6 +1312,52 @@ fn edge_end_width(edges: &[RelEdge]) -> f64 {
         .filter(|edge| edge.span.ends())
         .map(|edge| if edge.rtl { edge.left } else { edge.right })
         .sum()
+}
+
+/// Whether `style` is `box-decoration-break: clone`.
+pub(crate) fn clones_decorations(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("box-decoration-break"),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("clone")
+    )
+}
+
+/// Inline-start room a line needs for cloned boxes it continues: those that did
+/// not start at `cursor`, whose start edge the run's `lead` does not hold.
+///
+/// Spec: CSS Fragmentation 3 §5.4 — with `box-decoration-break: clone` each box
+/// fragment is wrapped with its own margin, border, and padding.
+fn continued_start_width(run: &Run, cursor_cluster: usize) -> f64 {
+    run.edges
+        .iter()
+        .filter(|edge| edge.cloned && !(cursor_cluster == 0 && edge.span.starts()))
+        .map(|edge| if edge.rtl { edge.right } else { edge.left })
+        .sum()
+}
+
+/// Inline-end widths of the cloned boxes around `run`. With `finished` set,
+/// only of those that continue past it, because `tail` already holds the rest.
+fn cloned_end_width(run: &Run, finished: bool) -> f64 {
+    run.edges
+        .iter()
+        .filter(|edge| edge.cloned && !(finished && edge.span.ends()))
+        .map(|edge| if edge.rtl { edge.left } else { edge.right })
+        .sum()
+}
+
+/// Inline-end room taken by the cloned boxes still open where a line ends.
+fn open_clone_width(runs: &[Run], end: Cursor, first_line: bool) -> f64 {
+    if end.cluster > 0 {
+        return runs.get(end.item).map_or(0.0, |run| {
+            let total = shaped_for(run, first_line).map_or(0, |shaped| shaped.clusters.len());
+            cloned_end_width(run, end.cluster >= total)
+        });
+    }
+    runs.iter()
+        .take(end.item)
+        .rev()
+        .find(|run| !run.is_float && !run.is_break && run.static_mark.is_none())
+        .map_or(0.0, |run| cloned_end_width(run, true))
 }
 
 fn edge_font(edges: &[RelEdge]) -> (f64, f64) {
@@ -1651,8 +1693,13 @@ fn fit_line_with_hyphens(
             break;
         }
         if runs[line.end.item].is_marker {
-            let extra = runs[line.end.item].lead + runs[line.end.item].tail;
-            if line.progressed && line.ink + extra > available + EPS {
+            let run = &runs[line.end.item];
+            let mut extra = run.lead + run.tail;
+            if !line.progressed {
+                extra += continued_start_width(run, 0);
+            }
+            if line.progressed && line.ink + extra + cloned_end_width(run, false) > available + EPS
+            {
                 break;
             }
             line.ink += extra;
@@ -1670,10 +1717,14 @@ fn fit_line_with_hyphens(
         }
         if let Some(atomic) = runs[line.end.item].atomic.as_ref() {
             let run = &runs[line.end.item];
-            let lead = run.lead;
+            let mut lead = run.lead;
             let tail = run.tail;
+            if !line.progressed {
+                lead += continued_start_width(run, 0);
+            }
+            let room = available - cloned_end_width(run, false);
             let Some(next_ink) =
-                absorb_atomic(atomic, run, line.ink + lead, available, strut, &mut line)
+                absorb_atomic(atomic, run, line.ink + lead, room, strut, &mut line)
             else {
                 break;
             };
@@ -1714,6 +1765,7 @@ fn fit_line_with_hyphens(
         };
     }
     trim_trailing_collapsible_spaces(&mut line);
+    line.ink += open_clone_width(runs, line.content_end, first_line);
     let broke_hyphen = line
         .last_break
         .filter(|b| b.is_hyphen && b.content_end == line.content_end);
@@ -1758,11 +1810,15 @@ fn consume_text(
         return false;
     }
     record_soft_break(line, cluster, shaped, consecutive_hyphens);
-    let lead = if line.end.cluster == 0 {
+    let mut lead = if line.end.cluster == 0 {
         runs[line.end.item].lead
     } else {
         0.0
     };
+    if at_start {
+        lead += continued_start_width(&runs[line.end.item], line.end.cluster);
+    }
+    let reserved = cloned_end_width(&runs[line.end.item], false);
     let autospace = shaped
         .autospace_before
         .get(line.end.cluster)
@@ -1776,7 +1832,7 @@ fn consume_text(
     } else {
         line.ink + lead + cluster.advance + spacing
     };
-    if !cluster.is_newline && next > available + EPS && !at_start {
+    if !cluster.is_newline && next + reserved > available + EPS && !at_start {
         if let Some(point) = line.last_break {
             line.end = point.resume;
             line.content_end = point.content_end;
@@ -2297,10 +2353,11 @@ impl<'a, 'b> Painter<'a, 'b> {
             }
             let (starts_here, ends_here) = extents[index];
             for edge in &run.edges {
-                if starts_here && edge.span.starts() {
+                // Every line fragment of a cloned box has both of its edges.
+                if edge.cloned || starts_here && edge.span.starts() {
                     edge_starts.insert(edge.path.clone(), true);
                 }
-                if ends_here && edge.span.ends() {
+                if edge.cloned || ends_here && edge.span.ends() {
                     edge_ends.insert(edge.path.clone(), true);
                 }
                 if ends_here {
@@ -2532,12 +2589,15 @@ impl<'a, 'b> Painter<'a, 'b> {
                     y: self.baseline - hg.y_offset,
                     advance: hg.advance,
                     missing: hg.missing,
-                    face_index: Some(shaped.hyphen_face_index),
+                    face_index: FaceIndex::new(shaped.hyphen_face_index),
                 });
                 self.pen += hg.advance;
             }
         }
         if !glyphs.is_empty() {
+            // The fragment keeps these as long as the page does.
+            glyphs.shrink_to_fit();
+            emphasis_marks.shrink_to_fit();
             let mut fragment = text_fragment(
                 origin,
                 self.frame.y,
@@ -2853,7 +2913,7 @@ pub(crate) fn paint_cluster(
             y: baseline - glyph.y_offset,
             advance: glyph.advance,
             missing: glyph.missing,
-            face_index: Some(cluster.face_index),
+            face_index: FaceIndex::new(cluster.face_index),
         });
         *pen += glyph.advance;
     }

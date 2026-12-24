@@ -9,12 +9,17 @@
 //! OOMs. The safepoint publishes every live interpreter-stack capability to
 //! the collector, scavenges, then rebuilds cached value words from the moved
 //! capabilities.
+//!
+//! Every collection step that moves cells rewrites the stack's roots: the
+//! scavenge is the only such step that runs inside an eval.
 
-use ae_gc::Gc;
+use std::collections::VecDeque;
+
 use ae_gc::cage::CompressedPtr;
+use ae_gc::{Gc, GcScope};
 
 use super::exec_run::fail_gc;
-use super::{Fail, Interp, Microtask, ModuleProgress, Pending, Val, VariableEnv, host};
+use super::{Fail, Frame, Interp, Microtask, ModuleProgress, Pending, Val, VariableEnv, host};
 use crate::cell::JsCell;
 use crate::value;
 
@@ -132,14 +137,14 @@ impl<'gc> Interp<'gc> {
 
     /// Full in-eval minor safepoint: publish stack roots, scavenge, refresh.
     ///
-    /// Roots are gathered in a deterministic order, rewritten in place by the
-    /// collector's forwarding table, then written back in the same order while
-    /// rebuilding every cached NaN-box word via `Val::from_cell`.
+    /// The scavenge moves young cells only (`ae-gc` keeps old-space compaction
+    /// for the time between evals), so every handle held here must be published
+    /// before it and adopted after it.
     pub(crate) fn safepoint_collect(&mut self) -> Result<(), Fail<'gc>> {
         // One buffer serves every safepoint of a run. It is empty in between,
         // so the addresses in it are never read after a later collection.
         let mut ptrs = std::mem::take(&mut self.safepoint_roots);
-        self.gather_stack_ptrs(&mut ptrs);
+        self.walk_roots(&mut RootPass::Publish(&mut ptrs))?;
         self.scope
             .collect_minor_with_stack_roots(&mut ptrs)
             .map_err(fail_gc)?;
@@ -152,512 +157,280 @@ impl<'gc> Interp<'gc> {
                 );
             }
         }
-        self.gc_epoch = self.gc_epoch.saturating_add(1);
-        self.apply_stack_ptrs(&ptrs)?;
+        self.gc_epoch = self.scope.relocation_epoch();
+        let mut adopt = RootPass::Adopt(ptrs.iter());
+        self.walk_roots(&mut adopt)?;
+        if matches!(adopt, RootPass::Adopt(rest) if rest.len() != 0) {
+            return Err(host("safepoint root count mismatch"));
+        }
         ptrs.clear();
         self.safepoint_roots = ptrs;
         Ok(())
     }
 
-    fn gather_stack_ptrs(&self, out: &mut Vec<CompressedPtr>) {
-        out.push(self.global.compressed());
-        out.push(self.lexical.compressed());
-        out.push(self.object_proto.compressed());
-        out.push(self.function_proto.compressed());
-        out.push(self.async_function_proto.compressed());
-        out.push(self.generator_proto.compressed());
-        out.push(self.iterator_helper_proto.compressed());
-        out.push(self.generator_function_proto.compressed());
-        out.push(self.async_generator_proto.compressed());
-        out.push(self.async_generator_function_proto.compressed());
-        out.push(self.array_proto.compressed());
-        out.push(self.string_proto.compressed());
-        out.push(self.number_proto.compressed());
-        out.push(self.boolean_proto.compressed());
-        out.push(self.symbol_proto.compressed());
-        out.push(self.bigint_proto.compressed());
-        out.push(self.map_proto.compressed());
-        out.push(self.set_proto.compressed());
-        out.push(self.weak_map_proto.compressed());
-        out.push(self.weak_set_proto.compressed());
-        out.push(self.weak_ref_proto.compressed());
-        out.push(self.disposable_proto.compressed());
-        out.push(self.async_disposable_proto.compressed());
-        out.push(self.final_reg_proto.compressed());
-        out.push(self.array_buffer_proto.compressed());
-        out.push(self.shared_array_buffer_proto.compressed());
-        out.push(self.data_view_proto.compressed());
-        out.push(self.promise_proto.compressed());
-        out.push(self.promise_ctor.compressed());
-        out.push(self.date_proto.compressed());
-        out.push(self.aggregate_error_proto.compressed());
-        for proto in &self.typed_protos {
-            out.push(proto.compressed());
-        }
-        out.push(self.error_proto.compressed());
-        out.push(self.type_error_proto.compressed());
-        out.push(self.reference_error_proto.compressed());
-        out.push(self.syntax_error_proto.compressed());
-        out.push(self.range_error_proto.compressed());
-        out.push(self.eval_error_proto.compressed());
-        out.push(self.uri_error_proto.compressed());
-        out.push(self.suppressed_error_proto.compressed());
-        out.push(self.regexp_proto.compressed());
-        out.push(self.iter_proto.compressed());
-
-        for frame in &self.frames {
-            for val in frame.regs.slots() {
-                if let Some(cell) = val.cell() {
-                    out.push(cell.compressed());
-                }
-            }
-            if let Some(cell) = frame.this_cell {
-                out.push(cell.compressed());
-            }
-            if let Some(cell) = frame.new_target.cell() {
-                out.push(cell.compressed());
-            }
-            if let Some(cell) = frame.callee.cell() {
-                out.push(cell.compressed());
-            }
-            if let Some(cell) = frame.captured_env {
-                out.push(cell.compressed());
-            }
-            match &frame.pending {
-                Pending::Throw(v) | Pending::Return(v) => {
-                    if let Some(cell) = v.cell() {
-                        out.push(cell.compressed());
-                    }
-                }
-                Pending::None | Pending::Normal | Pending::Unwind { .. } => {}
-            }
-            if let Some(cell) = frame.completion.cell() {
-                out.push(cell.compressed());
-            }
-            for val in &frame.args {
-                if let Some(cell) = val.cell() {
-                    out.push(cell.compressed());
-                }
-            }
-            if let VariableEnv::Declarative(env) = frame.var_env {
-                out.push(env.compressed());
-            }
-            if let Some(cell) = frame.async_promise {
-                out.push(cell.compressed());
-            }
-            if let Some(cell) = frame.generator {
-                out.push(cell.compressed());
-            }
-        }
-
-        for env in &self.envs {
-            out.push(env.compressed());
-        }
-        for val in &self.arg_stack {
-            if let Some(cell) = val.cell() {
-                out.push(cell.compressed());
-            }
-        }
-        for cell in &self.native_callees {
-            out.push(cell.compressed());
-        }
-        for cell in &self.resume_pins {
-            out.push(cell.compressed());
-        }
-        for cached in &self.const_strings {
-            if let Some(val) = cached
-                && let Some(cell) = val.cell()
-            {
-                out.push(cell.compressed());
-            }
-        }
-        if let Some(val) = &self.exception
-            && let Some(cell) = val.cell()
-        {
-            out.push(cell.compressed());
-        }
-        if let Some(val) = &self.returned
-            && let Some(cell) = val.cell()
-        {
-            out.push(cell.compressed());
-        }
-        for task in &self.microtasks {
-            match task {
-                Microtask::Reaction {
-                    handler,
-                    capability,
-                    argument,
-                    ..
-                } => {
-                    if let Some(cell) = handler.cell() {
-                        out.push(cell.compressed());
-                    }
-                    out.push(capability.compressed());
-                    if let Some(cell) = argument.cell() {
-                        out.push(cell.compressed());
-                    }
-                }
-                Microtask::Thenable {
-                    promise,
-                    thenable,
-                    then,
-                } => {
-                    out.push(promise.compressed());
-                    if let Some(cell) = thenable.cell() {
-                        out.push(cell.compressed());
-                    }
-                    if let Some(cell) = then.cell() {
-                        out.push(cell.compressed());
-                    }
-                }
-                Microtask::MutationObservers | Microtask::LayoutObservers => {}
-                Microtask::DynamicImport { promise, .. } => {
-                    out.push(promise.compressed());
-                }
-                Microtask::Callback { callback } => {
-                    if let Some(cell) = callback.cell() {
-                        out.push(cell.compressed());
-                    }
-                }
-            }
-        }
-        for cell in &self.dom_active_traversers {
-            out.push(cell.compressed());
-        }
-        if let Some(cell) = self.module_parent {
-            out.push(cell.compressed());
-        }
-        for (_, promise, _, _) in &self.module_import_waiters {
-            out.push(promise.compressed());
-        }
-        for env in &self.module_envs {
-            out.push(env.compressed());
-        }
-        for progress in &self.module_progress {
-            Self::gather_progress(progress, out);
-        }
-        if let Some(val) = &self.module_entry_completion
-            && let Some(cell) = val.cell()
-        {
-            out.push(cell.compressed());
-        }
-    }
-
-    fn gather_progress(progress: &ModuleProgress<'gc>, out: &mut Vec<CompressedPtr>) {
-        if let Some(cell) = progress.body {
-            out.push(cell.compressed());
-        }
-        if let Some(val) = &progress.error
-            && let Some(cell) = val.cell()
-        {
-            out.push(cell.compressed());
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn apply_stack_ptrs(&mut self, ptrs: &[CompressedPtr]) -> Result<(), Fail<'gc>> {
-        let mut idx = 0usize;
-        // Fixed prototypes: same order as gather.
-        self.global = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.lexical = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.object_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.function_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.async_function_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.generator_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.iterator_helper_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.generator_function_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.async_generator_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.async_generator_function_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.array_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.string_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.number_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.boolean_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.symbol_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.bigint_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.map_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.set_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.weak_map_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.weak_set_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.weak_ref_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.disposable_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.async_disposable_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.final_reg_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.array_buffer_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.shared_array_buffer_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.data_view_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.promise_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.promise_ctor = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.date_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.aggregate_error_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        for i in 0..self.typed_protos.len() {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.typed_protos[i] = cell;
-        }
-        self.error_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.type_error_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.reference_error_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.syntax_error_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.range_error_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.eval_error_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.uri_error_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.suppressed_error_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.regexp_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-        self.iter_proto = take_cell(&self.scope, ptrs, &mut idx)?;
-
-        for frame_index in 0..self.frames.len() {
-            // Registers.
-            let slot_count = self.frames[frame_index].regs.slots().len();
-            let mut fresh = Vec::with_capacity(slot_count);
-            for slot_index in 0..slot_count {
-                let val = self.frames[frame_index].regs.slots()[slot_index];
-                if val.cell().is_some() {
-                    let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                    fresh.push(super::Val::from_cell(cell));
-                } else {
-                    fresh.push(val);
-                }
-            }
-            self.frames[frame_index].regs = crate::frame::Registers::from_slots(fresh);
-            // this.
-            if self.frames[frame_index].this_cell.is_some() {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                let raw = cell.compressed().raw();
-                self.frames[frame_index].this_cell = Some(cell);
-                self.frames[frame_index].this_bits = value::heap_bits(raw);
-            }
-            if self.frames[frame_index].new_target.cell().is_some() {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.frames[frame_index].new_target = super::Val::from_cell(cell);
-            }
-            if self.frames[frame_index].callee.cell().is_some() {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.frames[frame_index].callee = super::Val::from_cell(cell);
-            }
-            if self.frames[frame_index].captured_env.is_some() {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.frames[frame_index].captured_env = Some(cell);
-            }
-            let needs_pending = matches!(
-                &self.frames[frame_index].pending,
-                Pending::Throw(v) | Pending::Return(v) if v.cell().is_some()
-            );
-            if needs_pending {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                let val = super::Val::from_cell(cell);
-                match self.frames[frame_index].pending {
-                    Pending::Throw(_) => {
-                        self.frames[frame_index].pending = Pending::Throw(val);
-                    }
-                    _ => {
-                        self.frames[frame_index].pending = Pending::Return(val);
-                    }
-                }
-            }
-            if self.frames[frame_index].completion.cell().is_some() {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.frames[frame_index].completion = super::Val::from_cell(cell);
-            }
-            let arg_len = self.frames[frame_index].args.len();
-            for arg_index in 0..arg_len {
-                if self.frames[frame_index].args[arg_index].cell().is_some() {
-                    let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                    self.frames[frame_index].args[arg_index] = super::Val::from_cell(cell);
-                }
-            }
-            if matches!(
-                self.frames[frame_index].var_env,
-                VariableEnv::Declarative(_)
-            ) {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.frames[frame_index].var_env = VariableEnv::Declarative(cell);
-            }
-            if self.frames[frame_index].async_promise.is_some() {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.frames[frame_index].async_promise = Some(cell);
-            }
-            if self.frames[frame_index].generator.is_some() {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.frames[frame_index].generator = Some(cell);
-            }
-        }
-
-        for env_index in 0..self.envs.len() {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.envs[env_index] = cell;
-        }
-        for arg_index in 0..self.arg_stack.len() {
-            if self.arg_stack[arg_index].cell().is_some() {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.arg_stack[arg_index] = super::Val::from_cell(cell);
-            }
-        }
-        for callee_index in 0..self.native_callees.len() {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.native_callees[callee_index] = cell;
-        }
-        for pin_index in 0..self.resume_pins.len() {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.resume_pins[pin_index] = cell;
-        }
-        for slot in &mut self.const_strings {
-            if slot.as_ref().is_some_and(|val| val.cell().is_some()) {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                *slot = Some(super::Val::from_cell(cell));
-            }
-        }
-        if self.exception.as_ref().is_some_and(|v| v.cell().is_some()) {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.exception = Some(super::Val::from_cell(cell));
-        }
-        if self.returned.as_ref().is_some_and(|v| v.cell().is_some()) {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.returned = Some(super::Val::from_cell(cell));
-        }
-        for task_index in 0..self.microtasks.len() {
-            match self.microtasks[task_index] {
-                Microtask::Reaction { .. } => {
-                    let need_handler = matches!(
-                        &self.microtasks[task_index],
-                        Microtask::Reaction { handler, .. } if handler.cell().is_some()
-                    );
-                    let need_argument = matches!(
-                        &self.microtasks[task_index],
-                        Microtask::Reaction { argument, .. } if argument.cell().is_some()
-                    );
-                    if need_handler {
-                        let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                        if let Microtask::Reaction { handler, .. } =
-                            &mut self.microtasks[task_index]
-                        {
-                            *handler = super::Val::from_cell(cell);
-                        }
-                    }
-                    {
-                        let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                        if let Microtask::Reaction { capability, .. } =
-                            &mut self.microtasks[task_index]
-                        {
-                            *capability = cell;
-                        }
-                    }
-                    if need_argument {
-                        let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                        if let Microtask::Reaction { argument, .. } =
-                            &mut self.microtasks[task_index]
-                        {
-                            *argument = super::Val::from_cell(cell);
-                        }
-                    }
-                }
-                Microtask::Thenable { .. } => {
-                    let need_thenable = matches!(
-                        &self.microtasks[task_index],
-                        Microtask::Thenable { thenable, .. } if thenable.cell().is_some()
-                    );
-                    let need_then = matches!(
-                        &self.microtasks[task_index],
-                        Microtask::Thenable { then, .. } if then.cell().is_some()
-                    );
-                    {
-                        let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                        if let Microtask::Thenable { promise, .. } =
-                            &mut self.microtasks[task_index]
-                        {
-                            *promise = cell;
-                        }
-                    }
-                    if need_thenable {
-                        let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                        if let Microtask::Thenable { thenable, .. } =
-                            &mut self.microtasks[task_index]
-                        {
-                            *thenable = super::Val::from_cell(cell);
-                        }
-                    }
-                    if need_then {
-                        let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                        if let Microtask::Thenable { then, .. } = &mut self.microtasks[task_index] {
-                            *then = super::Val::from_cell(cell);
-                        }
-                    }
-                }
-                Microtask::MutationObservers | Microtask::LayoutObservers => {}
-                Microtask::DynamicImport { .. } => {
-                    let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                    if let Microtask::DynamicImport { promise, .. } =
-                        &mut self.microtasks[task_index]
-                    {
-                        *promise = cell;
-                    }
-                }
-                Microtask::Callback { .. } => {
-                    let need_callback = matches!(
-                        &self.microtasks[task_index],
-                        Microtask::Callback { callback } if callback.cell().is_some()
-                    );
-                    if need_callback {
-                        let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                        if let Microtask::Callback { callback } = &mut self.microtasks[task_index] {
-                            *callback = super::Val::from_cell(cell);
-                        }
-                    }
-                }
-            }
-        }
-        for traverser_index in 0..self.dom_active_traversers.len() {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.dom_active_traversers[traverser_index] = cell;
-        }
-        if self.module_parent.is_some() {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.module_parent = Some(cell);
-        }
-        for waiter_index in 0..self.module_import_waiters.len() {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.module_import_waiters[waiter_index].1 = cell;
-        }
-        for env_index in 0..self.module_envs.len() {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.module_envs[env_index] = cell;
-        }
-        for progress_index in 0..self.module_progress.len() {
-            if self.module_progress[progress_index].body.is_some() {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.module_progress[progress_index].body = Some(cell);
-            }
-            if self.module_progress[progress_index]
-                .error
-                .as_ref()
-                .is_some_and(|v| v.cell().is_some())
-            {
-                let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-                self.module_progress[progress_index].error = Some(super::Val::from_cell(cell));
-            }
-        }
-        if self
-            .module_entry_completion
-            .as_ref()
-            .is_some_and(|v| v.cell().is_some())
-        {
-            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
-            self.module_entry_completion = Some(super::Val::from_cell(cell));
-        }
-
-        if idx != ptrs.len() {
-            return Err(host("safepoint root count mismatch"));
+    /// Visits every heap handle the interpreter holds, in one fixed order.
+    ///
+    /// Invariant: a scavenge inside a running script is handed every one of them,
+    /// and the interpreter continues with the rewritten addresses. The pattern
+    /// below names each field of [`Interp`] without `..`, so a new field does not
+    /// compile until it is listed, and publishing and adopting cannot disagree
+    /// about the order. A field whose type has no `'gc` parameter cannot hold a
+    /// handle. Rust locals of native code are invisible here: they are held
+    /// through [`Interp::with_native_roots`].
+    fn walk_roots(&mut self, pass: &mut RootPass<'_>) -> Result<(), Fail<'gc>> {
+        walk_interp_roots! { self, pass;
+            handles:
+                global lexical object_proto function_proto async_function_proto
+                generator_proto iterator_helper_proto generator_function_proto
+                async_generator_proto async_generator_function_proto array_proto
+                string_proto number_proto boolean_proto symbol_proto bigint_proto
+                map_proto set_proto weak_map_proto weak_set_proto weak_ref_proto
+                disposable_proto async_disposable_proto final_reg_proto
+                array_buffer_proto shared_array_buffer_proto data_view_proto
+                promise_proto promise_ctor date_proto aggregate_error_proto
+                typed_protos error_proto type_error_proto reference_error_proto
+                syntax_error_proto range_error_proto eval_error_proto
+                uri_error_proto suppressed_error_proto regexp_proto iter_proto
+                frames envs arg_stack native_callees resume_pins const_strings
+                exception returned microtasks dom_active_traversers module_parent
+                module_import_waiters module_envs module_progress
+                module_entry_completion;
+            // `slot_pool` keeps empty buffers only. The rest has no `'gc`.
+            no_handles:
+                slot_pool program symbols symbol_registry bigints regexp_statics
+                regex_cache prng delegate_forward delegate_async buffer_registry
+                safepoint_roots marks throw_floor closed_iters debugger_hits
+                performance canvas2d web_storage_host fetch_host pending_fetches
+                console_host dom_host dom_live_node_iterators ce_pending_roots
+                module_loader module_byte_loader script_referrer import_map
+                prefix_stop jit script_telemetry module_this module_graph
+                module_mains module_eval_pcs module_async_counter module_entry fuel
+                interrupt deadline_tick gc_epoch task_deadline eval_deadline
+                last_observer_layout_rev has_animation_event_listeners
+                document_ready_state allow_cross_origin_navigation
+                pending_navigation timer_nesting;
         }
         Ok(())
     }
 }
 
-fn take_cell<'gc>(
-    scope: &ae_gc::GcScope<'gc>,
-    ptrs: &[CompressedPtr],
-    idx: &mut usize,
-) -> Result<ae_gc::Gc<'gc, JsCell>, Fail<'gc>> {
-    let Some(&ptr) = ptrs.get(*idx) else {
-        return Err(host("safepoint root count mismatch"));
+/// Destructures the whole interpreter and visits the listed handle holders.
+macro_rules! walk_interp_roots {
+    ($vm:ident, $pass:ident; handles: $($held:ident)+; no_handles: $($plain:ident)+;) => {
+        let Interp { scope, $($held,)+ $($plain: _,)+ } = $vm;
+        let mut walk = RootWalk { scope, pass: $pass };
+        $( $held.walk_roots(&mut walk)?; )+
     };
-    *idx += 1;
-    scope.handle_from_live::<JsCell>(ptr).map_err(fail_gc)
+}
+use walk_interp_roots;
+
+/// Which half of a safepoint a root walk serves.
+enum RootPass<'a> {
+    /// Collect the address of every handle for the collector.
+    Publish(&'a mut Vec<CompressedPtr>),
+    /// Replace every handle with the collector's rewritten address.
+    Adopt(std::slice::Iter<'a, CompressedPtr>),
+}
+
+struct RootWalk<'a, 'p, 'gc> {
+    scope: &'a GcScope<'gc>,
+    pass: &'a mut RootPass<'p>,
+}
+
+impl<'gc> RootWalk<'_, '_, 'gc> {
+    fn cell(&mut self, cell: &mut Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        match self.pass {
+            RootPass::Publish(out) => out.push(cell.compressed()),
+            RootPass::Adopt(ptrs) => {
+                let Some(&ptr) = ptrs.next() else {
+                    return Err(host("safepoint root count mismatch"));
+                };
+                *cell = self
+                    .scope
+                    .handle_from_live::<JsCell>(ptr)
+                    .map_err(fail_gc)?;
+            }
+        }
+        Ok(())
+    }
+
+    const fn adopting(&self) -> bool {
+        matches!(self.pass, RootPass::Adopt(_))
+    }
+}
+
+/// A place inside the interpreter that can hold heap handles.
+trait HeapRoots<'gc> {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>>;
+}
+
+impl<'gc> HeapRoots<'gc> for Gc<'gc, JsCell> {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        walk.cell(self)
+    }
+}
+
+impl<'gc> HeapRoots<'gc> for Val<'gc> {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        if let Some(mut cell) = self.cell() {
+            walk.cell(&mut cell)?;
+            if walk.adopting() {
+                // The cached value word spells the address too.
+                *self = Val::from_cell(cell);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'gc, T: HeapRoots<'gc>> HeapRoots<'gc> for Option<T> {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        self.iter_mut().try_for_each(|held| held.walk_roots(walk))
+    }
+}
+
+impl<'gc, T: HeapRoots<'gc>> HeapRoots<'gc> for Vec<T> {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        self.iter_mut().try_for_each(|held| held.walk_roots(walk))
+    }
+}
+
+impl<'gc, T: HeapRoots<'gc>> HeapRoots<'gc> for VecDeque<T> {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        self.iter_mut().try_for_each(|held| held.walk_roots(walk))
+    }
+}
+
+impl<'gc, T: HeapRoots<'gc>, const N: usize> HeapRoots<'gc> for [T; N] {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        self.iter_mut().try_for_each(|held| held.walk_roots(walk))
+    }
+}
+
+/// A pending dynamic `import()`: `(watch, promise, phase, result module)`.
+impl<'gc> HeapRoots<'gc> for (usize, Gc<'gc, JsCell>, u8, usize) {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        walk.cell(&mut self.1)
+    }
+}
+
+impl<'gc> HeapRoots<'gc> for Frame<'gc> {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        // Exhaustive for the same reason as `Interp::walk_roots`.
+        let Frame {
+            regs,
+            this_cell,
+            this_bits,
+            new_target,
+            callee,
+            captured_env,
+            pending,
+            completion,
+            args,
+            var_env,
+            async_promise,
+            generator,
+            func: _,
+            pc: _,
+            env_base: _,
+            entry_envs: _,
+            this_uninit: _,
+            first_env_done: _,
+            return_dst: _,
+            tries: _,
+            strict: _,
+            derived: _,
+            constructing: _,
+            param_phase: _,
+            eval_frame: _,
+            classic_script: _,
+            this_owner: _,
+            in_function: _,
+            super_property: _,
+            super_call: _,
+            async_suspended: _,
+            arg_base: _,
+            mark_base: _,
+            native_depth: _,
+            slots_below: _,
+        } = self;
+        for slot in regs.slots_mut() {
+            slot.walk_roots(walk)?;
+        }
+        if let Some(cell) = this_cell {
+            walk.cell(cell)?;
+            if walk.adopting() {
+                *this_bits = value::heap_bits(cell.compressed().raw());
+            }
+        }
+        new_target.walk_roots(walk)?;
+        callee.walk_roots(walk)?;
+        captured_env.walk_roots(walk)?;
+        match pending {
+            Pending::Throw(held) | Pending::Return(held) => held.walk_roots(walk)?,
+            Pending::None | Pending::Normal | Pending::Unwind { .. } => {}
+        }
+        completion.walk_roots(walk)?;
+        args.walk_roots(walk)?;
+        match var_env {
+            VariableEnv::Declarative(env) => walk.cell(env)?,
+            VariableEnv::Global => {}
+        }
+        async_promise.walk_roots(walk)?;
+        generator.walk_roots(walk)
+    }
+}
+
+impl<'gc> HeapRoots<'gc> for Microtask<'gc> {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        match self {
+            Self::Reaction {
+                handler,
+                capability,
+                argument,
+                rejection: _,
+            } => {
+                handler.walk_roots(walk)?;
+                walk.cell(capability)?;
+                argument.walk_roots(walk)
+            }
+            Self::Thenable {
+                promise,
+                thenable,
+                then,
+            } => {
+                walk.cell(promise)?;
+                thenable.walk_roots(walk)?;
+                then.walk_roots(walk)
+            }
+            Self::DynamicImport {
+                promise,
+                referrer: _,
+                specifier: _,
+                phase: _,
+                kind: _,
+            } => walk.cell(promise),
+            Self::Callback { callback } => callback.walk_roots(walk),
+            Self::MutationObservers | Self::LayoutObservers => Ok(()),
+        }
+    }
+}
+
+impl<'gc> HeapRoots<'gc> for ModuleProgress<'gc> {
+    fn walk_roots(&mut self, walk: &mut RootWalk<'_, '_, 'gc>) -> Result<(), Fail<'gc>> {
+        let ModuleProgress {
+            body,
+            error,
+            status: _,
+            dfs_ancestor: _,
+            pending: _,
+            cycle_root: _,
+            parents: _,
+            order: _,
+            done: _,
+            has_tla: _,
+        } = self;
+        body.walk_roots(walk)?;
+        error.walk_roots(walk)
+    }
 }

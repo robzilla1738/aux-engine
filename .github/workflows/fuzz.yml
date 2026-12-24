@@ -62,7 +62,7 @@ jobs:
       - name: List and type-check all fuzz targets
         run: |
           cargo +nightly fuzz list
-          cargo +nightly fuzz check
+          cargo +nightly fuzz check --target x86_64-unknown-linux-gnu
 
   nightly-fuzz:
     name: Nightly fuzz sweep (redacted summary only)

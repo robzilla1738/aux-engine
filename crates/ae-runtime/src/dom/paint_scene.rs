@@ -4,11 +4,12 @@
 //! and CSSOM View hit testing all build their display lists through here, so
 //! what is painted and what is hit cannot drift apart.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
-use ae_dom::{Document, DomError};
+use ae_dom::{Document, DomError, SlotAssignments};
 use ae_layout::{Fragment, FragmentKind, FragmentTree};
 use ae_paint::{DisplayListBuilder, HitTestScene};
 use ae_raster::Point;
@@ -106,9 +107,10 @@ pub fn hit_test_scene(
 ) -> Result<HitTestScene, DomError> {
     let mut tree = FragmentTree { root: root.clone() };
     scroll_into_viewport(&mut tree, cascade, document.scroll_offset());
-    let (styles, _keying) = paint_styles(&tree, cascade, document);
+    let (styles, _keying, decorators) = paint_styles(&tree, cascade, document);
     let mut builder = DisplayListBuilder::new(&tree, &styles);
     configure_builder(&mut builder, document, cascade, &tree)?;
+    builder.set_text_decorators(decorators);
     let _items = builder.build();
     Ok(builder.hit_test_scene())
 }
@@ -144,6 +146,8 @@ struct KeyCtx<'a> {
     styles: &'a mut ae_paint::StyleMap,
     keying: &'a mut StyleKeying,
     index: &'a mut u32,
+    decorators: &'a mut ae_paint::TextDecorators,
+    slots: &'a OnceCell<SlotAssignments>,
 }
 
 /// WHATWG DOM node type of a `Text` node.
@@ -288,7 +292,8 @@ pub fn paint_styles(
     tree: &FragmentTree,
     cascade: &StyleMap,
     document: &Document,
-) -> (ae_paint::StyleMap, StyleKeying) {
+) -> (ae_paint::StyleMap, StyleKeying, ae_paint::TextDecorators) {
+    let mut decorators = ae_paint::TextDecorators::default();
     let mut styles = ae_paint::StyleMap::new();
     let mut keying = StyleKeying::default();
     let mut index = 0u32;
@@ -300,9 +305,11 @@ pub fn paint_styles(
         styles: &mut styles,
         keying: &mut keying,
         index: &mut index,
+        decorators: &mut decorators,
+        slots: &OnceCell::new(),
     };
     key_fragment(&tree.root, None, None, &mut ctx);
-    (styles, keying)
+    (styles, keying, decorators)
 }
 
 fn key_single_fragment(
@@ -365,8 +372,45 @@ fn key_single_fragment(
         }
         inherited
     };
+    decorate(fragment, governing, slot, ctx);
     recolor_first_line(fragment, inherited, incoming, slot, ctx);
     (governing, generated.is_some())
+}
+
+/// Records the boxes whose text decorations reach a text fragment.
+///
+/// Spec: CSS Text Decoration 4 §2.1.
+fn decorate(fragment: &Fragment, element: Option<NodeSlot>, slot: NodeSlot, ctx: &mut KeyCtx<'_>) {
+    if !matches!(fragment.kind, FragmentKind::Text) {
+        return;
+    }
+    let Some((element, style)) = element.zip(ctx.styles.get(&slot)) else {
+        return;
+    };
+    let (document, cascade) = (ctx.document, ctx.cascade);
+    ctx.decorators.reach(
+        ae_paint::DecoratedRun {
+            fragment: slot,
+            element,
+            pseudo: fragment
+                .is_outside_marker()
+                .then_some(ae_style::computed::BoxPseudo::Marker)
+                .or(fragment.box_pseudo),
+            style,
+        },
+        // A stale node has no ancestors to decorate it.
+        |node| document.flat_tree_parent(node, ctx.slots).ok().flatten(),
+        |node| cascade.style(node).cloned(),
+        |node| declared_language(document, node),
+    );
+}
+
+/// The language `node` declares itself (WHATWG HTML §3.2.6.1).
+fn declared_language(document: &Document, node: NodeSlot) -> Option<String> {
+    ["lang", "xml:lang"].into_iter().find_map(|name| {
+        let value = document.attribute(node, name).ok().flatten()?;
+        Some(value.to_string())
+    })
 }
 
 /// Keys every fragment in pre-order using an explicit stack so deeply nested
@@ -494,8 +538,14 @@ fn recolor_first_line(
     let Some(line) = line.filter(|line| line.active) else {
         return;
     };
-    if !matches!(fragment.kind, FragmentKind::Text) {
+    // An effect fragment is an inline box's `filter` or `opacity` on this
+    // line, so its `currentcolor` is the first-line color too.
+    if !matches!(fragment.kind, FragmentKind::Text | FragmentKind::Effect) {
         return;
+    }
+    if matches!(fragment.kind, FragmentKind::Text) {
+        ctx.decorators
+            .set_first_line_color(slot, line.originating, line.style.current_color());
     }
     let Some(color) = first_line_text_color(fragment, inherited, line, ctx) else {
         return;

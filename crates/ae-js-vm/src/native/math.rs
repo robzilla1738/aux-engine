@@ -22,6 +22,25 @@ pub(super) fn math_fold<'gc>(
     Ok(Val::number(acc))
 }
 
+/// ECMA-262 §21.3.2.25 `Math.min` step 4: -0 is smaller than +0. `f64::min`
+/// may return either zero, and the choice differs between processors.
+pub(super) fn math_min(a: f64, b: f64) -> f64 {
+    if a < b || (a == b && a.is_sign_negative()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// ECMA-262 §21.3.2.24 `Math.max` step 4: +0 is larger than -0.
+pub(super) fn math_max(a: f64, b: f64) -> f64 {
+    if a > b || (a == b && a.is_sign_positive()) {
+        a
+    } else {
+        b
+    }
+}
+
 /// ECMA-262 §21.3.2.28 `Math.sign`: NaN and the signed zeros pass through
 /// exactly; every other value collapses to ±1.
 pub(super) fn math_sign(n: f64) -> f64 {
@@ -266,5 +285,22 @@ pub(super) fn round_half_up(n: f64) -> f64 {
         floor
     } else {
         n.ceil()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{math_max, math_min};
+
+    #[test]
+    fn min_and_max_order_the_signed_zeros() {
+        for (a, b) in [(-0.0, 0.0), (0.0, -0.0)] {
+            assert!(math_min(a, b).is_sign_negative());
+            assert!(math_max(a, b).is_sign_positive());
+        }
+        assert!(math_min(0.0, 0.0).is_sign_positive());
+        assert!(math_max(-0.0, -0.0).is_sign_negative());
+        assert_eq!(math_min(-1.0, 0.0), -1.0);
+        assert_eq!(math_max(-1.0, 0.0), 0.0);
     }
 }

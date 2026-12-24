@@ -2190,6 +2190,9 @@ fn instance_exports<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc
 // Memory
 // ---------------------------------------------------------------------------
 
+/// Pages a memory with 32-bit addresses can hold.
+const MAX_MEMORY32_PAGES: u32 = 1 << 16;
+
 /// `new WebAssembly.Memory({initial, maximum, shared})` (WebAssembly JS API
 /// §2.5.1).
 fn memory_ctor<'gc>(
@@ -2213,6 +2216,12 @@ fn memory_ctor<'gc>(
     };
     if maximum.is_some_and(|max| max < initial) {
         return Err(vm.range_error("memory maximum is below the initial size"));
+    }
+    // A 32-bit memory type is valid only within the 4 GiB address space
+    // (WebAssembly Core §3.2.4); an invalid type is a RangeError (JS API
+    // §5.3).
+    if initial > MAX_MEMORY32_PAGES || maximum.is_some_and(|max| max > MAX_MEMORY32_PAGES) {
+        return Err(vm.range_error("memory size is above 65536 pages"));
     }
     let shared_val = vm.get_str(descriptor, "shared")?;
     let shared = vm.to_boolean(shared_val)?;
@@ -3363,6 +3372,21 @@ mod tests {
              descriptors.length + ':' + descriptors[0].name + ':' + descriptors[0].kind",
         )?;
         assert_eq!(value, "1:add:function");
+        Ok(())
+    }
+
+    #[test]
+    fn a_memory_larger_than_its_address_space_is_a_range_error() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "[{initial: 65537}, {initial: 0, maximum: 65537},
+              {initial: 1, maximum: 65537, shared: true}].map(function (descriptor) {
+                 try { new WebAssembly.Memory(descriptor); return 'created'; }
+                 catch (error) { return error.name; }
+             }).join() + ',' + new WebAssembly.Memory({initial: 0, maximum: 65536}).buffer.byteLength",
+        )?;
+        assert_eq!(value, "RangeError,RangeError,RangeError,0");
         Ok(())
     }
 

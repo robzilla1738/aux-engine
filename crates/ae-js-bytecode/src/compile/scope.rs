@@ -452,7 +452,12 @@ impl Compiler {
         kind: ScopeKind,
     ) -> Result<(), CompileError> {
         let strict = self.functions[self.current].strict;
-        check_scope(stmts, &[], strict)?;
+        // `check_scope` walks every statement nested in what it is given, so a
+        // block inside a script or function body has already been checked.
+        // Checking it again made nested blocks cost the cube of their depth.
+        if kind != ScopeKind::Block {
+            check_scope(stmts, &[], strict)?;
+        }
         if kind == ScopeKind::Module {
             check_module(stmts)?;
             if module_contains_new_target(stmts) {

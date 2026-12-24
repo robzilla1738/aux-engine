@@ -34,6 +34,7 @@
 //! and their missing-glyph sentinels are dropped, so a variation selector the
 //! face does not map does not turn a rendered base into a missing cluster.
 
+use crate::glyphs::ClusterGlyphs;
 use std::str::FromStr;
 
 use harfrust::{
@@ -190,7 +191,7 @@ pub struct Cluster {
     /// Index into the [`FontSet`] that shaped this cluster.
     pub face_index: usize,
     /// Glyphs in visual order inside the cluster. Empty for a ligature tail.
-    pub glyphs: Vec<ShapedGlyph>,
+    pub glyphs: ClusterGlyphs,
     /// Advance in CSS pixels.
     pub advance: f64,
     /// Ascender in CSS pixels, positive.
@@ -551,7 +552,8 @@ fn shape_with_features(
             emoji_sequence: cluster.is_emoji_sequence(),
         });
     }
-    let mut clusters = Vec::new();
+    // One cluster comes of each piece.
+    let mut clusters = Vec::with_capacity(pieces.len());
     let mut index = 0;
     while index < pieces.len() {
         let end = run_end(&pieces, index);
@@ -725,7 +727,7 @@ fn shape_piece_run(
             level: piece.level,
             face_index: piece.face_index,
             mark_count: owned.iter().filter(|glyph| glyph.mark).count(),
-            glyphs: if newline { Vec::new() } else { owned },
+            glyphs: if newline { ClusterGlyphs::Empty } else { owned },
             advance,
             ascent,
             descent,
@@ -749,8 +751,8 @@ fn shape_piece_run(
 /// The buckets keep `HarfRust`'s glyph order, which is visual. Ligature glyphs
 /// carry the lowest component cluster, so the absorbed graphemes end up empty.
 /// `glyphs` is consumed; every glyph lands in exactly one bucket.
-fn distribute_glyphs(glyphs: Vec<ShapedGlyph>, pieces: &[Piece]) -> Vec<Vec<ShapedGlyph>> {
-    let mut buckets = vec![Vec::new(); pieces.len()];
+fn distribute_glyphs(glyphs: Vec<ShapedGlyph>, pieces: &[Piece]) -> Vec<ClusterGlyphs> {
+    let mut buckets = vec![ClusterGlyphs::Empty; pieces.len()];
     for glyph in glyphs {
         let cluster = usize::try_from(glyph.cluster).unwrap_or(0);
         let index = pieces

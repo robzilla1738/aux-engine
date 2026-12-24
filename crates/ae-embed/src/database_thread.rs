@@ -11,8 +11,11 @@ use ae_kernel::storage_proc::{StorageProcessClient, StorageScopeHeader};
 use ae_storage::idb::{Command, ErrorKind, Event};
 use ae_storage::{StorageBucketKey, idb_wire};
 
-/// How often a page with nothing outstanding asks for other pages' effects.
+/// How long a page with nothing outstanding waits before its first poll for
+/// other pages' effects; repeated empty polls double the wait up to the cap.
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// Longest wait between idle polls.
+const MAX_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// The blocking channel to a database server: the embedder's to its storage
 /// process, or a renderer's to the browser process.
@@ -68,16 +71,32 @@ struct Reply {
 }
 
 /// What one page is owed.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Page {
     events: Vec<Event>,
     batches: usize,
     polling: bool,
     polled: Option<Instant>,
+    /// Current wait between idle polls.
+    poll_interval: Duration,
     /// The process generation that knows this page.
     generation: Option<u64>,
     /// The page sent `Disconnect`; nothing more is owed to it.
     gone: bool,
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self {
+            events: Vec::new(),
+            batches: 0,
+            polling: false,
+            polled: None,
+            poll_interval: POLL_INTERVAL,
+            generation: None,
+            gone: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -132,6 +151,9 @@ impl DatabaseThread {
         let sent = self.worker(link).map(|worker| worker.jobs.send(job));
         let state = self.pages.entry(page).or_default();
         state.gone |= gone;
+        if batch {
+            state.poll_interval = POLL_INTERVAL;
+        }
         match sent {
             Some(Ok(())) if batch => state.batches += 1,
             Some(Ok(())) => {
@@ -145,10 +167,17 @@ impl DatabaseThread {
 
     fn accept(&mut self, reply: Reply) {
         let state = self.pages.entry(reply.page).or_default();
+        let had_events = !reply.events.is_empty();
         if reply.batch {
             state.batches = state.batches.saturating_sub(1);
+            state.poll_interval = POLL_INTERVAL;
         } else {
             state.polling = false;
+            if had_events {
+                state.poll_interval = POLL_INTERVAL;
+            } else {
+                state.poll_interval = (state.poll_interval * 2).min(MAX_POLL_INTERVAL);
+            }
         }
         if state.gone && state.batches == 0 {
             self.pages.remove(&reply.page);
@@ -198,7 +227,7 @@ impl DatabaseThread {
         let quiet = state.batches == 0 && !state.polling;
         let due = state
             .polled
-            .is_none_or(|last| last.elapsed() >= POLL_INTERVAL);
+            .is_none_or(|last| last.elapsed() >= state.poll_interval);
         if events.is_empty() && quiet && due {
             self.send(link, key, page, Vec::new());
         }
@@ -365,5 +394,27 @@ mod tests {
             }),
             "{events:?}"
         );
+    }
+    #[test]
+    fn idle_poll_delay_backs_off_after_empty_polls() {
+        let mut thread = DatabaseThread::default();
+        let _ = thread.pages.entry(1).or_default();
+        for _ in 0..10 {
+            thread.accept(Reply {
+                page: 1,
+                events: Vec::new(),
+                batch: false,
+                generation: 0,
+            });
+        }
+        let page = &thread.pages[&1];
+        assert_eq!(page.poll_interval, MAX_POLL_INTERVAL);
+        thread.accept(Reply {
+            page: 1,
+            events: Vec::new(),
+            batch: true,
+            generation: 0,
+        });
+        assert_eq!(thread.pages[&1].poll_interval, POLL_INTERVAL);
     }
 }

@@ -303,9 +303,14 @@ impl StorageProcessClient {
         commands: Vec<u8>,
     ) -> Result<(Vec<u8>, bool), KernelError> {
         let result = self.idb_round_trip(scope, page, commands);
-        // Whatever broke the exchange, the channel cannot be trusted to be in
-        // step: start over.
-        if matches!(result, Err(KernelError::Ipc(_))) {
+        // A broken transport leaves the channel out of step: start over. A
+        // request that never reached the child (too large to encode) or a
+        // protocol error in one reply does not, and must not restart the
+        // shared process.
+        if matches!(
+            result,
+            Err(KernelError::Ipc(IpcError::Closed | IpcError::Io(_)))
+        ) {
             self.restart()?;
         }
         result

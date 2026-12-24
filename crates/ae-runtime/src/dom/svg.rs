@@ -106,7 +106,10 @@ pub fn layout_viewports(
             continue;
         }
         if let Some(matrix) = parse_svg_transform(trimmed)
-            && matrix != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+            && matrix
+                .iter()
+                .zip([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+                .any(|(actual, identity)| (actual - identity).abs() > f64::EPSILON)
         {
             content.root_transforms.insert(root, matrix);
         }

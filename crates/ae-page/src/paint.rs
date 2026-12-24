@@ -1166,11 +1166,11 @@ fn apply_svg_root_transforms(
             for name in ["translate", "rotate", "scale", "transform"] {
                 style.properties.remove(name);
             }
-            let [a, b, c, d, e, f] = *matrix;
+            let [m0, m1, m2, m3, m4, m5] = *matrix;
             style.properties.insert(
                 "transform",
                 PropertyValue::Tokens(parse_component_values_str(&format!(
-                    "matrix({a}, {b}, {c}, {d}, {e}, {f})"
+                    "matrix({m0}, {m1}, {m2}, {m3}, {m4}, {m5})"
                 ))),
             );
         }

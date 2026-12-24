@@ -603,8 +603,8 @@ impl Page {
             0
         };
         Ok(Some(HitDescriptor {
-            tag: json_field(&json, "tag"),
-            dom_id: json_field(&json, "id"),
+            tag: truncate_wire(&json_field(&json, "tag"), MAX_STRING_BYTES),
+            dom_id: truncate_wire(&json_field(&json, "id"), MAX_STRING_BYTES),
             handle,
             href: json_field(&json, "href"),
             x: json_number(&json, "x"),
@@ -620,51 +620,91 @@ impl Page {
     /// here; the list is document order, which is what the parent's tree needs.
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when the document cannot be read or laid out.
     pub(crate) fn focusables(&mut self) -> Result<Vec<FocusStop>, PageError> {
-        let listed = self.evaluate(
-            "(function(){var out=[];var pos=[];var nodes=document.querySelectorAll(\
-             'a[href],button,input,select,textarea,[tabindex]');\
-             for(var i=0;i<nodes.length;i++){var n=nodes[i];\
-             if(n.disabled||n.hidden)continue;var ti=parseInt(n.getAttribute('tabindex'),10);\
-             if(ti<0)continue;var r=n.getBoundingClientRect();\
-             if(r.width<=0&&r.height<=0)continue;\
-             var d=n.tagName.toLowerCase()+'#'+(n.id||'');\
-             if(ti>0){pos.push([ti,i,d,i]);}else{out.push([d,i]);}}\
-             pos.sort(function(a,b){return a[0]-b[0]||a[1]-b[1];});\
-             var lines=pos.map(function(x){return x[2]+'\\t'+x[3];}).concat(\
-             out.map(function(x){return x[0]+'\\t'+x[1];}));\
-             return lines.join('\\n');})()",
-        )?;
-        let mut stops = Vec::new();
+        let options = render_options(self.width, self.height, self.scale_milli);
+        let (overrides, adopted) = self.embed.cssom_state();
         let doc = self
             .embed
             .document()
             .ok_or_else(|| PageError::new("page has no live document"))?;
-        // The same elements, in the same order, as the query above selected.
+        let fragment = {
+            let mut cache = self.render_cache.borrow_mut();
+            cache.set_cssom_state(overrides.clone(), adopted.clone());
+            let (_styles, fragment) =
+                layout_live_document_with_cssom(&doc, &options, &overrides, &adopted, &mut cache)
+                    .map_err(|err| PageError::new(err.to_string()))?;
+            fragment
+        };
+        // One layout pass answers the visibility test for every candidate;
+        // calling back into the script engine's `getBoundingClientRect` for
+        // each control would lay the page out once per control.
+        let boxes = BoxIndex::new(&fragment, &doc).map_err(|err| PageError::new(err.to_string()))?;
         let candidates = focus_candidates(&doc).map_err(|err| PageError::new(err.to_string()))?;
-        for line in listed.lines().filter(|line| !line.is_empty()) {
-            if stops.len() >= MAX_FOCUS_STOPS {
-                break;
+        let mut positive: Vec<(i64, FocusStop)> = Vec::new();
+        let mut sequential: Vec<FocusStop> = Vec::new();
+        for slot in candidates {
+            let tag = doc
+                .element_local_name(slot)
+                .map_err(|err| PageError::new(err.to_string()))?
+                .to_ascii_lowercase();
+            if matches!(tag.as_str(), "button" | "input" | "select" | "textarea")
+                && doc
+                    .attribute(slot, "disabled")
+                    .map_err(|err| PageError::new(err.to_string()))?
+                    .is_some()
+            {
+                continue;
             }
-            let mut fields = line.split('\t');
-            let description = fields.next().unwrap_or("");
-            let idx = fields
-                .next()
-                .and_then(|raw| raw.parse::<i64>().ok())
-                .unwrap_or(-1);
-            let handle = usize::try_from(idx)
-                .ok()
-                .and_then(|idx| candidates.get(idx))
-                .copied()
-                .map_or(0, node_handle);
-            let local =
-                u32::try_from(stops.len()).map_err(|_| PageError::new("focus stop overflow"))?;
-            stops.push(FocusStop {
-                id: local.saturating_add(1),
-                handle,
-                label: description.to_owned(),
-            });
+            if doc
+                .attribute(slot, "hidden")
+                .map_err(|err| PageError::new(err.to_string()))?
+                .is_some()
+            {
+                continue;
+            }
+            let tab = parse_tab_index(
+                doc.attribute(slot, "tabindex")
+                    .map_err(|err| PageError::new(err.to_string()))?,
+            );
+            if tab.is_some_and(|value| value < 0) {
+                continue;
+            }
+            let Some((_, _, width, height)) = boxes
+                .bounds(&doc, slot)
+                .map_err(|err| PageError::new(err.to_string()))?
+            else {
+                continue;
+            };
+            if width <= 0.0 && height <= 0.0 {
+                continue;
+            }
+            let id = doc
+                .attribute(slot, "id")
+                .map_err(|err| PageError::new(err.to_string()))?
+                .unwrap_or("");
+            let label = truncate_wire(&format!("{tag}#{id}"), MAX_STRING_BYTES);
+            let stop = FocusStop {
+                id: 0,
+                handle: node_handle(slot),
+                label,
+            };
+            match tab {
+                Some(value) if value > 0 => positive.push((value, stop)),
+                _ => sequential.push(stop),
+            }
+        }
+        // A stable sort keeps document order among equal positive tabindexes.
+        positive.sort_by_key(|(tab, _)| *tab);
+        let ordered = positive
+            .into_iter()
+            .map(|(_, stop)| stop)
+            .chain(sequential);
+        let mut stops = Vec::new();
+        for (index, mut stop) in ordered.take(MAX_FOCUS_STOPS).enumerate() {
+            let local = u32::try_from(index).map_err(|_| PageError::new("focus stop overflow"))?;
+            stop.id = local.saturating_add(1);
+            stops.push(stop);
         }
         Ok(stops)
     }
@@ -909,7 +949,7 @@ impl Page {
             };
             let dom_id = slot
                 .and_then(|target| document.attribute(target, "id").ok().flatten())
-                .map(|id| truncate_wire(id, MAX_A11Y_TEXT_BYTES))
+                .map(|id| truncate_wire(id, MAX_STRING_BYTES))
                 .unwrap_or_default();
             out.push(A11yNode {
                 id: node.id,
@@ -1512,6 +1552,32 @@ fn focus_candidates(document: &Document) -> Result<Vec<NodeSlot>, DomError> {
         }
     }
     Ok(candidates)
+}
+
+/// Base-10 `parseInt` of an element's `tabindex` attribute, as the browser
+/// reflection reads it. `None` stands for `NaN`, which sorts as zero.
+fn parse_tab_index(raw: Option<&str>) -> Option<i64> {
+    let text = raw?.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, text.get(1..).unwrap_or("")),
+        Some(b'+') => (false, text.get(1..).unwrap_or("")),
+        _ => (false, text),
+    };
+    let mut value: i64 = 0;
+    let mut saw = false;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        saw = true;
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(byte - b'0'));
+    }
+    if !saw {
+        return None;
+    }
+    Some(if negative { -value } else { value })
 }
 
 /// Every element of the document, in the order of `querySelectorAll('*')`.
@@ -2376,6 +2442,101 @@ mod tests {
         assert_eq!(
             stops.first().map(|stop| stop.label.as_str()),
             Some("input#search")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focus_stop_labels_fit_the_wire_for_long_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{NavId, ViewId};
+        use ae_ipc_schema::{FocusStop, RendererToKernel, encode_renderer_message};
+
+        let id = "i".repeat(5000);
+        let (mut page, _) = loaded(&format!(
+            "<!doctype html><body><button id={id}>b</button>"
+        ))?;
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        assert_eq!(stops.len(), 1);
+        let label = &stops[0].label;
+        assert_eq!(label.len(), super::MAX_STRING_BYTES);
+        assert!(label.starts_with("button#"));
+        let view = ViewId::new(1).ok_or("view id")?;
+        encode_renderer_message(&RendererToKernel::FocusablesDone {
+            view,
+            nav: NavId::new(1),
+            request: 1,
+            stops: vec![FocusStop {
+                id: 1,
+                handle: stops[0].handle,
+                label: label.clone(),
+            }],
+        })?;
+        let nodes = page.accessibility().map_err(|error| error.to_string())?;
+        let long = nodes
+            .iter()
+            .find(|node| !node.dom_id.is_empty())
+            .ok_or("button missing from the accessibility tree")?;
+        assert_eq!(long.dom_id.len(), super::MAX_STRING_BYTES);
+        encode_renderer_message(&RendererToKernel::AccessibilityDone {
+            view,
+            nav: NavId::new(1),
+            request: 1,
+            nodes,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn many_focus_stops_are_gathered_in_one_layout_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fmt::Write as _;
+        use std::time::{Duration, Instant};
+
+        let mut html = String::from("<!doctype html><body>");
+        for index in 0..2000 {
+            write!(html, "<button id=b{index}>b</button>")?;
+        }
+        let (mut page, _) = loaded(&html)?;
+        let started = Instant::now();
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        let elapsed = started.elapsed();
+        assert_eq!(stops.len(), 2000);
+        assert_eq!(stops[0].label, "button#b0");
+        assert_eq!(stops[1999].label, "button#b1999");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "focus scan took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focus_stop_order_matches_tabindex_and_document_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><body>
+            <input id="zero-first">
+            <button id="disabled-btn" disabled>Disabled</button>
+            <input id="neg" tabindex="-1">
+            <div hidden><button id="hidden-btn">Hidden</button></div>
+            <button id="pos-two" tabindex="2">Second</button>
+            <input id="pos-one" tabindex="1">
+            <input id="weird" tabindex=" 3x">
+            <a id="kbd" href="https://example.test/">link</a>
+            <span id="empty" tabindex="0"></span>
+        "</body>"#;
+        let (mut page, _) = loaded(html)?;
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        let labels: Vec<&str> = stops.iter().map(|stop| stop.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "input#pos-one",
+                "button#pos-two",
+                "input#weird",
+                "input#zero-first",
+                "a#kbd"
+            ]
         );
         Ok(())
     }

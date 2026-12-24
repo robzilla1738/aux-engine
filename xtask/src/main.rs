@@ -1291,6 +1291,7 @@ mod tests {
     use std::path::Path;
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "starts processes, which Miri cannot do")]
     fn specgen_check_fails_without_the_webref_corpus() -> Result<(), String> {
         let root = std::env::temp_dir().join(format!("xtask-specgen-{}", std::process::id()));
         let debug = root.join("target/debug");

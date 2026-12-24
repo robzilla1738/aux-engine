@@ -499,7 +499,7 @@ fn resolve_source(
             if let Some(url) = first_url(tokens) {
                 let store = images?;
                 let key = store.resolve_url.as_ref()?(&url)?;
-                let img = store.by_url.get(&key)?;
+                let img = store.pixels(&key, computed)?;
                 return (img.width > 0 && img.height > 0).then(|| Arc::clone(img));
             }
             for comp in tokens {

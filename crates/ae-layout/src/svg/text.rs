@@ -1,9 +1,11 @@
 //! Spec: SVG 2 §11.5.1. Horizontal text follows a positioned baseline
 //! and advances by the shaped glyph widths without a CSS line box.
 
+use std::fmt::Write as _;
+
 use ae_css::{LengthPercentage, LengthUnit};
 use ae_style::{ComputedStyle, PropertyValue};
-use ae_text::{FontSet, shape_text_with_settings};
+use ae_text::{FontSet, OutlineSink, shape_text_with_settings};
 
 use crate::LayoutError;
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect, translate};
@@ -205,6 +207,34 @@ impl SvgTextRun {
         Ok(runs)
     }
 
+    /// The run's glyph outlines as SVG path data in the run's coordinates, or
+    /// `None` when a glyph has no outline to give.
+    ///
+    /// Spec: SVG 2 §11.1 — text is filled, stroked, and clipped by its glyph
+    /// shapes.
+    #[must_use]
+    pub fn outline_path(&self, fonts: &FontSet) -> Option<String> {
+        let used = used::resolve(&self.style, &Inherited::detached()).ok()?;
+        let variations = used.font.resolved_variations();
+        let mut sink = PathData {
+            data: String::new(),
+            origin: [0.0; 2],
+            rotation: self.rotation,
+        };
+        for glyph in &self.fragment.glyphs {
+            if glyph.glyph_id == u32::MAX {
+                continue;
+            }
+            let face = fonts.get(glyph.face_index?.get())?;
+            sink.origin = [glyph.x, glyph.y];
+            if !face.write_glyph_outline(glyph.glyph_id, used.font.size_px, &variations, &mut sink)
+            {
+                return None;
+            }
+        }
+        Some(sink.data)
+    }
+
     /// Horizontal distance to the next SVG character in CSS pixels.
     #[must_use]
     pub fn advance(&self) -> f64 {
@@ -217,5 +247,50 @@ impl SvgTextRun {
         let mut fragment = self.fragment.clone();
         translate(&mut fragment, x, y);
         fragment
+    }
+}
+
+/// Writes glyph outlines as path data, placed and rotated like their run.
+struct PathData {
+    data: String,
+    origin: [f64; 2],
+    rotation: Option<([f64; 2], f64)>,
+}
+
+impl PathData {
+    fn command(&mut self, letter: char, points: &[[f64; 2]]) {
+        self.data.push(letter);
+        for &[x, y] in points {
+            let mut point = [self.origin[0] + x, self.origin[1] + y];
+            if let Some(([px, py], angle)) = self.rotation {
+                let (sin, cos) = angle.sin_cos();
+                let (dx, dy) = (point[0] - px, point[1] - py);
+                point = [px + cos * dx - sin * dy, py + sin * dx + cos * dy];
+            }
+            // Writing to a `String` cannot fail.
+            let _ = write!(self.data, " {} {}", point[0], point[1]);
+        }
+    }
+}
+
+impl OutlineSink for PathData {
+    fn move_to(&mut self, x: f64, y: f64) {
+        self.command('M', &[[x, y]]);
+    }
+
+    fn line_to(&mut self, x: f64, y: f64) {
+        self.command('L', &[[x, y]]);
+    }
+
+    fn quad_to(&mut self, cx: f64, cy: f64, x: f64, y: f64) {
+        self.command('Q', &[[cx, cy], [x, y]]);
+    }
+
+    fn cubic_to(&mut self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+        self.command('C', &[[c1x, c1y], [c2x, c2y], [x, y]]);
+    }
+
+    fn close(&mut self) {
+        self.data.push('Z');
     }
 }

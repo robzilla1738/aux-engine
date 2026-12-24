@@ -93,6 +93,10 @@ pub enum DisplayItemKind {
     /// Group of display items modulated by an alpha mask (`mask="url(#id)"`).
     ///
     /// Spec: CSS Masking 1 §7 (SVG `<mask>`).
+    /// Content that a filter processes at the resolution it is shown.
+    ///
+    /// Spec: Filter Effects 1 §5.
+    Filtered(std::sync::Arc<crate::FilteredContent>),
     AlphaMaskedGroup {
         /// Content items rendered into an isolated layer.
         layers: Vec<DisplayItemKind>,
@@ -115,6 +119,7 @@ impl DisplayItemKind {
             Self::FillPath { path, .. } | Self::FillGradient { path, .. } => path.control_bounds(),
             Self::GlyphRun(run) | Self::ClippedTextBackground { mask: run, .. } => Some(run.bounds),
             Self::AlphaMaskedGroup { bounds, .. } => Some(*bounds),
+            Self::Filtered(content) => content.bounds(),
             Self::Image(tile) => Some(tile.rect),
         }
     }
@@ -153,6 +158,11 @@ pub type ImageNaturalSize = (Option<f64>, Option<f64>, Option<f64>);
 pub struct ImagePaintStore {
     /// Decoded pixels by resolved URL key.
     pub by_url: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
+    /// Pixels in the arrangement the file stores them in, for the keys an
+    /// `image-orientation: none` element uses.
+    ///
+    /// Spec: CSS Images 3 §5.3.
+    pub stored: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
     /// DOM slots of `img` and CSS replacement elements to their image URL keys.
     pub by_slot: std::collections::HashMap<ae_base::NodeSlot, String>,
     /// Natural (intrinsic) CSS-pixel dimensions of `by_url` assets whose
@@ -169,6 +179,8 @@ pub struct ImagePaintStore {
     pub resolve_url: Option<UrlResolver>,
     /// Native SVG shapes and text runs in paint order, local to the viewport.
     pub svg: std::collections::HashMap<ae_base::NodeSlot, Vec<ae_layout::SvgDraw>>,
+    /// SMIL-animated outer `transform` matrices for root `<svg>` elements.
+    pub svg_root_transforms: std::collections::HashMap<ae_base::NodeSlot, [f64; 6]>,
     /// Canvas 2D bitmaps keyed by the element's DOM slot.
     ///
     /// Spec: WHATWG HTML, the `canvas` element. Paint scales the bitmap to the
@@ -183,14 +195,67 @@ pub struct ImagePaintStore {
         std::collections::HashMap<ae_base::NodeSlot, std::sync::Arc<ae_raster::scene::Image>>,
 }
 
+impl ImagePaintStore {
+    /// The natural sizes of the image an SVG `<image href>` names: as shown,
+    /// and as the file stores it.
+    #[must_use]
+    pub fn svg_image_sizes(&self, href: &str) -> Option<[(u32, u32); 2]> {
+        let size = |stored| {
+            let image = self.svg_image(href, stored)?;
+            Some((image.width, image.height))
+        };
+        Some([size(false)?, size(true)?])
+    }
+
+    /// The pixels an SVG `<image href>` shows; `stored` asks for the
+    /// arrangement the file stores (CSS Images 3 §5.3).
+    #[must_use]
+    pub fn svg_image(
+        &self,
+        href: &str,
+        stored: bool,
+    ) -> Option<&std::sync::Arc<ae_raster::scene::Image>> {
+        let key = self
+            .resolve_url
+            .as_ref()
+            .and_then(|resolve| resolve(href))
+            .unwrap_or_else(|| href.to_owned());
+        let unrotated = stored.then(|| self.stored.get(&key)).flatten();
+        unrotated.or_else(|| self.by_url.get(&key))
+    }
+
+    /// The pixels an element styled by `style` shows for `key`.
+    #[must_use]
+    pub fn pixels(
+        &self,
+        key: &str,
+        style: &ae_style::ComputedStyle,
+    ) -> Option<&std::sync::Arc<ae_raster::scene::Image>> {
+        let stored = ignores_image_orientation(style)
+            .then(|| self.stored.get(key))
+            .flatten();
+        stored.or_else(|| self.by_url.get(key))
+    }
+}
+
+/// Whether `image-orientation` is `none` on an element.
+#[must_use]
+pub fn ignores_image_orientation(style: &ae_style::ComputedStyle) -> bool {
+    style
+        .get("image-orientation")
+        .is_some_and(|value| value.serialize().eq_ignore_ascii_case("none"))
+}
+
 impl std::fmt::Debug for ImagePaintStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImagePaintStore")
             .field("by_url", &self.by_url.keys().collect::<Vec<_>>())
+            .field("stored", &self.stored.keys().collect::<Vec<_>>())
             .field("by_slot", &self.by_slot)
             .field("resolve_url", &self.resolve_url.is_some())
             .field("natural", &self.natural)
             .field("svg", &self.svg.keys().collect::<Vec<_>>())
+            .field("svg_root_transforms", &self.svg_root_transforms)
             .field("canvas", &self.canvas.keys().collect::<Vec<_>>())
             .field("frames", &self.frames.keys().collect::<Vec<_>>())
             .finish()
@@ -637,6 +702,9 @@ pub fn hit_test(
             | DisplayItemKind::ClippedTextBackground { .. }
             | DisplayItemKind::AlphaMaskedGroup { .. }
             | DisplayItemKind::BackdropFilter { .. } => false,
+            DisplayItemKind::Filtered(content) => {
+                content.bounds().is_some_and(|rect| rect.contains(local))
+            }
         };
         if hit {
             return Ok(Some(HitTestResult {

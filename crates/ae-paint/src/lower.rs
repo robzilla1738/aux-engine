@@ -13,6 +13,7 @@ use ae_raster::{
 
 use crate::PaintError;
 use crate::builder::text::{FontFaceId, GlyphRun, TextDecorationLine};
+use crate::builder::{FilterPass, FilteredContent, lower_filtered};
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
 use crate::properties::{ClipNodeId, ClipShape, EffectNode, EffectNodeId, FilterEffect};
 
@@ -67,7 +68,10 @@ impl DecorationMetrics {
 /// A provider must return `Some(mask)` for every glyph the face maps, including
 /// glyphs with no ink (a space). Returning `None` claims the face cannot draw the
 /// glyph at all, which lowering reports instead of dropping silently.
-pub trait TextProvider {
+///
+/// Providers are `Send` because deeply nested display lists lower on a scoped
+/// worker thread sized for their nesting.
+pub trait TextProvider: Send {
     /// Face key for `face` in the provider's font set.
     fn face_key(&mut self, face: &FontFaceId) -> Option<u32>;
 
@@ -382,8 +386,72 @@ fn scale_filter_lengths(commands: &mut [DisplayCommand], scale_f32: f32) {
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// Deepest nesting of display item groups in `display_list`.
+fn display_nesting(display_list: &DisplayList) -> usize {
+    let mut deepest = 0;
+    let mut pending: Vec<(&DisplayItemKind, usize)> = display_list
+        .items
+        .iter()
+        .map(|item| (&item.kind, 0))
+        .collect();
+    while let Some((kind, depth)) = pending.pop() {
+        deepest = deepest.max(depth);
+        let next = depth.saturating_add(1);
+        match kind {
+            DisplayItemKind::AlphaMaskedGroup {
+                layers,
+                mask_layers,
+                ..
+            } => {
+                pending.extend(layers.iter().map(|layer| (layer, next)));
+                pending.extend(mask_layers.iter().map(|mask| (mask, next)));
+            }
+            DisplayItemKind::ClippedTextBackground { layers, .. } => {
+                pending.extend(layers.iter().map(|layer| (layer, next)));
+            }
+            DisplayItemKind::Filtered(content) => {
+                let (layers, _, _) = content.unfiltered();
+                pending.extend(layers.iter().map(|layer| (layer, next)));
+                deepest = deepest.max(depth.saturating_add(content.depth()).saturating_add(1));
+            }
+            _ => {}
+        }
+    }
+    deepest
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_with(
+    width: u32,
+    height: u32,
+    device_scale: f64,
+    background: LinearColor,
+    display_list: &DisplayList,
+    trees: &PaintPropertyTrees,
+    text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
+) -> Result<DisplayScene, PaintError> {
+    ae_layout::run_nested_result(display_nesting(display_list), || {
+        lower_with_inner(
+            width,
+            height,
+            device_scale,
+            background,
+            display_list,
+            trees,
+            text,
+            lines,
+        )
+    })
+    .unwrap_or_else(|| {
+        Err(PaintError::Unsupported(
+            "display list nesting exceeds the available stack".into(),
+        ))
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn lower_with_inner(
     width: u32,
     height: u32,
     device_scale: f64,
@@ -414,6 +482,7 @@ fn lower_with(
     let mut commands = Vec::with_capacity(display_list.items.len());
     let mut cursor = LayerCursor::default();
     let mut caches = LowerCaches::new();
+    let mut filters = FilterPass::new(scene_w, scene_h);
     let mut last_scope: Option<(EffectNodeId, Option<ClipNodeId>)> = None;
     for item in &display_list.items {
         if caches.root_opacity(trees, item.effect)? == 0.0 {
@@ -442,6 +511,7 @@ fn lower_with(
         };
         push_item(
             item,
+            &mut filters,
             scale_f32,
             opacity,
             item_clip,
@@ -1294,6 +1364,7 @@ fn tone(color: LinearColor, paint: DirectPaint<'_>) -> LinearColor {
 #[allow(clippy::too_many_arguments)]
 fn push_item(
     item: &DisplayItem,
+    filters: &mut FilterPass,
     device_scale: f32,
     opacity: f32,
     clip: Option<Rect>,
@@ -1319,7 +1390,7 @@ fn push_item(
     };
     let transfers = direct_transfers(trees, item.effect, layers)?;
     lower_item_kind(
-        &item.kind, &transfers, opacity, transform, clip, text, lines, commands,
+        &item.kind, &transfers, opacity, transform, clip, text, lines, filters, commands,
     )
 }
 
@@ -1332,6 +1403,7 @@ fn lower_item_kind(
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
     lines: &mut DecorationCache,
+    filters: &mut FilterPass,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     let paint = DirectPaint { opacity, transfers };
@@ -1392,7 +1464,7 @@ fn lower_item_kind(
         }
         DisplayItemKind::ClippedTextBackground { layers, mask } => {
             lower_clipped_text_background(
-                layers, mask, transfers, opacity, transform, clip, text, lines, commands,
+                layers, mask, transfers, opacity, transform, clip, text, lines, filters, commands,
             )?;
         }
         DisplayItemKind::AlphaMaskedGroup {
@@ -1409,11 +1481,95 @@ fn lower_item_kind(
                 clip,
                 text,
                 lines,
+                filters,
                 commands,
+            )?;
+        }
+        DisplayItemKind::Filtered(content) => {
+            lower_filtered_item(
+                content, transfers, opacity, transform, clip, text, lines, filters, commands,
             )?;
         }
     }
     Ok(())
+}
+
+/// Draws a filtered group, or its content bare when the filter cannot run.
+#[allow(clippy::too_many_arguments)]
+fn lower_filtered_item(
+    content: &FilteredContent,
+    transfers: &[ColorTransfer],
+    opacity: f32,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    text: &mut dyn TextProvider,
+    lines: &mut DecorationCache,
+    filters: &mut FilterPass,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let begin = commands.len();
+    for _ in transfers {
+        commands.push(DisplayCommand::BeginLayer);
+    }
+    let direct = if transfers.is_empty() { opacity } else { 1.0 };
+    if !lower_filtered(content, transform, direct, clip, filters, commands) {
+        let (layers, [x, y], element_opacity) = content.unfiltered();
+        #[allow(clippy::cast_possible_truncation)]
+        let placed = transform.multiply(AffineTransform::translation(x as f32, y as f32));
+        for layer in layers {
+            lower_item_kind(
+                layer,
+                &[],
+                direct * element_opacity,
+                placed,
+                clip,
+                text,
+                lines,
+                filters,
+                commands,
+            )?;
+        }
+    }
+    if commands.len() == begin + transfers.len() {
+        commands.truncate(begin);
+        return Ok(());
+    }
+    for (index, transfer) in transfers.iter().enumerate() {
+        commands.push(DisplayCommand::EndLayer {
+            opacity: if index + 1 == transfers.len() {
+                opacity
+            } else {
+                1.0
+            },
+            filter: transfer.layer_filter(),
+        });
+    }
+    Ok(())
+}
+
+/// Lowers item kinds that need no fonts into commands over an identity
+/// transform, for content rasterized while the display list is built.
+pub(crate) fn lower_kinds(
+    kinds: &[DisplayItemKind],
+    transform: AffineTransform,
+    filters: &mut FilterPass,
+) -> Result<Vec<DisplayCommand>, PaintError> {
+    let mut commands = Vec::new();
+    let mut lines = DecorationCache::default();
+    for kind in kinds {
+        lower_item_kind(
+            kind,
+            &[],
+            1.0,
+            transform,
+            None,
+            &mut NoText,
+            &mut lines,
+            filters,
+            &mut commands,
+        )?;
+    }
+    Ok(commands)
 }
 
 fn lower_repeated_image_item(
@@ -1471,6 +1627,7 @@ fn lower_alpha_masked_group(
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
     lines: &mut DecorationCache,
+    filters: &mut FilterPass,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     for _ in transfers {
@@ -1478,11 +1635,31 @@ fn lower_alpha_masked_group(
     }
     commands.push(DisplayCommand::BeginLayer);
     for layer in layers {
-        lower_item_kind(layer, &[], 1.0, transform, clip, text, lines, commands)?;
+        lower_item_kind(
+            layer,
+            &[],
+            1.0,
+            transform,
+            clip,
+            text,
+            lines,
+            filters,
+            commands,
+        )?;
     }
     commands.push(DisplayCommand::BeginAlphaMask);
     for mask_layer in mask_layers {
-        lower_item_kind(mask_layer, &[], 1.0, transform, clip, text, lines, commands)?;
+        lower_item_kind(
+            mask_layer,
+            &[],
+            1.0,
+            transform,
+            clip,
+            text,
+            lines,
+            filters,
+            commands,
+        )?;
     }
     commands.push(DisplayCommand::EndAlphaMask);
     let inner_opacity = if transfers.is_empty() { opacity } else { 1.0 };
@@ -1514,6 +1691,7 @@ fn lower_clipped_text_background(
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
     lines: &mut DecorationCache,
+    filters: &mut FilterPass,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     for _ in transfers {
@@ -1521,7 +1699,17 @@ fn lower_clipped_text_background(
     }
     commands.push(DisplayCommand::BeginLayer);
     for layer in layers {
-        lower_item_kind(layer, &[], 1.0, transform, clip, text, lines, commands)?;
+        lower_item_kind(
+            layer,
+            &[],
+            1.0,
+            transform,
+            clip,
+            text,
+            lines,
+            filters,
+            commands,
+        )?;
     }
     commands.push(DisplayCommand::BeginAlphaMask);
     let mut alpha_mask = mask.clone();

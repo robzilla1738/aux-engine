@@ -4,8 +4,6 @@
 //! Totality and round-trip target for framed long messages sent with
 //! `send_long` and read with `recv_long`, plus malformed multi-frame streams.
 
-use std::time::Duration;
-
 use ae_ipc::{PROBE_DEADLINE, channel_pair};
 use libfuzzer_sys::fuzz_target;
 
@@ -44,6 +42,6 @@ fuzz_target!(|data: &[u8]| {
             }
             offset += take;
         }
-        let _ = renderer.recv_long(limit.min(MAX_BYTES), Some(Duration::from_micros(1)));
+        let _ = renderer.recv_long(limit.min(MAX_BYTES), Some(PROBE_DEADLINE));
     }
 });

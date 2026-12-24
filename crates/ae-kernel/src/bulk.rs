@@ -317,6 +317,9 @@ impl BulkLedger {
 /// answer built from the input. Protocol violations release the ledger, as a
 /// terminated renderer would, and accounting invariants are checked after
 /// each step.
+///
+/// # Panics
+/// Panics when the ledger's accounting invariants do not hold.
 #[cfg(feature = "fuzzing")]
 #[allow(clippy::too_many_lines)]
 pub fn fuzz_bulk_ledger(data: &[u8]) {
@@ -400,7 +403,7 @@ pub fn fuzz_bulk_ledger(data: &[u8]) {
                 }
             }
             4 | 5 => {
-                let request = active_request.unwrap_or_else(|| next(&mut cursor) as u64 + 1);
+                let request = active_request.unwrap_or_else(|| u64::from(next(&mut cursor)) + 1);
                 let take = 1 + usize::from(next(&mut cursor) % 64);
                 let mut bytes = Vec::with_capacity(take);
                 for _ in 0..take {

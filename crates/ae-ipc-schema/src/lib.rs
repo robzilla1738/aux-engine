@@ -25,7 +25,10 @@
 //! The version is therefore raised whenever the layout of an existing payload
 //! changes. Version 6 adds the `Clicked` tag to `ActivationTarget` in
 //! `DomOp::Activate`, so a v5 peer refuses the handshake instead of failing on
-//! the first click.
+//! the first click. Version numbers are global to the protocol: a branch that
+//! changes a payload layout takes the next unused number, and a merge joining
+//! two independently bumped layouts must re-bump the combined layout to the
+//! next number so a negotiated version never has two meanings.
 //!
 //! # Bounds
 //!

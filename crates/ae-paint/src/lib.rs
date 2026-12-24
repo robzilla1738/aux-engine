@@ -18,11 +18,12 @@ pub mod lower;
 pub mod properties;
 
 pub use builder::FilteredContent;
+pub use builder::decorators::{DecoratedRun, TextDecorators};
 pub use builder::effects::{AnimatedPropertyHandles, resolve_animated_property_values};
 pub use builder::text::{
-    DecorationMetric, FontFaceId, GlyphRun, ShapedGlyph, TextDecoration, TextDecorationLine,
-    TextDecorationStyle, TextDiagnostics, TextEmphasis, TextEmphasisFill, TextEmphasisMark,
-    TextEmphasisShape, TextShadow,
+    DecorationMetric, FontFaceId, GlyphRun, LineOrientation, PropagatedDecorations, ShapedGlyph,
+    TextDecoration, TextDecorationLine, TextDecorationStyle, TextDiagnostics, TextEmphasis,
+    TextEmphasisFill, TextEmphasisMark, TextEmphasisShape, TextShadow,
 };
 pub use builder::{
     BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,
@@ -35,8 +36,9 @@ pub use display::{
     ignores_image_orientation, region_visual_rect,
 };
 pub use lower::{
-    DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,
-    lower_display_list_with_text, lower_display_list_with_text_scaled,
+    DecorationCache, DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,
+    lower_display_list_sharing_lines, lower_display_list_with_text,
+    lower_display_list_with_text_scaled,
 };
 pub use properties::{
     ClipNode, ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect,

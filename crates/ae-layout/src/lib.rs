@@ -52,7 +52,9 @@ pub use anonymous::is_document_white_space;
 pub use constraint::ConstraintSpace;
 pub use error::LayoutError;
 pub use exclusion::{Clear, ExclusionSpace, FloatSide};
-pub use fragment::{Fragment, FragmentKind, FragmentTree, PhysicalRect, PositionedGlyph};
+pub use fragment::{
+    FaceIndex, Fragment, FragmentKind, FragmentTree, PhysicalRect, PositionedGlyph,
+};
 pub use reuse::LayoutReuse;
 pub use shape_image::{ShapeImage, ShapeImageMap};
 pub use stack::run_nested;

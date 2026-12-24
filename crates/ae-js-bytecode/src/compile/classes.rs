@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{HashMap, HashSet};
 
 /// Hidden `addInitializer` list: a JS Array binding plus a done-flag binding.
 ///
@@ -154,7 +155,8 @@ impl Compiler {
         // the sole exception is one getter paired with one setter of the
         // same static-ness.
         {
-            let mut private_uses: Vec<(&str, bool, MethodKind)> = Vec::new();
+            // A name that is accepted has at most a getter and a setter.
+            let mut private_uses: HashMap<&str, Vec<(bool, MethodKind)>> = HashMap::new();
             for element in &class.elements {
                 let entries: Vec<(&PropKey, MethodKind, bool)> = match element {
                     ClassElement::Method {
@@ -184,17 +186,17 @@ impl Compiler {
                     let PropKey::Private(name) = key else {
                         continue;
                     };
-                    let conflicts = private_uses.iter().any(|(n, st, k)| {
-                        *n == name.as_str()
-                            && (*st != is_static
-                                || *k == MethodKind::Method
-                                || kind == MethodKind::Method
-                                || *k == kind)
+                    let uses = private_uses.entry(name.as_str()).or_default();
+                    let conflicts = uses.iter().any(|(st, k)| {
+                        *st != is_static
+                            || *k == MethodKind::Method
+                            || kind == MethodKind::Method
+                            || *k == kind
                     });
                     if conflicts {
                         return Err(err("duplicate private name in class body"));
                     }
-                    private_uses.push((name.as_str(), is_static, kind));
+                    uses.push((is_static, kind));
                 }
             }
         }
@@ -221,15 +223,16 @@ impl Compiler {
         // body. The second string is the binding that will hold the runtime
         // Private Name, not the key itself.
         let mut scope = Vec::new();
+        let mut named = HashSet::new();
         for element in &class.elements {
             let key = match element {
                 ClassElement::Method { key, .. } | ClassElement::Field { key, .. } => key,
                 _ => continue,
             };
-            if let PropKey::Private(name) = key {
-                if !scope.iter().any(|(n, _)| n == name) {
-                    scope.push((name.clone(), format!("\u{200c}#{name}")));
-                }
+            if let PropKey::Private(name) = key
+                && named.insert(name.as_str())
+            {
+                scope.push((name.clone(), format!("\u{200c}#{name}")));
             }
         }
         let pushed_private = !scope.is_empty();
@@ -2454,6 +2457,8 @@ impl Compiler {
         self.completing = false;
         self.allows_super = true;
         self.enter();
+        // A static block is a body of its own: no enclosing check reaches it.
+        check_scope(body, &[], true)?;
         self.compile_scope(body, ScopeKind::Block)?;
         let ret = self.reg()?;
         self.emit(Op::LoadUndef { dst: ret });

@@ -16,6 +16,7 @@ use std::fmt;
 
 pub mod color;
 pub mod cpu;
+pub mod decoration;
 pub mod geometry;
 pub mod glyph;
 pub mod gpu;
@@ -27,6 +28,9 @@ pub use cpu::{
     CompactSurface, CpuRasterizer, DEFAULT_TILE_SIZE, FastCpuRasterizer, FastRasterOptions,
     PixelFormat, Rgba8Premul, RgbaF16, SimdBackend, SrgbSpriteSurface,
     composite_srgb_sprite_over_bg,
+};
+pub use decoration::{
+    LineGeometry, LinePaint, LinePosition, LineSet, LineSpan, LineStroke, LineStyle,
 };
 pub use geometry::{AffineTransform, Point, Rect, Size};
 pub use glyph::{FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, rasterize_outline};

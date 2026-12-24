@@ -18,7 +18,9 @@ mod coretext;
 mod discovery;
 mod error;
 mod face;
+mod glyphs;
 mod linebreak;
+mod packed;
 mod shape;
 mod transform;
 mod woff2;
@@ -36,11 +38,13 @@ pub use face::{
     Face, FontQuery, FontSet, GenericFamily, GlyphOutline, OutlineCommand, OutlineSink, Variation,
     builtin_face, decode_woff1_with, parse_variation_settings,
 };
+pub use glyphs::ClusterGlyphs;
 pub use linebreak::{
     AutospaceOptions, BreakPoint, EmphasisSkip, LineBreakRule, WordBreak, WrapOptions,
     auto_hyphenate_points, autospace_between_em, is_soft_hyphen, line_break_opportunities,
     line_breaks, should_skip_emphasis,
 };
+pub use packed::PackedShape;
 pub use shape::{
     Cluster, GlyphOrientation, ScriptTag, ShapeFeatures, ShapedGlyph, ShapedText, TextOrientation,
     VerticalCluster, VerticalMetrics, glyph_orientation, shape_text, shape_text_with,

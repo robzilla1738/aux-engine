@@ -225,7 +225,7 @@ impl SvgTextRun {
             if glyph.glyph_id == u32::MAX {
                 continue;
             }
-            let face = fonts.get(glyph.face_index?)?;
+            let face = fonts.get(glyph.face_index?.get())?;
             sink.origin = [glyph.x, glyph.y];
             if !face.write_glyph_outline(glyph.glyph_id, used.font.size_px, &variations, &mut sink)
             {

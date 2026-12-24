@@ -515,6 +515,12 @@ impl<'a> PathParser<'a> {
             }
             let active = cmd?;
             self.exec_command(active, &mut ops)?;
+            if matches!(active, b'z' | b'Z') {
+                // Spec: SVG 2 §9.3.3 — closepath takes no arguments and cannot
+                // be implicitly repeated; a following number needs a command
+                // letter, and without one parsing must fail instead of spinning.
+                cmd = None;
+            }
         }
         Some(ops)
     }
@@ -1602,6 +1608,17 @@ mod tests {
         assert!(ops.iter().any(|op| matches!(op, SvgPathOp::CubicTo { .. })));
         assert!(matches!(ops.last(), Some(SvgPathOp::Close)));
         Ok(())
+    }
+
+    #[test]
+    fn numbers_after_closepath_are_invalid_path_data() {
+        for d in ["z0", "M 0 0 M-0 0z 2 Z", "m1 1z.5"] {
+            assert!(
+                parse_svg_path_data(d).is_none(),
+                "accepted path data with an implicit segment after closepath: {d:?}"
+            );
+        }
+        assert!(parse_svg_path_data("M0 0z M1 1z").is_some());
     }
 
     #[test]

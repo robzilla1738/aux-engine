@@ -194,6 +194,9 @@ pub struct StorageService {
     registry: Option<DurableStore>,
     buckets: BTreeMap<StorageBucketKey, BucketEntry>,
     idb: IdbServer,
+    /// Keys the database server had open when it was last taken out for a
+    /// step; a commit made during that step still sees them as in use.
+    idb_in_use: std::collections::BTreeSet<StorageBucketKey>,
 }
 
 impl StorageService {
@@ -207,6 +210,7 @@ impl StorageService {
             registry: None,
             buckets: BTreeMap::new(),
             idb: IdbServer::default(),
+            idb_in_use: std::collections::BTreeSet::new(),
         }
     }
 
@@ -231,6 +235,7 @@ impl StorageService {
             registry: Some(registry),
             buckets: BTreeMap::new(),
             idb: IdbServer::default(),
+            idb_in_use: std::collections::BTreeSet::new(),
         };
         service.load_registry()?;
         Ok(service)
@@ -427,7 +432,7 @@ impl StorageService {
             let evictable = self
                 .buckets
                 .iter()
-                .filter(|(k, entry)| *k != key && !entry.meta.persisted)
+                .filter(|(k, entry)| *k != key && !entry.meta.persisted && !self.bucket_in_use(k))
                 .fold(0u64, |acc, (_, entry)| {
                     acc.saturating_add(
                         entry
@@ -499,12 +504,14 @@ impl StorageService {
         client: u64,
         commands: Vec<idb::Command>,
     ) -> (Vec<idb::Event>, bool) {
-        self.idb_submit(key, client, commands);
+        self.idb_in_use = self.idb.in_use_keys();
         let mut server = std::mem::take(&mut self.idb);
+        server.submit(self, key, client, commands);
         let events = server.take(client);
         server.resume(self, client);
         let more = server.has_events(client);
         self.idb = server;
+        self.idb_in_use.clear();
         (events, more)
     }
 
@@ -516,9 +523,11 @@ impl StorageService {
 
     /// [`Self::idb`] leaving the events queued for a later call.
     pub fn idb_submit(&mut self, key: &StorageBucketKey, client: u64, commands: Vec<idb::Command>) {
+        self.idb_in_use = self.idb.in_use_keys();
         let mut server = std::mem::take(&mut self.idb);
         server.submit(self, key, client, commands);
         self.idb = server;
+        self.idb_in_use.clear();
     }
 
     /// Bounds what one renderer process's pages can make the server hold.
@@ -702,6 +711,21 @@ impl StorageService {
         Ok(())
     }
 
+    /// Whether a bucket is held by an open connection or live transaction.
+    /// A bucket's `IndexedDB` data is held by the same origin's server place.
+    fn bucket_in_use(&self, key: &StorageBucketKey) -> bool {
+        if self.idb_in_use.contains(key) || self.idb.in_use(key) {
+            return true;
+        }
+        key.bucket.strip_suffix("\u{1}idb").is_some_and(|bucket| {
+            let base = StorageBucketKey {
+                bucket: bucket.to_owned(),
+                ..key.clone()
+            };
+            self.idb_in_use.contains(&base) || self.idb.in_use(&base)
+        })
+    }
+
     fn evict_lru_except(
         &mut self,
         target: &StorageBucketKey,
@@ -710,7 +734,7 @@ impl StorageService {
         let mut candidates: Vec<(u64, StorageBucketKey)> = self
             .buckets
             .iter()
-            .filter(|(k, entry)| *k != target && !entry.meta.persisted)
+            .filter(|(k, entry)| *k != target && !entry.meta.persisted && !self.bucket_in_use(k))
             .map(|(k, entry)| (entry.meta.last_used, k.clone()))
             .collect();
         candidates.sort();

@@ -1001,3 +1001,48 @@ fn result_length(event: &Event) -> usize {
         _ => 0,
     }
 }
+
+#[test]
+fn quota_eviction_keeps_a_bucket_that_a_page_is_using() -> TestResult {
+    let mut service = StorageService::in_memory(100_000);
+    let mut victim = Page::new("https://victim.example")?;
+    let db = victim.open(&mut service, "mail", 1, vec![store("s", None, false)?])?;
+    let tx = victim.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let kept = string("v".repeat(40_000))?;
+    let _ = victim.run(&mut service, tx, put("s", kept, Some(number(1.0)?), true))?;
+    victim.commit(&mut service, tx)?;
+
+    // The victim has a transaction in flight while another origin fills the
+    // shared quota.
+    let pending = victim.begin(&mut service, db, &["s"], Mode::ReadWrite);
+    let _ = victim.run(
+        &mut service,
+        pending,
+        put("s", string("p".to_owned())?, Some(number(2.0)?), true),
+    )?;
+
+    let mut other = Page::new("https://other.example")?;
+    let other_db = other.open(&mut service, "fill", 1, vec![store("s", None, false)?])?;
+    let fill = other.begin(&mut service, other_db, &["s"], Mode::ReadWrite);
+    let big = string("x".repeat(80_000))?;
+    let _ = other.run(&mut service, fill, put("s", big, Some(number(1.0)?), true))?;
+    other.send(&mut service, vec![Command::Commit { txn: fill }]);
+    let events = other.take(&mut service);
+    assert!(
+        events.contains(&Event::Aborted {
+            txn: fill,
+            error: Some(ErrorKind::QuotaExceeded),
+        }),
+        "other commit: {events:?}"
+    );
+
+    // The victim's open transaction still commits, and its data is intact.
+    victim.commit(&mut service, pending)?;
+    let check = victim.begin(&mut service, db, &["s"], Mode::ReadOnly);
+    assert_eq!(
+        victim.run(&mut service, check, count("s"))?,
+        Ok(Output::Count(2))
+    );
+    victim.commit(&mut service, check)?;
+    Ok(())
+}

@@ -152,6 +152,32 @@ impl IdbServer {
         self.accounts.limits = limits;
     }
 
+    /// Whether `key` has a live connection, queued open or unfinished
+    /// transaction. Such a bucket must not be evicted under another bucket's
+    /// commit; the page still holds it.
+    pub(crate) fn in_use(&self, key: &StorageBucketKey) -> bool {
+        self.databases.iter().any(|(place, database)| {
+            &place.0 == key
+                && (!database.connections.is_empty()
+                    || !database.opens.is_empty()
+                    || !database.transactions.is_empty())
+        })
+    }
+
+    /// Every storage key with a live connection, queued open or unfinished
+    /// transaction.
+    pub(crate) fn in_use_keys(&self) -> BTreeSet<StorageBucketKey> {
+        self.databases
+            .iter()
+            .filter(|(_, database)| {
+                !database.connections.is_empty()
+                    || !database.opens.is_empty()
+                    || !database.transactions.is_empty()
+            })
+            .map(|(place, _)| place.0.clone())
+            .collect()
+    }
+
     fn emit(&mut self, client: u64, event: Event) {
         *self.outbox_bytes.entry(client).or_default() += event_bytes(&event);
         self.outboxes.entry(client).or_default().push(event);

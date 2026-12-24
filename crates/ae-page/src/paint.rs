@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_base::phase_trace::{self, Phase};
-use ae_css::{FontFaceSource, Stylesheet, UnicodeRange};
+use ae_css::{FontFaceSource, Stylesheet, UnicodeRange, parse_component_values_str};
 use ae_dom::{Document, DomError, SlotAssignments};
 use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_paint::{
@@ -120,6 +120,9 @@ pub(crate) fn compute_resource_signature(
         url_xor ^= h;
     }
     sig = mix_fnv64(sig, url_xor);
+    // Which keys have stored-arrangement pixels follows from `by_url` and the
+    // styles hashed above, so their count is enough.
+    sig = mix_fnv64(sig, paint.stored.len() as u64);
 
     sig = mix_fnv64(sig, paint.by_slot.len() as u64);
     let mut slot_xor: u64 = 0;
@@ -262,6 +265,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         &cascade.styles,
         &laid.fragment_tree,
         &fonts,
+        &|href| image_store.paint.svg_image_sizes(href),
     ) {
         Ok(svg) => svg,
         Err(ae_runtime::dom::layout_tree::LayoutTreeError::Unsupported { .. }) => {
@@ -271,6 +275,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         Err(err) => return Err(RenderError::Layout(err)),
     };
     image_store.paint.svg = svg.fills;
+    image_store.paint.svg_root_transforms = svg.root_transforms;
     image_store.paint.frames = rasterize_nested_frames(
         &laid.fragment_tree.root,
         &cascade.styles,
@@ -297,7 +302,13 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
     let (width, height) = canvas_size(layout_root, scrollable_height, base, scroll)?;
 
     let paint_span = phase_trace::span(Phase::Paint);
-    let (paint_styles, keying, decorators) = paint_styles(&laid.fragment_tree, &styles, document);
+    let (mut paint_styles, keying, decorators) =
+        paint_styles(&laid.fragment_tree, &styles, document);
+    apply_svg_root_transforms(
+        &mut paint_styles,
+        &image_store.paint.svg_root_transforms,
+        &laid.fragment_tree,
+    );
     let mut builder =
         DisplayListBuilder::with_images(&laid.fragment_tree, &paint_styles, &image_store.paint);
     if let Some(root) = laid.fragment_tree.root.node
@@ -1144,6 +1155,39 @@ fn text_run_is_selected(document: &Document, node: NodeSlot) -> Result<bool, Dom
 /// A fragment's own DOM slot ([`Fragment::node`]) supplies its style. Text on a
 /// block's first line box takes that block's `::first-line` color when no
 /// element between the text and the block specified a concrete `color`.
+/// Replaces the transform properties of each fragment named in `transforms`
+/// with its SMIL-animated outer SVG matrix.
+fn apply_svg_root_transforms(
+    styles: &mut ae_paint::StyleMap,
+    transforms: &HashMap<NodeSlot, [f64; 6]>,
+    tree: &FragmentTree,
+) {
+    if transforms.is_empty() {
+        return;
+    }
+    let mut index = 0u32;
+    let mut stack = vec![&tree.root];
+    while let Some(fragment) = stack.pop() {
+        let slot = ae_paint::fragment_slot(index);
+        index = index.saturating_add(1);
+        if let Some(node) = fragment.node
+            && let Some(matrix) = transforms.get(&node)
+            && let Some(style) = styles.get_mut(&slot)
+        {
+            let style = Arc::make_mut(style);
+            style.properties.remove("transform");
+            let [m0, m1, m2, m3, m4, m5] = *matrix;
+            style.properties.insert(
+                "transform",
+                PropertyValue::Tokens(parse_component_values_str(&format!(
+                    "matrix({m0}, {m1}, {m2}, {m3}, {m4}, {m5})"
+                ))),
+            );
+        }
+        stack.extend(fragment.children.iter().rev());
+    }
+}
+
 fn paint_styles(
     tree: &FragmentTree,
     cascade: &ae_render_tree::StyleMap,

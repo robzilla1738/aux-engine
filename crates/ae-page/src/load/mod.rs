@@ -7,6 +7,10 @@ pub(crate) mod page_loader;
 pub mod policy;
 pub mod progressive;
 
+#[cfg(test)]
+pub(crate) use self::images::style_image_references;
+#[cfg(test)]
+pub(crate) use self::images::svg_natural_intrinsic_px;
 pub use self::images::{
     DEFAULT_IMAGE_CACHE_BYTES, ImageDecodeStats, SandboxedImageDecoder, SandboxedRasterDecode,
     image_decode_stats, install_sandboxed_image_decoder, sandboxed_decode_counters,
@@ -14,8 +18,6 @@ pub use self::images::{
 pub(crate) use self::images::{
     PageImages, decode_image_bytes, is_supported_image_mime, load_page_images,
 };
-#[cfg(test)]
-pub(crate) use self::images::{style_image_references, svg_natural_intrinsic_px};
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -109,6 +109,11 @@ fn exif_orientation(chunks: &[([u8; 4], &[u8])]) -> Option<u8> {
     crate::jpeg::orientation_from_tiff(tiff)
 }
 
+/// The Exif orientation decoding `input` applies.
+pub(crate) fn applied_orientation(input: &[u8]) -> Option<u8> {
+    exif_orientation(&riff_chunks(input).ok()?)
+}
+
 /// Decodes a static WebP or the first frame of an animated WebP into RGBA8.
 pub(crate) fn decode_webp(input: &[u8]) -> Result<Image, CodecError> {
     let chunks = riff_chunks(input)?;

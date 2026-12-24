@@ -561,8 +561,9 @@ pub struct LiveFrame {
     pub content_height: f64,
     /// The scroll offset this render used, already clamped to the content.
     pub scroll: (i32, i32),
-    /// Whether any element carried a running CSS animation at this sample, so
-    /// an interactive host knows it must keep presenting frames.
+    /// Whether any element carried a running CSS animation or pending/active
+    /// SMIL animation at this sample, so an interactive host knows it must
+    /// keep presenting frames.
     pub has_active_animations: bool,
     /// Whether each `<img>` slot's selected source loaded, with its URL key.
     pub image_loads: Vec<(NodeSlot, String, bool)>,
@@ -584,8 +585,12 @@ pub struct PreparedLiveScene {
     pub scroll: (i32, i32),
     /// Scrollable overflow height in CSS pixels (CSS Overflow 3 §2.2).
     pub scrollable_height: f64,
-    /// Whether any element carries a running CSS animation at this sample.
+    /// Whether any element carries a running CSS animation or SMIL animation
+    /// with pending or active work at this sample.
     pub has_active_animations: bool,
+    /// SMIL timeline instant in milliseconds at which this scene sampled SVG
+    /// animations, so a retained scene can detect an end-crossing frame.
+    pub smil_time_ms: f64,
     /// Whether the document used external stylesheets, images, fonts, or frames.
     pub used_external_resources: bool,
     /// Whether this pass ran the second `@container` cascade/layout pass.
@@ -601,6 +606,7 @@ impl fmt::Debug for PreparedLiveScene {
             .field("scroll", &self.scroll)
             .field("scrollable_height", &self.scrollable_height)
             .field("has_active_animations", &self.has_active_animations)
+            .field("smil_time_ms", &self.smil_time_ms)
             .field("used_external_resources", &self.used_external_resources)
             .field("container_second_pass", &self.container_second_pass)
             .field("resource_revision", &self.resource_revision)
@@ -840,6 +846,9 @@ pub fn render_live_document_view_cached(
             Some(&mut cache.glyph_text),
         )?;
     let _ = cache.update_resource_revision(resource_sig);
+    let smil_pending =
+        ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
+            .map_err(RenderError::Layout)?;
     #[allow(clippy::cast_possible_truncation)]
     let scroll = (
         (-layout_root.x).round() as i32,
@@ -849,7 +858,7 @@ pub fn render_live_document_view_cached(
         image,
         content_height: scrollable_height,
         scroll,
-        has_active_animations: diagnostics.active_animations > 0,
+        has_active_animations: diagnostics.active_animations > 0 || smil_pending,
         image_loads,
     })
 }
@@ -961,6 +970,7 @@ pub fn prepare_live_document_scene(
 ) -> Result<PreparedLiveScene, RenderError> {
     cache.sync_loader(base)?;
     sync_live_frames(document, base, &mut cache.frames)?;
+    let smil_time_ms = document.smil_time_ms();
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
     let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
@@ -976,7 +986,9 @@ pub fn prepare_live_document_scene(
         container_second_pass,
     } = layout;
     let scrollable_height = laid.fragment_tree.scrollable_overflow_height();
-    let has_active_animations = cascade.styles.has_active_animations();
+    let smil_pending = ae_runtime::dom::svg::has_pending_smil_work(document, smil_time_ms)
+        .map_err(RenderError::Layout)?;
+    let has_active_animations = cascade.styles.has_active_animations() || smil_pending;
     let used_external_resources = font_faces_installed > 0
         || !image_store.paint.by_url.is_empty()
         || !image_store.paint.frames.is_empty()
@@ -986,12 +998,14 @@ pub fn prepare_live_document_scene(
         &cascade.styles,
         &laid.fragment_tree,
         &fonts,
+        &|href| image_store.paint.svg_image_sizes(href),
     ) {
         Ok(svg) => svg,
         Err(LayoutTreeError::Unsupported { .. }) => ae_runtime::dom::svg::SvgContent::default(),
         Err(err) => return Err(RenderError::Layout(err)),
     };
     image_store.paint.svg = svg.fills;
+    image_store.paint.svg_root_transforms = svg.root_transforms;
     image_store.paint.frames = rasterize_nested_frames(
         &laid.fragment_tree.root,
         &cascade.styles,
@@ -1015,6 +1029,7 @@ pub fn prepare_live_document_scene(
         scroll: scroll.unwrap_or((0, 0)),
         scrollable_height,
         has_active_animations,
+        smil_time_ms,
         used_external_resources,
         container_second_pass,
         resource_revision,
@@ -1050,6 +1065,9 @@ pub fn render_live_document_view(
     // so the narrowing cast is exact. `scrollable_height` carries the CSS
     // Overflow 3 §2.2 scrollable overflow extent even when `html`/`body` has a
     // viewport-clamped height (`height: 100%`).
+    let smil_pending =
+        ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
+            .map_err(RenderError::Layout)?;
     #[allow(clippy::cast_possible_truncation)]
     let scroll = (
         (-layout_root.x).round() as i32,
@@ -1059,7 +1077,7 @@ pub fn render_live_document_view(
         image,
         content_height: scrollable_height,
         scroll,
-        has_active_animations: diagnostics.active_animations > 0,
+        has_active_animations: diagnostics.active_animations > 0 || smil_pending,
         image_loads: Vec::new(),
     })
 }

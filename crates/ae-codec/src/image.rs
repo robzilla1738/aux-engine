@@ -70,6 +70,41 @@ pub(crate) fn sniff(bytes: &[u8]) -> Option<Container> {
     None
 }
 
+/// The Exif orientation [`decode_image`] applies to `bytes`; 1 when it applies
+/// none.
+#[must_use]
+pub fn applied_orientation(bytes: &[u8]) -> u8 {
+    match sniff(bytes) {
+        Some(Container::Jpeg) => crate::jpeg::exif_orientation(bytes),
+        Some(Container::Webp) => crate::webp::applied_orientation(bytes),
+        _ => None,
+    }
+    .unwrap_or(1)
+}
+
+/// Returns pixels decoded with `orientation` applied to the arrangement the
+/// file stores them in.
+///
+/// Spec: Exif 2.32 §4.6.4 — each orientation is its own inverse except the two
+/// quarter turns, which undo each other.
+///
+/// # Errors
+/// Returns [`CodecError`] when `rgba` does not hold `width` by `height` pixels
+/// or `orientation` is above 8.
+pub fn stored_arrangement(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    orientation: u8,
+) -> Result<Image, CodecError> {
+    let inverse = match orientation {
+        6 => 8,
+        8 => 6,
+        other => other,
+    };
+    crate::jpeg::orient(width, height, rgba, inverse)
+}
+
 /// Decodes one image of any supported container into straight RGBA8.
 ///
 /// Dispatches on the container magic. PNG keeps the clean-room decoder

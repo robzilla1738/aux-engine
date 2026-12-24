@@ -7,12 +7,16 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, PoisonError};
 
 use ae_net::address::AddressSpace;
+use ae_net::navigation::NavigationFailure;
 use ae_page::load::net_loader::{
     DocumentRequest, NetworkPolicy, NetworkProfile, fetch_navigation, plain_text_document,
 };
 use ae_url::{Origin, Url};
 
-use crate::contract::{EmbedError, NavigationRequest};
+use crate::callbacks::Callbacks;
+use crate::contract::{
+    AuthChallenge, AuthDecision, DownloadDecision, DownloadRequest, EmbedError, NavigationRequest,
+};
 
 /// A document to give to a renderer.
 #[derive(Debug)]
@@ -38,6 +42,7 @@ pub(crate) fn fetch_document(
     profile: &NetworkProfile,
     req: &NavigationRequest,
     cancel: &AtomicBool,
+    callbacks: &Callbacks,
 ) -> Result<FetchedDocument, EmbedError> {
     let inline = |html: String| {
         Ok(FetchedDocument {
@@ -55,7 +60,7 @@ pub(crate) fn fetch_document(
     match parsed.scheme() {
         "about" => inline("<!doctype html><html><head></head><body></body></html>".to_owned()),
         "data" => inline(data_document(&req.url)?),
-        "http" | "https" => fetch_http(profile, req, cancel),
+        "http" | "https" => fetch_http(profile, req, cancel, callbacks),
         other => Err(failed(format!("unsupported URL scheme '{other}'"))),
     }
 }
@@ -64,6 +69,7 @@ fn fetch_http(
     profile: &NetworkProfile,
     req: &NavigationRequest,
     cancel: &AtomicBool,
+    callbacks: &Callbacks,
 ) -> Result<FetchedDocument, EmbedError> {
     let mut headers = req.headers.clone();
     if let Some(referrer) = &req.referrer {
@@ -80,13 +86,51 @@ fn fetch_http(
         show_error_pages: true,
         show_text: true,
     };
-    let document = fetch_navigation(profile, &request).map_err(|failure| {
-        failed(format!(
-            "{}: {}",
-            failure.user_heading(),
-            failure.detail_message()
-        ))
-    })?;
+    let document = match fetch_navigation(profile, &request) {
+        Ok(document) => document,
+        Err(NavigationFailure::HttpErrorStatus {
+            url,
+            status: 401,
+            auth_realm: Some(realm),
+            ..
+        }) => {
+            let origin = Url::parse(&url)
+                .map_or_else(|_| req.url.clone(), |parsed| parsed.origin().serialize());
+            let challenge = AuthChallenge { origin, realm };
+            return Err(match callbacks.auth(challenge) {
+                AuthDecision::Cancel => {
+                    failed(format!("HTTP authentication was cancelled for {url}"))
+                }
+                AuthDecision::Provide { .. } => failed(
+                    "sending HTTP authentication credentials is not implemented yet (NET-13)",
+                ),
+            });
+        }
+        Err(NavigationFailure::Download {
+            url,
+            suggested_name,
+        }) => {
+            let decision = callbacks.download(DownloadRequest {
+                url: url.clone(),
+                suggested_name,
+            });
+            return Err(match decision {
+                DownloadDecision::Accept => {
+                    failed(format!("saving {url} is not implemented yet (NET-18)"))
+                }
+                DownloadDecision::Discard => {
+                    failed(format!("download of {url} was discarded (NET-18)"))
+                }
+            });
+        }
+        Err(failure) => {
+            return Err(failed(format!(
+                "{}: {}",
+                failure.user_heading(),
+                failure.detail_message()
+            )));
+        }
+    };
     Ok(FetchedDocument {
         url: document.final_url,
         html: document.html,

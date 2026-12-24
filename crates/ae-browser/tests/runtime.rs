@@ -9,9 +9,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ae_browser::contract::{
-    AgentAction, AsyncViewDelegate, AsyncWebView, CrashInfo, DataKinds, HostSurface, LoadEvent,
-    NavigationDecision, NavigationId, NavigationRequest, PartitionSpec, PointerPhase, ScriptWorld,
-    Timestamp, ViewInput,
+    AgentAction, AsyncViewDelegate, AsyncWebView, AuthChallenge, AuthDecision, ContextMenuRequest,
+    CrashInfo, DataKinds, DownloadDecision, DownloadRequest, HostSurface, LoadEvent,
+    NavigationDecision, NavigationId, NavigationRequest, PartitionSpec, PointerPhase, ReadOptions,
+    ScriptWorld, Timestamp, ViewInput,
 };
 use support::{Fixture, Response, Server, TestResult, evaluate, headless, navigate, pixel, within};
 
@@ -517,6 +518,288 @@ fn what_is_not_built_yet_says_so() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn forks_and_snapshots_say_they_are_not_built() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(
+        &view,
+        "data:text/html,<script>globalThis.RUNS=(globalThis.RUNS||0)+1</script><title>t</title>",
+    )?;
+    let serialize = within(Duration::from_secs(10), {
+        let view = view.clone();
+        move || view.serialize_state().wait().map(|_| ())
+    })?;
+    let message = serialize.err().ok_or("serialize succeeded")?.to_string();
+    assert!(message.contains("AGENT-02"), "{message}");
+    let fork = within(Duration::from_secs(10), {
+        let view = view.clone();
+        move || view.fork_ephemeral().wait().map(|_| ())
+    })?;
+    let message = fork.err().ok_or("fork succeeded")?.to_string();
+    assert!(message.contains("AGENT-02"), "{message}");
+    let blob =
+        ae_browser::contract::PageSnapshotBlob::encode("https://example.test/", "<p>snapshot</p>")?;
+    let restore = within(Duration::from_secs(10), {
+        let view = view.clone();
+        move || view.restore_state(blob).wait()
+    })?;
+    let message = restore.err().ok_or("restore succeeded")?.to_string();
+    assert!(message.contains("AGENT-02"), "{message}");
+    assert_eq!(evaluate(&view, "String(globalThis.RUNS)")?, "1");
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn downloads_ask_the_delegate_then_report_not_built() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/file" => Response::new("application/octet-stream", "bytes")
+            .header("Content-Disposition", "attachment; filename=file.bin"),
+        "/other" => Response::new("application/octet-stream", "bytes")
+            .header("Content-Disposition", "attachment"),
+        _ => Response::missing(),
+    })?;
+
+    #[derive(Debug)]
+    struct Downloads {
+        requests: std::sync::Mutex<Vec<DownloadRequest>>,
+        decision: DownloadDecision,
+    }
+    impl AsyncViewDelegate for Downloads {
+        fn on_download(&self, req: &DownloadRequest) -> DownloadDecision {
+            if let Ok(mut requests) = self.requests.lock() {
+                requests.push(req.clone());
+            }
+            self.decision
+        }
+    }
+
+    let fixture = Fixture::new()?;
+    let accept = Arc::new(Downloads {
+        requests: std::sync::Mutex::new(Vec::new()),
+        decision: DownloadDecision::Accept,
+    });
+    let (view, _) = fixture.view_with(headless(), accept.clone())?;
+    let url = server.url("/file");
+    let pending = view.navigate(NavigationRequest::get(&url));
+    let result = within(Duration::from_secs(30), move || pending.wait())?;
+    let message = result.err().ok_or("download loaded")?.to_string();
+    assert!(message.contains("NET-18"), "{message}");
+    let requests = accept.requests.lock().map_err(|_| "requests poisoned")?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url, url);
+    assert_eq!(requests[0].suggested_name.as_deref(), Some("file.bin"));
+    drop(requests);
+
+    let discard = Arc::new(Downloads {
+        requests: std::sync::Mutex::new(Vec::new()),
+        decision: DownloadDecision::Discard,
+    });
+    let (view, _) = fixture.view_with(headless(), discard.clone())?;
+    let pending = view.navigate(NavigationRequest::get(server.url("/other")));
+    let result = within(Duration::from_secs(30), move || pending.wait())?;
+    assert!(result.is_err(), "a discarded download is not a document");
+    assert_eq!(
+        discard
+            .requests
+            .lock()
+            .map_err(|_| "requests poisoned")?
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn authentication_challenges_ask_the_delegate() -> TestResult {
+    let server = Server::start(|path| match path {
+        "/secret" => Response::new("text/plain", "")
+            .status("401 Unauthorized")
+            .header("WWW-Authenticate", "Basic realm=\"members\""),
+        "/plain" => Response::new("text/plain", "").status("401 Unauthorized"),
+        _ => Response::missing(),
+    })?;
+
+    #[derive(Debug)]
+    struct Auth {
+        challenges: std::sync::Mutex<Vec<AuthChallenge>>,
+        decision: AuthDecision,
+    }
+    impl AsyncViewDelegate for Auth {
+        fn on_auth_challenge(&self, req: &AuthChallenge) -> AuthDecision {
+            if let Ok(mut challenges) = self.challenges.lock() {
+                challenges.push(req.clone());
+            }
+            self.decision.clone()
+        }
+    }
+
+    let fixture = Fixture::new()?;
+    let provide = Arc::new(Auth {
+        challenges: std::sync::Mutex::new(Vec::new()),
+        decision: AuthDecision::Provide {
+            username: "user".to_owned(),
+            password: "secret".to_owned(),
+        },
+    });
+    let (view, _) = fixture.view_with(headless(), provide.clone())?;
+    let url = server.url("/secret");
+    let pending = view.navigate(NavigationRequest::get(&url));
+    let result = within(Duration::from_secs(30), move || pending.wait())?;
+    let message = result.err().ok_or("challenge loaded")?.to_string();
+    assert!(message.contains("NET-13"), "{message}");
+    let challenges = provide
+        .challenges
+        .lock()
+        .map_err(|_| "challenges poisoned")?;
+    assert_eq!(challenges.len(), 1);
+    assert_eq!(challenges[0].realm, "members");
+    assert_eq!(challenges[0].origin, server.url("").trim_end_matches('/'));
+    drop(challenges);
+
+    let cancel = Arc::new(Auth {
+        challenges: std::sync::Mutex::new(Vec::new()),
+        decision: AuthDecision::Cancel,
+    });
+    let (view, _) = fixture.view_with(headless(), cancel.clone())?;
+    let pending = view.navigate(NavigationRequest::get(server.url("/secret")));
+    let result = within(Duration::from_secs(30), move || pending.wait())?;
+    assert!(result.is_err(), "a cancelled challenge loads nothing");
+    assert_eq!(
+        cancel
+            .challenges
+            .lock()
+            .map_err(|_| "challenges poisoned")?
+            .len(),
+        1
+    );
+    let pending = view.navigate(NavigationRequest::get(server.url("/plain")));
+    let result = within(Duration::from_secs(30), move || pending.wait())?;
+    assert!(result.is_err(), "an unchallenged 401 is an error");
+    assert_eq!(
+        cancel
+            .challenges
+            .lock()
+            .map_err(|_| "challenges poisoned")?
+            .len(),
+        1,
+        "a 401 without WWW-Authenticate is not an authentication challenge"
+    );
+    Ok(())
+}
+
+#[test]
+fn context_menu_reaches_the_delegate_with_the_hit_element() -> TestResult {
+    #[derive(Debug)]
+    struct Menus {
+        requests: mpsc::Sender<ContextMenuRequest>,
+    }
+    impl AsyncViewDelegate for Menus {
+        fn on_context_menu(&self, req: &ContextMenuRequest) {
+            let _ = self.requests.send(req.clone());
+        }
+    }
+    let fixture = Fixture::new()?;
+    let (sender, received) = mpsc::channel();
+    let (view, _) = fixture.view_with(headless(), Arc::new(Menus { requests: sender }))?;
+    navigate(
+        &view,
+        "data:text/html,<body style=\"margin:0\"><div id=menu style=\"width:120px;height:80px;background:rgb(204,204,204)\">menu</div><script>document.addEventListener('contextmenu', e => { globalThis.MENU = e.target.id + ':' + e.button; });</script>",
+    )?;
+    view.send_input(ViewInput::Pointer {
+        phase: PointerPhase::Down,
+        x: 12.0,
+        y: 10.0,
+        dx: 0.0,
+        dy: 0.0,
+        button: 2,
+        clicks: 1,
+        modifiers: 0,
+    })
+    .wait()?;
+    let request = received
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "on_context_menu was never called")?;
+    assert_eq!(request.target, "div#menu");
+    assert_eq!((request.x, request.y), (12, 10));
+    assert_eq!(evaluate(&view, "globalThis.MENU")?, "menu:2");
+    Ok(())
+}
+
+#[test]
+fn read_page_hides_hidden_text_and_refuses_the_unsupported_option() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    navigate(
+        &view,
+        "data:text/html,<style>.gone{display:none}.invis{visibility:hidden}.shown{visibility:visible}</style>\
+         <body><p>visible words</p><p class=gone>display hidden</p>\
+         <p class=invis>visibility hidden <span class=shown>shown again</span></p>\
+         <p hidden>attr hidden</p><p aria-hidden=true>aria hidden</p>\
+         <script>globalThis.SECRET = 1</script></body>",
+    )?;
+    let page = within(Duration::from_secs(30), {
+        let view = view.clone();
+        move || view.read_page(ReadOptions::default()).wait()
+    })??;
+    assert!(page.text.contains("visible words"), "{:?}", page.text);
+    assert!(page.text.contains("shown again"), "{:?}", page.text);
+    for hidden in [
+        "display hidden",
+        "visibility hidden",
+        "attr hidden",
+        "aria hidden",
+        "SECRET",
+    ] {
+        assert!(!page.text.contains(hidden), "{hidden:?} in {:?}", page.text);
+    }
+    let refused = within(Duration::from_secs(10), {
+        let view = view.clone();
+        move || {
+            view.read_page(ReadOptions {
+                exclude_hidden_provenance: false,
+                ..ReadOptions::default()
+            })
+            .wait()
+        }
+    })?;
+    let message = refused
+        .err()
+        .ok_or("unsupported option succeeded")?
+        .to_string();
+    assert!(message.contains("AGENT-01"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn a_hidden_view_delivers_no_frames_until_it_is_shown() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, sink) = fixture.view()?;
+    view.set_visible(false);
+    navigate(
+        &view,
+        "data:text/html,<body style=\"margin:0;background:rgb(0,128,0)\">hidden</body>",
+    )?;
+    assert!(evaluate(&view, "document.title + 'x'")?.contains('x'));
+    assert!(sink.last().is_err(), "a hidden view delivered a frame");
+    view.set_visible(true);
+    within(Duration::from_secs(10), move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(frame) = sink.last() {
+                return Ok::<_, String>(frame);
+            }
+            if Instant::now() >= deadline {
+                return Err("no frame after being shown".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })??;
+    Ok(())
+}
+
 /// The renderer is reused for the next document of a site, with a loader of its
 /// own.
 #[test]
@@ -777,6 +1060,140 @@ fn what_a_person_scrolls_is_what_the_page_reads_and_the_other_way() -> TestResul
         pixel(&sink.last()?, 100, 10)?,
         [255, 0, 0],
         "script scrolls"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_delegate_may_navigate_and_wait_inside_on_navigation() -> TestResult {
+    #[derive(Debug)]
+    struct Nested {
+        view: std::sync::OnceLock<AsyncWebView>,
+        results: mpsc::Sender<Result<(), String>>,
+    }
+    impl AsyncViewDelegate for Nested {
+        fn on_navigation(&self, url: &str) -> NavigationDecision {
+            if url.contains("outer")
+                && let Some(view) = self.view.get()
+            {
+                let result = view
+                    .navigate(NavigationRequest::get(
+                        "data:text/html,<title>nested</title>",
+                    ))
+                    .wait()
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+                let _ = self.results.send(result);
+            }
+            NavigationDecision::Allow
+        }
+    }
+    let fixture = Fixture::new()?;
+    let (sender, received) = mpsc::channel();
+    let delegate = Arc::new(Nested {
+        view: std::sync::OnceLock::new(),
+        results: sender,
+    });
+    let (view, _) = fixture.view_with(headless(), delegate.clone())?;
+    delegate.view.set(view.clone()).map_err(|_| "set twice")?;
+    let pending = view.navigate(NavigationRequest::get(
+        "data:text/html,<title>outer</title>",
+    ));
+    let outer = within(Duration::from_secs(30), move || pending.wait())?;
+    assert!(
+        outer.is_err(),
+        "the nested navigation replaces the outer one: {outer:?}"
+    );
+    let nested = received
+        .recv_timeout(Duration::from_secs(20))
+        .map_err(|_| "the nested navigation never returned")?;
+    nested.map_err(|error| format!("nested navigation failed: {error}"))?;
+    assert_eq!(evaluate(&view, "document.title")?, "nested");
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic, clippy::manual_assert)]
+fn a_panicking_delegate_does_not_stop_later_callbacks() -> TestResult {
+    #[derive(Debug)]
+    struct Fragile {
+        seen: std::sync::Mutex<Vec<String>>,
+        events: std::sync::Mutex<Vec<String>>,
+    }
+    impl AsyncViewDelegate for Fragile {
+        fn on_navigation(&self, url: &str) -> NavigationDecision {
+            if url.contains("navpanic") {
+                panic!("delegate navigation panic");
+            }
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(url.to_owned());
+            }
+            NavigationDecision::Allow
+        }
+        fn on_load(&self, _navigation: NavigationId, event: &LoadEvent) {
+            if let LoadEvent::Started { url } = event
+                && url.contains("loadpanic")
+            {
+                panic!("delegate notice panic");
+            }
+            if let Ok(mut events) = self.events.lock() {
+                events.push(format!("{event:?}"));
+            }
+        }
+    }
+    let fixture = Fixture::new()?;
+    let delegate = Arc::new(Fragile {
+        seen: std::sync::Mutex::new(Vec::new()),
+        events: std::sync::Mutex::new(Vec::new()),
+    });
+    let (view, _) = fixture.view_with(headless(), delegate.clone())?;
+    let pending = view.navigate(NavigationRequest::get(
+        "data:text/html,<title>navpanic</title>",
+    ));
+    let failed = within(Duration::from_secs(30), move || pending.wait())?;
+    assert!(failed.is_err(), "the panicking question is refused");
+
+    navigate(&view, "data:text/html,<title>safe</title>")?;
+    assert_eq!(evaluate(&view, "document.title")?, "safe");
+    assert!(
+        delegate
+            .seen
+            .lock()
+            .map_err(|_| "seen poisoned")?
+            .iter()
+            .any(|url| url.contains("safe")),
+        "later navigation reached the delegate"
+    );
+
+    navigate(&view, "data:text/html,<title>loadpanic</title>")?;
+    assert_eq!(evaluate(&view, "document.title")?, "loadpanic");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if delegate
+            .events
+            .lock()
+            .map_err(|_| "events poisoned")?
+            .iter()
+            .any(|event| event.contains("loadpanic") && event.contains("Committed"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "notices stopped after the panicking callback"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    navigate(&view, "data:text/html,<title>after</title>")?;
+    assert_eq!(evaluate(&view, "document.title")?, "after");
+    assert!(
+        delegate
+            .events
+            .lock()
+            .map_err(|_| "events poisoned")?
+            .iter()
+            .any(|event| event.contains("Finished")),
+        "notices continued after the panicking callback"
     );
     Ok(())
 }

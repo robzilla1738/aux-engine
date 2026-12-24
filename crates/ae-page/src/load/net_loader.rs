@@ -710,6 +710,8 @@ pub enum NetworkError {
     Attachment {
         /// Final URL.
         url: String,
+        /// File name suggested by `Content-Disposition`, if any.
+        suggested_name: Option<String>,
     },
     /// The URL has no tuple origin, so it cannot form a partition key.
     Partition(String),
@@ -781,16 +783,19 @@ impl NetworkError {
                 status: *status,
                 content_type: None,
                 error_body_html: None,
+                auth_realm: None,
             },
             Self::ContentType { url, content_type } => NavigationFailure::Content {
                 kind: ContentFailureKind::UnsupportedMediaType,
                 url: url.clone(),
                 detail: format!("content type {content_type:?} is not HTML"),
             },
-            Self::Attachment { url } => NavigationFailure::Content {
-                kind: ContentFailureKind::Download,
+            Self::Attachment {
+                url,
+                suggested_name,
+            } => NavigationFailure::Download {
                 url: url.clone(),
-                detail: "the response is a download, which is not supported yet".to_owned(),
+                suggested_name: suggested_name.clone(),
             },
             Self::Partition(url) => NavigationFailure::Network {
                 kind: NetworkFailureKind::InvalidUrl,
@@ -843,7 +848,7 @@ impl std::fmt::Display for NetworkError {
                     "document {url} content type {content_type:?} is not HTML"
                 )
             }
-            Self::Attachment { url } => {
+            Self::Attachment { url, .. } => {
                 write!(formatter, "{url} is a download, which is not supported yet")
             }
             Self::Partition(url) => write!(formatter, "document {url} has no network partition"),
@@ -2023,6 +2028,22 @@ pub fn fetch_navigation(
         .as_deref()
         .and_then(MimeType::parse)
         .is_some_and(|mime| is_html_document(&mime));
+    // Spec: RFC 9110 §15.5.2 / RFC 7617: a 401 with a challenge asks the
+    // embedder before the response becomes an error page.
+    if response.status == 401
+        && let Some(value) = response.headers.get("www-authenticate")
+    {
+        let realm = value.as_str().map(parse_auth_realm).unwrap_or_default();
+        let error_body_html = html_type
+            .then(|| decode_document(&response.body, content_type.as_deref().unwrap_or_default()));
+        return Err(ae_net::navigation::NavigationFailure::HttpErrorStatus {
+            url: response.url,
+            status: response.status,
+            content_type,
+            error_body_html,
+            auth_realm: Some(realm),
+        });
+    }
     if !(success || request.show_error_pages && html_type) {
         let error_body_html = html_type
             .then(|| decode_document(&response.body, content_type.as_deref().unwrap_or_default()));
@@ -2031,6 +2052,7 @@ pub fn fetch_navigation(
             status: response.status,
             content_type,
             error_body_html,
+            auth_realm: None,
         });
     }
     let url = response.url.clone();
@@ -2080,16 +2102,20 @@ fn read_document(
     show_text: bool,
 ) -> Result<FetchedDocument, NetworkError> {
     // Spec: WHATWG HTML §7.4.5: a response to be downloaded loads no document.
-    let attachment = response
+    // Spec: RFC 6266 §4.1 (the `filename` disposition parameter).
+    if let Some(value) = response
         .headers
         .get("content-disposition")
         .and_then(|value| value.as_str())
-        .is_some_and(|value| {
-            let kind = value.split(';').next().unwrap_or_default();
-            kind.trim().eq_ignore_ascii_case("attachment")
+        && value
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+    {
+        return Err(NetworkError::Attachment {
+            url: response.url,
+            suggested_name: disposition_filename(value),
         });
-    if attachment {
-        return Err(NetworkError::Attachment { url: response.url });
     }
     let content_type = content_type_of(&response).unwrap_or_default();
     let essence = MimeType::parse(&content_type).map(|mime| mime.essence());
@@ -2199,6 +2225,7 @@ fn with_url(
 ) -> ae_net::navigation::NavigationFailure {
     match &mut failure {
         ae_net::navigation::NavigationFailure::Network { url, .. }
+        | ae_net::navigation::NavigationFailure::Download { url, .. }
         | ae_net::navigation::NavigationFailure::Content { url, .. }
         | ae_net::navigation::NavigationFailure::PageScript { url, .. }
         | ae_net::navigation::NavigationFailure::Paint { url, .. }
@@ -2619,6 +2646,40 @@ fn map_client(url: &str, error: ClientError) -> NetworkError {
     }
 }
 
+/// The `filename` parameter of a `Content-Disposition` field, if any.
+fn disposition_filename(value: &str) -> Option<String> {
+    for parameter in value.split(';').skip(1) {
+        let Some((name, raw)) = parameter.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("filename") {
+            continue;
+        }
+        let raw = raw.trim();
+        let name = if let Some(quoted) = raw.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = quoted.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '"' => break,
+                    '\\' => {
+                        if let Some(next) = chars.next() {
+                            out.push(next);
+                        }
+                    }
+                    _ => out.push(ch),
+                }
+            }
+            out
+        } else {
+            raw.to_owned()
+        };
+        let name = name.trim();
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    None
+}
+
 fn content_type_of_headers(headers: &Headers) -> Option<String> {
     headers
         .get("content-type")
@@ -2628,6 +2689,49 @@ fn content_type_of_headers(headers: &Headers) -> Option<String> {
 
 fn content_type_of(response: &ServiceResponse) -> Option<String> {
     content_type_of_headers(&response.headers)
+}
+
+/// The `realm` parameter of a `WWW-Authenticate` challenge, if it names one.
+///
+/// Spec: RFC 9110 §11.6.1 (`realm` auth-param).
+fn parse_auth_realm(header: &str) -> String {
+    let lower = header.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(offset) = lower[from..].find("realm") {
+        let start = from + offset;
+        let end = start + "realm".len();
+        let boundary = (start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_'))
+            && end < bytes.len()
+            && !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if boundary {
+            let rest = header[end..].trim_start();
+            if let Some(value) = rest.strip_prefix('=') {
+                let value = value.trim_start();
+                if let Some(quoted) = value.strip_prefix('"') {
+                    let mut out = String::new();
+                    let mut chars = quoted.chars();
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '"' => return out.trim().to_owned(),
+                            '\\' => {
+                                if let Some(next) = chars.next() {
+                                    out.push(next);
+                                }
+                            }
+                            _ => out.push(ch),
+                        }
+                    }
+                    return out.trim().to_owned();
+                }
+                let stop = value.find([',', ' ', '\t']).unwrap_or(value.len());
+                return value[..stop].trim().to_owned();
+            }
+        }
+        from = end;
+    }
+    String::new()
 }
 
 fn require_html(response: &ServiceResponse) -> Result<String, NetworkError> {

@@ -26,11 +26,11 @@ use ae_url::Url;
 
 use crate::callbacks::{Callbacks, Notice, Verdict};
 use crate::contract::{
-    ActionResult, AgentAction, CrashInfo, DeliveredFrame, EmbedError, ExtractedPage,
-    FocusedElement, FrameAtomicSnapshot, FrameDamage, FramePayload, FrameSink, HistoryState,
-    InputReply, JsValue, LoadEvent, NavigationId, NavigationRequest, NewWindowRequest,
-    PageSnapshotBlob, PageState, PointerPhase, ResultSender, ScriptWorld, SemanticTree,
-    SemanticTreeNode, SnapshotOptions, TreeOptions, ViewInput,
+    ActionResult, AgentAction, ContextMenuRequest, CrashInfo, DeliveredFrame, EmbedError,
+    ExtractedPage, FocusedElement, FrameAtomicSnapshot, FrameDamage, FramePayload, FrameSink,
+    HistoryState, InputReply, JsValue, LoadEvent, NavigationId, NavigationRequest,
+    NewWindowRequest, PageState, PointerPhase, ReadOptions, ResultSender, ScriptWorld,
+    SemanticTree, SemanticTreeNode, SnapshotOptions, TreeOptions, ViewInput,
 };
 use crate::network::{AddressSpaces, FetchedDocument, fetch_document};
 use crate::{Telemetry, endpoint};
@@ -71,13 +71,6 @@ pub(crate) enum ViewCommand {
         id: NavigationId,
         verdict: Verdict,
     },
-    /// Brings back a serialized document.
-    Restore {
-        blob: PageSnapshotBlob,
-        tx: ResultSender<()>,
-    },
-    /// Asks how large the view's surface is.
-    Geometry(Sender<Extent>),
     /// A loader thread finished.
     Fetched {
         id: NavigationId,
@@ -94,12 +87,14 @@ pub(crate) enum ViewCommand {
         source: String,
         tx: ResultSender<JsValue>,
     },
-    Serialize(ResultSender<PageSnapshotBlob>),
     SemanticTree {
         opts: TreeOptions,
         tx: ResultSender<SemanticTree>,
     },
-    ReadPage(ResultSender<ExtractedPage>),
+    ReadPage {
+        opts: ReadOptions,
+        tx: ResultSender<ExtractedPage>,
+    },
     Perform {
         action: AgentAction,
         tx: ResultSender<ActionResult>,
@@ -128,8 +123,6 @@ pub(crate) struct ViewHost {
 /// Spec: WHATWG HTML §7.4.1.1 (session history entries).
 struct HistoryEntry {
     request: NavigationRequest,
-    /// Policy of a document the request carries itself, as a restored one does.
-    carried_policy: String,
     url: String,
     scroll: (i32, i32),
 }
@@ -146,7 +139,6 @@ enum HistoryStep {
 enum Reply {
     Nobody,
     Navigation(ResultSender<NavigationId>),
-    Restore(ResultSender<()>),
 }
 
 impl Reply {
@@ -154,7 +146,6 @@ impl Reply {
         match self {
             Self::Nobody => {}
             Self::Navigation(tx) => tx.send(outcome),
-            Self::Restore(tx) => tx.send(outcome.map(|_| ())),
         }
     }
 }
@@ -163,7 +154,6 @@ impl Reply {
 struct Navigation {
     id: NavigationId,
     request: NavigationRequest,
-    carried_policy: String,
     step: HistoryStep,
     cancel: Arc<AtomicBool>,
     reply: Reply,
@@ -199,17 +189,24 @@ enum Waiter {
     /// What activating an element led to.
     Activation(InputWaiter, InputReply),
     Evaluate(ResultSender<JsValue>),
-    Serialize(ResultSender<PageSnapshotBlob>),
     SemanticTree(TreeOptions, ResultSender<SemanticTree>),
     ReadPage(ResultSender<ExtractedPage>),
     Snapshot(SnapshotOptions, ResultSender<FrameAtomicSnapshot>),
     ActionFrame(ResultSender<ActionResult>, String),
+    /// The element a context-menu request was made on.
+    ContextMenu {
+        x: i32,
+        y: i32,
+    },
 }
 
 /// An input event on its way through the page.
 struct InputWaiter {
     /// The event can activate what it hits.
     activates: Option<ActivateBy>,
+    /// A secondary-button press whose hit element is reported as a context
+    /// menu request once the page lets the event through.
+    context_menu: Option<(f32, f32)>,
     reply: InputTx,
 }
 
@@ -246,9 +243,8 @@ pub(crate) struct View {
     trace: Trace,
     /// URL the renderer's document was loaded from.
     committed_url: String,
-    /// The committed document's policy, and the header values it came from.
+    /// The committed document's policy.
     policy: Option<Arc<DocumentPolicy>>,
-    policy_header: String,
     page: PageState,
     document: DocumentState,
     history: Vec<HistoryEntry>,
@@ -328,7 +324,6 @@ impl View {
             trace: Trace::sink(),
             committed_url: String::new(),
             policy: None,
-            policy_header: String::new(),
             page: PageState::default(),
             document: empty_document_state(),
             history: Vec::new(),
@@ -427,47 +422,43 @@ impl View {
                 self.propose(id, req, step, reply);
             }
             ViewCommand::Decided { id, verdict } => self.decided(id, verdict),
-            ViewCommand::Restore { blob, tx } => self.restore(&blob, tx),
-            ViewCommand::Geometry(tx) => {
-                let _ = tx.send(self.extent);
-            }
             ViewCommand::Traverse { id, delta, tx } => self.traverse(id, delta, tx),
             ViewCommand::Stop => self.stop(),
             ViewCommand::Fetched { id, result } => self.fetched(id, result),
             ViewCommand::Input { input, tx } => self.input(input, InputTx::Host(tx)),
             ViewCommand::SetVisible(visible) => {
+                let shown = !self.visible && visible;
                 self.visible = visible;
+                if shown {
+                    self.deliver_last_frame();
+                }
                 self.schedule_tick();
             }
             ViewCommand::Resize(extent) => {
                 self.extent = extent;
             }
             ViewCommand::Evaluate { world, source, tx } => self.evaluate(&world, &source, tx),
-            ViewCommand::Serialize(tx) => self.ask(
-                |session, trace| {
-                    session.submit_eval(
-                        session.root_frame(),
-                        "document.documentElement ? document.documentElement.outerHTML : ''",
-                        trace,
-                        Instant::now(),
-                    )
-                },
-                tx,
-                Waiter::Serialize,
-            ),
             ViewCommand::SemanticTree { opts, tx } => {
                 self.ask_tree(tx, |tx| Waiter::SemanticTree(opts, tx));
             }
             ViewCommand::AtomicSnapshot { opts, tx } => {
                 self.ask_tree(tx, |tx| Waiter::Snapshot(opts, tx));
             }
-            ViewCommand::ReadPage(tx) => self.ask(
-                |session, trace| {
-                    session.submit_visible_text(session.root_frame(), trace, Instant::now())
-                },
-                tx,
-                Waiter::ReadPage,
-            ),
+            ViewCommand::ReadPage { opts, tx } => {
+                if !opts.exclude_hidden_provenance {
+                    tx.send(Err(failed(
+                        "read_page without excluding hidden text is not implemented yet (AGENT-01)",
+                    )));
+                    return;
+                }
+                self.ask(
+                    |session, trace| {
+                        session.submit_visible_text(session.root_frame(), trace, Instant::now())
+                    },
+                    tx,
+                    Waiter::ReadPage,
+                );
+            }
             ViewCommand::Perform { action, tx } => self.perform(action, tx),
             // `run` takes these.
             ViewCommand::Close(_) => {}
@@ -606,17 +597,6 @@ impl View {
                 }
                 other => tx.send(Err(unexpected(other))),
             },
-            Waiter::Serialize(tx) => match result {
-                Ok(Outcome::Eval(outcome)) => {
-                    let html = JsValue::from_renderer_string(outcome.value).as_display_string();
-                    tx.send(PageSnapshotBlob::encode_document(
-                        &self.page.url,
-                        &html,
-                        &self.policy_header,
-                    ));
-                }
-                other => tx.send(Err(unexpected(other))),
-            },
             Waiter::ReadPage(tx) => match result {
                 Ok(Outcome::Text(text)) => tx.send(Ok(ExtractedPage {
                     url: self.page.url.clone(),
@@ -645,6 +625,19 @@ impl View {
                 }
                 other => tx.send(Err(unexpected(other))),
             },
+            Waiter::ContextMenu { x, y } => {
+                if let Ok(Outcome::Hit(hit)) = result {
+                    let target = if !hit.found {
+                        String::new()
+                    } else if hit.dom_id.is_empty() {
+                        hit.tag
+                    } else {
+                        format!("{}#{}", hit.tag, hit.dom_id)
+                    };
+                    self.callbacks
+                        .notify(Notice::ContextMenu(ContextMenuRequest { target, x, y }));
+                }
+            }
         }
     }
 
@@ -717,6 +710,31 @@ impl View {
                 stride: outcome.width as usize * 4,
                 bytes: Arc::from(outcome.pixels.as_slice()),
             },
+        };
+        self.last_frame = Some(frame.clone());
+        if self.visible {
+            self.sink.on_frame(frame);
+        }
+    }
+
+    /// Gives a view that just became visible the frame it last rendered.
+    fn deliver_last_frame(&mut self) {
+        if !self.visible {
+            return;
+        }
+        let Some(last) = self.last_frame.clone() else {
+            return;
+        };
+        self.sequence = self.sequence.saturating_add(1);
+        let mut frame = last;
+        frame.sequence = self.sequence;
+        frame.scale_milli = self.extent.scale_milli;
+        frame.document_url.clone_from(&self.page.url);
+        frame.damage = FrameDamage {
+            x: 0,
+            y: 0,
+            width: frame.width,
+            height: frame.height,
         };
         self.last_frame = Some(frame.clone());
         self.sink.on_frame(frame);

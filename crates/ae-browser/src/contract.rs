@@ -1161,7 +1161,8 @@ pub trait AsyncViewDelegate: Send + Sync + fmt::Debug {
         ReputationDecision::Allow
     }
 
-    /// Permission prompt callback.
+    /// Permission prompt callback. No web API asks for a capability yet
+    /// (UI-02, API-05), so it is not called.
     fn on_permission(&self, req: &PermissionRequest) -> PermissionDecision {
         let _ = req;
         PermissionDecision::Denied
@@ -1184,7 +1185,8 @@ pub trait AsyncViewDelegate: Send + Sync + fmt::Debug {
         let _ = req;
     }
 
-    /// Observes a find-in-page result.
+    /// Observes a find-in-page result. The engine has no find API yet (UI-01),
+    /// so it is not called.
     fn on_find_result(&self, res: &FindResult) {
         let _ = res;
     }
@@ -1662,6 +1664,9 @@ impl AsyncWebView {
     }
 
     /// Forks this view into an ephemeral copy-on-write partition (`SPEC.md §21`).
+    ///
+    /// Not built yet: the result is an error naming `AGENT-02` rather than a
+    /// copy that reloads the document.
     #[must_use]
     pub fn fork_ephemeral(&self) -> PendingResult<Self> {
         let (raw_rx, raw_tx) = PendingResult::pair();
@@ -1695,6 +1700,9 @@ impl AsyncWebView {
     }
 
     /// Serializes the live view state into a cold [`PageSnapshotBlob`].
+    ///
+    /// Not built yet: the result is an error naming `AGENT-02` rather than a
+    /// snapshot of the live state.
     #[must_use]
     pub fn serialize_state(&self) -> PendingResult<PageSnapshotBlob> {
         let (rx, tx) = PendingResult::pair();
@@ -1703,6 +1711,9 @@ impl AsyncWebView {
     }
 
     /// Restores a previously serialized [`PageSnapshotBlob`].
+    ///
+    /// Not built yet: the result is an error naming `AGENT-02` rather than a
+    /// document reloaded from the blob.
     #[must_use]
     pub fn restore_state(&self, blob: PageSnapshotBlob) -> PendingResult<()> {
         let (rx, tx) = PendingResult::pair();
@@ -1718,7 +1729,11 @@ impl AsyncWebView {
         rx
     }
 
-    /// Extracts clean structured text from the isolated child renderer.
+    /// Extracts visible text from the isolated child renderer.
+    ///
+    /// With the default options, CSS-hidden subtrees are omitted. Asking to
+    /// include hidden provenance is not built yet (`AGENT-01`) and resolves
+    /// with an error naming it.
     #[must_use]
     pub fn read_page(&self, opts: ReadOptions) -> PendingResult<ExtractedPage> {
         let (rx, tx) = PendingResult::pair();

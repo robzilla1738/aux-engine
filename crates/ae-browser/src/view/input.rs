@@ -23,6 +23,7 @@ impl View {
         let now = Instant::now();
         self.last_change = now;
         let mut activates = None;
+        let mut context_menu = None;
         let submitted = match input {
             ViewInput::Pointer {
                 phase,
@@ -36,6 +37,9 @@ impl View {
             } => {
                 if phase == PointerPhase::Up && button == 0 && clicks > 0 {
                     activates = Some(ActivateBy::Click(x, y));
+                }
+                if phase == PointerPhase::Down && button == 2 {
+                    context_menu = Some((x, y));
                 }
                 let kind = match phase {
                     PointerPhase::Down => PointerKind::Down,
@@ -74,7 +78,11 @@ impl View {
             ViewInput::Commit(text) => self.submit_ime(ImeKind::Commit, &text),
             ViewInput::CancelComposition => self.submit_ime(ImeKind::Cancel, ""),
         };
-        let waiter = InputWaiter { activates, reply };
+        let waiter = InputWaiter {
+            activates,
+            context_menu,
+            reply,
+        };
         match submitted {
             Ok(id) => {
                 self.waiting.insert(id, Waiter::Input(waiter));
@@ -187,8 +195,12 @@ impl View {
             self.present(frame);
         }
         let reply = InputReply { changed, allowed };
+        let context_menu = waiter.context_menu.filter(|_| allowed);
         let Some(activation) = waiter.activates.filter(|_| allowed) else {
             self.finish_input(waiter.reply, reply);
+            if let Some((x, y)) = context_menu {
+                self.ask_context_menu(x, y);
+            }
             return;
         };
         let submitted = match activation {
@@ -223,6 +235,37 @@ impl View {
                 self.waiting.insert(id, Waiter::Activation(waiter, reply));
             }
             Err(_) => self.finish_input(waiter.reply, reply),
+        }
+    }
+
+    /// Bucketizes a viewport point for a context-menu request.
+    fn css_pixel(value: f32) -> i32 {
+        let rounded = value.round();
+        if rounded.is_finite() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                rounded as i32
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Hit-tests the element a context menu was requested on and tells the
+    /// delegate once the renderer answers.
+    fn ask_context_menu(&mut self, x: f32, y: f32) {
+        let submitted = self.submit(|session, trace| {
+            let frame = session.root_frame();
+            session.submit_hit_test(frame, x, y, trace, Instant::now())
+        });
+        if let Ok(id) = submitted {
+            self.waiting.insert(
+                id,
+                Waiter::ContextMenu {
+                    x: Self::css_pixel(x),
+                    y: Self::css_pixel(y),
+                },
+            );
         }
     }
 

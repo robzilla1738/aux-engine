@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ae_browser::contract::{
     AgentAction, AsyncEngine, AudioTap, DataKinds, DefaultAsyncDelegate, DeliveredFrame,
-    ExtensionManifest, FramePayload, FrameSink, HostSurface, NavigationRequest, PartitionSpec,
-    ReadOptions, ScriptWorld, SnapshotOptions, Timestamp, TreeOptions,
+    ExtensionManifest, FramePayload, FrameSink, HostSurface, NavigationRequest, PageSnapshotBlob,
+    PartitionSpec, ReadOptions, ScriptWorld, SnapshotOptions, Timestamp, TreeOptions,
 };
 use ae_browser::{BrowserRuntime, BrowserRuntimeConfig};
 use rustls_pki_types::pem::PemObject;
@@ -173,18 +173,19 @@ fn exercise_spec21_apis(
     let snap = view_a.atomic_snapshot(SnapshotOptions::default()).wait()?;
     assert!(snap.frame.is_some());
 
-    let blob = view_a.serialize_state().wait()?;
-    let forked = view_a.fork_ephemeral().wait()?;
-    assert_ne!(forked.partition_id(), view_a.partition_id());
-    assert_eq!(
-        forked
-            .evaluate(ScriptWorld::Main, "document.title")
-            .wait()?
-            .as_display_string(),
-        "Site A"
-    );
-    forked.restore_state(blob).wait()?;
-    forked.close()?;
+    let serialize = view_a.serialize_state().wait();
+    let message = serialize
+        .err()
+        .ok_or("serialize_state succeeded")?
+        .to_string();
+    assert!(message.contains("AGENT-02"), "{message}");
+    let fork = view_a.fork_ephemeral().wait();
+    let message = fork.err().ok_or("fork_ephemeral succeeded")?.to_string();
+    assert!(message.contains("AGENT-02"), "{message}");
+    let blob = PageSnapshotBlob::encode("https://example.invalid/", "<p>x</p>")?;
+    let restore = view_a.restore_state(blob).wait();
+    let message = restore.err().ok_or("restore_state succeeded")?.to_string();
+    assert!(message.contains("AGENT-02"), "{message}");
 
     // No audio is played and no DevTools server runs yet.
     assert!(

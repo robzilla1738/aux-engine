@@ -188,6 +188,11 @@ impl Response {
         self.headers.push((name, value.to_owned()));
         self
     }
+
+    pub(crate) fn status(mut self, status: &'static str) -> Self {
+        self.status = status;
+        self
+    }
 }
 
 /// A 24-bit bottom-up BMP of one colour per pixel.

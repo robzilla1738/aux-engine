@@ -839,17 +839,53 @@ impl Page {
 
     /// Rendered text of the document.
     ///
+    /// Walks the live tree so computed style is available: metadata elements
+    /// and hidden subtrees (`display: none`, `visibility: hidden`, `hidden`,
+    /// `aria-hidden`) contribute no text, while a descendant that restores
+    /// `visibility: visible` still does.
+    ///
     /// # Errors
     /// Returns [`PageError`] when the expression fails.
     pub(crate) fn visible_text(&mut self) -> Result<String, PageError> {
-        // `innerText` alone still reports `<script>`/`<style>` bodies and
-        // `hidden` subtrees here, so the rendered text is taken from a clone
-        // with the non-rendered subtrees removed.
         self.evaluate(
-            "(function(){var b=document.body;if(!b)return '';var c=b.cloneNode(true);\
-             var drop=c.querySelectorAll('script,style,noscript,template,title,[hidden]');\
-             for(var i=0;i<drop.length;i++){drop[i].remove();}\
-             return c.innerText||c.textContent||'';})()",
+            r"(function(){
+ var b=document.body; if(!b) return '';
+ function styleOf(el){ try { return getComputedStyle(el); } catch(e) { return null; } }
+ var out='';
+ function walk(node, visible){
+  if(node.nodeType===3){
+    if(!visible) return;
+    var parent=node.parentNode, pre=false;
+    if(parent && parent.nodeType===1){
+      var pcs=styleOf(parent);
+      if(pcs){
+        var ws=pcs.whiteSpace||pcs.getPropertyValue('white-space');
+        pre=ws==='pre'||ws==='pre-wrap'||ws==='break-spaces';
+      }
+    }
+    var data=node.data||'';
+    if(!pre) data=data.replace(/[ \t\r\n\f]+/g,' ');
+    if(data) out+=data;
+    return;
+  }
+  if(node.nodeType!==1) return;
+  var tag=(node.tagName||'').toLowerCase();
+  if(tag==='script'||tag==='style'||tag==='noscript'||tag==='template'||tag==='title'||tag==='head') return;
+  if(hasAttribute(node,'hidden')||node.getAttribute('aria-hidden')==='true') return;
+  var cs=styleOf(node);
+  if(cs && cs.display==='none') return;
+  var visibleHere=!(cs && (cs.visibility==='hidden'||cs.visibility==='collapse'));
+  var display=cs ? (cs.display||'') : '';
+  var block=/^(block|flex|grid|list-item|table|table-row|table-caption|table-cell|flow-root)$/.test(display);
+  if(block) out+='\n';
+  var before=out;
+  for(var c=node.firstChild;c;c=c.nextSibling) walk(c,visibleHere);
+  if(block && out!==before) out+='\n';
+ }
+ function hasAttribute(el,name){ try { return el.hasAttribute(name); } catch(e) { return false; } }
+ walk(b,true);
+ return out.replace(/[ \t]*\n[ \t]*/g,'\n').replace(/\n{2,}/g,'\n').trim();
+})()",
         )
     }
 
@@ -874,6 +910,11 @@ impl Page {
         click_count: u8,
     ) -> Result<PointerReport, PageError> {
         let action = match pointer {
+            // Spec: UI Events §3.2 and §5.7: a secondary button opens the
+            // context menu after mousedown.
+            PointerKind::Down if button == 2 => {
+                "f('pointerdown');ok=f('mousedown');ok=f('contextmenu');".to_owned()
+            }
             PointerKind::Down => "if(e.focus)e.focus();var v=e.value;\
                  if(e.setSelectionRange&&typeof e.selectionStart==='number'&&typeof v==='string'){{e.setSelectionRange(v.length,v.length);}}\
                  f('pointerdown');ok=f('mousedown');"
@@ -2329,6 +2370,7 @@ mod tests {
             1000,
             (0, 0),
             1,
+            None,
             None,
             |_| {},
         )

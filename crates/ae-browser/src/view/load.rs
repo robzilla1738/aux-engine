@@ -13,10 +13,9 @@ use ae_page::load::policy::document_policy;
 use super::{
     EmbedError, FetchedDocument, HANG_THRESHOLD, HistoryEntry, HistoryState, HistoryStep,
     IsolatedSession, IsolationMode, LOAD_DEADLINE, LoadEvent, Navigation, NavigationId,
-    NavigationRequest, NewWindowRequest, Notice, Outcome, PageSnapshotBlob, PageState,
-    PendingNavigation, Rendering, Reply, ResultSender, Url, Verdict, View, ViewCommand, Waiter,
-    empty_document_state, endpoint, failed, fetch_document, is_fragment_navigation, site_of,
-    system_font_bundle,
+    NavigationRequest, NewWindowRequest, Notice, Outcome, PageState, PendingNavigation, Rendering,
+    Reply, ResultSender, Url, Verdict, View, ViewCommand, Waiter, empty_document_state, endpoint,
+    failed, fetch_document, is_fragment_navigation, site_of, system_font_bundle,
 };
 
 impl View {
@@ -42,7 +41,6 @@ impl View {
         self.ask_about(Navigation {
             id,
             request,
-            carried_policy: String::new(),
             step,
             cancel: Arc::new(AtomicBool::new(false)),
             reply,
@@ -76,27 +74,6 @@ impl View {
         }
     }
 
-    /// Brings a serialized document back, under the policy it was served with.
-    pub(super) fn restore(&mut self, blob: &PageSnapshotBlob, tx: ResultSender<()>) {
-        let (url, html, policy) = match blob.decode_document() {
-            Ok(parts) => parts,
-            Err(error) => {
-                tx.send(Err(error));
-                return;
-            }
-        };
-        let id = self.next_navigation();
-        self.ask_about(Navigation {
-            id,
-            request: NavigationRequest::html(url, html),
-            carried_policy: policy,
-            step: HistoryStep::Push,
-            cancel: Arc::new(AtomicBool::new(false)),
-            reply: Reply::Restore(tx),
-            rendering: None,
-        });
-    }
-
     /// Starts loading, ending whatever was loading.
     ///
     /// Spec: WHATWG HTML §7.4.2.2 (beginning navigation).
@@ -127,10 +104,11 @@ impl View {
             self.host.storage_partition,
         );
         let commands = self.commands.clone();
+        let callbacks = self.callbacks.clone();
         let loader = std::thread::Builder::new()
             .name("ae-browser-document".to_owned())
             .spawn(move || {
-                let result = fetch_document(&profile, &request, &cancel);
+                let result = fetch_document(&profile, &request, &cancel, &callbacks);
                 let _ = commands.send(ViewCommand::Fetched { id, result });
             });
         if let Err(error) = loader {
@@ -143,11 +121,7 @@ impl View {
     /// Spec: WHATWG HTML §7.4.2.3.3 (fragment navigations).
     fn navigate_to_fragment(&mut self, navigation: Navigation) {
         let Navigation {
-            id,
-            request,
-            carried_policy,
-            reply,
-            ..
+            id, request, reply, ..
         } = navigation;
         let fragment = Url::parse(&request.url)
             .ok()
@@ -167,7 +141,7 @@ impl View {
             }
         }
         let url = request.url.clone();
-        self.commit_history(HistoryStep::Push, request, carried_policy, &url);
+        self.commit_history(HistoryStep::Push, request, &url);
         self.page.url.clone_from(&url);
         self.report_commit(id, url);
         reply.settle(Ok(id));
@@ -185,10 +159,9 @@ impl View {
         tx: ResultSender<NavigationId>,
     ) {
         match self.history_entry(delta) {
-            Some((position, request, carried_policy)) => self.ask_about(Navigation {
+            Some((position, request)) => self.ask_about(Navigation {
                 id,
                 request,
-                carried_policy,
                 step: HistoryStep::To(position),
                 cancel: Arc::new(AtomicBool::new(false)),
                 reply: Reply::Navigation(tx),
@@ -203,7 +176,7 @@ impl View {
     }
 
     /// Where `delta` steps lead, and the request that loads it again.
-    fn history_entry(&self, delta: i32) -> Option<(usize, NavigationRequest, String)> {
+    fn history_entry(&self, delta: i32) -> Option<(usize, NavigationRequest)> {
         let position = self
             .position
             .checked_add_signed(isize::try_from(delta).ok()?)?;
@@ -213,7 +186,7 @@ impl View {
         if request.html_override.is_none() && request.body.is_none() {
             request.url.clone_from(&entry.url);
         }
-        Some((position, request, entry.carried_policy.clone()))
+        Some((position, request))
     }
 
     /// Follows what the page's own script asked for.
@@ -345,16 +318,10 @@ impl View {
         id: NavigationId,
         result: Result<FetchedDocument, EmbedError>,
     ) {
-        let Some(navigation) = self.navigation.as_ref().filter(|at| at.id == id) else {
+        if self.navigation.as_ref().is_none_or(|at| at.id != id) {
             return;
-        };
-        let carried = navigation.carried_policy.clone();
-        let submitted = result.and_then(|mut document| {
-            if !carried.is_empty() {
-                document.policy = carried;
-            }
-            self.render(id, document)
-        });
+        }
+        let submitted = result.and_then(|document| self.render(id, document));
         if let Err(error) = submitted {
             self.fail_navigation(&error);
         }
@@ -504,7 +471,6 @@ impl View {
         self.last_change = self.epoch;
         self.committed_url.clone_from(&url);
         self.policy = document_policy(&rendering.policy, &url);
-        self.policy_header = rendering.policy;
         self.page = PageState {
             url: url.clone(),
             ..PageState::default()
@@ -513,12 +479,7 @@ impl View {
         self.host
             .telemetry
             .set_renderer(self.id, frame.os_process_id);
-        let scroll = self.commit_history(
-            navigation.step,
-            navigation.request,
-            navigation.carried_policy,
-            &url,
-        );
+        let scroll = self.commit_history(navigation.step, navigation.request, &url);
         self.present(&frame);
         self.report_commit(id, url);
         if scroll != (0, 0) {
@@ -550,12 +511,10 @@ impl View {
         &mut self,
         step: HistoryStep,
         request: NavigationRequest,
-        carried_policy: String,
         url: &str,
     ) -> (i32, i32) {
         let mut entry = HistoryEntry {
             request,
-            carried_policy,
             url: url.to_owned(),
             scroll: (0, 0),
         };

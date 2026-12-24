@@ -39,8 +39,8 @@ use crate::contract::{
     ActionResult, AgentAction, AppearanceConfig, AsyncViewDelegate, BrowserDriver, DataKinds,
     DevToolsEndpoint, EmbedError, EngineStats, ExtractedPage, FrameAtomicSnapshot, FrameSink,
     HostSurface, InputReply, JsValue, NavigationId, NavigationRequest, PageSnapshotBlob,
-    PartitionSpec, PendingResult, ResultSender, ScriptWorld, SemanticTree, SnapshotOptions,
-    Timestamp, TreeOptions, ViewInput,
+    PartitionSpec, ResultSender, ScriptWorld, SemanticTree, SnapshotOptions, Timestamp,
+    TreeOptions, ViewInput,
 };
 use crate::endpoint::RendererBudget;
 use crate::network::AddressSpaces;
@@ -270,35 +270,6 @@ impl ViewFactory {
     }
 }
 
-/// Copies the document of `source` into a new ephemeral view.
-fn fork(
-    factory: &ViewFactory,
-    source: u64,
-    partition_id: u64,
-    delegate: Arc<dyn AsyncViewDelegate>,
-    sink: Arc<dyn FrameSink>,
-) -> Result<(u64, u64), EmbedError> {
-    let (snapshot, tx) = PendingResult::pair();
-    let (extent_tx, extent) = channel();
-    factory.send(source, ViewCommand::Geometry(extent_tx))?;
-    factory.send(source, ViewCommand::Serialize(tx))?;
-    let blob = snapshot.wait()?;
-    let extent: Extent = extent.recv().map_err(|_| unknown_view())?;
-    if let Some(running) = locked(&factory.state).as_mut() {
-        running.partitions.insert(partition_id);
-    }
-    let surface = HostSurface::Headless {
-        width: extent.width,
-        height: extent.height,
-    };
-    let view_id = factory.create(partition_id, &surface, delegate, sink)?;
-    factory.send(view_id, ViewCommand::Resize(extent))?;
-    let (restored, tx) = PendingResult::pair();
-    factory.send(view_id, ViewCommand::Restore { blob, tx })?;
-    restored.wait()?;
-    Ok((partition_id, view_id))
-}
-
 impl BrowserRuntime {
     /// Launches the shared `BrowserKernel` and `NetworkService`.
     ///
@@ -473,34 +444,34 @@ impl BrowserDriver for BrowserRuntime {
 
     fn fork_ephemeral(
         &self,
-        view_id: u64,
-        delegate: Arc<dyn AsyncViewDelegate>,
-        sink: Arc<dyn FrameSink>,
+        _view_id: u64,
+        _delegate: Arc<dyn AsyncViewDelegate>,
+        _sink: Arc<dyn FrameSink>,
         tx: ResultSender<(u64, u64)>,
     ) {
-        let factory = self.factory();
-        let partition = self.next_partition.fetch_add(1, Ordering::Relaxed);
-        // It waits on both views, so it has a thread of its own. If that cannot
-        // start, `tx` is dropped and settles with an error.
-        let _ = std::thread::Builder::new()
-            .name("ae-browser-fork".to_owned())
-            .spawn(move || tx.send(fork(&factory, view_id, partition, delegate, sink)));
+        tx.send(Err(EmbedError::Response(
+            "forking a live page is not implemented yet (AGENT-02)".into(),
+        )));
     }
 
-    fn serialize_state(&self, view_id: u64, tx: ResultSender<PageSnapshotBlob>) {
-        self.command(view_id, ViewCommand::Serialize(tx));
+    fn serialize_state(&self, _view_id: u64, tx: ResultSender<PageSnapshotBlob>) {
+        tx.send(Err(EmbedError::Response(
+            "serializing a live page's state is not implemented yet (AGENT-02)".into(),
+        )));
     }
 
-    fn restore_state(&self, view_id: u64, blob: PageSnapshotBlob, tx: ResultSender<()>) {
-        self.command(view_id, ViewCommand::Restore { blob, tx });
+    fn restore_state(&self, _view_id: u64, _blob: PageSnapshotBlob, tx: ResultSender<()>) {
+        tx.send(Err(EmbedError::Response(
+            "restoring a live page's state is not implemented yet (AGENT-02)".into(),
+        )));
     }
 
     fn semantic_tree(&self, view_id: u64, opts: TreeOptions, tx: ResultSender<SemanticTree>) {
         self.command(view_id, ViewCommand::SemanticTree { opts, tx });
     }
 
-    fn read_page(&self, view_id: u64, _opts: ReadOptions, tx: ResultSender<ExtractedPage>) {
-        self.command(view_id, ViewCommand::ReadPage(tx));
+    fn read_page(&self, view_id: u64, opts: ReadOptions, tx: ResultSender<ExtractedPage>) {
+        self.command(view_id, ViewCommand::ReadPage { opts, tx });
     }
 
     fn perform(&self, view_id: u64, action: AgentAction, tx: ResultSender<ActionResult>) {

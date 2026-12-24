@@ -71,6 +71,7 @@ This section is written by hand in the template. It lists what landed in `main` 
 - **Text decoration**: an underline drawn by an element now reaches the text of its children, in the color of the element that declares it and below the letters. Before, `<a><span>text</span></a>` had no underline. Boxes with `box-decoration-break: clone` get their edges on every line. In runs on December 23, `css-text-decor` went from 162 on `main` to 185 passing reftests, and the `css-color`, `css-display`, `css-nesting`, `css-shadow` and `CSS2` baselines hold with no regressions.
 - **Signed zeros**: `Math.min(-0, 0)` and `Math.max(0, -0)` return the right zero on x86-64. The nightly comparison with V8 found it.
 - **GitHub checks**: the hosted performance lab is a smoke test. A green run says that the lab works on that machine, not that a [performance target](perf-lab.md#hosted-ci) is met.
+- **Parser totality**: the bytecode decoder sizes a UTF-16 constant's preallocation from the bytes actually present instead of the untrusted count, and SVG path parsing rejects numbers after a closepath instead of repeating it forever. Both were found by the nightly fuzz sweep.
 
 Earlier the same day, pull requests [#1](https://github.com/robzilla1738/aux-engine/pull/1) (page loading), [#2](https://github.com/robzilla1738/aux-engine/pull/2) (script speed) and [#3](https://github.com/robzilla1738/aux-engine/pull/3) (stack limits) landed. They were timed only on local pages made by [`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py).
 

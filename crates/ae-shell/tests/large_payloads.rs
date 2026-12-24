@@ -198,6 +198,36 @@ fn cutting_more_than_a_few_mebibytes_reaches_the_clipboard_whole() -> TestResult
 }
 
 #[test]
+fn a_page_with_two_thousand_buttons_opens_and_tabs_to_the_last() -> TestResult {
+    let mut html = String::from("<!doctype html><body>");
+    for index in 0..2000 {
+        write!(html, "<button id=b{index}>b</button>")?;
+    }
+    let mut browser = open(&html)?;
+    let (_, last) = browser.tab_prev()?;
+    assert_eq!(last.as_deref(), Some("b1999"));
+    Ok(())
+}
+
+#[test]
+fn a_long_element_id_does_not_block_page_open() -> TestResult {
+    let id = "i".repeat(5000);
+    let mut browser = open(&format!(
+        "<!doctype html><body><button id={id}>b</button>"
+    ))?;
+    let root = browser.root_frame();
+    let (_, focused) = browser.tab_next()?;
+    assert_eq!(focused.map(|value| value.len()), Some(4096));
+    assert_eq!(
+        browser.evaluate_in_frame(root, "document.querySelector('button').id.length")?,
+        "5000"
+    );
+    let tree = browser.stitched_accessibility_tree()?;
+    assert!(tree.iter().any(|node| node.name == "b"));
+    Ok(())
+}
+
+#[test]
 fn a_page_with_many_elements_is_reported_to_the_last_one() -> TestResult {
     // More focus stops, accessible nodes and matches than 512, 1024 and 1024.
     let (buttons, items, matches) = (600, 500, 1100);

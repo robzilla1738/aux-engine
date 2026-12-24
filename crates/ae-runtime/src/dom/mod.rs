@@ -188,8 +188,8 @@ pub(crate) struct SharedDocuments {
     cached_layout: Option<(LayoutCacheKey, Arc<StyledLayout>)>,
     cached_hit_scene: Option<HitScene>,
     /// Classified layout/geometry impact of active `@keyframes` animations for
-    /// `(delta_seq, style_epoch)`.
-    layout_anim_impact: Option<(u64, u64, AnimationLayoutImpact)>,
+    /// `(delta_seq, style_epoch, state_version)`.
+    layout_anim_impact: Option<(u64, u64, u64, AnimationLayoutImpact)>,
     cached_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
     cached_cssom_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
     /// Cached first HTML `<base href>` attribute in primary document (`(delta_seq, raw_href)`).

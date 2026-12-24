@@ -766,12 +766,15 @@ impl RuntimeDomHost {
     pub(super) fn cached_anim_impact(
         &self,
         shared: &SharedDocuments,
+        state_version: u64,
     ) -> Option<AnimationLayoutImpact> {
         let style_epoch = self.style.epoch();
         shared
             .layout_anim_impact
-            .filter(|&(de, se, _)| de == shared.delta_seq && se == style_epoch)
-            .map(|(_, _, impact)| impact)
+            .filter(|&(de, se, sv, _)| {
+                de == shared.delta_seq && se == style_epoch && sv == state_version
+            })
+            .map(|(_, _, _, impact)| impact)
     }
 
     pub(super) fn resample_time_for_layout(&self, document: &Document) -> Option<f64> {
@@ -779,8 +782,10 @@ impl RuntimeDomHost {
             return None;
         }
         let shared = self.shared.try_borrow().ok()?;
-        (self.cached_anim_impact(&shared) == Some(AnimationLayoutImpact::CompositorTransformOnly))
-            .then(|| document.transition_time_ms())
+        let state_version = document.state_version();
+        (self.cached_anim_impact(&shared, state_version)
+            == Some(AnimationLayoutImpact::CompositorTransformOnly))
+        .then(|| document.transition_time_ms())
     }
 
     fn style_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
@@ -812,11 +817,12 @@ impl RuntimeDomHost {
         // the view samples live `@keyframes` that require a full layout rebuild
         // (`AnimationLayoutImpact::FullRebuild`). Strictly paint-only or
         // `CompositorTransformOnly` animations leave `Fragment` invariant.
+        let state_version = document.state_version();
         let layout_depends_on_clock = document.has_geometry_affecting_transitions()
             || (view.samples_live_animation_clock()
                 && document.has_active_css_animations()
                 && !matches!(
-                    self.cached_anim_impact(&shared),
+                    self.cached_anim_impact(&shared, state_version),
                     Some(
                         AnimationLayoutImpact::None
                             | AnimationLayoutImpact::CompositorTransformOnly
@@ -830,7 +836,7 @@ impl RuntimeDomHost {
             transition_clock,
             vw.to_bits(),
             vh.to_bits(),
-            document.state_version(),
+            state_version,
         ))
     }
 
@@ -859,7 +865,8 @@ impl RuntimeDomHost {
         let style_epoch = self.style.epoch();
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
             let delta_seq = shared.delta_seq;
-            shared.layout_anim_impact = Some((delta_seq, style_epoch, impact));
+            let state_version = document.state_version();
+            shared.layout_anim_impact = Some((delta_seq, style_epoch, state_version, impact));
         }
         if let Some(key) = self.layout_cache_key(document)
             && let Ok(mut shared) = self.shared.try_borrow_mut()

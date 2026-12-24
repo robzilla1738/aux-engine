@@ -3397,4 +3397,136 @@ mod tests {
         );
         Ok(())
     }
+
+    fn dispatch_text_key(
+        embed: &mut Embed,
+        input: ae_base::NodeSlot,
+        text: &str,
+        timestamp_us: u64,
+    ) -> Result<(), String> {
+        use ae_runtime::input::{InputDispatcher, InputModifiers, NativeKeyAction, NativeKeyEvent};
+        let doc_ref = embed.document_ref().ok_or("missing document ref")?;
+        let mut dispatcher = InputDispatcher::new();
+        let mut sink = embed.input_sink();
+        let _ = dispatcher.dispatch_key(
+            &mut sink,
+            &doc_ref,
+            input,
+            &NativeKeyEvent {
+                action: NativeKeyAction::Down,
+                key: text.to_owned(),
+                code: format!("Key{}", text.to_ascii_uppercase()),
+                text: text.to_owned(),
+                modifiers: InputModifiers::default(),
+                repeat: false,
+                is_composing: false,
+                timestamp_us,
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn layout_observers_redeliver_after_trusted_input_changes_geometry() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|error| error.to_string())?;
+        embed
+            .load_html(
+                "<!doctype html><style>body{margin:0}\
+                 #i{position:fixed;left:0;top:0;width:100px;height:40px;border:0;padding:0}\
+                 #i:placeholder-shown{left:2000px;height:80px}</style><input id=i placeholder=p>",
+            )
+            .map_err(|error| error.to_string())?;
+        embed
+            .eval_js(
+                "window.RO=0; window.IO=0; window.IOIntersecting=null;\
+                 var ro=new ResizeObserver(function(entries){ window.RO += entries.length; });\
+                 ro.observe(document.getElementById('i'));\
+                 var io=new IntersectionObserver(function(entries){\
+                 window.IO += entries.length;\
+                 window.IOIntersecting = entries[entries.length-1].isIntersecting; });\
+                 io.observe(document.getElementById('i')); 1",
+            )
+            .map_err(|error| error.to_string())?;
+        let _ = embed.tick_detailed(16).map_err(|error| error.to_string())?;
+        let count = |embed: &mut Embed, expr: &str| -> Result<u32, String> {
+            embed
+                .eval_js(expr)
+                .map_err(|error| error.to_string())?
+                .parse()
+                .map_err(|error| format!("{expr}: {error}"))
+        };
+        let ro_before = count(&mut embed, "window.RO")?;
+        let io_before = count(&mut embed, "window.IO")?;
+        assert_eq!(ro_before, 1, "initial ResizeObserver delivery");
+        assert_eq!(io_before, 1, "initial IntersectionObserver delivery");
+        assert_eq!(
+            embed
+                .eval_js("String(window.IOIntersecting)")
+                .map_err(|error| error.to_string())?,
+            "false",
+            "initial input is offscreen"
+        );
+
+        let input = {
+            let document = embed.document().ok_or("missing document")?;
+            document
+                .get_element_by_id("i")
+                .map_err(|error| error.to_string())?
+                .ok_or("missing #i")?
+        };
+        dispatch_text_key(&mut embed, input, "a", 1)?;
+        let _ = embed.tick_detailed(32).map_err(|error| error.to_string())?;
+        let ro_after = count(&mut embed, "window.RO")?;
+        let io_after = count(&mut embed, "window.IO")?;
+        assert!(
+            ro_after > ro_before && io_after > io_before,
+            "trusted input geometry change must redeliver observers: \
+             ResizeObserver {ro_before} -> {ro_after}, \
+             IntersectionObserver {io_before} -> {io_after}"
+        );
+        assert_eq!(
+            embed
+                .eval_js("String(window.IOIntersecting)")
+                .map_err(|error| error.to_string())?,
+            "true",
+            "input should move onscreen after clearing placeholder-shown"
+        );
+        let state_before_idle = embed.document().ok_or("missing document")?.state_version();
+        let _ = embed.tick_detailed(48).map_err(|error| error.to_string())?;
+        let _ = embed.tick_detailed(64).map_err(|error| error.to_string())?;
+        assert_eq!(
+            embed.document().ok_or("missing document")?.state_version(),
+            state_before_idle,
+            "idle ticks must not bump interaction state"
+        );
+        assert_eq!(
+            count(&mut embed, "window.RO")?,
+            ro_after,
+            "idle ticks must not redeliver ResizeObserver"
+        );
+        assert_eq!(
+            count(&mut embed, "window.IO")?,
+            io_after,
+            "idle ticks must not redeliver IntersectionObserver"
+        );
+
+        dispatch_text_key(&mut embed, input, "b", 2)?;
+        let state_after_edit = embed.document().ok_or("missing document")?.state_version();
+        assert!(
+            state_after_edit > state_before_idle,
+            "value edit must bump interaction state"
+        );
+        let _ = embed.tick_detailed(80).map_err(|error| error.to_string())?;
+        assert_eq!(
+            count(&mut embed, "window.RO")?,
+            ro_after,
+            "geometry-neutral value edit must not redeliver ResizeObserver"
+        );
+        assert_eq!(
+            count(&mut embed, "window.IO")?,
+            io_after,
+            "geometry-neutral value edit must not redeliver IntersectionObserver"
+        );
+        Ok(())
+    }
 }

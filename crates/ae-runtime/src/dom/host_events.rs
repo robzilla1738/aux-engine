@@ -606,6 +606,7 @@ impl RuntimeDomHost {
         let view = self.view();
         let (vw, vh) = view.viewport();
         let scroll = doc.scroll_offset();
+        let state_version = doc.state_version();
         // Spec: CSS Animations 1 §3 / Intersection Observer §2.4 / Resize
         // Observer §3.4. Only advance the observer layout revision with the
         // document timeline when a geometry-affecting transition is running or
@@ -614,7 +615,7 @@ impl RuntimeDomHost {
             || (view.samples_live_animation_clock()
                 && doc.has_active_css_animations()
                 && !matches!(
-                    self.cached_anim_impact(&shared),
+                    self.cached_anim_impact(&shared, state_version),
                     Some(AnimationLayoutImpact::None)
                 ));
         let transition_clock = if has_geometry_anims {
@@ -629,6 +630,7 @@ impl RuntimeDomHost {
             vw.to_bits(),
             vh.to_bits(),
             (u64::from(scroll.0.cast_unsigned()) << 32) | u64::from(scroll.1.cast_unsigned()),
+            state_version,
             active_flag,
             transition_clock,
         ]))

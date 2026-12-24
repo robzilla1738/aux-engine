@@ -1886,6 +1886,9 @@ mod tests {
 
     #[test]
     fn rejects_malformed_frames() {
+        let [ver_lo, ver_hi] = PROTOCOL_VERSION.to_le_bytes();
+        let future = PROTOCOL_MAX_VERSION.saturating_add(1);
+        let [future_lo, future_hi] = future.to_le_bytes();
         assert_eq!(decode_kernel_message(&[]), Err(WireError::UnexpectedEof));
         assert_eq!(
             decode_kernel_message(&[99, 0, 11, 0]),
@@ -1894,36 +1897,36 @@ mod tests {
         // Current header with an unknown tag. A v1 header decodes only through
         // `decode_kernel_message_any`, which is the entry point peers use.
         assert_eq!(
-            decode_kernel_message(&[5, 0, 250]),
+            decode_kernel_message(&[ver_lo, ver_hi, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
-            decode_kernel_message_any(&[5, 0, 250]),
+            decode_kernel_message_any(&[ver_lo, ver_hi, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
-            decode_kernel_message_any(&[7, 0, 4]),
-            Err(WireError::UnsupportedVersion(7))
+            decode_kernel_message_any(&[future_lo, future_hi, 4]),
+            Err(WireError::UnsupportedVersion(future))
         );
         assert_eq!(
-            decode_kernel_message(&[5, 0, 11, 0, 0xFF]),
+            decode_kernel_message(&[ver_lo, ver_hi, 11, 0, 0xFF]),
             Err(WireError::TrailingBytes)
         );
         // Non-boolean byte for sandbox_enforced.
         assert_eq!(
-            decode_renderer_message(&[5, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
+            decode_renderer_message(&[ver_lo, ver_hi, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
             Err(WireError::UnknownVariant(2))
         );
         // Zero view id.
         assert_eq!(
             decode_kernel_message(&[
-                5, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
+                ver_lo, ver_hi, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
             ]),
             Err(WireError::InvalidDomainValue)
         );
         // An accessibility scan larger than the wire bound is refused before
         // any node is read.
-        let mut oversized = vec![5, 0, 21];
+        let mut oversized = vec![ver_lo, ver_hi, 21];
         oversized.extend_from_slice(&9_u64.to_le_bytes());
         oversized.extend_from_slice(&1_u64.to_le_bytes());
         oversized.extend_from_slice(&7_u64.to_le_bytes());

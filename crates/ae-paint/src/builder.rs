@@ -845,7 +845,7 @@ impl Recorder<'_> {
                             })
                             .or_else(|| paint_rect(fragment.rect));
                         if !children_suppressed
-                            && fragment.box_pseudo.is_none()
+                            && hit_test_pseudo(fragment.box_pseudo)
                             && let Some(dom_node) = fragment.node
                             && let Some(rect) = inline_bounds
                             && !rect.is_empty()
@@ -1437,7 +1437,7 @@ impl Recorder<'_> {
         is_sc_root: bool,
         scroll_container: Option<NodeSlot>,
     ) {
-        if fragment.box_pseudo.is_some() {
+        if !hit_test_pseudo(fragment.box_pseudo) {
             return;
         }
         let Some(dom_node) = fragment.node else {
@@ -1481,7 +1481,7 @@ impl Recorder<'_> {
         context: effects::PropertyContext,
         scroll_container: Option<NodeSlot>,
     ) {
-        if !matches!(fragment.kind, FragmentKind::Text) || fragment.box_pseudo.is_some() {
+        if !matches!(fragment.kind, FragmentKind::Text) || !hit_test_pseudo(fragment.box_pseudo) {
             return;
         }
         let Some(dom_node) = fragment.node else {
@@ -1721,6 +1721,17 @@ fn drain_range<T>(range: Range<usize>, pool: &mut [Option<T>], out: &mut Vec<T>)
             out.push(item);
         }
     }
+}
+
+/// Whether a box fragment is a hit target: ordinary boxes and the tree-abiding
+/// `::before`/`::after` boxes, whose hits target their originating element.
+///
+/// Spec: CSS Pseudo-Elements 4 §4; CSSOM View §5.
+fn hit_test_pseudo(pseudo: Option<ae_style::computed::BoxPseudo>) -> bool {
+    matches!(
+        pseudo,
+        None | Some(ae_style::computed::BoxPseudo::Before | ae_style::computed::BoxPseudo::After)
+    )
 }
 
 fn is_pointer_events_none(style: &ComputedStyle) -> bool {

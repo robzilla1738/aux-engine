@@ -142,3 +142,36 @@ fn element_from_point_follows_paint_order() -> Result<(), Box<dyn Error>> {
     assert_eq!(result.value, "over|over under html|seen|inline");
     Ok(())
 }
+
+/// `::before` and `::after` boxes hit-test as their originating element.
+///
+/// Spec: CSSOM View §5; CSS Pseudo-Elements 4 §4.
+#[test]
+fn element_from_point_hits_pseudo_element_boxes_as_their_origin() -> Result<(), Box<dyn Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    let window = event_loop.window();
+    window.install_dom()?;
+    window.set_document_html(
+        r#"<!doctype html><style>
+        body { margin: 0; }
+        #cover { position: fixed; left: 0; top: 0; width: 200px; height: 200px; z-index: 2; }
+        #cover::before { content: ''; position: absolute; inset: 0; background: rgba(0,0,0,.9); }
+        #under { position: fixed; left: 0; top: 0; width: 200px; height: 200px; z-index: 1; }
+        #link { position: fixed; left: 300px; top: 0; width: 80px; height: 20px; display: block; z-index: 3; }
+        #link::after { content: ''; position: absolute; left: 0; top: 0; width: 200px; height: 200px; }
+        </style>
+        <a id="under" href="/under">under</a>
+        <div id="cover"></div>
+        <a id="link" href="/stretched">link</a>"#,
+    )?;
+    let result = window.eval(
+        r"
+        var a = document.elementFromPoint(20, 20);
+        var b = document.elementFromPoint(350, 100);
+        var c = document.elementFromPoint(450, 150);
+        [a && a.id, b && b.id, c && c.id].join(',')
+        ",
+    )?;
+    assert_eq!(result.value, "cover,link,link");
+    Ok(())
+}

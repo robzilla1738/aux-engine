@@ -16,7 +16,7 @@ use crate::load::open_loader;
 use crate::load::page_loader::{ResourceUse, SubdocumentLoad};
 use crate::paint::rasterize_document_image;
 use crate::render::{PageRenderCaches, PageView, RenderError, RenderOptions};
-use crate::script::{prepare_document_loop, publish_window_named_elements};
+use crate::script::prepare_document_loop;
 
 const MAX_FRAME_DEPTH: usize = 8;
 pub(crate) const FRAME_INTRINSIC_WIDTH: u32 = 300;
@@ -43,7 +43,6 @@ pub(crate) fn fire_frame_loads(
         if !connected {
             continue;
         }
-        publish_window_named_elements(event_loop.window(), errors);
         if let Err(error) = event_loop.window().fire_element_load(slot) {
             errors.push(error.to_string());
         }

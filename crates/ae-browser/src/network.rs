@@ -82,7 +82,7 @@ fn fetch_http(
         body: req.body.as_deref().unwrap_or_default(),
         budget: NetworkPolicy::default().document_timeout,
         cancel: Some(cancel),
-        max_bytes: ae_ipc_schema::MAX_HTML_SHM_BYTES,
+        max_bytes: ae_ipc_schema::MAX_BULK_BYTES,
         show_error_pages: true,
         show_text: true,
     };

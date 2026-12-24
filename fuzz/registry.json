@@ -33,6 +33,9 @@
     "ae-html": [
       "html_parse"
     ],
+    "ae-ipc": [
+      "ipc_recv_long"
+    ],
     "ae-ipc-schema": [
       "ipc_a11y",
       "ipc_clipboard",
@@ -55,6 +58,9 @@
     ],
     "ae-js-syntax": [
       "js_parse"
+    ],
+    "ae-kernel": [
+      "kernel_bulk_ledger"
     ],
     "ae-layout": [
       "svg_parse"
@@ -128,11 +134,9 @@
     "ae-fetch": "Fetch and CORS protocol state machine over typed request records; token and MIME-essence checks are pure string predicates, while URL and wire parsing live in ae-url and ae-net.",
     "ae-gpu": "Metal/Vulkan GPU backend wrapper.",
     "ae-idl": "Build-time .aeidl interface compiler for repo-checked IDL files; generated codecs are fuzzed via ipc_frame, ipc_input, and ipc_loader.",
-    "ae-ipc": "OS IPC sockets and shared-memory transport; wire decoding lives in ae-ipc-schema.",
     "ae-jit": "JIT runtime covered by differential binary targets/jit_diff.",
     "ae-jit-masm": "Macro assembler backend.",
     "ae-js-vm": "JS VM execution covered by differential binary targets/jit_diff; parsing lives in ae-js-syntax and ae-js-bytecode.",
-    "ae-kernel": "Browser kernel session and partition orchestration.",
     "ae-page": "Page render pipeline coordinator extracted from ae-shell-headless; delegates untrusted parsing to ae-html, ae-css, ae-xml, and ae-net.",
     "ae-paint": "Display list builder over typed layout fragments.",
     "ae-raster": "CPU/GPU rasterizer over typed display lists.",

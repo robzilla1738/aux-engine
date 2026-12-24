@@ -237,7 +237,6 @@ fn import_xhtml_incrementally(
                     ));
                 };
                 if name.local == "script" && name.namespace.as_deref() == Some(XHTML_NAMESPACE) {
-                    publish_window_named_elements(event_loop.window(), &mut report.errors);
                     let item = event_loop
                         .window()
                         .run_classic_script_element_with(closed, |src| {
@@ -449,7 +448,6 @@ pub(crate) fn fire_preload_link_loads(
         if !connected {
             continue;
         }
-        publish_window_named_elements(event_loop.window(), errors);
         if let Err(error) = event_loop.window().fire_element_load(slot) {
             errors.push(error.to_string());
         }
@@ -691,16 +689,6 @@ pub(crate) fn run_scripts(
     early_errors.append(&mut scripts.errors);
     scripts.errors.clone_from(early_errors);
     Ok(scripts)
-}
-
-/// Records a failure of [`WINDOW_NAMED_ELEMENTS`] without failing the page.
-pub(crate) fn publish_window_named_elements(
-    window: &mut ae_runtime::WindowProxy,
-    errors: &mut Vec<String>,
-) {
-    if let Err(error) = window.eval(ae_runtime::WINDOW_NAMED_ELEMENTS) {
-        errors.push(error.to_string());
-    }
 }
 
 /// Engine implementation hooks for the WPT `testdriver-vendor.js`

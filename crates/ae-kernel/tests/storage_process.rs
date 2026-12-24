@@ -557,8 +557,13 @@ fn a_storage_child_that_will_not_release_its_socket_refuses_a_successor() -> Res
     frame.extend_from_slice(&0_u32.to_le_bytes());
     frame.extend_from_slice(&ack.bytes);
     let frame_len = u32::try_from(frame.len()).map_err(|err| err.to_string())?;
-    let mut wire = frame_len.to_le_bytes().to_vec();
-    wire.extend_from_slice(&frame);
+    // Readiness travels `send_long`: the frame carries the total message
+    // length before the envelope, and the transport prefixes the frame length.
+    let mut body = frame_len.to_le_bytes().to_vec();
+    body.extend_from_slice(&frame);
+    let body_len = u32::try_from(body.len()).map_err(|err| err.to_string())?;
+    let mut wire = body_len.to_le_bytes().to_vec();
+    wire.extend_from_slice(&body);
     let ready = octal_escapes(&wire);
     std::fs::create_dir_all(&dir.0).map_err(|err| err.to_string())?;
     let script = format!(

@@ -2,8 +2,8 @@ use super::{
     ChildFrame, ChildFramePixels, ContentRect, DiagnosticsSource, DomOp, DomResult, Duration,
     FrameBox, FrameId, FrameRenderReceipt, FrameRuntime, Instant, InteractionError,
     InteractiveBrowser, IsolationMode, KernelError, NodeSlot, PendingKind, PendingRequest,
-    PolledOutcome, RecordingDelegate, StaleReason, TileGrid, child_focusables, elapsed_us,
-    kernel_extent, maybe_present_gpu_frame, slot_from_handle,
+    PolledOutcome, RecordingDelegate, StaleReason, TextSource, TileGrid, child_focusables,
+    elapsed_us, kernel_extent, maybe_present_gpu_frame, slot_from_handle,
 };
 
 impl InteractiveBrowser {
@@ -466,6 +466,20 @@ impl InteractiveBrowser {
             ae_kernel::Outcome::Dom(result) => Ok(result),
             other => Err(InteractionError::InvalidState(format!(
                 "unexpected dom outcome {other:?}"
+            ))),
+        }
+    }
+
+    /// Reads one text of unbounded size out of the child's live document.
+    pub(super) fn read_child_text(
+        &mut self,
+        frame_id: FrameId,
+        source: TextSource,
+    ) -> Result<String, InteractionError> {
+        match self.await_dom(frame_id, DomOp::ReadText(source))? {
+            DomResult::Text { text } => Ok(text),
+            other => Err(InteractionError::InvalidState(format!(
+                "unexpected text answer {other:?}"
             ))),
         }
     }

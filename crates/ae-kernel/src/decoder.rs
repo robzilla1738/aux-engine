@@ -692,9 +692,6 @@ impl DecoderService {
                 return Err(DecoderError::Crashed { reason });
             }
         };
-        // An untrusted decoder must not park descriptors in this process:
-        // nothing in the readiness handshake legitimately carries one.
-        while child.channel.take_fd().is_some() {}
         match ready {
             DecoderResponse::Ready {
                 sandbox_enforced: true,
@@ -1023,9 +1020,6 @@ fn send_and_recv(
     let reply = channel
         .recv_raw_within(timeout)
         .map_err(|err| err.to_string())?;
-    // Drop every unexpected descriptor returned by the untrusted decoder
-    // child, not just the first: replies legitimately carry none.
-    while channel.take_fd().is_some() {}
     decode_response(&reply).map_err(str::to_owned)
 }
 

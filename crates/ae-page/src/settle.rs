@@ -10,9 +10,7 @@ use crate::frames::{fire_frame_loads, sync_nested_frames};
 use crate::layout::media_environment;
 use crate::load::{OpenedLoader, fetch_subresources};
 use crate::render::{PageView, RenderError, RenderOptions};
-use crate::script::{
-    fire_preload_link_loads, publish_window_named_elements, run_dynamic_scripts, run_scripts,
-};
+use crate::script::{fire_preload_link_loads, run_dynamic_scripts, run_scripts};
 
 /// Animation-frame steps [`render_html`] pumps after classic scripts.
 ///
@@ -75,7 +73,6 @@ pub(crate) fn drive_document_loop(
 ) -> Result<(ae_runtime::EventLoop, ae_runtime::ClassicScriptReport), RenderError> {
     let initial_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     let mut early_errors = Vec::new();
-    publish_window_named_elements(event_loop.window(), &mut early_errors);
     let media = media_environment(base);
     let mut scripts = run_scripts(&mut event_loop, &view.opened, &media, &mut early_errors)?;
     settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
@@ -91,7 +88,6 @@ pub(crate) fn drive_document_loop(
     fire_frame_loads(&mut event_loop, script_frames, &mut scripts.errors);
     let post_load_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, post_load_frames, &mut scripts.errors);
-    publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
     fire_preload_link_loads(
         &mut event_loop,
@@ -113,7 +109,6 @@ pub(crate) fn drive_document_loop(
         scripts.errors.push(error.to_string());
     }
     phase_trace::mark("load");
-    publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
     fire_preload_link_loads(
         &mut event_loop,

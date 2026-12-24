@@ -39,8 +39,9 @@ pub const STORAGE_BOTTLE_QUOTA_ENV: &str = "AE_STORAGE_BOTTLE_QUOTA_BYTES";
 
 /// Maximum UTF-8 bytes allowed in each field of [`StorageScopeHeader`].
 const MAX_SCOPE_PART_BYTES: usize = 1024;
-/// Maximum raw framed storage envelope size accepted on either side.
-const MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
+/// Largest message accepted on either side: a whole value, or a scan of a whole
+/// storage bottle, in as many transport frames as it takes.
+const MAX_ENVELOPE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum logical handle tokens carried alongside one `StorageToClient` reply.
 const MAX_REPLY_HANDLES: usize = 64;
 /// Longest wait for the storage child's answer, `fsync` included.
@@ -295,9 +296,11 @@ impl StorageProcessClient {
         channel
             .set_deadline(Some(self.call_timeout))
             .map_err(KernelError::Ipc)?;
-        channel.send_raw(envelope).map_err(KernelError::Ipc)?;
+        channel
+            .send_long(envelope, MAX_ENVELOPE_BYTES)
+            .map_err(KernelError::Ipc)?;
         let reply = channel
-            .recv_raw_within(self.call_timeout)
+            .recv_long(MAX_ENVELOPE_BYTES, Some(self.call_timeout))
             .map_err(KernelError::Ipc)?;
         decode_reply(&reply)
     }
@@ -358,7 +361,11 @@ fn spawn_ready(
         ],
     )
     .map_err(KernelError::Sandbox)?;
-    let ready = match spawned.channel.recv_raw_within(DEFAULT_CALL_TIMEOUT) {
+    let _ = spawned.channel.set_deadline(Some(DEFAULT_CALL_TIMEOUT));
+    let ready = match spawned
+        .channel
+        .recv_long(MAX_ENVELOPE_BYTES, Some(DEFAULT_CALL_TIMEOUT))
+    {
         Ok(frame) => frame,
         Err(err) => {
             let _ = spawned.terminate(CHILD_EXIT_DEADLINE);
@@ -445,7 +452,7 @@ pub fn run_storage_process() -> Result<(), String> {
     };
 
     loop {
-        let frame = match channel.recv_raw() {
+        let frame = match channel.recv_long(MAX_ENVELOPE_BYTES, None) {
             Ok(bytes) => bytes,
             Err(IpcError::Closed) => return Ok(()),
             Err(IpcError::Io(err)) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -485,7 +492,7 @@ fn send_reply(channel: &mut RendererChannel, msg: StorageToClient) -> Result<(),
     }
     framed.extend_from_slice(&encoded.bytes);
     channel
-        .send_raw(&framed)
+        .send_long(&framed, MAX_ENVELOPE_BYTES)
         .map_err(|err| format!("storage IPC send: {err}"))
 }
 
@@ -851,6 +858,7 @@ impl StorageServer {
         };
         let mut entries = Vec::new();
         let mut more = false;
+        let mut batch_bytes = 0_usize;
         for item in items {
             let key_bytes = encode_utf16_le(&item.key);
             if !start_key.is_empty() && key_bytes.as_slice() < start_key {
@@ -859,13 +867,16 @@ impl StorageServer {
             if !end_key.is_empty() && key_bytes.as_slice() >= end_key {
                 continue;
             }
-            if entries.len() >= limit {
+            // A batch stays well inside one message; `done` says whether
+            // anything was left out.
+            if entries.len() >= limit || batch_bytes > MAX_ENVELOPE_BYTES / 2 {
                 more = true;
                 break;
             }
             let val_bytes = encode_utf16_le(&item.value);
             let total_len = val_bytes.len() as u64;
             let is_blob = val_bytes.len() > MAX_INLINE_VALUE_BYTES;
+            batch_bytes = batch_bytes.saturating_add(key_bytes.len() + val_bytes.len());
             entries.push(KvEntry {
                 key: key_bytes,
                 value: if is_blob { Vec::new() } else { val_bytes },

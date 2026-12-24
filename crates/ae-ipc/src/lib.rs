@@ -10,6 +10,7 @@
 //! property for cancellation pumping: it never consumes half a frame, and it
 //! needs no `MSG_PEEK` (not stable on `std`).
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Write};
@@ -150,6 +151,35 @@ impl From<WireError> for IpcError {
     }
 }
 
+/// Read timeout last applied to a stream, when known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadTimeout {
+    /// No timeout has been applied yet, or the last attempt was skipped because
+    /// the peer had already closed.
+    Unknown,
+    /// The stream is blocking.
+    Blocking,
+    /// The stream waits at most this long.
+    Deadline(Duration),
+}
+
+impl ReadTimeout {
+    const fn for_deadline(deadline: Option<Duration>) -> Self {
+        match deadline {
+            Some(duration) => Self::Deadline(duration),
+            None => Self::Blocking,
+        }
+    }
+
+    fn matches(self, deadline: Option<Duration>) -> bool {
+        match (self, deadline) {
+            (Self::Blocking, None) => true,
+            (Self::Deadline(current), Some(deadline)) => current == deadline,
+            _ => false,
+        }
+    }
+}
+
 /// Framed byte transport with a retained partial frame.
 #[derive(Debug)]
 struct Wire {
@@ -157,35 +187,74 @@ struct Wire {
     stream: std::sync::Arc<UnixStream>,
     /// Descriptors received with the last frames, oldest first.
     fds: VecDeque<std::os::fd::OwnedFd>,
+    /// Whether the peer may send any. The kernel end takes none, so a sandboxed
+    /// child cannot make it hold one.
+    keeps_fds: bool,
     buffered: Vec<u8>,
     /// Offset of the first byte of the next frame header. Everything before it
     /// has already been returned to the caller.
     consumed: usize,
+    /// Last read timeout applied to `stream`.
+    read_timeout: Cell<ReadTimeout>,
 }
 
 impl Wire {
-    fn new(stream: UnixStream) -> Self {
-        Self::shared(std::sync::Arc::new(stream))
+    fn new(stream: UnixStream, keeps_fds: bool) -> Self {
+        Self::shared(std::sync::Arc::new(stream), keeps_fds)
     }
 
-    fn shared(stream: std::sync::Arc<UnixStream>) -> Self {
+    fn shared(stream: std::sync::Arc<UnixStream>, keeps_fds: bool) -> Self {
         Self {
             stream,
             fds: VecDeque::new(),
+            keeps_fds,
             buffered: Vec::new(),
             consumed: 0,
+            read_timeout: Cell::new(ReadTimeout::Unknown),
         }
     }
 
     fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
-        self.stream.set_read_timeout(deadline)?;
-        self.stream.set_write_timeout(deadline)?;
-        Ok(())
+        if deadline.is_some_and(|duration| duration.is_zero()) {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot set a 0 duration timeout",
+            )));
+        }
+        self.set_read_deadline(deadline)?;
+        match self.stream.set_write_timeout(deadline) {
+            Ok(()) => Ok(()),
+            // See `set_read_deadline`: a closed peer rejects SO_SNDTIMEO with
+            // EINVAL on macOS, and writes to it cannot block.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn set_read_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
-        self.stream.set_read_timeout(deadline)?;
-        Ok(())
+        // `UnixStream::set_read_timeout` rejects zero duration with
+        // `InvalidInput`. A zero read deadline is an immediate, bounded check,
+        // so use the shortest probe timeout the socket accepts instead.
+        let effective = match deadline {
+            Some(duration) if duration.is_zero() => Some(PROBE_DEADLINE),
+            other => other,
+        };
+        if self.read_timeout.get().matches(effective) {
+            return Ok(());
+        }
+        match self.stream.set_read_timeout(effective) {
+            Ok(()) => {
+                self.read_timeout.set(ReadTimeout::for_deadline(effective));
+                Ok(())
+            }
+            // On macOS, setting SO_RCVTIMEO on a connected Unix stream whose
+            // peer has closed fails with EINVAL for any duration. Zero is
+            // handled above, so this only occurs for a gone peer. The socket
+            // cannot block once the peer is gone; keep the previous timeout
+            // state and let the read return buffered bytes or EOF.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Reads and discards bytes until the peer closes or `deadline` passes.
@@ -237,6 +306,9 @@ impl Wire {
         // nothing else in this process holds it.
         #[allow(unsafe_code)]
         let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        if !self.keeps_fds {
+            return;
+        }
         if self.fds.len() >= Self::MAX_QUEUED_FDS {
             // Rejecting means closing: dropping the newest arrival caps the
             // queue without disturbing descriptors a reader already expects.
@@ -269,6 +341,42 @@ impl Wire {
 
     fn write_frame(&mut self, payload: &[u8]) -> Result<(), IpcError> {
         write_frame_to(&self.stream, payload)
+    }
+
+    fn send_long(&mut self, payload: &[u8], limit: usize) -> Result<(), IpcError> {
+        let too_large = || IpcError::Wire(WireError::FrameTooLarge);
+        if payload.len() > limit {
+            return Err(too_large());
+        }
+        let total = u32::try_from(payload.len()).map_err(|_| too_large())?;
+        let (head, rest) = payload.split_at(payload.len().min(MAX_MESSAGE_BYTES - 4));
+        let mut first = Vec::with_capacity(4 + head.len());
+        first.extend_from_slice(&total.to_le_bytes());
+        first.extend_from_slice(head);
+        self.write_frame(&first)?;
+        for chunk in rest.chunks(MAX_MESSAGE_BYTES) {
+            self.write_frame(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn recv_long(&mut self, limit: usize, deadline: Option<Duration>) -> Result<Vec<u8>, IpcError> {
+        let bad = || IpcError::Wire(WireError::FrameTooLarge);
+        let first = self.read_frame(deadline)?;
+        let (total, head) = first.split_first_chunk::<4>().ok_or_else(bad)?;
+        let total = usize::try_from(u32::from_le_bytes(*total)).map_err(|_| bad())?;
+        if total > limit || head.len() > total {
+            return Err(bad());
+        }
+        let mut payload = head.to_vec();
+        while payload.len() < total {
+            let chunk = self.read_frame(deadline)?;
+            if chunk.is_empty() || chunk.len() > total - payload.len() {
+                return Err(bad());
+            }
+            payload.extend_from_slice(&chunk);
+        }
+        Ok(payload)
     }
 
     /// Length of the next frame once its 4-byte header is complete.
@@ -308,7 +416,7 @@ impl Wire {
     /// for the whole frame; `None` blocks.
     fn read_frame(&mut self, deadline: Option<Duration>) -> Result<Vec<u8>, IpcError> {
         let until = deadline.and_then(|limit| Instant::now().checked_add(limit));
-        self.set_read_deadline(deadline)?;
+        let mut deadline_applied = false;
         loop {
             if self.has_complete_frame() {
                 let Some(len) = self.pending_length()? else {
@@ -332,6 +440,10 @@ impl Wire {
                 self.consumed = 0;
                 return Ok(frame);
             }
+            if !deadline_applied {
+                self.set_read_deadline(deadline)?;
+                deadline_applied = true;
+            }
             if self.buffered.len().saturating_sub(self.consumed) > MAX_MESSAGE_BYTES + 4 {
                 return Err(IpcError::Wire(WireError::FrameTooLarge));
             }
@@ -339,7 +451,7 @@ impl Wire {
             // boxed, and one allocation per wakeup is cheaper than a 64 KiB
             // stack frame.
             let mut chunk = vec![0_u8; READ_CHUNK];
-            match crate::shm::recv_fds(&self.stream, &mut chunk) {
+            match crate::shm::recv_fd(&self.stream, &mut chunk) {
                 Ok((count, fds)) => {
                     for fd in fds {
                         self.push_fd(fd);
@@ -419,10 +531,10 @@ pub fn channel_pair() -> Result<(KernelChannel, RendererChannel), IpcError> {
     let (kernel_stream, renderer_stream) = UnixStream::pair()?;
     Ok((
         KernelChannel {
-            wire: Wire::new(kernel_stream),
+            wire: Wire::new(kernel_stream, false),
         },
         RendererChannel {
-            wire: Wire::new(renderer_stream),
+            wire: Wire::new(renderer_stream, true),
         },
     ))
 }
@@ -433,26 +545,70 @@ impl KernelChannel {
     #[must_use]
     pub fn from_shared(stream: std::sync::Arc<UnixStream>) -> Self {
         Self {
-            wire: Wire::shared(stream),
+            wire: Wire::shared(stream, false),
         }
+    }
+
+    /// [`Self::from_shared`] for a loader endpoint whose renderer sends request
+    /// body descriptors with its messages.
+    #[must_use]
+    pub fn from_shared_keeping_fds(stream: std::sync::Arc<UnixStream>) -> Self {
+        Self {
+            wire: Wire::shared(stream, true),
+        }
+    }
+
+    /// Sends one message of up to `limit` bytes in as many frames as it takes.
+    /// The first frame starts with the total length, as four little-endian bytes.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on socket write failure or a message past `limit`.
+    pub fn send_long(&mut self, payload: &[u8], limit: usize) -> Result<(), IpcError> {
+        self.wire.send_long(payload, limit)
+    }
+
+    /// Receives one message sent with `send_long`. The buffer grows as the
+    /// frames arrive, so a length that is only announced costs nothing.
+    /// `deadline` bounds the wait for each frame; `None` blocks. A zero deadline
+    /// returns an already-arrived frame, else the closure when the peer is
+    /// gone, or `Timeout` when the peer is still open.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on EOF, an expired deadline, a message past `limit`,
+    /// or frames that do not add up to the announced length.
+    pub fn recv_long(
+        &mut self,
+        limit: usize,
+        deadline: Option<Duration>,
+    ) -> Result<Vec<u8>, IpcError> {
+        self.wire.recv_long(limit, deadline)
     }
 
     /// Wraps an already-connected Unix stream as the kernel side.
     #[must_use]
     pub fn from_stream(stream: UnixStream) -> Self {
         Self {
-            wire: Wire::new(stream),
+            wire: Wire::new(stream, false),
         }
     }
 
     /// Bounds every subsequent read and write.
     ///
-    /// A `None` deadline restores blocking operation.
+    /// A `None` deadline restores blocking operation. A zero deadline is
+    /// rejected because a socket cannot be given a zero timeout.
     ///
     /// # Errors
-    /// Returns [`IpcError::Io`] if the OS rejects the socket option.
+    /// Returns [`IpcError::Io`] for a zero deadline or if the OS rejects the
+    /// socket option.
     pub fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
         self.wire.set_deadline(deadline)
+    }
+
+    /// Takes the oldest descriptor received with a frame on a channel that
+    /// keeps descriptors (a loader endpoint). Ordinary kernel channels drop
+    /// descriptors as they arrive, so this returns `None` for them.
+    pub fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.wire.take_fd()
     }
 
     /// Sends a typed [`KernelToRenderer`] message with `fd` attached.
@@ -506,12 +662,10 @@ impl KernelChannel {
         self.wire.write_frame_with_fd(payload, fd)
     }
 
-    /// Takes the oldest descriptor received with a frame.
-    pub fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
-        self.wire.take_fd()
-    }
-
     /// Receives the next raw frame, giving up after `deadline`.
+    ///
+    /// A zero deadline returns a ready or buffered frame, else the closure when
+    /// the peer is gone, or `Timeout` when the peer is still open.
     ///
     /// # Errors
     /// Returns [`IpcError::Timeout`] when the deadline expires, or [`IpcError`]
@@ -549,6 +703,9 @@ impl KernelChannel {
 
     /// Receives the next message, giving up after `deadline`.
     ///
+    /// A zero deadline returns a ready or buffered frame, else the closure when
+    /// the peer is gone, or `Timeout` when the peer is still open.
+    ///
     /// # Errors
     /// Returns [`IpcError::Timeout`] when the deadline expires. Bytes already
     /// read are retained, so a later call resumes the same frame.
@@ -570,13 +727,73 @@ impl KernelChannel {
     }
 }
 
+/// Encodes `msg` into sealed shared memory and returns the command announcing it.
+///
+/// The caller sends the announcement with the ring's descriptor and may then
+/// drop the ring: the descriptor in flight keeps the memory alive.
+///
+/// # Errors
+/// Returns [`IpcError`] if the message is outside its bounds or shared memory
+/// cannot be created.
+pub fn seal_bulk_command(payload: &[u8]) -> Result<(KernelToRenderer, shm::Ring), IpcError> {
+    let bytes =
+        u32::try_from(payload.len()).map_err(|_| IpcError::Wire(WireError::FrameTooLarge))?;
+    let ring = shm::Ring::create_readonly("ae-bulk", payload)?;
+    Ok((KernelToRenderer::BulkCommand { bytes }, ring))
+}
+
+/// Decodes the command that [`seal_bulk_command`] stored behind `fd`.
+///
+/// # Errors
+/// Returns [`IpcError`] if the memory cannot be mapped or does not hold exactly
+/// one ordinary command.
+pub fn open_bulk_command(fd: OwnedFd, bytes: u32) -> Result<KernelToRenderer, IpcError> {
+    let len = usize::try_from(bytes).map_err(|_| IpcError::Wire(WireError::FrameTooLarge))?;
+    let ring = shm::Ring::from_fd_readonly(fd, len)?;
+    ring.check_magic()?;
+    let payload = ring
+        .slot()
+        .get(..len)
+        .ok_or(IpcError::Wire(WireError::UnexpectedEof))?;
+    match decode_kernel_message(payload)? {
+        KernelToRenderer::BulkCommand { .. } => Err(IpcError::Wire(WireError::InvalidDomainValue)),
+        command => Ok(command),
+    }
+}
+
 impl RendererChannel {
     /// Wraps an already-connected Unix stream as the renderer side.
     #[must_use]
     pub fn from_stream(stream: UnixStream) -> Self {
         Self {
-            wire: Wire::new(stream),
+            wire: Wire::new(stream, true),
         }
+    }
+
+    /// Sends one message of up to `limit` bytes in as many frames as it takes.
+    /// The first frame starts with the total length, as four little-endian bytes.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on socket write failure or a message past `limit`.
+    pub fn send_long(&mut self, payload: &[u8], limit: usize) -> Result<(), IpcError> {
+        self.wire.send_long(payload, limit)
+    }
+
+    /// Receives one message sent with `send_long`. The buffer grows as the
+    /// frames arrive, so a length that is only announced costs nothing.
+    /// `deadline` bounds the wait for each frame; `None` blocks. A zero deadline
+    /// returns an already-arrived frame, else the closure when the peer is
+    /// gone, or `Timeout` when the peer is still open.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] on EOF, an expired deadline, a message past `limit`,
+    /// or frames that do not add up to the announced length.
+    pub fn recv_long(
+        &mut self,
+        limit: usize,
+        deadline: Option<Duration>,
+    ) -> Result<Vec<u8>, IpcError> {
+        self.wire.recv_long(limit, deadline)
     }
 
     /// Adopts the inherited IPC socket descriptor specified by [`INHERITED_IPC_ENV`].
@@ -594,7 +811,7 @@ impl RendererChannel {
         let owned = adopt_inherited_fd(fd);
 
         Ok(Self {
-            wire: Wire::new(UnixStream::from(owned)),
+            wire: Wire::new(UnixStream::from(owned), true),
         })
     }
 
@@ -694,8 +911,12 @@ impl RendererChannel {
 
     /// Bounds every subsequent read and write.
     ///
+    /// A `None` deadline restores blocking operation. A zero deadline is
+    /// rejected because a socket cannot be given a zero timeout.
+    ///
     /// # Errors
-    /// Returns [`IpcError::Io`] if the OS rejects the socket option.
+    /// Returns [`IpcError::Io`] for a zero deadline or if the OS rejects the
+    /// socket option.
     pub fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
         self.wire.set_deadline(deadline)
     }
@@ -817,6 +1038,49 @@ mod tests {
     }
 
     #[test]
+    fn the_kernel_end_keeps_no_descriptor_it_is_sent() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+
+        let (mut kernel, renderer) = channel_pair()?;
+        let (mut watched, sent) = UnixStream::pair()?;
+        let frame = encode_renderer_message(&RendererToKernel::Pong { nonce: 1 })?;
+        let length = u32::try_from(frame.len())?.to_le_bytes();
+        let framed: Vec<u8> = length.into_iter().chain(frame).collect();
+        let descriptors = [sent.as_raw_fd(), sent.as_raw_fd()];
+        // Set the timeout before the peer closes: macOS rejects a receive
+        // timeout change on a Unix stream whose peer is already gone.
+        watched.set_read_timeout(Some(Duration::from_secs(2)))?;
+        shm::send_fds(&renderer.wire.stream, &framed, &descriptors)?;
+        drop(sent);
+        kernel.recv_raw()?;
+        // End of file means no copy of the other end is left open anywhere.
+        assert_eq!(watched.read(&mut [0])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_message_arrives_whole_and_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut sender, mut peer) = channel_pair()?;
+        let payload: Vec<u8> = (0..3 * MAX_MESSAGE_BYTES + 5)
+            .map(|index| u8::try_from(index % 251).unwrap_or_default())
+            .collect();
+        let sent = payload.clone();
+        let writer = std::thread::spawn(move || -> Result<(), IpcError> {
+            sender.send_long(&sent, sent.len())?;
+            sender.send_long(b"short", 5)?;
+            assert!(sender.send_long(b"refused", 6).is_err());
+            sender.send_long(&sent, sent.len())
+        });
+        assert_eq!(peer.recv_long(payload.len(), None)?, payload);
+        assert_eq!(peer.recv_long(5, None)?, b"short");
+        assert!(peer.recv_long(payload.len() - 1, None).is_err());
+        drop(peer);
+        let _ = writer.join().map_err(|_| "writer panicked")?;
+        Ok(())
+    }
+
+    #[test]
     fn exchanges_typed_messages_over_socket_pair() -> Result<(), Box<dyn std::error::Error>> {
         let (mut kernel, mut renderer) = channel_pair()?;
         let pid = ae_base::ProcessId::new(1);
@@ -859,6 +1123,274 @@ mod tests {
             kernel.recv_within(Duration::from_millis(30)),
             Err(IpcError::Closed)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn frames_sent_before_peer_close_are_read_before_closure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, mut renderer) = channel_pair()?;
+        let first = encode_renderer_message(&RendererToKernel::Pong { nonce: 1 })?;
+        let second = encode_renderer_message(&RendererToKernel::Pong { nonce: 2 })?;
+        renderer.send(&RendererToKernel::Pong { nonce: 1 })?;
+        renderer.send(&RendererToKernel::Pong { nonce: 2 })?;
+        drop(renderer);
+        assert_eq!(kernel.recv_raw()?, first);
+        assert_eq!(kernel.recv_raw()?, second);
+        assert!(matches!(kernel.recv_raw(), Err(IpcError::Closed)));
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_reads_frames_sent_before_peer_close() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send(&RendererToKernel::Pong { nonce: 3 })?;
+        drop(renderer);
+        assert_eq!(
+            kernel.recv_raw_within(Duration::from_millis(100))?,
+            encode_renderer_message(&RendererToKernel::Pong { nonce: 3 })?
+        );
+        assert!(matches!(
+            kernel.recv_raw_within(Duration::from_millis(200)),
+            Err(IpcError::Closed)
+        ));
+
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send(&RendererToKernel::Pong { nonce: 4 })?;
+        drop(renderer);
+        assert_eq!(
+            kernel.recv_within(Duration::from_secs(1))?,
+            RendererToKernel::Pong { nonce: 4 }
+        );
+        assert!(matches!(
+            kernel.recv_within(Duration::from_millis(5)),
+            Err(IpcError::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn recv_long_reads_message_sent_before_peer_close() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send_long(b"framed", 64)?;
+        drop(renderer);
+        assert_eq!(
+            kernel.recv_long(64, Some(Duration::from_millis(100)))?,
+            b"framed"
+        );
+        assert!(matches!(
+            kernel.recv_long(64, Some(Duration::from_millis(100))),
+            Err(IpcError::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn zero_deadline_is_rejected_by_set_deadline() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, _renderer) = channel_pair()?;
+        kernel.set_deadline(Some(Duration::from_millis(20)))?;
+        let rejected = kernel.set_deadline(Some(Duration::ZERO));
+        assert!(
+            matches!(
+                rejected,
+                Err(IpcError::Io(ref err))
+                    if err.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "{rejected:?}"
+        );
+        // The rejected call left the previous deadline in place.
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            kernel.recv_raw_within(Duration::from_millis(20)),
+            Err(IpcError::Timeout)
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(10));
+
+        // A fresh channel stays blocking after the rejected call.
+        let (mut kernel, mut renderer) = channel_pair()?;
+        assert!(kernel.set_deadline(Some(Duration::ZERO)).is_err());
+        let sender = std::thread::spawn(move || -> Result<(), IpcError> {
+            std::thread::sleep(Duration::from_millis(30));
+            renderer.send(&RendererToKernel::Pong { nonce: 11 })
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(kernel.recv()?, RendererToKernel::Pong { nonce: 11 });
+        assert!(started.elapsed() >= Duration::from_millis(15));
+        sender.join().map_err(|_| "sender panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn zero_deadline_reads_are_bounded_and_keep_ready_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut kernel, renderer) = channel_pair()?;
+        let (transmit, receive) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let raw = kernel.recv_raw_within(Duration::ZERO);
+            let typed = kernel.recv_within(Duration::ZERO);
+            let _ = transmit.send((
+                started.elapsed(),
+                matches!(raw, Err(IpcError::Timeout)),
+                matches!(typed, Err(IpcError::Timeout)),
+            ));
+            kernel
+        });
+        if let Ok((elapsed, raw_timeout, typed_timeout)) =
+            receive.recv_timeout(Duration::from_secs(2))
+        {
+            assert!(raw_timeout, "recv_raw_within(ZERO) did not time out");
+            assert!(typed_timeout, "recv_within(ZERO) did not time out");
+            assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        } else {
+            drop(renderer);
+            let _ = reader.join();
+            return Err("a zero deadline read blocked on a live silent peer".into());
+        }
+        let _kernel = reader.join().map_err(|_| "reader panicked")?;
+
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send(&RendererToKernel::Pong { nonce: 6 })?;
+        assert_eq!(
+            kernel.recv_raw_within(Duration::ZERO)?,
+            encode_renderer_message(&RendererToKernel::Pong { nonce: 6 })?
+        );
+        renderer.send(&RendererToKernel::Pong { nonce: 7 })?;
+        renderer.send(&RendererToKernel::Pong { nonce: 8 })?;
+        assert_eq!(
+            kernel.recv_within(Duration::ZERO)?,
+            RendererToKernel::Pong { nonce: 7 }
+        );
+        assert_eq!(
+            kernel.recv_within(Duration::ZERO)?,
+            RendererToKernel::Pong { nonce: 8 }
+        );
+        renderer.send(&RendererToKernel::Pong { nonce: 9 })?;
+        drop(renderer);
+        assert_eq!(
+            kernel.recv_within(Duration::ZERO)?,
+            RendererToKernel::Pong { nonce: 9 }
+        );
+        assert!(matches!(
+            kernel.recv_within(Duration::ZERO),
+            Err(IpcError::Closed)
+        ));
+        assert!(matches!(
+            kernel.recv_raw_within(Duration::ZERO),
+            Err(IpcError::Closed)
+        ));
+
+        let (mut kernel, mut renderer) = channel_pair()?;
+        renderer.send_long(b"ready", 8)?;
+        assert_eq!(kernel.recv_long(8, Some(Duration::ZERO))?, b"ready");
+        drop(renderer);
+        assert!(matches!(
+            kernel.recv_long(8, Some(Duration::ZERO)),
+            Err(IpcError::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_changes_between_reads_are_applied() -> Result<(), Box<dyn std::error::Error>> {
+        const SHORT: Duration = Duration::from_millis(20);
+        const LONG: Duration = Duration::from_secs(3);
+
+        // A shorter read deadline overrides a previously longer one while the
+        // sender is blocked on a channel and guaranteed to stay silent.
+        let (mut kernel, mut renderer) = channel_pair()?;
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sender = std::thread::spawn(move || -> Result<(), String> {
+            release_rx
+                .recv()
+                .map_err(|_| "release sender dropped".to_owned())?;
+            renderer
+                .send(&RendererToKernel::Pong { nonce: 5 })
+                .map_err(|err| err.to_string())
+        });
+        kernel.set_deadline(Some(LONG))?;
+        let started = std::time::Instant::now();
+        let got = kernel.recv_raw_within(SHORT);
+        let elapsed = started.elapsed();
+        assert!(matches!(got, Err(IpcError::Timeout)), "{got:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "short deadline did not replace the previous {LONG:?} timeout: {elapsed:?}"
+        );
+        release_tx.send(()).map_err(|_| "sender exited")?;
+        assert_eq!(
+            kernel.recv_raw_within(Duration::from_secs(5))?,
+            encode_renderer_message(&RendererToKernel::Pong { nonce: 5 })?
+        );
+        sender.join().map_err(|_| "sender panicked")??;
+
+        // set_deadline: after decreasing the timeout, asking for the previous
+        // longer read value must wait for that longer value rather than
+        // reusing the short socket timeout that was left installed.
+        let (mut kernel, mut renderer) = channel_pair()?;
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sender = std::thread::spawn(move || -> Result<(), String> {
+            release_rx
+                .recv()
+                .map_err(|_| "release sender dropped".to_owned())?;
+            renderer
+                .send(&RendererToKernel::Pong { nonce: 10 })
+                .map_err(|err| err.to_string())
+        });
+        let long_read = Duration::from_millis(500);
+        kernel.set_deadline(Some(long_read))?;
+        kernel.set_deadline(Some(SHORT))?;
+        let started = std::time::Instant::now();
+        let got = kernel.recv_raw_within(long_read);
+        let elapsed = started.elapsed();
+        assert!(matches!(got, Err(IpcError::Timeout)), "{got:?}");
+        // A correct reapplication cannot return early; CI scheduling can only
+        // make this elapsed time larger.
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "long deadline request reused the shorter socket timeout: {elapsed:?}"
+        );
+        release_tx.send(()).map_err(|_| "sender exited")?;
+        assert_eq!(
+            kernel.recv_raw_within(Duration::from_secs(5))?,
+            encode_renderer_message(&RendererToKernel::Pong { nonce: 10 })?
+        );
+        sender.join().map_err(|_| "sender panicked")??;
+
+        // set_deadline(None) restores blocking operation. The reader must
+        // still be waiting after a window far longer than the old 20ms
+        // timeout, until the sender is released.
+        let (mut kernel, mut renderer) = channel_pair()?;
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sender = std::thread::spawn(move || -> Result<(), String> {
+            release_rx
+                .recv()
+                .map_err(|_| "release sender dropped".to_owned())?;
+            renderer
+                .send(&RendererToKernel::Pong { nonce: 12 })
+                .map_err(|err| err.to_string())
+        });
+        kernel.set_deadline(Some(SHORT))?;
+        assert!(matches!(
+            kernel.recv_raw_within(SHORT),
+            Err(IpcError::Timeout)
+        ));
+        kernel.set_deadline(None)?;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result = kernel.recv();
+            let _ = done_tx.send(result);
+        });
+        if let Ok(result) = done_rx.recv_timeout(Duration::from_millis(200)) {
+            return Err(format!("blocking read ended before the sender: {result:?}").into());
+        }
+        release_tx.send(()).map_err(|_| "sender exited")?;
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "blocking read did not receive the released frame")??;
+        assert_eq!(result, RendererToKernel::Pong { nonce: 12 });
+        reader.join().map_err(|_| "reader panicked")?;
+        sender.join().map_err(|_| "sender panicked")??;
         Ok(())
     }
 

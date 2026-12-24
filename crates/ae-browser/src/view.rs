@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use ae_base::StoragePartitionId;
 use ae_ipc_schema::{
     ActivationResult, ActivationTarget, DocumentState, DomOp, DomResult, ImeKind, KeyKind,
-    PendingNavigation, PointerKind,
+    PendingNavigation, PointerKind, TextSource,
 };
 use ae_kernel::{
     BrowserKernel, Extent, InputOutcome, IsolatedSession, IsolationMode, NavigationOutcome,
@@ -181,6 +181,8 @@ enum Waiter {
     Frame,
     Tick,
     State,
+    /// The focused element's current value, read after its state arrives.
+    FocusedValue,
     PendingNavigation,
     Location,
     Input(InputWaiter),
@@ -578,6 +580,7 @@ impl View {
                     self.set_document_state(state);
                 }
             }
+            Waiter::FocusedValue => self.focused_value_answer(result),
             Waiter::PendingNavigation => {
                 if let Ok(Outcome::Dom(DomResult::Navigation {
                     pending: Some(pending),
@@ -653,6 +656,17 @@ impl View {
                 self.history_probe_answer(id, delta, tx, result);
             }
             Waiter::HistoryStep { id, tx } => self.history_step_answer(id, tx, result),
+        }
+    }
+
+    /// Records the focused element's value read after its state arrived.
+    fn focused_value_answer(&mut self, result: Result<Outcome, EmbedError>) {
+        if let Ok(Outcome::Dom(DomResult::Text { text })) = result
+            && let Some(focused) = self.page.focused.as_mut()
+            && focused.value != text
+        {
+            focused.value = text;
+            self.callbacks.notify(Notice::PageState(self.page.clone()));
         }
     }
 
@@ -817,12 +831,18 @@ impl View {
     }
 
     fn set_document_state(&mut self, state: DocumentState) {
-        let focused = state.focused_handle.map(|_| FocusedElement {
+        let focused = state.focused_handle.map(|handle| FocusedElement {
             id: state.focused_id.clone(),
             tag: state.focused_tag.clone(),
             accepts_text: state.focused_is_text_entry || state.focused_is_editable,
             is_password: state.focused_is_password,
-            value: state.focused_value.clone(),
+            value: self
+                .page
+                .focused
+                .as_ref()
+                .filter(|_| self.document.focused_handle == Some(handle))
+                .map(|focused| focused.value.clone())
+                .unwrap_or_default(),
         });
         let page = PageState {
             url: self.page.url.clone(),
@@ -833,10 +853,17 @@ impl View {
         if let Some(entry) = self.history.get_mut(self.position) {
             entry.scroll = page.scroll;
         }
+        let read_value = state.focused_handle.is_some();
         self.document = state;
         if page != self.page {
             self.page = page;
             self.callbacks.notify(Notice::PageState(self.page.clone()));
+        }
+        if read_value {
+            self.ask_page(
+                DomOp::ReadText(TextSource::FocusedValue),
+                Waiter::FocusedValue,
+            );
         }
         self.schedule_tick();
     }
@@ -967,8 +994,7 @@ fn empty_document_state() -> DocumentState {
         focused_is_password: false,
         focused_is_text_entry: false,
         focused_is_editable: false,
-        focused_value: String::new(),
-        selected_text: String::new(),
+        has_selected_text: false,
         selected_fragments: 0,
         hovered_handle: None,
         active_transitions: false,

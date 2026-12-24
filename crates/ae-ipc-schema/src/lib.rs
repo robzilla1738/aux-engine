@@ -22,10 +22,21 @@
 //! [`WireError::UnsupportedVersion`], so a half-negotiated session cannot
 //! silently interpret mismatched payloads.
 //!
+//! The version is therefore raised whenever the layout of an existing payload
+//! changes, so that builds that disagree on a layout refuse each other at the
+//! handshake instead of misreading one another. Version 6 changed the layouts
+//! of `LoadDocumentShm`, `DestroyView`, `DocumentState` and the answer lists,
+//! added the bulk messages, the loader endpoint attachment, and the
+//! same-document session-history position and traversal delta.
+//!
 //! # Bounds
 //!
-//! Control frames are capped at [`MAX_MESSAGE_BYTES`]; strings, document
-//! payloads and frame chunks have their own caps. A frame's pixels travel as a
+//! One transport frame is capped at [`MAX_MESSAGE_BYTES`]; one logical message at
+//! [`MAX_BULK_BYTES`]. A longer command travels in sealed shared memory announced
+//! by [`KernelToRenderer::BulkCommand`]; a longer answer is streamed as a
+//! [`RendererToKernel::BulkBegin`] and [`RendererToKernel::BulkChunk`]s. Either
+//! way the receiver decodes the whole message with the same total decoder. Strings
+//! and frame chunks have their own caps. A frame's pixels travel as a
 //! [`RendererToKernel::FrameHeader`] followed by exactly `chunks`
 //! [`RendererToKernel::FrameChunk`] messages, each below [`MAX_CHUNK_BYTES`], so
 //! a receiver can reassemble without trusting the sender's byte counts.
@@ -46,10 +57,10 @@ mod legacy_bridge;
 pub const PROTOCOL_LEGACY_VERSION: u16 = 1;
 
 /// Lowest protocol version this revision can speak.
-pub const PROTOCOL_MIN_VERSION: u16 = 5;
+pub const PROTOCOL_MIN_VERSION: u16 = 6;
 
 /// Highest protocol version this revision can speak.
-pub const PROTOCOL_MAX_VERSION: u16 = 5;
+pub const PROTOCOL_MAX_VERSION: u16 = 6;
 
 /// Version written into every outbound frame header.
 pub const PROTOCOL_VERSION: u16 = PROTOCOL_MAX_VERSION;
@@ -63,35 +74,38 @@ pub const PROTOCOL_MISMATCH_EXIT: u8 = 3;
 /// Maximum serialized message frame length accepted over control channels (1 MiB).
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
-/// Maximum UTF-8 byte length of a single short string field (site, URL).
+/// Largest encoded answer a renderer sends as one frame; a longer one is streamed.
+///
+/// Leaves room for a full [`MAX_CHUNK_BYTES`] payload plus its own header.
+pub const MAX_INLINE_ANSWER_BYTES: usize = 128 * 1024;
+
+/// Longest URL either side may name (2 MiB).
+pub const MAX_URL_BYTES: usize = generated::legacy_v5::MAX_URL_BYTES;
+
+/// Largest logical message, document or text value (512 MiB).
+pub const MAX_BULK_BYTES: usize = generated::legacy_v5::MAX_BULK_BYTES;
+
+/// Maximum UTF-8 byte length of a single short string field (site, element id).
 pub const MAX_STRING_BYTES: usize = 4096;
 
-/// Maximum document markup carried by one `LoadDocument` message (256 KiB).
+/// Largest markup sent inline by `LoadDocument` (256 KiB); longer markup uses
+/// `LoadDocumentShm`.
 pub const MAX_HTML_BYTES: usize = 256 * 1024;
-
-/// Maximum document markup carried over read-only shared memory (`LoadDocumentShm`, 32 MiB).
-pub const MAX_HTML_SHM_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum brokered font bundle carried over read-only shared memory (`AttachFonts`, 64 MiB).
 pub const MAX_FONT_SHM_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum source or result text carried by an eval or text message (64 KiB).
-pub const MAX_EXPR_BYTES: usize = 64 * 1024;
-
 /// Maximum focus stops one scan may report.
-pub const MAX_FOCUS_STOPS: usize = 512;
+pub const MAX_FOCUS_STOPS: usize = generated::legacy_v5::MAX_FOCUS_STOPS;
 
 /// Maximum accessibility nodes one scan may report.
-pub const MAX_A11Y_NODES: usize = 1024;
+pub const MAX_A11Y_NODES: usize = generated::legacy_v5::MAX_A11Y_NODES;
 
 /// Maximum UTF-8 bytes carried per accessibility name or description.
-pub const MAX_A11Y_TEXT_BYTES: usize = 256;
+pub const MAX_A11Y_TEXT_BYTES: usize = generated::legacy_v5::MAX_A11Y_TEXT_BYTES;
 
 /// Maximum text matches one find query may report.
-pub const MAX_FIND_MATCHES: usize = 1024;
-
-/// Maximum encoded form body carried by an activation answer (64 KiB).
-pub const MAX_FORM_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_FIND_MATCHES: usize = generated::legacy_v5::MAX_FIND_MATCHES;
 
 /// Maximum damage rectangles one ringed frame may report.
 pub const MAX_RING_DAMAGE: usize = 8;
@@ -102,14 +116,14 @@ pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum reassembled pixel payload for one frame (256 MiB, covering 5K and 8K RGBA frames).
 pub const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
-/// Queue bound for kernel commands parked in a renderer while a task runs.
+/// Queue bound for the commands of one view parked in a renderer while a task
+/// runs.
 ///
-/// A renderer that already holds this many undelivered commands answers
-/// `Error { code: QueueFull }` for the next one instead of growing.
+/// A renderer that already holds this many undelivered commands for a view
+/// answers `Error { code: QueueFull }` for the next one, naming its request,
+/// instead of growing. A renderer holds as many views as its site has tabs, so
+/// the bound is per view.
 pub const MAX_PENDING_COMMANDS: usize = 64;
-
-/// View generations a renderer can hold at once.
-pub const MAX_LIVE_VIEWS: usize = 16;
 
 /// Why the kernel is asking a renderer to stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,15 +145,13 @@ pub enum ErrorCode {
     UnexpectedMessage,
     /// `view` is not live in this renderer.
     UnknownView,
-    /// All [`MAX_LIVE_VIEWS`] generations are in use.
-    TooManyViews,
     /// `FrameHeader.chunks` exceeds what [`MAX_FRAME_BYTES`] allows.
     TooManyChunks,
     /// A chunk index or frame sequence arrived out of order.
     SequenceMismatch,
     /// Layout, paint or raster rejected the document.
     RenderFailed,
-    /// The document payload exceeded [`MAX_HTML_BYTES`].
+    /// The answer or document exceeded [`MAX_BULK_BYTES`].
     PayloadTooLarge,
     /// The task was cancelled before it finished.
     Cancelled,
@@ -385,10 +397,11 @@ pub struct DocumentState {
     pub focused_is_text_entry: bool,
     /// Whether the focused element is editable.
     pub focused_is_editable: bool,
-    /// Focused control value or text.
-    pub focused_value: String,
-    /// Extracted document selection text.
-    pub selected_text: String,
+    /// Whether the document selection covers any text.
+    ///
+    /// The text itself, like the focused control's value, has no size bound and
+    /// is read on demand with [`DomOp::ReadText`].
+    pub has_selected_text: bool,
     /// Text fragments overlapped by the selection.
     pub selected_fragments: u16,
     /// Hovered element handle, when any.
@@ -467,7 +480,7 @@ pub enum SelectionOp {
 pub struct SelectionReport {
     /// Whether the selection changed (or a copy succeeded for copy ops).
     pub changed: bool,
-    /// Current extracted selection text.
+    /// Extracted selection text, for the operations that copy or extract it.
     pub selected_text: String,
     /// Copied text, empty except for copy operations.
     pub copied_text: String,
@@ -561,6 +574,17 @@ pub enum EditableOp {
     Backspace,
 }
 
+/// Text of unbounded size read from the live document on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSource {
+    /// Value of the focused control, or text of the focused element.
+    FocusedValue,
+    /// Text covered by the document selection.
+    Selection,
+    /// The document's markup with the live state of its form controls.
+    Document,
+}
+
 /// One child-authoritative DOM query or command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomOp {
@@ -595,6 +619,8 @@ pub enum DomOp {
     Editable(EditableOp),
     /// Drain a script-requested location navigation from the child realm.
     TakeNavigation,
+    /// Read one text source.
+    ReadText(TextSource),
 }
 
 /// Answer to one [`DomOp`].
@@ -622,9 +648,9 @@ pub enum DomResult {
         /// Whether observable document state changed.
         changed: bool,
     },
-    /// Resulting element text after a contenteditable edit.
+    /// Element text after a contenteditable edit, or the text a read named.
     Text {
-        /// Element text content.
+        /// The text.
         text: String,
     },
     /// A drained script navigation request, when one was pending.
@@ -679,6 +705,9 @@ pub enum KernelToRenderer {
     DestroyView {
         /// View generation to drop.
         view: ViewId,
+        /// Whether the frame ring stays for the view's next document. `false`
+        /// when the view itself is closing.
+        keep_ring: bool,
     },
     /// Loads a document into a view and returns one frame.
     LoadDocument {
@@ -912,7 +941,7 @@ pub enum KernelToRenderer {
         /// with commas; empty when it has none.
         policy: String,
     },
-    /// Loads a document whose UTF-8 HTML sits in an accompanying read-only SHM fd (`R03`).
+    /// Loads a document whose URL and markup sit in an accompanying read-only SHM fd (`R03`).
     LoadDocumentShm {
         /// Target view.
         view: ViewId,
@@ -922,9 +951,9 @@ pub enum KernelToRenderer {
         task: TaskId,
         /// Request identifier echoed by replies.
         request: u64,
-        /// Document URL.
-        url: String,
-        /// Exact UTF-8 byte length stored in the accompanying read-only SHM slot.
+        /// UTF-8 byte length of the document URL at the start of the slot.
+        url_bytes: u32,
+        /// UTF-8 byte length of the markup that follows the URL.
         html_bytes: u32,
         /// Initial horizontal scroll offset.
         scroll_x: i32,
@@ -933,6 +962,82 @@ pub enum KernelToRenderer {
         /// First frame sequence number.
         first_frame: u64,
     },
+    /// One command longer than a transport frame, encoded in the sealed shared
+    /// memory whose descriptor accompanies this message.
+    BulkCommand {
+        /// Exact byte length of the encoded command.
+        bytes: u32,
+    },
+}
+
+impl KernelToRenderer {
+    /// The request this command opens and the view it addresses, for commands
+    /// the renderer answers by request id.
+    #[must_use]
+    pub const fn request_route(&self) -> Option<(u64, ViewId)> {
+        match self {
+            Self::LoadDocument { view, request, .. }
+            | Self::LoadDocumentShm { view, request, .. }
+            | Self::Tick { view, request, .. }
+            | Self::Eval { view, request, .. }
+            | Self::Scroll { view, request, .. }
+            | Self::HitTest { view, request, .. }
+            | Self::Focusables { view, request, .. }
+            | Self::VisibleText { view, request, .. }
+            | Self::Accessibility { view, request, .. }
+            | Self::Dom { view, request, .. }
+            | Self::Pointer { view, request, .. }
+            | Self::Key { view, request, .. }
+            | Self::Ime { view, request, .. } => Some((*request, *view)),
+            _ => None,
+        }
+    }
+
+    /// The view this command addresses, if it addresses one.
+    #[must_use]
+    pub const fn view(&self) -> Option<ViewId> {
+        match self {
+            Self::CreateView { view, .. }
+            | Self::DestroyView { view, .. }
+            | Self::LoadDocument { view, .. }
+            | Self::LoadDocumentShm { view, .. }
+            | Self::Tick { view, .. }
+            | Self::Scroll { view, .. }
+            | Self::Resize { view, .. }
+            | Self::Eval { view, .. }
+            | Self::HitTest { view, .. }
+            | Self::Focusables { view, .. }
+            | Self::VisibleText { view, .. }
+            | Self::Pointer { view, .. }
+            | Self::Key { view, .. }
+            | Self::AttachRing { view, .. }
+            | Self::FrameRelease { view, .. }
+            | Self::Ime { view, .. }
+            | Self::Accessibility { view, .. }
+            | Self::Dom { view, .. }
+            | Self::AttachLoader { view, .. } => Some(*view),
+            Self::Hello { .. }
+            | Self::InitRenderer { .. }
+            | Self::AssignSite { .. }
+            | Self::Cancel { .. }
+            | Self::Ping { .. }
+            | Self::Shutdown { .. }
+            | Self::AttachFonts { .. }
+            | Self::BulkCommand { .. } => None,
+        }
+    }
+
+    /// The cancellable task this command runs, if any.
+    #[must_use]
+    pub const fn task(&self) -> Option<TaskId> {
+        match self {
+            Self::LoadDocument { task, .. }
+            | Self::LoadDocumentShm { task, .. }
+            | Self::Tick { task, .. }
+            | Self::Eval { task, .. } => Some(*task),
+            _ => None,
+        }
+    }
 }
 
 /// Messages sent from a sandboxed renderer to the browser kernel.
@@ -1194,6 +1299,42 @@ pub enum RendererToKernel {
         /// Operation result.
         result: DomResult,
     },
+    /// Opens the stream carrying one encoded answer longer than
+    /// [`MAX_INLINE_ANSWER_BYTES`].
+    BulkBegin {
+        /// Request the streamed answer names.
+        request: u64,
+        /// Exact byte length of the encoded answer.
+        bytes: u32,
+    },
+    /// The next bytes of the open stream, in order.
+    BulkChunk {
+        /// Request the streamed answer names.
+        request: u64,
+        /// Between 1 and [`MAX_CHUNK_BYTES`] bytes.
+        bytes: Vec<u8>,
+    },
+}
+
+impl RendererToKernel {
+    /// The request this message answers for good, if it is an answer.
+    #[must_use]
+    pub const fn answered_request(&self) -> Option<u64> {
+        match self {
+            Self::DocLoaded { request, .. }
+            | Self::TickDone { request, .. }
+            | Self::Cancelled { request, .. }
+            | Self::Error { request, .. }
+            | Self::EvalDone { request, .. }
+            | Self::HitTestDone { request, .. }
+            | Self::FocusablesDone { request, .. }
+            | Self::VisibleTextDone { request, .. }
+            | Self::InputDone { request, .. }
+            | Self::AccessibilityDone { request, .. }
+            | Self::DomDone { request, .. } => Some(*request),
+            _ => None,
+        }
+    }
 }
 
 /// Total error taxonomy for wire encoding and decoding.
@@ -1203,9 +1344,9 @@ pub enum RendererToKernel {
 /// therefore rejected at the decoder boundary rather than silently rewritten.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireError {
-    /// Frame exceeded `MAX_MESSAGE_BYTES`.
+    /// Frame exceeded `MAX_MESSAGE_BYTES`, or a message `MAX_BULK_BYTES`.
     FrameTooLarge,
-    /// String field exceeded `MAX_STRING_BYTES` or `u16::MAX`.
+    /// String field exceeded its declared maximum.
     StringTooLong,
     /// Blob field exceeded its declared maximum.
     BlobTooLong,
@@ -1230,8 +1371,8 @@ pub enum WireError {
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::FrameTooLarge => f.write_str("IPC frame exceeds MAX_MESSAGE_BYTES"),
-            Self::StringTooLong => f.write_str("IPC string exceeds MAX_STRING_BYTES"),
+            Self::FrameTooLarge => f.write_str("IPC frame or message exceeds its maximum length"),
+            Self::StringTooLong => f.write_str("IPC string exceeds its maximum length"),
             Self::BlobTooLong => f.write_str("IPC blob exceeds its maximum length"),
             Self::UnexpectedEof => f.write_str("unexpected end of IPC frame"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported IPC protocol version {v}"),
@@ -1535,7 +1676,10 @@ mod tests {
                 view: view()?,
                 frame: frame()?,
             },
-            KernelToRenderer::DestroyView { view: view()? },
+            KernelToRenderer::DestroyView {
+                view: view()?,
+                keep_ring: true,
+            },
             KernelToRenderer::Accessibility {
                 view: view()?,
                 nav: NavId::new(3),
@@ -1614,12 +1758,13 @@ mod tests {
                 nav: NavId::new(3),
                 task: task()?,
                 request: 8,
-                url: "https://example.org/large".to_owned(),
+                url_bytes: 15,
                 html_bytes: 512 * 1024,
                 scroll_x: 0,
                 scroll_y: 120,
                 first_frame: 2,
             },
+            KernelToRenderer::BulkCommand { bytes: 300_000 },
         ];
 
         for msg in samples {
@@ -1634,6 +1779,14 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn renderer_messages_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let samples = vec![
+            RendererToKernel::BulkBegin {
+                request: 7,
+                bytes: 300_000,
+            },
+            RendererToKernel::BulkChunk {
+                request: 7,
+                bytes: vec![9; MAX_CHUNK_BYTES],
+            },
             RendererToKernel::HelloAck {
                 accepted_version: 2,
             },
@@ -1803,8 +1956,7 @@ mod tests {
                     focused_is_password: false,
                     focused_is_text_entry: true,
                     focused_is_editable: false,
-                    focused_value: "hello".to_owned(),
-                    selected_text: String::new(),
+                    has_selected_text: true,
                     selected_fragments: 0,
                     hovered_handle: None,
                     active_transitions: false,
@@ -1904,6 +2056,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_frames() {
+        let [low, high] = PROTOCOL_VERSION.to_le_bytes();
         assert_eq!(decode_kernel_message(&[]), Err(WireError::UnexpectedEof));
         assert_eq!(
             decode_kernel_message(&[99, 0, 11, 0]),
@@ -1912,11 +2065,11 @@ mod tests {
         // Current header with an unknown tag. A v1 header decodes only through
         // `decode_kernel_message_any`, which is the entry point peers use.
         assert_eq!(
-            decode_kernel_message(&[5, 0, 250]),
+            decode_kernel_message(&[low, high, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
-            decode_kernel_message_any(&[5, 0, 250]),
+            decode_kernel_message_any(&[low, high, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
@@ -1924,35 +2077,35 @@ mod tests {
             Err(WireError::UnsupportedVersion(7))
         );
         assert_eq!(
-            decode_kernel_message(&[5, 0, 11, 0, 0xFF]),
+            decode_kernel_message(&[low, high, 11, 0, 0xFF]),
             Err(WireError::TrailingBytes)
         );
         // Non-boolean byte for sandbox_enforced.
         assert_eq!(
-            decode_renderer_message(&[5, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
+            decode_renderer_message(&[low, high, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
             Err(WireError::UnknownVariant(2))
         );
         // Zero view id.
         assert_eq!(
             decode_kernel_message(&[
-                5, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
+                low, high, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
             ]),
             Err(WireError::InvalidDomainValue)
         );
         // An accessibility scan larger than the wire bound is refused before
         // any node is read.
-        let mut oversized = vec![5, 0, 21];
+        let mut oversized = vec![low, high, 21];
         oversized.extend_from_slice(&9_u64.to_le_bytes());
         oversized.extend_from_slice(&1_u64.to_le_bytes());
         oversized.extend_from_slice(&7_u64.to_le_bytes());
         oversized.extend_from_slice(
-            &u16::try_from(MAX_A11Y_NODES + 1)
-                .unwrap_or(u16::MAX)
+            &u32::try_from(MAX_A11Y_NODES + 1)
+                .unwrap_or(u32::MAX)
                 .to_le_bytes(),
         );
         assert_eq!(
             decode_renderer_message(&oversized),
-            Err(WireError::BlobTooLong)
+            Err(WireError::InvalidDomainValue)
         );
     }
 
@@ -2066,12 +2219,54 @@ mod tests {
                 nav: NavId::new(1),
                 task: TaskId::new(1).unwrap_or(TaskId(1)),
                 request: 1,
-                url: "https://a.test/".to_owned(),
-                html_bytes: u32::try_from(MAX_HTML_SHM_BYTES + 1).unwrap_or(u32::MAX),
+                url_bytes: 15,
+                html_bytes: u32::try_from(MAX_BULK_BYTES + 1).unwrap_or(u32::MAX),
                 scroll_x: 0,
                 scroll_y: 0,
                 first_frame: 1,
             }),
+            Err(WireError::BlobTooLong)
+        );
+    }
+
+    #[test]
+    fn bulk_messages_are_bounded_and_always_make_progress() {
+        let over = u32::try_from(MAX_BULK_BYTES + 1).unwrap_or(u32::MAX);
+        for (bytes, error) in [
+            (0, WireError::InvalidDomainValue),
+            (over, WireError::BlobTooLong),
+        ] {
+            assert_eq!(
+                encode_kernel_message(&KernelToRenderer::BulkCommand { bytes }),
+                Err(error)
+            );
+            assert_eq!(
+                encode_renderer_message(&RendererToKernel::BulkBegin { request: 1, bytes }),
+                Err(error)
+            );
+        }
+        for (len, error) in [
+            (0, WireError::InvalidDomainValue),
+            (MAX_CHUNK_BYTES + 1, WireError::BlobTooLong),
+        ] {
+            assert_eq!(
+                encode_renderer_message(&RendererToKernel::BulkChunk {
+                    request: 1,
+                    bytes: vec![0; len],
+                }),
+                Err(error)
+            );
+        }
+        // The same bounds hold for bytes a sender wrote by hand.
+        let mut forged = encode_renderer_message(&RendererToKernel::BulkBegin {
+            request: 1,
+            bytes: 1,
+        })
+        .unwrap_or_default();
+        let at = forged.len() - 4;
+        forged[at..].copy_from_slice(&over.to_le_bytes());
+        assert_eq!(
+            decode_renderer_message(&forged),
             Err(WireError::BlobTooLong)
         );
     }

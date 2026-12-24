@@ -75,7 +75,7 @@ pub(crate) fn open(
     let ours = Arc::new(ours);
     let revoker = Revoker(Arc::clone(&ours));
     let writer = KernelChannel::from_shared(Arc::clone(&ours));
-    let reader = KernelChannel::from_shared(Arc::clone(&ours));
+    let reader = KernelChannel::from_shared_keeping_fds(Arc::clone(&ours));
     let (events, arriving) = mpsc::channel();
     let (commands, said) = mpsc::sync_channel(COMMANDS_AHEAD);
     let shared = Shared::new(network, key, document, writer, events.clone());

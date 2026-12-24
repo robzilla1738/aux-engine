@@ -148,6 +148,52 @@ fn close_revokes_and_replace_mints_a_new_generation() {
 }
 
 #[test]
+fn numeric_document_ids_are_live_window_named_properties() {
+    const NAMED_HTML: &str = r#"<!doctype html><html><body>
+        <div id="0">zero</div>
+        <div id="123">one-two-three</div>
+        <div id="4294967294">edge</div>
+        <div id="4294967295">non-index</div>
+        <script>
+          window.__named = String(
+            window[0] === document.getElementById('0') && (0 in window)
+            && window[123] === document.getElementById('123') && (123 in window)
+            && window[4294967294] === document.getElementById('4294967294')
+            && (4294967294 in window)
+            && window[4294967295] === document.getElementById('4294967295')
+            && (4294967295 in window)
+            && window[7] === undefined && !(7 in window)
+          );
+        </script>
+    </body></html>"#;
+    let mut page = HostPage::open(false).expect("host page");
+    page.bind_surface(descriptor(320.0, 240.0, 2.0))
+        .expect("bind surface");
+    page.navigate_html("https://preview.test/named", NAMED_HTML)
+        .expect("navigate");
+    let report = page.run_scripts(&mut |_| None).expect("run scripts");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        page.evaluate("String(window.__named)").expect("eval"),
+        "true"
+    );
+    assert_eq!(
+        page.evaluate("String(window[123] === document.getElementById('123') && 123 in window)")
+            .expect("eval"),
+        "true"
+    );
+    page.evaluate("document.getElementById('0').id = 'renamed'")
+        .expect("rename");
+    assert_eq!(
+        page.evaluate(
+            "String(window[0] === undefined && !(0 in window) && window.renamed === document.getElementById('renamed'))"
+        )
+        .expect("eval"),
+        "true"
+    );
+}
+
+#[test]
 fn keyboard_and_ime_travel_through_the_contract() {
     let mut page = HostPage::open(false).expect("host page");
     page.bind_surface(descriptor(320.0, 240.0, 2.0))

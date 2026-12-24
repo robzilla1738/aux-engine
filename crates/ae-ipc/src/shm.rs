@@ -1,7 +1,8 @@
 //! Shared-memory frame rings (Tier 1).
 //!
 //! On Linux, rings use anonymous `memfd_create` descriptors sealed with
-//! `F_SEAL_SHRINK`, `F_SEAL_GROW`, and `F_SEAL_SEAL`. On macOS and other Unix
+//! `F_SEAL_GROW` and `F_SEAL_SEAL`, plus `F_SEAL_SHRINK` when this process goes
+//! on reading them and `F_SEAL_WRITE` when it only sends them. On macOS and other Unix
 //! targets, rings use mode-`0o600` POSIX shared memory with a 128-bit random
 //! name that is unlinked immediately upon creation; pending Mach memory entries
 //! in HOST-10b, descriptors are passed exclusively over `SCM_RIGHTS`.
@@ -78,6 +79,20 @@ pub struct Ring {
     fd: c_int,
     name: CString,
     writable: bool,
+}
+
+/// An object a peer was given to read. Dropping this releases its pages,
+/// whatever descriptors or mappings the peer still holds. Linux only: macOS
+/// cannot resize a shared-memory object, so there the pages last as long as
+/// the peer keeps them.
+#[derive(Debug)]
+pub struct Lent(Ring);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        // Refused on macOS; see the type.
+        let _ = set_size(self.0.fd, 0);
+    }
 }
 
 // SAFETY: `Ring` owns its mapping and descriptor; the mapping stays valid until
@@ -215,43 +230,10 @@ const CMSG_LEN_RIGHTS: usize = 16;
 /// `CMSG_LEN(sizeof(int))`: header plus one descriptor.
 #[cfg(target_os = "linux")]
 const CMSG_LEN_RIGHTS: usize = 20;
-/// Same value as `u64` for writing the platform-sized length prefix.
-#[cfg(not(target_os = "linux"))]
-const CMSG_LEN_RIGHTS_U64: u64 = 16;
-/// Same value as `u64` for writing the platform-sized length prefix.
-#[cfg(target_os = "linux")]
-const CMSG_LEN_RIGHTS_U64: u64 = 20;
 const CMSG_LEVEL_OFFSET: usize = CMSG_LEN_BYTES;
 const CMSG_TYPE_OFFSET: usize = CMSG_LEN_BYTES + 4;
 const CMSG_DATA_OFFSET: usize = CMSG_TYPE_OFFSET + 4;
-/// Room for every descriptor one message may carry (Linux `SCM_MAX_FD` is
-/// 253): one that did not fit would stay open in this process, unnamed.
-const CMSG_SPACE_BYTES: usize = 1032;
-const _: () = assert!(CMSG_LEN_RIGHTS <= CMSG_SPACE_BYTES);
-/// [`CMSG_SPACE_BYTES`] as the platform's `msg_controllen`.
-#[cfg(target_os = "linux")]
-const CMSG_SPACE_RECEIVE: ControlLen = CMSG_SPACE_BYTES;
-/// [`CMSG_SPACE_BYTES`] as the platform's `msg_controllen`.
-#[cfg(not(target_os = "linux"))]
-const CMSG_SPACE_RECEIVE: ControlLen = 1032;
-
-/// `CMSG_SPACE` for a `cmsg_len` holding `fd_count` descriptors.
-///
-/// Darwin aligns the 12-byte header and 4-byte descriptors to 4 bytes; Linux
-/// aligns its 16-byte header and 4-byte descriptors to `size_t` (8 bytes).
-#[cfg(not(target_os = "linux"))]
-fn cmsg_space_for_fds(fd_count: usize) -> ControlLen {
-    let raw = CMSG_DATA_OFFSET.saturating_add(4_usize.saturating_mul(fd_count));
-    let aligned = raw.saturating_add(3) & !3;
-    u32::try_from(aligned).unwrap_or(u32::MAX)
-}
-
-/// `CMSG_SPACE` for a `cmsg_len` holding `fd_count` descriptors.
-#[cfg(target_os = "linux")]
-fn cmsg_space_for_fds(fd_count: usize) -> ControlLen {
-    let raw = CMSG_DATA_OFFSET.saturating_add(4_usize.saturating_mul(fd_count));
-    raw.saturating_add(7) & !7
-}
+const CMSG_RECEIVE_BYTES: usize = 2048;
 
 /// Sends `payload` with `fd` attached as `SCM_RIGHTS`.
 ///
@@ -265,7 +247,7 @@ pub fn send_fd(
     send_fds(stream, payload, &[fd])
 }
 
-/// [`send_fd`] with one or two descriptors in the message.
+/// [`send_fd`] with any number of descriptors on the one message.
 pub(crate) fn send_fds(
     stream: &std::os::unix::net::UnixStream,
     payload: &[u8],
@@ -276,42 +258,30 @@ pub(crate) fn send_fds(
         let mut writer = stream;
         return writer.write_all(payload).map_err(IpcError::from);
     }
-    let max_fds = (CMSG_SPACE_BYTES - CMSG_DATA_OFFSET) / 4;
-    if fds.len() > max_fds {
-        return Err(IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)));
-    }
+    let too_long = || IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput));
     let mut iov = IoVec {
         base: payload.as_ptr().cast_mut().cast::<c_void>(),
         len: payload.len(),
     };
-    let mut control = [0_u8; CMSG_SPACE_BYTES];
-    let length = CMSG_LEN_RIGHTS_U64 + 4 * (fds.len() as u64 - 1);
-    let controllen = cmsg_space_for_fds(fds.len());
-    if control_len_usize(controllen) > CMSG_SPACE_BYTES {
-        return Err(IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)));
-    }
+    let data: Vec<u8> = fds.iter().flat_map(|fd| fd.to_le_bytes()).collect();
+    let length = CMSG_DATA_OFFSET + data.len();
+    let mut control = vec![0_u8; length.next_multiple_of(CMSG_LEN_BYTES)];
+    let length = u64::try_from(length).map_err(|_| too_long())?;
     control[..CMSG_LEN_BYTES].copy_from_slice(&length.to_le_bytes()[..CMSG_LEN_BYTES]);
     control[CMSG_LEVEL_OFFSET..CMSG_LEVEL_OFFSET + 4].copy_from_slice(&SOL_SOCKET.to_le_bytes());
     control[CMSG_TYPE_OFFSET..CMSG_TYPE_OFFSET + 4].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
-    for (slot, fd) in control[CMSG_DATA_OFFSET..]
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(fds)
-    {
-        *slot = fd.to_le_bytes();
-    }
+    control[CMSG_DATA_OFFSET..CMSG_DATA_OFFSET + data.len()].copy_from_slice(&data);
     let msg = MsgHdr {
         name: ptr::null_mut(),
         namelen: 0,
         iov: &raw mut iov,
         iovlen: 1,
         control: control.as_mut_ptr().cast::<c_void>(),
-        controllen,
+        controllen: ControlLen::try_from(control.len()).map_err(|_| too_long())?,
         flags: 0,
     };
     // SAFETY: `msg` describes one live iovec and a control buffer of the declared
-    // length; the descriptor is valid for the duration of the call.
+    // length; the descriptors are valid for the duration of the call.
     let written = unsafe { sendmsg(fd_of(stream), &raw const msg, 0) };
     if written < 0 {
         return Err(IpcError::from(io::Error::last_os_error()));
@@ -319,14 +289,14 @@ pub(crate) fn send_fds(
     Ok(())
 }
 
-/// Receives `payload` and the descriptors that came with it, non-blocking. The
-/// caller owns every one returned.
+/// Receives `payload` and the descriptors that came with it, non-blocking.
 ///
-/// Returns the byte count (possibly 0) and the descriptors.
+/// Returns the byte count (possibly 0) and every descriptor this process was
+/// given: the caller owns them all.
 ///
 /// # Errors
 /// Returns [`IpcError::Io`] on failure; `Timeout` when nothing is readable.
-pub fn recv_fds(
+pub fn recv_fd(
     stream: &std::os::unix::net::UnixStream,
     payload: &mut [u8],
 ) -> Result<(usize, Vec<std::os::fd::RawFd>), IpcError> {
@@ -334,14 +304,16 @@ pub fn recv_fds(
         base: payload.as_mut_ptr().cast::<c_void>(),
         len: payload.len(),
     };
-    let mut control = [0_u8; CMSG_SPACE_BYTES];
+    // Room for more descriptors than one message can carry, so that none is
+    // installed without being returned.
+    let mut control = [0_u8; CMSG_RECEIVE_BYTES];
     let mut msg = MsgHdr {
         name: ptr::null_mut(),
         namelen: 0,
         iov: &raw mut iov,
         iovlen: 1,
         control: control.as_mut_ptr().cast::<c_void>(),
-        controllen: CMSG_SPACE_RECEIVE,
+        controllen: ControlLen::try_from(CMSG_RECEIVE_BYTES).unwrap_or_default(),
         flags: 0,
     };
     // SAFETY: `msg` points at a live iovec and a control buffer of the declared
@@ -351,11 +323,11 @@ pub fn recv_fds(
         return Err(IpcError::from(io::Error::last_os_error()));
     }
     let mut received = Vec::new();
-    let filled = control_len_usize(msg.controllen);
+    let filled = control_len_usize(msg.controllen).min(control.len());
     if filled >= CMSG_LEN_RIGHTS {
         // The kernel reported at least one complete cmsg; validate the header
-        // and adopt its descriptor from the platform's data offset.
-        let cmsg_len = read_cmsg_len(&control);
+        // and adopt its descriptors from the platform's data offset.
+        let cmsg_len = usize::try_from(read_cmsg_len(&control)).unwrap_or(usize::MAX);
         let level = i32::from_le_bytes(
             control[CMSG_LEVEL_OFFSET..CMSG_LEVEL_OFFSET + 4]
                 .try_into()
@@ -366,18 +338,15 @@ pub fn recv_fds(
                 .try_into()
                 .unwrap_or([0; 4]),
         );
-        if cmsg_len >= CMSG_LEN_RIGHTS_U64
-            && usize::try_from(cmsg_len).unwrap_or(usize::MAX) <= filled
-            && level == SOL_SOCKET
-            && kind == SCM_RIGHTS
-        {
-            let length = usize::try_from(cmsg_len).unwrap_or(0);
-            received = control[CMSG_DATA_OFFSET..length]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|fd| c_int::from_le_bytes(*fd))
-                .collect();
+        if cmsg_len >= CMSG_LEN_RIGHTS && level == SOL_SOCKET && kind == SCM_RIGHTS {
+            let data = control.get(CMSG_DATA_OFFSET..cmsg_len.min(filled));
+            received.extend(
+                data.unwrap_or_default()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| c_int::from_le_bytes(*bytes)),
+            );
         }
     }
     Ok((usize::try_from(read).unwrap_or(0), received))
@@ -446,9 +415,47 @@ fn random_shm_name() -> Result<CString, IpcError> {
     CString::new(out).map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))
 }
 
+/// Sizes the object behind `fd`.
+fn set_size(fd: c_int, len: usize) -> Result<(), IpcError> {
+    // SAFETY: the caller holds `fd` open for the duration of the call.
+    let rc = unsafe { ftruncate(fd, i64::try_from(len).unwrap_or(i64::MAX)) };
+    if rc < 0 {
+        return Err(IpcError::from(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Applies the read-only seals once no writable mapping is left.
+///
+/// A thread that forks while the object is being filled gives the child a copy
+/// of the writable mapping, and the kernel answers `EBUSY` until that child
+/// executes or exits. This process has already unmapped, so no later fork can
+/// take another copy and the wait ends.
+#[cfg(target_os = "linux")]
+fn seal_readonly_memfd(fd: c_int) -> Result<(), IpcError> {
+    let started = std::time::Instant::now();
+    loop {
+        match seal_memfd(fd, true) {
+            Err(IpcError::Io(error))
+                if error.kind() == io::ErrorKind::ResourceBusy
+                    && started.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            sealed => return sealed,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn seal_memfd(fd: c_int, readonly: bool) -> Result<(), IpcError> {
-    let seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL | if readonly { F_SEAL_WRITE } else { 0 };
+    // An object that is only sent can be shrunk later, to release it.
+    let held = if readonly {
+        F_SEAL_WRITE
+    } else {
+        F_SEAL_SHRINK
+    };
+    let seals = F_SEAL_GROW | F_SEAL_SEAL | held;
     // SAFETY: `fd` is a live descriptor created with `MFD_ALLOW_SEALING`;
     // `F_ADD_SEALS` accepts one `c_int` seal bitmask.
     let rc = unsafe { fcntl(fd, F_ADD_SEALS, seals) };
@@ -531,9 +538,22 @@ impl Ring {
     ///
     /// # Errors
     /// Returns [`IpcError::Io`] when creation, sealing, or mapping fails.
-    pub fn create_readonly(_name_seed: &str, bytes: &[u8]) -> Result<Self, IpcError> {
+    pub fn create_readonly(name_seed: &str, bytes: &[u8]) -> Result<Self, IpcError> {
+        Self::create_readonly_from(name_seed, &[bytes])
+    }
+
+    /// [`Self::create_readonly`] over the concatenation of `parts`.
+    ///
+    /// # Errors
+    /// Returns [`IpcError`] when the object cannot be created, sized, mapped, or
+    /// sealed.
+    pub fn create_readonly_from(_name_seed: &str, parts: &[&[u8]]) -> Result<Self, IpcError> {
+        let slot_bytes = parts
+            .iter()
+            .try_fold(0_usize, |sum, part| sum.checked_add(part.len()))
+            .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
         let len = HEADER_BYTES
-            .checked_add(bytes.len())
+            .checked_add(slot_bytes)
             .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
         let (fd, name) = create_shm_fd()?;
         let mut ring = Self {
@@ -543,15 +563,28 @@ impl Ring {
             name,
             writable: true,
         };
-        ring.map(bytes.len())?;
-        ring.slot_mut()?.copy_from_slice(bytes);
+        ring.map(slot_bytes)?;
+        let mut rest = ring.slot_mut()?;
+        for part in parts {
+            let (head, tail) = rest.split_at_mut(part.len());
+            head.copy_from_slice(part);
+            rest = tail;
+        }
         // Tear down the writable mapping before applying `F_SEAL_WRITE` on Linux.
         ring.release(false);
         ring.writable = false;
         #[cfg(target_os = "linux")]
-        seal_memfd(ring.fd, true)?;
-        ring.map(bytes.len())?;
+        seal_readonly_memfd(ring.fd)?;
+        ring.map(slot_bytes)?;
         Ok(ring)
+    }
+
+    /// Unmaps an object this process only sends, keeping the means to release
+    /// its pages.
+    #[must_use]
+    pub fn lend(mut self) -> Lent {
+        self.release(false);
+        Lent(self)
     }
 
     /// Writable slot capacity in bytes, excluding the header.
@@ -614,11 +647,7 @@ impl Ring {
 
     fn map(&mut self, slot_bytes: usize) -> Result<(), IpcError> {
         if self.writable {
-            // SAFETY: `self.fd` is a live shm descriptor created by `create`.
-            let rc = unsafe { ftruncate(self.fd, i64::try_from(self.len).unwrap_or(i64::MAX)) };
-            if rc < 0 {
-                return Err(IpcError::from(io::Error::last_os_error()));
-            }
+            set_size(self.fd, self.len)?;
         }
         let prot = if self.writable {
             PROT_READ | PROT_WRITE

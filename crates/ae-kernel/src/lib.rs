@@ -29,12 +29,15 @@ use ae_url::UrlError;
 
 mod assign;
 mod browser;
+mod bulk;
 pub mod decoder;
 mod frame;
 pub mod gpu_service;
 mod history;
 mod inbound;
 mod partition;
+#[cfg(test)]
+mod peer_tests;
 mod session;
 pub mod storage_proc;
 mod trace;
@@ -42,14 +45,16 @@ mod view;
 
 pub use ae_ipc_schema::{
     A11yNode, ActivationResult, ActivationTarget, DocumentState, DomOp, DomResult, EditableOp,
-    FocusAction, FocusStop, GeometryQuery, GeometryReport, ImeKind, KeyKind, PendingNavigation,
-    PointerKind, SelectionOp, SelectionReport,
+    FocusAction, FocusStop, GeometryQuery, GeometryReport, ImeKind, KeyKind, MAX_BULK_BYTES,
+    PendingNavigation, PointerKind, SelectionOp, SelectionReport, TextSource,
 };
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
 pub use browser::{
     BrowserKernel, BrowserKernelStats, KernelServices, MemoryPressure, SparePolicy, TabId, TabInfo,
     TabRegistration,
 };
+#[cfg(feature = "fuzzing")]
+pub use bulk::fuzz_bulk_ledger;
 pub use decoder::{
     DEFAULT_DECODER_OUTPUT_BYTES, DecodedImage, DecodedPdfPage, DecoderError, DecoderErrorCode,
     DecoderRequest, DecoderResponse, DecoderRole, DecoderService, DecoderStats, FontInfo,
@@ -86,6 +91,10 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Replies kept while the kernel waits for one particular answer. A renderer
 /// that sends more than this instead of the answer has broken the protocol.
 const MAX_EARLY_REPLIES: usize = 4096;
+
+/// Longest one non-blocking poll spends collecting a streamed answer, so a
+/// large one never holds up the caller's other tabs.
+const MAX_POLL_TIME: Duration = Duration::from_millis(50);
 
 /// Errors produced by kernel process lifecycle operations.
 #[derive(Debug)]
@@ -347,8 +356,11 @@ pub struct RendererHandle {
     /// Shared-memory frame ring per view, once attached.
     rings: HashMap<ViewId, RingState>,
     /// Replies to other requests that arrived while the kernel waited for the
-    /// answer to an attach, oldest first. Every later read takes them first.
-    early: VecDeque<RendererToKernel>,
+    /// answer to an attach, oldest first, with their encoded lengths. Every
+    /// later read takes them first.
+    early: VecDeque<(RendererToKernel, usize)>,
+    /// Large messages in flight in either direction.
+    bulk: bulk::BulkLedger,
 }
 
 /// One attached ring plus the frame buffer its damage is applied to.
@@ -437,10 +449,94 @@ impl RendererHandle {
 
     /// Writes one command without waiting for the reply.
     ///
+    /// A command longer than [`ae_ipc_schema::MAX_HTML_BYTES`] crosses in sealed
+    /// shared memory, charged to this renderer until it answers.
+    ///
     /// # Errors
-    /// Returns [`KernelError`] when the command cannot be encoded or written.
+    /// Returns [`KernelError`] when the command cannot be encoded or written, or
+    /// [`KernelError::QueueFull`] when the renderer holds too many unanswered
+    /// bytes already.
     pub fn send(&mut self, msg: &KernelToRenderer) -> Result<(), KernelError> {
-        Ok(self.channel.send(msg)?)
+        let payload = ae_ipc_schema::encode_kernel_message(msg).map_err(IpcError::from)?;
+        if payload.len() <= ae_ipc_schema::MAX_HTML_BYTES {
+            self.channel.send_raw(&payload)?;
+            self.bulk.sent(msg, None);
+            return Ok(());
+        }
+        self.bulk.admit(payload.len())?;
+        let (announcement, ring) = ae_ipc::seal_bulk_command(&payload)?;
+        self.channel.send_with_fd(&announcement, ring.raw_fd())?;
+        self.bulk.sent(msg, Some((ring, payload.len())));
+        Ok(())
+    }
+
+    /// Reads the next whole message, waiting up to `deadline` for it.
+    ///
+    /// A streamed answer keeps its progress when the deadline expires. A
+    /// renderer that breaks the stream rules is terminated.
+    fn receive(&mut self, deadline: Duration) -> Result<RendererToKernel, KernelError> {
+        Ok(self.receive_sized(deadline)?.0)
+    }
+
+    /// [`Self::receive`] with the encoded length of the message.
+    fn receive_sized(
+        &mut self,
+        deadline: Duration,
+    ) -> Result<(RendererToKernel, usize), KernelError> {
+        if let Some(message) = self.early.pop_front() {
+            return Ok(message);
+        }
+        self.receive_wire_sized(deadline)
+    }
+
+    /// Reads the next complete message from the wire, passing streamed answers
+    /// through the bulk ledger first.
+    fn receive_wire_sized(
+        &mut self,
+        deadline: Duration,
+    ) -> Result<(RendererToKernel, usize), KernelError> {
+        let started = Instant::now();
+        let mut remaining = deadline;
+        while !remaining.is_zero() {
+            let frame = match self.channel.recv_raw_within(remaining) {
+                Ok(frame) => frame,
+                Err(err) => return Err(self.read_failed(err)),
+            };
+            if let Some(message) = self.admit_answer(&frame)? {
+                return Ok(message);
+            }
+            remaining = deadline.saturating_sub(started.elapsed());
+        }
+        self.bulk.expire(Instant::now());
+        Err(KernelError::Timeout)
+    }
+
+    /// Frees what a read that failed leaves nobody to finish.
+    fn read_failed(&mut self, err: IpcError) -> KernelError {
+        if matches!(err, IpcError::Timeout) {
+            self.bulk.expire(Instant::now());
+        } else {
+            self.release();
+        }
+        KernelError::from(err)
+    }
+
+    /// Releases what the kernel holds for a renderer that is gone.
+    fn release(&mut self) {
+        self.bulk.release();
+        self.rings.clear();
+        self.early.clear();
+    }
+
+    /// Decodes one inbound frame and passes it through the bulk ledger.
+    fn admit_answer(
+        &mut self,
+        frame: &[u8],
+    ) -> Result<Option<(RendererToKernel, usize)>, KernelError> {
+        let message = ae_ipc_schema::decode_renderer_message(frame).map_err(IpcError::from)?;
+        self.bulk
+            .receive(message, frame.len())
+            .inspect_err(|_| self.kill_and_reap())
     }
 
     /// Delivers a host-brokered `AEFB` font bundle over a read-only sealed SHM
@@ -482,11 +578,12 @@ impl RendererHandle {
     }
 
     /// Sends `LoadDocument` inline when `html` fits [`ae_ipc_schema::MAX_HTML_BYTES`],
-    /// or over a read-only sealed SHM buffer (`LoadDocumentShm`) otherwise (`R03`).
+    /// or the URL and markup over a read-only sealed SHM buffer
+    /// (`LoadDocumentShm`) otherwise (`R03`).
     ///
     /// # Errors
-    /// Returns [`KernelError`] if `html` exceeds [`ae_ipc_schema::MAX_HTML_SHM_BYTES`]
-    /// or transport fails.
+    /// Returns [`KernelError`] if `html` exceeds [`ae_ipc_schema::MAX_BULK_BYTES`],
+    /// the renderer holds too many unanswered bytes, or transport fails.
     #[allow(clippy::too_many_arguments)]
     pub fn send_load_document(
         &mut self,
@@ -513,27 +610,29 @@ impl RendererHandle {
                 first_frame,
             });
         }
-        if html.len() > ae_ipc_schema::MAX_HTML_SHM_BYTES {
-            return Err(KernelError::Inbound("HTML payload exceeds 32 MiB"));
-        }
-        let html_bytes =
-            u32::try_from(html.len()).map_err(|_| KernelError::Inbound("HTML length overflow"))?;
-        let ring = ae_ipc::shm::Ring::create_readonly("ae-html", html.as_bytes())
-            .map_err(|_| KernelError::Inbound("HTML SHM create failed"))?;
-        self.channel.send_with_fd(
-            &KernelToRenderer::LoadDocumentShm {
-                view,
-                nav,
-                task,
-                request,
-                url: url.to_owned(),
-                html_bytes,
-                scroll_x,
-                scroll_y,
-                first_frame,
-            },
-            ring.raw_fd(),
-        )?;
+        let length = |text: &str| {
+            u32::try_from(text.len()).map_err(|_| KernelError::Inbound("document length overflow"))
+        };
+        let message = KernelToRenderer::LoadDocumentShm {
+            view,
+            nav,
+            task,
+            request,
+            url_bytes: length(url)?,
+            html_bytes: length(html)?,
+            scroll_x,
+            scroll_y,
+            first_frame,
+        };
+        // Encoding checks both lengths before any memory is created for them.
+        let payload = ae_ipc_schema::encode_kernel_message(&message).map_err(IpcError::from)?;
+        let shared_bytes = url.len().saturating_add(html.len());
+        self.bulk.admit(shared_bytes)?;
+        let ring =
+            ae_ipc::shm::Ring::create_readonly_from("ae-html", &[url.as_bytes(), html.as_bytes()])
+                .map_err(|_| KernelError::Inbound("HTML SHM create failed"))?;
+        self.channel.send_raw_with_fd(&payload, ring.raw_fd())?;
+        self.bulk.sent(&message, Some((ring, shared_bytes)));
         Ok(())
     }
 
@@ -542,14 +641,30 @@ impl RendererHandle {
     /// # Errors
     /// Returns [`KernelError`] on a transport failure.
     pub fn try_take(&mut self) -> Result<Option<RendererToKernel>, KernelError> {
+        Ok(self.try_take_sized()?.map(|(message, _)| message))
+    }
+
+    /// [`Self::try_take`] with the encoded length of the message.
+    fn try_take_sized(&mut self) -> Result<Option<(RendererToKernel, usize)>, KernelError> {
         if let Some(message) = self.early.pop_front() {
             return Ok(Some(message));
         }
-        match self.channel.try_recv() {
-            Ok(message) => Ok(message),
-            Err(IpcError::Timeout) => Ok(None),
-            Err(err) => Err(KernelError::from(err)),
+        let started = Instant::now();
+        while started.elapsed() < MAX_POLL_TIME {
+            match self.channel.recv_raw_within(ae_ipc::PROBE_DEADLINE) {
+                Ok(frame) => {
+                    if let Some(message) = self.admit_answer(&frame)? {
+                        return Ok(Some(message));
+                    }
+                }
+                Err(err) => {
+                    let timed_out = matches!(err, IpcError::Timeout);
+                    let err = self.read_failed(err);
+                    return if timed_out { Ok(None) } else { Err(err) };
+                }
+            }
         }
+        Ok(None)
     }
 
     /// Blocks until the child produces one reply or `deadline` expires.
@@ -560,32 +675,21 @@ impl RendererHandle {
     ///
     /// # Errors
     /// Returns [`KernelError`] on a transport failure.
-    fn take_within(&mut self, deadline: Duration) -> Result<Option<RendererToKernel>, KernelError> {
-        if let Some(message) = self.early.pop_front() {
-            return Ok(Some(message));
-        }
+    fn take_within(
+        &mut self,
+        deadline: Duration,
+    ) -> Result<Option<(RendererToKernel, usize)>, KernelError> {
         let deadline = deadline.max(ae_ipc::PROBE_DEADLINE);
-        match self.channel.recv_within(deadline) {
+        match self.receive_sized(deadline) {
             Ok(message) => Ok(Some(message)),
-            Err(IpcError::Timeout) => Ok(None),
-            Err(err) => Err(KernelError::from(err)),
-        }
-    }
-
-    /// The oldest unread message, waiting up to `deadline` for one.
-    fn next_within(&mut self, deadline: Duration) -> Result<RendererToKernel, KernelError> {
-        match self.early.pop_front() {
-            Some(message) => Ok(message),
-            None => Ok(self.channel.recv_within(deadline)?),
+            Err(KernelError::Timeout) => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
     /// Reads one message with a deadline, for the lifecycle handshakes.
     fn read_any(&mut self, deadline: Duration) -> Result<RendererToKernel, KernelError> {
-        match self.channel.recv_within(deadline) {
-            Ok(message) => Ok(message),
-            Err(err) => Err(KernelError::from(err)),
-        }
+        self.receive(deadline)
     }
 
     /// Drops a view generation in the renderer (fire and forget, idempotent).
@@ -594,7 +698,23 @@ impl RendererHandle {
     /// Returns [`KernelError`] when the command cannot be written.
     pub fn destroy_view(&mut self, view: ViewId) -> Result<(), KernelError> {
         // The ring stays mapped: the view id survives the document swap.
-        Ok(self.channel.send(&KernelToRenderer::DestroyView { view })?)
+        self.drop_view(view, true)
+    }
+
+    /// [`Self::destroy_view`] for a view that will have no further document:
+    /// its frame ring goes too, here and in the renderer.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the command cannot be written.
+    pub fn close_view(&mut self, view: ViewId) -> Result<(), KernelError> {
+        self.rings.remove(&view);
+        self.drop_view(view, false)
+    }
+
+    fn drop_view(&mut self, view: ViewId, keep_ring: bool) -> Result<(), KernelError> {
+        self.bulk.forget_view(view);
+        let message = KernelToRenderer::DestroyView { view, keep_ring };
+        Ok(self.channel.send(&message)?)
     }
 
     /// Cancels a task without waiting for its outcome.
@@ -602,6 +722,7 @@ impl RendererHandle {
     /// # Errors
     /// Returns [`KernelError`] when the command cannot be written.
     pub fn cancel(&mut self, task: TaskId) -> Result<(), KernelError> {
+        self.bulk.cancel(task);
         Ok(self.channel.send(&KernelToRenderer::Cancel { task })?)
     }
 
@@ -621,7 +742,7 @@ impl RendererHandle {
             if remaining.is_zero() {
                 return Err(KernelError::Timeout);
             }
-            match self.next_within(remaining)? {
+            match self.receive(remaining)? {
                 RendererToKernel::FrameReady {
                     view,
                     nav,
@@ -697,12 +818,8 @@ impl RendererHandle {
         deadline: Duration,
         expect: &Expect,
     ) -> Result<InboundFrame, KernelError> {
-        let (early, channel) = (&mut self.early, &mut self.channel);
         Self::finish_assembly_with(assembly, deadline, expect, |remaining| {
-            match early.pop_front() {
-                Some(message) => Ok(message),
-                None => Ok(channel.recv_within(remaining)?),
-            }
+            self.receive(remaining)
         })
     }
 
@@ -804,9 +921,11 @@ impl RendererHandle {
             if remaining.is_zero() {
                 return Err(KernelError::Timeout);
             }
-            match self.channel.recv_within(remaining)? {
+            let (message, wire_bytes) = self.receive_wire_sized(remaining)?;
+            match message {
                 RendererToKernel::RingAttached { .. } => return Ok(true),
-                RendererToKernel::RingFailed { .. } => {
+                RendererToKernel::RingFailed { detail, .. } => {
+                    let _ = detail;
                     self.rings.remove(&view);
                     return Ok(false);
                 }
@@ -819,7 +938,7 @@ impl RendererHandle {
                     if self.early.len() >= MAX_EARLY_REPLIES {
                         return Err(KernelError::ProtocolViolation("expected a ring answer"));
                     }
-                    self.early.push_back(other);
+                    self.early.push_back((other, wire_bytes));
                 }
             }
         }
@@ -976,9 +1095,11 @@ impl RendererHandle {
             if remaining.is_zero() {
                 return Err(KernelError::Timeout);
             }
-            match self.channel.recv_within(remaining) {
-                Err(IpcError::Timeout) | Ok(RendererToKernel::FrameReady { .. }) => return Ok(()),
-                Err(err) => return Err(KernelError::from(err)),
+            match self.receive(remaining) {
+                Err(KernelError::Timeout) | Ok(RendererToKernel::FrameReady { .. }) => {
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
                 Ok(RendererToKernel::FrameHeader { chunks, .. }) => chunks_left = Some(chunks),
                 Ok(RendererToKernel::FrameChunk { .. }) => match chunks_left {
                     Some(left) => chunks_left = Some(left.saturating_sub(1)),
@@ -1080,6 +1201,7 @@ impl RendererHandle {
     }
 
     fn kill_and_reap(&mut self) {
+        self.release();
         match &mut self.endpoint {
             RendererEndpoint::Child(child) => {
                 // Waits for the worker's socket end of file so a replacement
@@ -1268,6 +1390,7 @@ impl RendererPool {
                     pending_reply: false,
                     rings: HashMap::new(),
                     early: VecDeque::new(),
+                    bulk: bulk::BulkLedger::default(),
                 };
                 handle.kill_and_reap();
                 return Err(err);
@@ -1288,6 +1411,7 @@ impl RendererPool {
             pending_reply: false,
             rings: HashMap::new(),
             early: VecDeque::new(),
+            bulk: bulk::BulkLedger::default(),
         };
 
         match handle.channel.recv_within(HANDSHAKE_TIMEOUT) {
@@ -1754,8 +1878,7 @@ fn stub_dom_result(op: &ae_ipc_schema::DomOp) -> ae_ipc_schema::DomResult {
             focused_is_password: false,
             focused_is_text_entry: false,
             focused_is_editable: false,
-            focused_value: String::new(),
-            selected_text: String::new(),
+            has_selected_text: false,
             selected_fragments: 0,
             hovered_handle: None,
             active_transitions: false,
@@ -1785,7 +1908,7 @@ fn stub_dom_result(op: &ae_ipc_schema::DomOp) -> ae_ipc_schema::DomResult {
             focused: None,
             focused_id: String::new(),
         },
-        DomOp::Editable(_) => DomResult::Text {
+        DomOp::Editable(_) | DomOp::ReadText(_) => DomResult::Text {
             text: "stub".to_owned(),
         },
         DomOp::ControlWrite { .. } => DomResult::Ack { changed: true },

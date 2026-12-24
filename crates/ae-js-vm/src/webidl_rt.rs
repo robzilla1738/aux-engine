@@ -63,12 +63,39 @@ pub(crate) fn install_interface_ops<'gc>(
     bindings: &[(&str, u32)],
 ) -> Result<(), GcError> {
     for &(name, id) in bindings {
-        let length = find_op(spec, name, false).map_or(0, |op| op.length as u32);
+        let length = operation_length(spec, name).unwrap_or(0);
         let func = make_fn(scope, name, length, id, function_proto, false)?;
         def_gc(scope, proto, name, func, true, true, true)?;
     }
     Ok(())
 }
+
+/// Web IDL `length` of an instance operation reached through `spec` or one of
+/// the interfaces it inherits from.
+///
+/// Spec: WHATWG Web IDL §3.7.4.
+fn operation_length(spec: &InterfaceSpec, name: &str) -> Option<u32> {
+    let mut current = Some(spec);
+    while let Some(spec) = current {
+        if let Some(op) = find_op(spec, name, false) {
+            return Some(op.length as u32);
+        }
+        current = spec.inherits.and_then(crate::bindings::lookup_interface);
+    }
+    ENGINE_EXTENSION_OPS
+        .iter()
+        .find(|(interface, operation, _)| *interface == spec.name && *operation == name)
+        .map(|(_, _, length)| *length)
+}
+
+/// Operations the engine exposes on an interface beyond its generated webref
+/// descriptor, with the Web IDL lengths they carry.
+const ENGINE_EXTENSION_OPS: &[(&str, &str, u32)] = &[
+    // `Document.createDocumentType(name, publicId, systemId)`.
+    ("Document", "createDocumentType", 3),
+    // Element-scoped `getElementById`, a descendant-only lookup.
+    ("Element", "getElementById", 1),
+];
 
 /// Installs a generated interface object (constructible or non-constructible)
 /// with `spec.name` and `spec.ctor_length`.

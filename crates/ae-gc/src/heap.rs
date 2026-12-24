@@ -240,6 +240,13 @@ pub struct GcHeap {
     pause_stats: PauseStats,
     major_pause_stats: PauseStats,
     pending_major_sweep: Option<PendingMajorSweep>,
+    /// Old-space blocks the last sweep chose to compact. They take no new
+    /// allocations while they wait here.
+    pending_compaction: Vec<u32>,
+    /// A [`GcScope`] exists.
+    in_mutation_epoch: bool,
+    /// Advances at every step that moves cells.
+    relocation_epoch: u64,
     remark_scratch: RemarkScratch,
     minor_scratch: MinorScratch,
     /// Whether every scavenge first proves the remembered set complete by reading all of old
@@ -346,6 +353,9 @@ impl GcHeap {
             pause_stats: PauseStats::new(),
             major_pause_stats: PauseStats::new(),
             pending_major_sweep: None,
+            pending_compaction: Vec::new(),
+            in_mutation_epoch: false,
+            relocation_epoch: 1,
             remark_scratch: RemarkScratch::default(),
             minor_scratch: MinorScratch::default(),
             verify_remembered_set: cfg!(debug_assertions),
@@ -367,6 +377,7 @@ impl GcHeap {
     /// `Gc<'gc, T>` invariantly bound to this epoch, so it cannot be returned or stored across
     /// a safepoint. Use [`GcScope::root`] for persistent cross-safepoint ownership.
     pub fn mutate<R>(&mut self, f: impl for<'gc> FnOnce(GcScope<'gc>) -> R) -> R {
+        self.in_mutation_epoch = true;
         let epoch = MutationEpoch(self);
         let scope = GcScope {
             heap: &mut *epoch.0,
@@ -636,6 +647,20 @@ impl GcHeap {
         self.pending_major_sweep.is_some()
     }
 
+    /// Returns `true` when a finished sweep chose old-space blocks that still wait for
+    /// [`GcHeap::compact_old_space`], because a scavenge inside a scope finished it.
+    #[must_use]
+    pub fn is_compaction_pending(&self) -> bool {
+        !self.pending_compaction.is_empty()
+    }
+
+    /// Advances at every step that moves cells. A cache keyed by cell address is
+    /// valid only while this is unchanged.
+    #[must_use]
+    pub const fn relocation_epoch(&self) -> u64 {
+        self.relocation_epoch
+    }
+
     /// Point-in-time heap telemetry.
     #[must_use]
     pub fn stats(&self) -> GcHeapStats {
@@ -717,7 +742,7 @@ impl GcHeap {
                 "major SATB cycle already active",
             ));
         }
-        if self.pending_major_sweep.is_some() {
+        if self.is_major_sweep_pending() || self.is_compaction_pending() {
             self.sweep_major()?;
         }
 
@@ -991,6 +1016,22 @@ impl GcHeap {
         &mut self,
         max_cells: usize,
     ) -> Result<(bool, MajorSweepStats), GcError> {
+        let (finished, mut stats) = self.free_dead_cells(max_cells)?;
+        if finished {
+            let moved = self.compact_old_space()?;
+            stats.evacuated_blocks = moved.evacuated_blocks;
+            stats.evacuated_objects = moved.evacuated_objects;
+            stats.duration_ns = stats.duration_ns.saturating_add(moved.duration_ns);
+        }
+        Ok((finished, stats))
+    }
+
+    /// The part of the lazy sweep that moves nothing: frees at most `max_cells` dead
+    /// objects and, after the last one, classifies the Immix blocks and releases empty
+    /// pages. The blocks chosen for compaction wait in `pending_compaction`.
+    ///
+    /// This is the only sweep work a scavenge inside a [`GcScope`] may do.
+    fn free_dead_cells(&mut self, max_cells: usize) -> Result<(bool, MajorSweepStats), GcError> {
         self.flush_orphaned_dom_slots();
         let Some(mut pending) = self.pending_major_sweep.take() else {
             return Ok((true, MajorSweepStats::default()));
@@ -1043,20 +1084,10 @@ impl GcHeap {
                     .mark_surviving_object(block_id, start_line, line_count);
             }
         }
-        let (immix_stats, evacuation_candidates) = self.immix.finish_sweep(&mut self.cage)?;
+        let (immix_stats, mut candidates) = self.immix.finish_sweep(&mut self.cage)?;
         stats.immix = immix_stats;
-
-        for block_id in evacuation_candidates
-            .iter()
-            .copied()
-            .take(MAX_EVACUATED_BLOCKS_PER_SWEEP)
-        {
-            let evacuated = self.evacuate_immix_block(block_id)?;
-            stats.evacuated_objects += evacuated;
-            if evacuated > 0 {
-                stats.evacuated_blocks += 1;
-            }
-        }
+        candidates.truncate(MAX_EVACUATED_BLOCKS_PER_SWEEP);
+        self.pending_compaction = candidates;
 
         stats.duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.major_collections = self.major_collections.saturating_add(1);
@@ -1068,6 +1099,31 @@ impl GcHeap {
             resume_unwind(payload);
         }
         Ok((true, stats))
+    }
+
+    /// Evacuates the old-space blocks the last sweep chose, if any still wait.
+    ///
+    /// [`GcHeap::sweep_major_step`] does this when it finishes. A host calls it after a
+    /// script whose scavenge finished the sweep. `&mut self` proves that no [`GcScope`]
+    /// is alive.
+    ///
+    /// # Errors
+    /// Propagates allocation and cage errors.
+    pub fn compact_old_space(&mut self) -> Result<MajorSweepStats, GcError> {
+        let mut stats = MajorSweepStats::default();
+        if self.pending_compaction.is_empty() {
+            return Ok(stats);
+        }
+        let start = Instant::now();
+        for block_id in std::mem::take(&mut self.pending_compaction) {
+            let evacuated = self.evacuate_immix_block(block_id)?;
+            stats.evacuated_objects += evacuated;
+            if evacuated > 0 {
+                stats.evacuated_blocks += 1;
+            }
+        }
+        stats.duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        Ok(stats)
     }
 
     /// Convenience full major collection: Initial Mark, cooperative concurrent drain wait,
@@ -2389,7 +2445,17 @@ impl GcHeap {
         let _ = self.finalization.process_dead_targets(is_live);
     }
 
+    /// Moves every cell of one old-space block and rewrites what the heap knows about.
+    ///
+    /// Invariant: an old-space cell moves only between mutation epochs. Code inside a
+    /// [`GcScope`] holds handles and addresses on its stack that no step here can see.
+    /// A scavenge, which may run inside a scope, moves young cells only and rewrites the
+    /// stack roots it is given.
     fn evacuate_immix_block(&mut self, block_id: u32) -> Result<usize, GcError> {
+        debug_assert!(
+            !self.in_mutation_epoch,
+            "old-space cells move only between mutation epochs"
+        );
         let mut records: Vec<CellRecord> = self
             .trusted
             .cells_iter()
@@ -2465,6 +2531,7 @@ impl GcHeap {
             completed.push((record, alloc.ptr));
         }
         let count = forwarding.len();
+        self.relocation_epoch = self.relocation_epoch.saturating_add(1);
         self.update_all_object_pointers(&forwarding, None);
         self.apply_forwarding_everywhere(&forwarding)?;
         self.immix
@@ -2479,6 +2546,7 @@ struct MutationEpoch<'a>(&'a mut GcHeap);
 
 impl Drop for MutationEpoch<'_> {
     fn drop(&mut self) {
+        self.0.in_mutation_epoch = false;
         self.0.try_flush_orphaned_dom_slots();
         self.0.satb.resume_worker_if_active();
     }
@@ -2552,6 +2620,12 @@ impl<'gc> GcScope<'gc> {
         self.heap.should_collect_minor()
     }
 
+    /// See [`GcHeap::relocation_epoch`].
+    #[must_use]
+    pub const fn relocation_epoch(&self) -> u64 {
+        self.heap.relocation_epoch()
+    }
+
     /// Host-driven minor safepoint with explicit interpreter-stack roots.
     ///
     /// Spec: SPEC.md §9 (precise rooting at safepoints). `stack_roots` holds
@@ -2559,6 +2633,12 @@ impl<'gc> GcScope<'gc> {
     /// roots for young-generation discovery and rewrites them in place
     /// through evacuation forwarding, so the interpreter resumes with valid
     /// handles and cached value words refreshed by the caller.
+    ///
+    /// Young cells are the only ones that move. The caller must pass every
+    /// young cell it still holds and must use the rewritten address afterwards:
+    /// every other copy of a young handle is stale when this returns. A pending
+    /// major sweep frees its dead cells here; old-space compaction waits for
+    /// [`GcHeap::compact_old_space`] after the scope ends.
     ///
     /// # Errors
     /// Propagates collection, commit, and synchronization errors.

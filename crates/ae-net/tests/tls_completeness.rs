@@ -76,8 +76,19 @@ impl CertFixtureDir {
 
         let ca_key = ca_dir.join("ca.key");
         let ca_crt = ca_dir.join("ca.crt");
+        let req_cnf = ca_dir.join("req.cnf");
+        fs::write(
+            &req_cnf,
+            self_signed_config(
+                cn,
+                "basicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\n\
+                 authorityKeyIdentifier=keyid:always\n",
+            ),
+        )?;
         run_openssl(&[
             "req",
+            "-config",
+            path_str(&req_cnf)?,
             "-x509",
             "-newkey",
             "rsa:2048",
@@ -88,8 +99,6 @@ impl CertFixtureDir {
             path_str(&ca_crt)?,
             "-days",
             "365",
-            "-subj",
-            &format!("/CN={cn}"),
         ])?;
         let ca_cnf = ca_dir.join("ca.cnf");
         let cnf = format!(
@@ -197,13 +206,18 @@ impl CertFixtureDir {
     ) -> TestResult<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
         let key_path = self.path.join(format!("{name}.key"));
         let crt_path = self.path.join(format!("{name}.crt"));
-        let ext_path = self.path.join(format!("{name}.ext"));
+        let cnf_path = self.path.join(format!("{name}.cnf"));
         fs::write(
-            &ext_path,
-            format!("basicConstraints=CA:FALSE\nsubjectAltName={san}\n"),
+            &cnf_path,
+            self_signed_config(
+                cn,
+                &format!("basicConstraints=CA:FALSE\nsubjectAltName={san}\n"),
+            ),
         )?;
         run_openssl(&[
             "req",
+            "-config",
+            path_str(&cnf_path)?,
             "-x509",
             "-newkey",
             "rsa:2048",
@@ -214,12 +228,6 @@ impl CertFixtureDir {
             path_str(&crt_path)?,
             "-days",
             "30",
-            "-subj",
-            &format!("/CN={cn}"),
-            "-addext",
-            "basicConstraints=CA:FALSE",
-            "-addext",
-            &format!("subjectAltName={san}"),
         ])?;
         let cert_der = CertificateDer::from_pem_slice(&fs::read(&crt_path)?)?;
         let key_der = PrivateKeyDer::from_pem_slice(&fs::read(&key_path)?)?;
@@ -231,6 +239,17 @@ impl Drop for CertFixtureDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+/// A complete `openssl req -x509` configuration naming `cn` and carrying
+/// exactly `extensions`. Without one, `openssl` reads the machine's own
+/// configuration file, whose default extensions differ between versions and
+/// can repeat one given here.
+fn self_signed_config(cn: &str, extensions: &str) -> String {
+    format!(
+        "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n\
+         [dn]\nCN = {cn}\n[ext]\n{extensions}"
+    )
 }
 
 fn path_str(path: &Path) -> TestResult<&str> {
@@ -1119,7 +1138,13 @@ fn ech_is_accepted_end_to_end_and_rejects_wrong_key_or_corrupt_config() -> TestR
     // Issue ECDSA P-256 leaf for `secret.example` (simple signing in our minimal TLS 1.3 ECH server).
     let (secret_leaf, _, secret_key_der, secret_key_pem) = fx.issue_signed(
         "secret",
-        &["ec", "-pkeyopt", "ec_paramgen_curve:P-256"],
+        &[
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-pkeyopt",
+            "ec_param_enc:named_curve",
+        ],
         "secret.example",
         "basicConstraints=CA:FALSE\nsubjectAltName=DNS:secret.example\n",
         None,

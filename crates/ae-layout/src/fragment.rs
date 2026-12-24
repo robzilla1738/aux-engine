@@ -4,6 +4,8 @@
 //!
 //! Spec: CSS Display 3 §2 (box tree) and CSS 2.2 §9.4 (normal flow).
 
+use std::num::NonZeroU32;
+
 use ae_base::NodeSlot;
 
 use crate::exclusion::FloatSide;
@@ -47,8 +49,28 @@ pub struct PositionedGlyph {
     pub advance: f64,
     /// The cluster was kept even though the font does not cover it.
     pub missing: bool,
-    /// Index into the [`ae_text::FontSet`] that shaped this glyph (`None` if synthetic).
-    pub face_index: Option<usize>,
+    /// The face that shaped this glyph (`None` if synthetic).
+    pub face_index: Option<FaceIndex>,
+}
+
+/// An index into the [`ae_text::FontSet`], in four bytes: a page holds one for
+/// every glyph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FaceIndex(NonZeroU32);
+
+impl FaceIndex {
+    /// `None` when `index` is past what any font set can hold.
+    #[must_use]
+    pub fn new(index: usize) -> Option<Self> {
+        let past = u32::try_from(index).ok()?.checked_add(1)?;
+        NonZeroU32::new(past).map(Self)
+    }
+
+    /// The index in the font set.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0.get() as usize - 1
+    }
 }
 
 /// What a fragment generated.
@@ -249,6 +271,13 @@ impl Fragment {
     #[must_use]
     pub fn line_ascent(&self) -> f64 {
         self.line_ascent
+    }
+
+    /// Whether this is the text of a marker outside its list item. It has no
+    /// node or pseudo-element of its own to tell it from the item's text.
+    #[must_use]
+    pub fn is_outside_marker(&self) -> bool {
+        self.outside_marker
     }
 
     /// Whether this fragment contains a shaped outside marker. Its ink

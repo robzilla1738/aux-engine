@@ -1663,7 +1663,6 @@ impl Compiler {
         self.enter();
         let flat = case_statements(cases);
         let strict = self.functions[self.current].strict;
-        check_scope(&flat, &[], strict)?;
         // ECMA-262 §14.11.1: the annex-B relaxation that lifts sloppy block
         // functions out of the lexical set applies to Blocks, never to the
         // CaseBlock — so a case-level plain function stays lexical for the

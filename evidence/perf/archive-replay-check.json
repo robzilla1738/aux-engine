@@ -1,0 +1,13 @@
+{
+  "entries": 5,
+  "manifestDigest": "6ab75826cd96f4475f6cc34ca2b72f80d837dfe17ab368919287eb86c4b6281c",
+  "page": "self-made-https-fixture",
+  "problems": [],
+  "profile": {
+    "download_kbps": 1600,
+    "latency_ms": 150,
+    "upload_kbps": 768
+  },
+  "red": false,
+  "schema": "aux-engine/page-archive-check/1"
+}

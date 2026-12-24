@@ -6,18 +6,18 @@ Aux Engine (`ae-*`) is an experimental, standalone, clean-room web engine writte
 
 ## Current state
 
-[STATUS.md](docs/STATUS.md) is the current scoreboard. It is generated from receipts under [`evidence/`](evidence/), names the commit each result was measured at when the receipt records one, and counts every test that did not run as a failure or an open gap. The latest receipts, with a full verification at `e8069b1a9` on December 22, 2026, show:
+[STATUS.md](docs/STATUS.md) is the current scoreboard. It is generated from receipts under [`evidence/`](evidence/), names the commit each result was measured at when the receipt records one, and counts every test that did not run as a failure or an open gap. As of December 24, 2026:
 
-- **Memory safety**: 44 of the 54 `ae-*` crates and `xtask` enforce `#![forbid(unsafe_code)]`. The other 10 crates hold 215 counted `unsafe` lines, exactly their ledger budgets, with 0 violations ([ledger](security/unsafe-ledger.toml), [floor](docs/security/UNSAFE-FLOOR.md)).
-- **Verification**: `cargo xtask verify` passed 5,079 tests with 0 failures and 13 ignored on Linux x86-64 in the dated `e8069b1a9` receipt (see [STATUS.md](docs/STATUS.md) for current counts). CI runs it on macOS arm64, Linux x86-64 and Linux arm64, and runs Miri strict provenance on the portable crates.
-- **JavaScript**: the interpreter passes 52,336 of 52,336 runnable Test262 cases in a merged collection of runs (not a single full-corpus run). The tier 2 compiler passes 42,481 of 52,218. Tiers 1 and 3 have no full run.
-- **Rendering**: all pairs pass in the CSS display, nesting, shadow and shapes reftest suites, and 320 of 321 in CSS color with 1 skipped. The full WPT corpus is not run yet, with 5 of 134,275 items recorded as passing; skipped or unrun items never count as passes.
+- **Memory safety**: 46 of the 56 `ae-*` crates and `xtask` enforce `#![forbid(unsafe_code)]`. The others hold counted `unsafe` lines inside their ledger budgets, with 0 violations ([ledger](security/unsafe-ledger.toml), [floor](docs/security/UNSAFE-FLOOR.md)).
+- **Verification**: `cargo xtask verify` passes all 21 steps on macOS arm64 (macOS 27) and on virtualized Linux x86-64 and arm64 hosts. CI runs it on macOS 15 arm64, Linux x86-64 and Linux arm64, and runs Miri strict provenance on the portable crates.
+- **JavaScript**: in an uncommitted run on December 23 the interpreter passed 52,317 of the 52,336 runnable Test262 cases. The committed receipt, over all four execution tiers together, stands at 119,140 of 209,344.
+- **Web platform tests**: 19,234 of 134,275 items pass in the full-suite receipt. The pinned Chrome passes 63,415 in the same setup, where 56,605 did not run.
 - **Real sites**: in the 100-site lab, 72 desktop renders are meaningful, 63 are recognizable, 10 time out and none crash.
-- **Speed**: cold live renders of three real pages took 4.7 to 10.2 times as long as Chrome. On the 300-page local replay, first paint is 1.149 times Chrome's, while load time, CPU and memory are lower.
+- **Speed**: a warm start reaches its first frame in 42 ms and a cold start in 303 ms on a quiet virtualized Linux host, against a 150 ms target. Earlier receipts put cold live renders of three real pages at 4.7 to 10.2 times Chrome's time.
 
-Page loading, script speed and stack limits changed in `main` after those receipts. [Changes since the receipts](docs/STATUS.md#changes-since-these-receipts) lists them. They have been timed on local test pages only, not on live sites.
+[Changes since the receipts](docs/STATUS.md#changes-since-these-receipts) lists what has landed since they were recorded, and the known gaps. The most visible one: in the browser window, images and fonts from the network do not appear on a page's first load unless they are cached. Work on that and other areas exists on branches that have not landed; see [program state](docs/roadmap/README.md#unlanded-work-december-23-2026).
 
-**Known crash**: a page with extremely deep markup nesting can exhaust the native stack and end the process that renders it. Runaway script recursion no longer does. It throws a `RangeError` that the page can catch.
+**Known crash**: a page with extremely deep markup nesting can exhaust the native stack and end the process that renders it. Runaway script recursion does not. It throws a `RangeError` that the page can catch.
 
 On Apple Silicon, `ae-shell` also builds a native browser window, `Aux Engine Preview.app`, with tabs, Find-in-Page, zoom and Retina rendering. Linux has the headless tools and no native window. The [preview release notes](docs/RELEASE-NOTES-PREVIEW.md) and [compatibility matrix](docs/COMPATIBILITY-MATRIX.md) are dated records of the December 15 preview.
 

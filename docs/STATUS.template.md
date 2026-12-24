@@ -22,7 +22,7 @@ Detailed historical narratives remain in [MOONSHOT-05-STATUS.md](MOONSHOT-05-STA
 
 ## Changes since these receipts
 
-This section is written by hand in the template. It lists what landed in `main` on December 22 and 23, 2026, after most of the receipts above were recorded. Apart from the perf-lab and page-archive evidence, no receipt has been re-run on these changes, so the numbers above should not be read as measuring them.
+This section is written by hand in the template. It lists what landed in `main` on December 22 to 24, 2026, after most of the receipts above were recorded. Apart from the perf-lab and page-archive evidence, no receipt has been re-run on these changes, so the numbers above should not be read as measuring them.
 
 ### Landed
 
@@ -32,9 +32,9 @@ This section is written by hand in the template. It lists what landed in `main` 
 - **Garbage collection**: dead `ArrayBuffer` stores are freed while a script runs and count toward the heap budget (`38f9ba8b6`). Collections that run beside a script move young cells only and rewrite the roots on its stack; old-space compaction waits until no script runs (`569ed504f`, JS-05).
 - **Window**: one tiled rasterizer with exact coverage draws the window (`145c82c9f`), and Stop drops a page before layout and paint (`74379055e`). A repaint covers every changed row; before, updates with many separate changed bands left the lower ones stale (`2e13dd033`). Glyphs and shaping results are stored packed, which takes a page with 4 MiB of text from 1715 to 346 MiB in the renderer (`699f3cc61`).
 - **Performance lab** (`0604cb7eb`): the memory lab opens real tabs whose content is laid out and painted, startup counts every launch from process start, and recorded pages replay over one shared, throttled link.
-- **Verification**: `cargo xtask verify` passes on macOS arm64 and Linux x86-64 again. Timing tests judge many samples and leave out only time that the host took away, and the fetch tests check what the server sees.
+- **Verification**: `cargo xtask verify` passes on macOS arm64 (macOS 27), Linux x86-64 and Linux arm64. CI runs it on macOS 15 arm64, Linux x86-64 and Linux arm64, and runs Miri strict provenance on the portable crates. Timing tests judge many samples and leave out only time that the host took away, and the fetch tests check what the server sees.
 - **macOS 15**: sandboxed processes start there again. The sandbox check expected one error code for a blocked program launch and macOS 15 answers with another, so the renderer, the decoder and the storage process all refused to start.
-- **Text decoration**: an underline drawn by an element now reaches the text of its children, in the color of the element that declares it and below the letters. Before, `<a><span>text</span></a>` had no underline. Boxes with `box-decoration-break: clone` get their edges on every line. In uncommitted runs on December 23, `css-text-decor` went from 162 to 180 passing reftests and `CSS2` from 4604 to 4611; the `css-color`, `css-display`, `css-nesting` and `css-shadow` baselines hold with no regressions.
+- **Text decoration**: an underline drawn by an element now reaches the text of its children, in the color of the element that declares it and below the letters. Before, `<a><span>text</span></a>` had no underline. Boxes with `box-decoration-break: clone` get their edges on every line. In runs on December 23, `css-text-decor` went from 162 on `main` to 185 passing reftests, and the `css-color`, `css-display`, `css-nesting`, `css-shadow` and `CSS2` baselines hold with no regressions.
 - **Signed zeros**: `Math.min(-0, 0)` and `Math.max(0, -0)` return the right zero on x86-64. The nightly comparison with V8 found it.
 - **GitHub checks**: the hosted performance lab is a smoke test. A green run says that the lab works on that machine, not that a [performance target](perf-lab.md#hosted-ci) is met.
 

@@ -72,8 +72,6 @@ below counts as done. `packets.json` carries the matching status.
 
 | Branch | Packets | What it adds | What is missing |
 | --- | --- | --- | --- |
-| `fix/ci-green` up to `c1f86f776` | cross-cutting | Fixes for the red GitHub checks: sandbox start on macOS 15, signed zeros in `Math.min` and `Math.max`, Aux Rune on Linux and Windows, certificate and timing tests, and a hosted Perf Lab that is a smoke test. Each fix passed on GitHub | Its own full `verify`; the later commits need `fix/css-color` first |
-| `fix/css-color` | cross-cutting | Underlines that reach child elements, first-line colors in filters, `box-decoration-break: clone` in layout; `css-text-decor` 162 to 185 passing reftests | Independent re-check of the last eight commits |
 | `lane/limits2` | cross-cutting | Large documents and answers over shared memory, hundreds of tabs per site, bounded message queues | Memory bound for streamed documents, a few counts, re-check |
 | `lane/host` | HOST-11b, HOST-12, RUNE-02 | Embedding runtime, browser-side loader with CORS and opaque-response blocking, page images in the sandboxed decoder, real pages in the Rune app | SDK callbacks, session history and animations in the runtime, re-check |
 | `lane/loading` | NET-05, NET-19 | Both shells load images, fonts, styles and scripts one by one through the browser-side loader | Decoded-image memory, streamed `fetch`, first check |
@@ -88,6 +86,6 @@ below counts as done. `packets.json` carries the matching status.
 | `lane/js10` | JS-10 | Slots for function and module scopes | Script scope, 68 Test262 cases under repair |
 | `land/batch-4` | JS-05 | Shorter remark pauses in the concurrent mode | Live pages do not use that mode |
 
-Suggested order: `fix/ci-green`, `fix/css-color`, `lane/limits2`, `lane/host`,
-`lane/loading`, then `land/net-11` and `lane/truth2`; `lane/r16` before
-`lane/render`; the others are independent of each other.
+Suggested order: `lane/limits2`, `lane/host`, `lane/loading`, then
+`land/net-11` and `lane/truth2`; `lane/r16` before `lane/render`; the others
+are independent of each other.

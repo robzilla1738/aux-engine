@@ -798,6 +798,7 @@ impl RuntimeDomHost {
             transition_clock,
             vw.to_bits(),
             vh.to_bits(),
+            document.state_version(),
         ))
     }
 
@@ -829,6 +830,7 @@ impl RuntimeDomHost {
             transition_clock,
             vw.to_bits(),
             vh.to_bits(),
+            document.state_version(),
         ))
     }
 

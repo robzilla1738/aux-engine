@@ -3314,4 +3314,90 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn element_at_reflects_control_state_edits_through_the_input_dispatcher() -> Result<(), String>
+    {
+        use ae_runtime::input::{InputDispatcher, InputModifiers, NativeKeyAction, NativeKeyEvent};
+        let mut embed = Embed::empty().map_err(|error| error.to_string())?;
+        embed
+            .load_html(
+                "<!doctype html><style>body{margin:0}\
+                 #i{position:fixed;left:0;top:0;width:100px;height:40px;padding:0;border:0}\
+                 #i:placeholder-shown{pointer-events:none}\
+                 #under{position:fixed;left:0;top:0;width:100px;height:40px}</style>\
+                 <div id=under></div><input id=i placeholder=p>",
+            )
+            .map_err(|error| error.to_string())?;
+        let (input, under) = {
+            let document = embed.document().ok_or("missing document")?;
+            let mut found = (None, None);
+            let mut stack = vec![document.root()];
+            while let Some(slot) = stack.pop() {
+                if document.node_type(slot).ok() == Some(1) {
+                    match document.attribute(slot, "id").ok().flatten() {
+                        Some("i") => found.0 = Some(slot),
+                        Some("under") => found.1 = Some(slot),
+                        _ => {}
+                    }
+                }
+                let mut child = document.first_child(slot).ok().flatten();
+                while let Some(node) = child {
+                    stack.push(node);
+                    child = document.next_sibling(node).ok().flatten();
+                }
+            }
+            (
+                found.0.ok_or("missing #i")?,
+                found.1.ok_or("missing #under")?,
+            )
+        };
+        assert_eq!(
+            embed
+                .eval_js("document.elementFromPoint(50,20).id")
+                .map_err(|error| error.to_string())?,
+            "under"
+        );
+        assert_eq!(
+            embed
+                .element_at(50.0, 20.0)
+                .map_err(|error| error.to_string())?,
+            Some(under)
+        );
+
+        let doc_ref = embed.document_ref().ok_or("missing document ref")?;
+        let mut dispatcher = InputDispatcher::new();
+        let mut sink = embed.input_sink();
+        let _ = dispatcher
+            .dispatch_key(
+                &mut sink,
+                &doc_ref,
+                input,
+                &NativeKeyEvent {
+                    action: NativeKeyAction::Down,
+                    key: "a".to_owned(),
+                    code: "KeyA".to_owned(),
+                    text: "a".to_owned(),
+                    modifiers: InputModifiers::default(),
+                    repeat: false,
+                    is_composing: false,
+                    timestamp_us: 1,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        drop(sink);
+
+        assert_eq!(
+            embed
+                .eval_js("document.elementFromPoint(50,20).id")
+                .map_err(|error| error.to_string())?,
+            "i"
+        );
+        assert_eq!(
+            embed
+                .element_at(50.0, 20.0)
+                .map_err(|error| error.to_string())?,
+            Some(input)
+        );
+        Ok(())
+    }
 }

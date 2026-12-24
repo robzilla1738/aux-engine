@@ -3,8 +3,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 45,
-        "PASS": 62,
+        "FAIL": 57,
+        "PASS": 50,
         "UNSUPPORTED": 0
       },
       "interfaces": [
@@ -59,14 +59,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Blob interface: attribute size",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Blob interface: attribute type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -184,14 +184,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "File interface: attribute name",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "File interface: attribute lastModified",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -259,44 +259,44 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"FileList\": expected property \"FileList\" missing",
           "name": "FileList interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"FileList\": expected property \"FileList\" missing",
           "name": "FileList interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"FileList\": expected property \"FileList\" missing",
           "name": "FileList interface object name",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"FileList\": expected property \"FileList\" missing",
           "name": "FileList interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"FileList\": expected property \"FileList\" missing",
           "name": "FileList interface: existence and properties of interface prototype object's \"constructor\" property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"FileList\": expected property \"FileList\" missing",
           "name": "FileList interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"FileList\": expected property \"FileList\" missing",
           "name": "FileList interface: operation item(unsigned long)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"FileList\": expected property \"FileList\" missing",
           "name": "FileList interface: attribute length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -877,8 +877,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 5,
-        "PASS": 1256,
+        "FAIL": 333,
+        "PASS": 928,
         "UNSUPPORTED": 0
       },
       "interfaces": [
@@ -1318,9 +1318,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_false: [LegacyUnforgeable] property must not be configurable: expected false got true",
           "name": "Event interface: new Event(\"foo\") must have own property \"isTrusted\"",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -1498,9 +1498,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_false: [LegacyUnforgeable] property must not be configurable: expected false got true",
           "name": "Event interface: new CustomEvent(\"foo\") must have own property \"isTrusted\"",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -1548,14 +1548,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: calling operation with this = null didn't throw TypeError: function <anonymous> did not throw",
           "name": "EventTarget interface: operation addEventListener(DOMString, EventListener?, optional (AddEventListenerOptions or boolean))",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: calling operation with this = null didn't throw TypeError: function <anonymous> did not throw",
           "name": "EventTarget interface: operation removeEventListener(DOMString, EventListener?, optional (EventListenerOptions or boolean))",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -1723,19 +1723,19 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "AbortSignal interface: operation abort(optional any)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "AbortSignal interface: operation timeout(unsigned long long)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "AbortSignal interface: operation any(sequence<AbortSignal>)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -1888,9 +1888,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: entries equality with Array.prototype version: expected function entries but got function entries",
           "name": "NodeList interface: iterable<Node>",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2013,49 +2013,49 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"type\": expected true got false",
           "name": "MutationRecord interface: attribute type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"target\": expected true got false",
           "name": "MutationRecord interface: attribute target",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"addedNodes\": expected true got false",
           "name": "MutationRecord interface: attribute addedNodes",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"removedNodes\": expected true got false",
           "name": "MutationRecord interface: attribute removedNodes",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"previousSibling\": expected true got false",
           "name": "MutationRecord interface: attribute previousSibling",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"nextSibling\": expected true got false",
           "name": "MutationRecord interface: attribute nextSibling",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"attributeName\": expected true got false",
           "name": "MutationRecord interface: attribute attributeName",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"attributeNamespace\": expected true got false",
           "name": "MutationRecord interface: attribute attributeNamespace",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"oldValue\": expected true got false",
           "name": "MutationRecord interface: attribute oldValue",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2128,24 +2128,24 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"ENTITY_REFERENCE_NODE\" missing",
           "name": "Node interface: constant ENTITY_REFERENCE_NODE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"ENTITY_REFERENCE_NODE\" missing",
           "name": "Node interface: constant ENTITY_REFERENCE_NODE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"ENTITY_NODE\" missing",
           "name": "Node interface: constant ENTITY_NODE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"ENTITY_NODE\" missing",
           "name": "Node interface: constant ENTITY_NODE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2198,14 +2198,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"NOTATION_NODE\" missing",
           "name": "Node interface: constant NOTATION_NODE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"NOTATION_NODE\" missing",
           "name": "Node interface: constant NOTATION_NODE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2378,9 +2378,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"lookupPrefix\" missing",
           "name": "Node interface: operation lookupPrefix(DOMString?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2418,7 +2418,7 @@
           "status": "FAIL"
         },
         {
-          "message": "assert_equals: class string of document.documentElement: expected \"[object Node]\" but got \"[object HTMLHtmlElement]\"",
+          "message": "assert_equals: class string of document.documentElement: expected \"[object Node]\" but got \"[object EventTarget]\"",
           "name": "Stringification of document.documentElement",
           "status": "FAIL"
         },
@@ -2443,14 +2443,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"ENTITY_REFERENCE_NODE\" not found in prototype chain",
           "name": "Node interface: document.documentElement must inherit property \"ENTITY_REFERENCE_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"ENTITY_NODE\" not found in prototype chain",
           "name": "Node interface: document.documentElement must inherit property \"ENTITY_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2478,9 +2478,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"NOTATION_NODE\" not found in prototype chain",
           "name": "Node interface: document.documentElement must inherit property \"NOTATION_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2588,9 +2588,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isEqualNode(Node?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2598,9 +2598,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isSameNode(Node?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2648,19 +2648,19 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling contains(Node?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"lookupPrefix\" not found in prototype chain",
           "name": "Node interface: document.documentElement must inherit property \"lookupPrefix(DOMString?)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"lookupPrefix\" not found in prototype chain",
           "name": "Node interface: calling lookupPrefix(DOMString?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2668,9 +2668,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling lookupNamespaceURI(DOMString?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2678,9 +2678,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isDefaultNamespace(DOMString?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2778,9 +2778,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: Document.prototype should have an @@unscopables property: expected property Symbol(Symbol.unscopables) missing",
           "name": "Document interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2868,9 +2868,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"createCDATASection\" missing",
           "name": "Document interface: operation createCDATASection(DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2928,49 +2928,49 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"customElementRegistry\": expected true got false",
           "name": "Document interface: attribute customElementRegistry",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"children\" missing",
           "name": "Document interface: attribute children",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"firstElementChild\" missing",
           "name": "Document interface: attribute firstElementChild",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"lastElementChild\" missing",
           "name": "Document interface: attribute lastElementChild",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"childElementCount\" missing",
           "name": "Document interface: attribute childElementCount",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"prepend\" missing",
           "name": "Document interface: operation prepend((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"append\" missing",
           "name": "Document interface: operation append((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"replaceChildren\" missing",
           "name": "Document interface: operation replaceChildren((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"moveBefore\" missing",
           "name": "Document interface: operation moveBefore(Node, Node?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -2983,19 +2983,19 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"createExpression\" missing",
           "name": "Document interface: operation createExpression(DOMString, optional XPathNSResolver?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"createNSResolver\" missing",
           "name": "Document interface: operation createNSResolver(Node)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"evaluate\" missing",
           "name": "Document interface: operation evaluate(DOMString, Node, optional XPathNSResolver?, optional unsigned short, optional XPathResult?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3003,9 +3003,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: class string of document: expected \"[object Document]\" but got \"[object EventTarget]\"",
           "name": "Stringification of document",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3063,9 +3063,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling getElementsByTagName(DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3073,9 +3073,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling getElementsByTagNameNS(DOMString?, DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3083,9 +3083,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling getElementsByClassName(DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3093,9 +3093,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling createElement(DOMString, optional (DOMString or ElementCreationOptions)) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3103,9 +3103,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling createElementNS(DOMString?, DOMString, optional (DOMString or ElementCreationOptions)) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3118,19 +3118,19 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling createTextNode(DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"createCDATASection\" not found in prototype chain",
           "name": "Document interface: document must inherit property \"createCDATASection(DOMString)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"createCDATASection\" not found in prototype chain",
           "name": "Document interface: calling createCDATASection(DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3138,9 +3138,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling createComment(DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3178,9 +3178,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling createAttribute(DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3188,9 +3188,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling createAttributeNS(DOMString?, DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3233,14 +3233,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling getElementById(DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"customElementRegistry\" not found in prototype chain",
           "name": "Document interface: document must inherit property \"customElementRegistry\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3293,14 +3293,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"moveBefore\" not found in prototype chain",
           "name": "Document interface: document must inherit property \"moveBefore(Node, Node?)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"moveBefore\" not found in prototype chain",
           "name": "Document interface: calling moveBefore(Node, Node?) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3308,9 +3308,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling querySelector(DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3318,39 +3318,39 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Document interface: calling querySelectorAll(DOMString) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"createExpression\" not found in prototype chain",
           "name": "Document interface: document must inherit property \"createExpression(DOMString, optional XPathNSResolver?)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"createExpression\" not found in prototype chain",
           "name": "Document interface: calling createExpression(DOMString, optional XPathNSResolver?) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"createNSResolver\" not found in prototype chain",
           "name": "Document interface: document must inherit property \"createNSResolver(Node)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"createNSResolver\" not found in prototype chain",
           "name": "Document interface: calling createNSResolver(Node) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"evaluate\" not found in prototype chain",
           "name": "Document interface: document must inherit property \"evaluate(DOMString, Node, optional XPathNSResolver?, optional unsigned short, optional XPathResult?)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"evaluate\" not found in prototype chain",
           "name": "Document interface: calling evaluate(DOMString, Node, optional XPathNSResolver?, optional unsigned short, optional XPathResult?) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3373,14 +3373,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"ENTITY_REFERENCE_NODE\" not found in prototype chain",
           "name": "Node interface: document must inherit property \"ENTITY_REFERENCE_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"ENTITY_NODE\" not found in prototype chain",
           "name": "Node interface: document must inherit property \"ENTITY_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3408,9 +3408,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"NOTATION_NODE\" not found in prototype chain",
           "name": "Node interface: document must inherit property \"NOTATION_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3518,9 +3518,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isEqualNode(Node?) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3528,9 +3528,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isSameNode(Node?) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3578,19 +3578,19 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling contains(Node?) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"lookupPrefix\" not found in prototype chain",
           "name": "Node interface: document must inherit property \"lookupPrefix(DOMString?)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"lookupPrefix\" not found in prototype chain",
           "name": "Node interface: calling lookupPrefix(DOMString?) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3598,9 +3598,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling lookupNamespaceURI(DOMString?) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3608,9 +3608,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isDefaultNamespace(DOMString?) on document with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3748,9 +3748,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: property has wrong .length: expected 2 but got 3",
           "name": "DOMImplementation interface: operation createDocument(DOMString?, DOMString, optional DocumentType?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3758,9 +3758,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: property has wrong .length: expected 0 but got 2",
           "name": "DOMImplementation interface: operation hasFeature()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3788,9 +3788,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: DocumentType.prototype should have an @@unscopables property: expected property Symbol(Symbol.unscopables) missing",
           "name": "DocumentType interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3808,24 +3808,24 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"before\" missing",
           "name": "DocumentType interface: operation before((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"after\" missing",
           "name": "DocumentType interface: operation after((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"replaceWith\" missing",
           "name": "DocumentType interface: operation replaceWith((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"remove\" missing",
           "name": "DocumentType interface: operation remove()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3853,9 +3853,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: DocumentFragment.prototype should have an @@unscopables property: expected property Symbol(Symbol.unscopables) missing",
           "name": "DocumentFragment interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3863,44 +3863,44 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"children\" missing",
           "name": "DocumentFragment interface: attribute children",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"firstElementChild\" missing",
           "name": "DocumentFragment interface: attribute firstElementChild",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"lastElementChild\" missing",
           "name": "DocumentFragment interface: attribute lastElementChild",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"childElementCount\" missing",
           "name": "DocumentFragment interface: attribute childElementCount",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"prepend\" missing",
           "name": "DocumentFragment interface: operation prepend((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"append\" missing",
           "name": "DocumentFragment interface: operation append((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"replaceChildren\" missing",
           "name": "DocumentFragment interface: operation replaceChildren((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"moveBefore\" missing",
           "name": "DocumentFragment interface: operation moveBefore(Node, Node?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3918,9 +3918,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: class string of document.createDocumentFragment(): expected \"[object DocumentFragment]\" but got \"[object EventTarget]\"",
           "name": "Stringification of document.createDocumentFragment()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3928,9 +3928,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "DocumentFragment interface: calling getElementById(DOMString) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3983,14 +3983,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"moveBefore\" not found in prototype chain",
           "name": "DocumentFragment interface: document.createDocumentFragment() must inherit property \"moveBefore(Node, Node?)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"moveBefore\" not found in prototype chain",
           "name": "DocumentFragment interface: calling moveBefore(Node, Node?) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -3998,9 +3998,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "DocumentFragment interface: calling querySelector(DOMString) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4008,9 +4008,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "DocumentFragment interface: calling querySelectorAll(DOMString) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4033,14 +4033,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"ENTITY_REFERENCE_NODE\" not found in prototype chain",
           "name": "Node interface: document.createDocumentFragment() must inherit property \"ENTITY_REFERENCE_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"ENTITY_NODE\" not found in prototype chain",
           "name": "Node interface: document.createDocumentFragment() must inherit property \"ENTITY_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4068,9 +4068,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"NOTATION_NODE\" not found in prototype chain",
           "name": "Node interface: document.createDocumentFragment() must inherit property \"NOTATION_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4178,9 +4178,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isEqualNode(Node?) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4188,9 +4188,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isSameNode(Node?) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4238,19 +4238,19 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling contains(Node?) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"lookupPrefix\" not found in prototype chain",
           "name": "Node interface: document.createDocumentFragment() must inherit property \"lookupPrefix(DOMString?)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"lookupPrefix\" not found in prototype chain",
           "name": "Node interface: calling lookupPrefix(DOMString?) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4258,9 +4258,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling lookupNamespaceURI(DOMString?) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4268,9 +4268,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isDefaultNamespace(DOMString?) on document.createDocumentFragment() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4378,14 +4378,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"delegatesFocus\": expected true got false",
           "name": "ShadowRoot interface: attribute delegatesFocus",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"serializable\": expected true got false",
           "name": "ShadowRoot interface: attribute serializable",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4393,9 +4393,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"clonable\": expected true got false",
           "name": "ShadowRoot interface: attribute clonable",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4408,9 +4408,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"customElementRegistry\": expected true got false",
           "name": "ShadowRoot interface: attribute customElementRegistry",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4438,24 +4438,24 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: Element.prototype should have an @@unscopables property: expected property Symbol(Symbol.unscopables) missing",
           "name": "Element interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"namespaceURI\" missing",
           "name": "Element interface: attribute namespaceURI",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"prefix\" missing",
           "name": "Element interface: attribute prefix",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"localName\" missing",
           "name": "Element interface: attribute localName",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4478,9 +4478,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "TypeError: Cannot convert undefined or null to object",
           "name": "Element interface: attribute slot",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4578,9 +4578,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"customElementRegistry\": expected true got false",
           "name": "Element interface: attribute customElementRegistry",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4593,9 +4593,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"webkitMatchesSelector\" missing",
           "name": "Element interface: operation webkitMatchesSelector(DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4623,44 +4623,44 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"children\" missing",
           "name": "Element interface: attribute children",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"firstElementChild\" missing",
           "name": "Element interface: attribute firstElementChild",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"lastElementChild\" missing",
           "name": "Element interface: attribute lastElementChild",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"childElementCount\" missing",
           "name": "Element interface: attribute childElementCount",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"prepend\" missing",
           "name": "Element interface: operation prepend((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"append\" missing",
           "name": "Element interface: operation append((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"replaceChildren\" missing",
           "name": "Element interface: operation replaceChildren((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"moveBefore\" missing",
           "name": "Element interface: operation moveBefore(Node, Node?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4673,39 +4673,39 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"previousElementSibling\" missing",
           "name": "Element interface: attribute previousElementSibling",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"nextElementSibling\" missing",
           "name": "Element interface: attribute nextElementSibling",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "TypeError: Cannot convert undefined or null to object",
           "name": "Element interface: operation before((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "TypeError: Cannot convert undefined or null to object",
           "name": "Element interface: operation after((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "TypeError: Cannot convert undefined or null to object",
           "name": "Element interface: operation replaceWith((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"remove\" missing",
           "name": "Element interface: operation remove()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"assignedSlot\": expected true got false",
           "name": "Element interface: attribute assignedSlot",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "assert_equals: document.documentElement's prototype is not Element.prototype: expected <unreadable TypeError> but got <unreadable TypeError>",
@@ -4713,7 +4713,7 @@
           "status": "FAIL"
         },
         {
-          "message": "assert_equals: class string of document.documentElement: expected \"[object Element]\" but got \"[object HTMLHtmlElement]\"",
+          "message": "assert_equals: class string of document.documentElement: expected \"[object Element]\" but got \"[object EventTarget]\"",
           "name": "Stringification of document.documentElement",
           "status": "FAIL"
         },
@@ -4778,9 +4778,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling getAttribute(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4788,9 +4788,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling getAttributeNS(DOMString?, DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4798,9 +4798,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling setAttribute(DOMString, (TrustedType or DOMString)) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4808,9 +4808,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling setAttributeNS(DOMString?, DOMString, (TrustedType or DOMString)) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4818,9 +4818,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling removeAttribute(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4828,9 +4828,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling removeAttributeNS(DOMString?, DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4838,9 +4838,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling toggleAttribute(DOMString, optional boolean) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4848,9 +4848,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling hasAttribute(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4858,9 +4858,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling hasAttributeNS(DOMString?, DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4868,9 +4868,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling getAttributeNode(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4878,9 +4878,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling getAttributeNodeNS(DOMString?, DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4928,9 +4928,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"customElementRegistry\" not found in prototype chain",
           "name": "Element interface: document.documentElement must inherit property \"customElementRegistry\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4938,9 +4938,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling closest(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4948,19 +4948,19 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling matches(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"webkitMatchesSelector\" not found in prototype chain",
           "name": "Element interface: document.documentElement must inherit property \"webkitMatchesSelector(DOMString)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"webkitMatchesSelector\" not found in prototype chain",
           "name": "Element interface: calling webkitMatchesSelector(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4968,9 +4968,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling getElementsByTagName(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4978,9 +4978,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling getElementsByTagNameNS(DOMString?, DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -4988,9 +4988,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling getElementsByClassName(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5008,9 +5008,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: threw {} (\"SyntaxError\") expected instance of \"TypeError\"",
           "name": "Element interface: calling insertAdjacentText(DOMString, DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5063,14 +5063,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"moveBefore\" not found in prototype chain",
           "name": "Element interface: document.documentElement must inherit property \"moveBefore(Node, Node?)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"moveBefore\" not found in prototype chain",
           "name": "Element interface: calling moveBefore(Node, Node?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5078,9 +5078,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling querySelector(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5088,9 +5088,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Element interface: calling querySelectorAll(DOMString) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5138,9 +5138,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"assignedSlot\" not found in prototype chain",
           "name": "Element interface: document.documentElement must inherit property \"assignedSlot\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5163,14 +5163,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"ENTITY_REFERENCE_NODE\" not found in prototype chain",
           "name": "Node interface: document.documentElement must inherit property \"ENTITY_REFERENCE_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"ENTITY_NODE\" not found in prototype chain",
           "name": "Node interface: document.documentElement must inherit property \"ENTITY_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5198,9 +5198,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"NOTATION_NODE\" not found in prototype chain",
           "name": "Node interface: document.documentElement must inherit property \"NOTATION_NODE\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5308,9 +5308,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isEqualNode(Node?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5318,9 +5318,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isSameNode(Node?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5368,19 +5368,19 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling contains(Node?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"lookupPrefix\" not found in prototype chain",
           "name": "Node interface: document.documentElement must inherit property \"lookupPrefix(DOMString?)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"lookupPrefix\" not found in prototype chain",
           "name": "Node interface: calling lookupPrefix(DOMString?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5388,9 +5388,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling lookupNamespaceURI(DOMString?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5398,9 +5398,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "Node interface: calling isDefaultNamespace(DOMString?) on document.documentElement with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5543,9 +5543,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: prototype of Attr is not Node: expected function Node but got function <anonymous>",
           "name": "Attr interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5633,9 +5633,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: CharacterData.prototype should have an @@unscopables property: expected property Symbol(Symbol.unscopables) missing",
           "name": "CharacterData interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5673,34 +5673,34 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"previousElementSibling\" missing",
           "name": "CharacterData interface: attribute previousElementSibling",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"nextElementSibling\" missing",
           "name": "CharacterData interface: attribute nextElementSibling",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "TypeError: Cannot convert undefined or null to object",
           "name": "CharacterData interface: operation before((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "TypeError: Cannot convert undefined or null to object",
           "name": "CharacterData interface: operation after((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "TypeError: Cannot convert undefined or null to object",
           "name": "CharacterData interface: operation replaceWith((Node or DOMString)...)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"remove\" missing",
           "name": "CharacterData interface: operation remove()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5738,14 +5738,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"wholeText\": expected true got false",
           "name": "Text interface: attribute wholeText",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"assignedSlot\": expected true got false",
           "name": "Text interface: attribute assignedSlot",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5783,9 +5783,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: wrong value for ProcessingInstruction.length: expected 1 but got 0",
           "name": "ProcessingInstruction interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5813,39 +5813,39 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"hasAttributes\" missing",
           "name": "ProcessingInstruction interface: operation hasAttributes()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"getAttributeNames\" missing",
           "name": "ProcessingInstruction interface: operation getAttributeNames()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"getAttribute\" missing",
           "name": "ProcessingInstruction interface: operation getAttribute(DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"setAttribute\" missing",
           "name": "ProcessingInstruction interface: operation setAttribute(DOMString, DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"removeAttribute\" missing",
           "name": "ProcessingInstruction interface: operation removeAttribute(DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"toggleAttribute\" missing",
           "name": "ProcessingInstruction interface: operation toggleAttribute(DOMString, optional boolean)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"hasAttribute\" missing",
           "name": "ProcessingInstruction interface: operation hasAttribute(DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5878,94 +5878,94 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"AbstractRange\": expected property \"AbstractRange\" missing",
           "name": "AbstractRange interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"AbstractRange\": expected property \"AbstractRange\" missing",
           "name": "AbstractRange interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"AbstractRange\": expected property \"AbstractRange\" missing",
           "name": "AbstractRange interface object name",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"AbstractRange\": expected property \"AbstractRange\" missing",
           "name": "AbstractRange interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"AbstractRange\": expected property \"AbstractRange\" missing",
           "name": "AbstractRange interface: existence and properties of interface prototype object's \"constructor\" property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"AbstractRange\": expected property \"AbstractRange\" missing",
           "name": "AbstractRange interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"AbstractRange\": expected property \"AbstractRange\" missing",
           "name": "AbstractRange interface: attribute startOffset",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"AbstractRange\": expected property \"AbstractRange\" missing",
           "name": "AbstractRange interface: attribute endOffset",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"AbstractRange\": expected property \"AbstractRange\" missing",
           "name": "AbstractRange interface: attribute collapsed",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "NodeRange interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "NodeRange interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "NodeRange interface object name",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "NodeRange interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "NodeRange interface: existence and properties of interface prototype object's \"constructor\" property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "NodeRange interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "NodeRange interface: attribute startContainer",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "NodeRange interface: attribute endContainer",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "StaticRange interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5978,9 +5978,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "StaticRange interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -5993,9 +5993,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "Range interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -6008,9 +6008,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"NodeRange\": expected property \"NodeRange\" missing",
           "name": "Range interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -6073,44 +6073,44 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Range interface: constant START_TO_START on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Range interface: constant START_TO_START on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Range interface: constant START_TO_END on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Range interface: constant START_TO_END on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Range interface: constant END_TO_END on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Range interface: constant END_TO_END on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Range interface: constant END_TO_START on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "Range interface: constant END_TO_START on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -6193,9 +6193,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 1 arguments: function <anonymous> did not throw",
           "name": "Range interface: calling setStart(Node, unsigned long) on document.createRange() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -6203,9 +6203,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 1 arguments: function <anonymous> did not throw",
           "name": "Range interface: calling setEnd(Node, unsigned long) on document.createRange() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -6303,9 +6303,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 1 arguments: threw {} (\"NotSupportedError\") expected instance of \"TypeError\"",
           "name": "Range interface: calling compareBoundaryPoints(unsigned short, Range) on document.createRange() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -6358,9 +6358,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 1 arguments: function <anonymous> did not throw",
           "name": "Range interface: calling isPointInRange(Node, unsigned long) on document.createRange() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -6368,9 +6368,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 1 arguments: threw {} (\"WrongDocumentError\") expected instance of \"TypeError\"",
           "name": "Range interface: calling comparePoint(Node, unsigned long) on document.createRange() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -6573,184 +6573,184 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: existence and properties of interface prototype object's \"constructor\" property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant FILTER_ACCEPT on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant FILTER_ACCEPT on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant FILTER_REJECT on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant FILTER_REJECT on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant FILTER_SKIP on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant FILTER_SKIP on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_ALL on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_ALL on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_ELEMENT on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_ELEMENT on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_ATTRIBUTE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_ATTRIBUTE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_TEXT on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_TEXT on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_CDATA_SECTION on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_CDATA_SECTION on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_ENTITY_REFERENCE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_ENTITY_REFERENCE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_ENTITY on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_ENTITY on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_PROCESSING_INSTRUCTION on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_PROCESSING_INSTRUCTION on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_COMMENT on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_COMMENT on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_DOCUMENT on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_DOCUMENT on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_DOCUMENT_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_DOCUMENT_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_DOCUMENT_FRAGMENT on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_DOCUMENT_FRAGMENT on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "NodeFilter interface: constant SHOW_NOTATION on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: constant SHOW_NOTATION on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_false: NodeFilter should not have a \"prototype\" property: expected false got true",
           "name": "NodeFilter interface: operation acceptNode(Node)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -6788,9 +6788,9 @@
           "status": "PASS"
         },
         {
-          "message": "assert_equals: property has wrong .length: expected 1 but got 0",
+          "message": "",
           "name": "DOMTokenList interface: operation item(unsigned long)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -6833,219 +6833,219 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: entries enumerable: expected true but got false",
           "name": "DOMTokenList interface: iterable<DOMString>",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface object name",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: existence and properties of interface prototype object's \"constructor\" property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant ANY_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant ANY_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant NUMBER_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant NUMBER_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant STRING_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant STRING_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant BOOLEAN_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant BOOLEAN_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant UNORDERED_NODE_ITERATOR_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant UNORDERED_NODE_ITERATOR_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant ORDERED_NODE_ITERATOR_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant ORDERED_NODE_ITERATOR_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant UNORDERED_NODE_SNAPSHOT_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant UNORDERED_NODE_SNAPSHOT_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant ORDERED_NODE_SNAPSHOT_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant ORDERED_NODE_SNAPSHOT_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant ANY_UNORDERED_NODE_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant ANY_UNORDERED_NODE_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant FIRST_ORDERED_NODE_TYPE on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: constant FIRST_ORDERED_NODE_TYPE on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: attribute resultType",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: attribute numberValue",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: attribute stringValue",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: attribute booleanValue",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: attribute singleNodeValue",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: attribute invalidIteratorState",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: attribute snapshotLength",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: operation iterateNext()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathResult\": expected property \"XPathResult\" missing",
           "name": "XPathResult interface: operation snapshotItem(unsigned long)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathExpression\": expected property \"XPathExpression\" missing",
           "name": "XPathExpression interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathExpression\": expected property \"XPathExpression\" missing",
           "name": "XPathExpression interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathExpression\": expected property \"XPathExpression\" missing",
           "name": "XPathExpression interface object name",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathExpression\": expected property \"XPathExpression\" missing",
           "name": "XPathExpression interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathExpression\": expected property \"XPathExpression\" missing",
           "name": "XPathExpression interface: existence and properties of interface prototype object's \"constructor\" property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathExpression\": expected property \"XPathExpression\" missing",
           "name": "XPathExpression interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathExpression\": expected property \"XPathExpression\" missing",
           "name": "XPathExpression interface: operation evaluate(Node, optional unsigned short, optional XPathResult?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -7073,119 +7073,119 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathEvaluator\": expected property \"XPathEvaluator\" missing",
           "name": "XPathEvaluator interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathEvaluator\": expected property \"XPathEvaluator\" missing",
           "name": "XPathEvaluator interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathEvaluator\": expected property \"XPathEvaluator\" missing",
           "name": "XPathEvaluator interface object name",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathEvaluator\": expected property \"XPathEvaluator\" missing",
           "name": "XPathEvaluator interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathEvaluator\": expected property \"XPathEvaluator\" missing",
           "name": "XPathEvaluator interface: existence and properties of interface prototype object's \"constructor\" property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathEvaluator\": expected property \"XPathEvaluator\" missing",
           "name": "XPathEvaluator interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathEvaluator\": expected property \"XPathEvaluator\" missing",
           "name": "XPathEvaluator interface: operation createExpression(DOMString, optional XPathNSResolver?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathEvaluator\": expected property \"XPathEvaluator\" missing",
           "name": "XPathEvaluator interface: operation createNSResolver(Node)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XPathEvaluator\": expected property \"XPathEvaluator\" missing",
           "name": "XPathEvaluator interface: operation evaluate(DOMString, Node, optional XPathNSResolver?, optional unsigned short, optional XPathResult?)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: existence and properties of interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface object name",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: existence and properties of interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: existence and properties of interface prototype object's \"constructor\" property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: operation importStylesheet(Node)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: operation transformToFragment(Node, Document)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: operation transformToDocument(Node)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: operation setParameter(DOMString, DOMString, any)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: operation getParameter(DOMString, DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: operation removeParameter(DOMString, DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: operation clearParameters()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: self does not have own property \"XSLTProcessor\": expected property \"XSLTProcessor\" missing",
           "name": "XSLTProcessor interface: operation reset()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -7238,8 +7238,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 157,
+        "FAIL": 63,
+        "PASS": 95,
         "UNSUPPORTED": 39
       },
       "interfaces": [
@@ -7418,44 +7418,44 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRectReadOnly interface: attribute x",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRectReadOnly interface: attribute y",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRectReadOnly interface: attribute width",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRectReadOnly interface: attribute height",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRectReadOnly interface: attribute top",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRectReadOnly interface: attribute right",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRectReadOnly interface: attribute bottom",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRectReadOnly interface: attribute left",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -7468,9 +7468,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"length\" missing",
           "name": "DOMRect interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -7478,9 +7478,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: SVGRect should exist: expected true got false",
           "name": "DOMRect interface: legacy window alias",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -7503,24 +7503,24 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRect interface: attribute x",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRect interface: attribute y",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRect interface: attribute width",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMRect interface: attribute height",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -7658,9 +7658,9 @@
           "status": "PASS"
         },
         {
-          "message": "assert_equals: property has wrong .length: expected 1 but got 0",
+          "message": "",
           "name": "DOMRectList interface: operation item(unsigned long)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -7763,9 +7763,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"length\" missing",
           "name": "DOMMatrixReadOnly interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -7803,124 +7803,124 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute a",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute b",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute c",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute d",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute e",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute f",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m11",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m12",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m13",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m14",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m21",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m22",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m23",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m24",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m31",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m32",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m33",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m34",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m41",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m42",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m43",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute m44",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute is2D",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrixReadOnly interface: attribute isIdentity",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8018,9 +8018,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"length\" missing",
           "name": "DOMMatrix interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8028,9 +8028,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: SVGMatrix should exist: expected true got false",
           "name": "DOMMatrix interface: legacy window alias",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8063,114 +8063,114 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute a",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute b",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute c",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute d",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute e",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute f",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m11",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m12",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m13",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m14",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m21",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m22",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m23",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m24",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m31",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m32",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m33",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m34",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m41",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m42",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m43",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "DOMMatrix interface: attribute m44",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8331,8 +8331,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 2,
-        "PASS": 77,
+        "FAIL": 17,
+        "PASS": 62,
         "UNSUPPORTED": 0
       },
       "interfaces": [
@@ -8487,9 +8487,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"getComposedRanges\" missing",
           "name": "Selection interface: operation getComposedRanges(optional GetComposedRangesOptions)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8512,14 +8512,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"extend\" missing",
           "name": "Selection interface: operation extend(Node, optional unsigned long)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"setBaseAndExtent\" missing",
           "name": "Selection interface: operation setBaseAndExtent(Node, unsigned long, Node, unsigned long)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8527,9 +8527,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"modify\" missing",
           "name": "Selection interface: operation modify(optional DOMString, optional DOMString, optional DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8537,9 +8537,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"containsNode\" missing",
           "name": "Selection interface: operation containsNode(Node, optional boolean)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8637,14 +8637,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"getComposedRanges\" not found in prototype chain",
           "name": "Selection interface: getSelection() must inherit property \"getComposedRanges(optional GetComposedRangesOptions)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"getComposedRanges\" not found in prototype chain",
           "name": "Selection interface: calling getComposedRanges(optional GetComposedRangesOptions) on getSelection() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8677,24 +8677,24 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"extend\" not found in prototype chain",
           "name": "Selection interface: getSelection() must inherit property \"extend(Node, optional unsigned long)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"extend\" not found in prototype chain",
           "name": "Selection interface: calling extend(Node, optional unsigned long) on getSelection() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"setBaseAndExtent\" not found in prototype chain",
           "name": "Selection interface: getSelection() must inherit property \"setBaseAndExtent(Node, unsigned long, Node, unsigned long)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"setBaseAndExtent\" not found in prototype chain",
           "name": "Selection interface: calling setBaseAndExtent(Node, unsigned long, Node, unsigned long) on getSelection() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8707,14 +8707,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"modify\" not found in prototype chain",
           "name": "Selection interface: getSelection() must inherit property \"modify(optional DOMString, optional DOMString, optional DOMString)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"modify\" not found in prototype chain",
           "name": "Selection interface: calling modify(optional DOMString, optional DOMString, optional DOMString) on getSelection() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8722,14 +8722,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"containsNode\" not found in prototype chain",
           "name": "Selection interface: getSelection() must inherit property \"containsNode(Node, optional boolean)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"containsNode\" not found in prototype chain",
           "name": "Selection interface: calling containsNode(Node, optional boolean) on getSelection() with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8742,8 +8742,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 33,
-        "PASS": 120,
+        "FAIL": 46,
+        "PASS": 107,
         "UNSUPPORTED": 0
       },
       "interfaces": [
@@ -8807,9 +8807,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "ReadableStream interface: attribute locked",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -8947,9 +8947,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "ReadableStreamDefaultReader interface: attribute closed",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9072,9 +9072,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "ReadableStreamDefaultController interface: attribute desiredSize",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9222,9 +9222,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "WritableStream interface: attribute locked",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9272,19 +9272,19 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "WritableStreamDefaultWriter interface: attribute closed",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "WritableStreamDefaultWriter interface: attribute desiredSize",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "WritableStreamDefaultWriter interface: attribute ready",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9337,9 +9337,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "WritableStreamDefaultController interface: attribute signal",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9377,14 +9377,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "TransformStream interface: attribute readable",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "TransformStream interface: attribute writable",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9417,9 +9417,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "TransformStreamDefaultController interface: attribute desiredSize",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9467,9 +9467,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "ByteLengthQueuingStrategy interface: attribute highWaterMark",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "assert_throws_js: getting property on prototype object must throw TypeError: function bound  did not throw",
@@ -9507,9 +9507,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "CountQueuingStrategy interface: attribute highWaterMark",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "assert_throws_js: getting property on prototype object must throw TypeError: function bound  did not throw",
@@ -9522,8 +9522,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 0,
-        "PASS": 146,
+        "FAIL": 24,
+        "PASS": 122,
         "UNSUPPORTED": 0
       },
       "interfaces": [
@@ -9653,14 +9653,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: property has wrong .length: expected 1 but got 5",
           "name": "UIEvent interface: operation initUIEvent(DOMString, optional boolean, optional boolean, optional Window?, optional long)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"which\": expected true got false",
           "name": "UIEvent interface: attribute which",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9693,9 +9693,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"which\" not found in prototype chain",
           "name": "UIEvent interface: new UIEvent(\"x\") must inherit property \"which\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9768,9 +9768,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"which\" not found in prototype chain",
           "name": "UIEvent interface: new FocusEvent(\"x\") must inherit property \"which\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9863,9 +9863,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"which\" not found in prototype chain",
           "name": "UIEvent interface: new InputEvent(\"x\") must inherit property \"which\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9898,44 +9898,44 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"DOM_KEY_LOCATION_STANDARD\" missing",
           "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_STANDARD on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"DOM_KEY_LOCATION_STANDARD\" missing",
           "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_STANDARD on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"DOM_KEY_LOCATION_LEFT\" missing",
           "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_LEFT on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"DOM_KEY_LOCATION_LEFT\" missing",
           "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_LEFT on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"DOM_KEY_LOCATION_RIGHT\" missing",
           "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_RIGHT on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"DOM_KEY_LOCATION_RIGHT\" missing",
           "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_RIGHT on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"DOM_KEY_LOCATION_NUMPAD\" missing",
           "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_NUMPAD on interface object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: expected property \"DOM_KEY_LOCATION_NUMPAD\" missing",
           "name": "KeyboardEvent interface: constant DOM_KEY_LOCATION_NUMPAD on interface prototype object",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -9988,9 +9988,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: property has wrong .length: expected 1 but got 9",
           "name": "KeyboardEvent interface: operation initKeyboardEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString, optional unsigned long, optional boolean, optional boolean, optional boolean, optional boolean)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10013,24 +10013,24 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"DOM_KEY_LOCATION_STANDARD\" not found in prototype chain",
           "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"DOM_KEY_LOCATION_STANDARD\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"DOM_KEY_LOCATION_LEFT\" not found in prototype chain",
           "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"DOM_KEY_LOCATION_LEFT\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"DOM_KEY_LOCATION_RIGHT\" not found in prototype chain",
           "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"DOM_KEY_LOCATION_RIGHT\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"DOM_KEY_LOCATION_NUMPAD\" not found in prototype chain",
           "name": "KeyboardEvent interface: new KeyboardEvent(\"x\") must inherit property \"DOM_KEY_LOCATION_NUMPAD\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10083,9 +10083,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "KeyboardEvent interface: calling getModifierState(DOMString) on new KeyboardEvent(\"x\") with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10168,9 +10168,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: property has wrong .length: expected 1 but got 5",
           "name": "CompositionEvent interface: operation initCompositionEvent(DOMString, optional boolean, optional boolean, optional WindowProxy?, optional DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10218,9 +10218,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"which\" not found in prototype chain",
           "name": "UIEvent interface: new CompositionEvent(\"x\") must inherit property \"which\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10228,9 +10228,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_equals: wrong value for TextEvent.length: expected 0 but got 1",
           "name": "TextEvent interface object length",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10253,14 +10253,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: The prototype object must have a property \"data\": expected true got false",
           "name": "TextEvent interface: attribute data",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"initTextEvent\" missing",
           "name": "TextEvent interface: operation initTextEvent(DOMString, optional boolean, optional boolean, optional Window?, optional DOMString)",
-          "status": "PASS"
+          "status": "FAIL"
         }
       ],
       "unavailable": []
@@ -10268,8 +10268,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 0,
-        "PASS": 77,
+        "FAIL": 34,
+        "PASS": 43,
         "UNSUPPORTED": 0
       },
       "interfaces": [
@@ -10303,9 +10303,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: webkitURL should exist: expected true got false",
           "name": "URL interface: legacy window alias",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10323,84 +10323,84 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: operation parse(USVString, optional USVString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: operation canParse(USVString, optional USVString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute href",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: stringifier",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute origin",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute protocol",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute username",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute password",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute host",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute hostname",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute port",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute pathname",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute search",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute searchParams",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: attribute hash",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URL interface: operation toJSON()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10418,9 +10418,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "URL interface: calling parse(USVString, optional USVString) on new URL(\"https://example.com/a?b=c\") with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10428,9 +10428,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "URL interface: calling canParse(USVString, optional USVString) on new URL(\"https://example.com/a?b=c\") with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10538,49 +10538,49 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URLSearchParams interface: operation append(USVString, USVString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URLSearchParams interface: operation delete(USVString, optional USVString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URLSearchParams interface: operation get(USVString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URLSearchParams interface: operation getAll(USVString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URLSearchParams interface: operation has(USVString, optional USVString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URLSearchParams interface: operation set(USVString, USVString)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URLSearchParams interface: operation sort()",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_equals: entries enumerable: expected true but got false",
           "name": "URLSearchParams interface: iterable<USVString, USVString>",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_true: property should be enumerable: expected true got false",
           "name": "URLSearchParams interface: stringifier",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10603,9 +10603,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "URLSearchParams interface: calling append(USVString, USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10613,9 +10613,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "URLSearchParams interface: calling delete(USVString, optional USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10623,9 +10623,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "URLSearchParams interface: calling get(USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10633,9 +10633,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "URLSearchParams interface: calling getAll(USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10643,9 +10643,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "URLSearchParams interface: calling has(USVString, optional USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10653,9 +10653,9 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_throws_js: Called with 0 arguments: function <anonymous> did not throw",
           "name": "URLSearchParams interface: calling set(USVString, USVString) on new URLSearchParams(\"a=b\") with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10668,9 +10668,9 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 14,
-        "PASS": 48,
-        "UNSUPPORTED": 10
+        "FAIL": 27,
+        "PASS": 45,
+        "UNSUPPORTED": 0
       },
       "interfaces": [
         "webcrypto"
@@ -10728,9 +10728,9 @@
           "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_own_property: interface prototype object missing non-static operation: expected property \"getRandomValues\" missing",
           "name": "Crypto interface: operation getRandomValues(ArrayBufferView)",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10753,14 +10753,14 @@
           "status": "PASS"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"getRandomValues\" found on object expected in prototype chain",
           "name": "Crypto interface: crypto must inherit property \"getRandomValues(ArrayBufferView)\" with the proper type",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
-          "message": "",
+          "message": "assert_inherits: property \"getRandomValues\" found on object expected in prototype chain",
           "name": "Crypto interface: calling getRandomValues(ArrayBufferView) on crypto with too few arguments must throw TypeError",
-          "status": "PASS"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10768,54 +10768,54 @@
           "status": "PASS"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface: existence and properties of interface object",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface object length",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface object name",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface: existence and properties of interface prototype object",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface: existence and properties of interface prototype object's \"constructor\" property",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface: existence and properties of interface prototype object's @@unscopables property",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface: attribute type",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface: attribute extractable",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface: attribute algorithm",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
-          "message": "interface object 'CryptoKey' is not implemented: assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
+          "message": "assert_own_property: self does not have own property \"CryptoKey\": expected property \"CryptoKey\" missing",
           "name": "CryptoKey interface: attribute usages",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         },
         {
           "message": "",
@@ -10883,7 +10883,7 @@
           "status": "FAIL"
         },
         {
-          "message": "assert_unreached: Throws \"TypeError: Illegal invocation\" instead of rejecting promise: reached unreachable code",
+          "message": "assert_equals: property has wrong .length: expected 2 but got 3",
           "name": "SubtleCrypto interface: operation deriveBits(AlgorithmIdentifier, CryptoKey, optional unsigned long?)",
           "status": "FAIL"
         },
@@ -11038,12 +11038,7 @@
           "status": "PASS"
         }
       ],
-      "unavailable": [
-        {
-          "name": "CryptoKey",
-          "reason": "interface object absent"
-        }
-      ]
+      "unavailable": []
     }
   ],
   "filter": null,
@@ -11051,7 +11046,6 @@
   "limit": null,
   "missing_interfaces": [
     "CaretPosition",
-    "CryptoKey",
     "DOMPoint",
     "DOMPointReadOnly",
     "DOMQuad",
@@ -11064,11 +11058,11 @@
   "tests": "crates/ae-testing/idlharness",
   "totals": {
     "error": 0,
-    "fail": 119,
+    "fail": 620,
     "files_executed": 14,
     "files_selected": 14,
-    "pass": 1987,
+    "pass": 1496,
     "subtests": 2155,
-    "unsupported": 49
+    "unsupported": 39
   }
 }

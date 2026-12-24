@@ -583,17 +583,20 @@ impl RuntimeDomHost {
             return 0;
         };
         shared.sync_deltas();
-        let scroll = shared
+        let (scroll, state_version) = shared
             .documents
             .first()
             .and_then(|doc| doc.try_borrow().ok())
-            .map_or((0, 0), |doc| doc.scroll_offset());
+            .map_or(((0, 0), 0), |doc| {
+                (doc.scroll_offset(), doc.state_version())
+            });
         mix_revision(&[
             shared.delta_seq,
             shared.paint_epoch,
             self.style.epoch(),
             self.mutation_serial.get(),
             (u64::from(scroll.0.cast_unsigned()) << 32) | u64::from(scroll.1.cast_unsigned()),
+            state_version,
         ])
     }
     pub(super) fn dh_layout_revision(&self) -> Option<u64> {

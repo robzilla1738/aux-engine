@@ -138,7 +138,7 @@ impl DocumentMeta {
 /// Cloning shares the same documents: an embedder can install one handle in a
 /// realm and keep another for devtools bridges. Document 0 is the realm's
 /// primary document; `DOMParser` and `createHTMLDocument` append more.
-type LayoutCacheKey = (u64, u64, Option<u64>, u64, u64);
+type LayoutCacheKey = (u64, u64, Option<u64>, u64, u64, u64);
 
 /// A layout with the styles it was built from.
 type StyledLayout = (Arc<ae_render_tree::StyleMap>, ae_layout::Fragment);

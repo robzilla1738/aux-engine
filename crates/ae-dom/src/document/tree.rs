@@ -91,6 +91,19 @@ impl Document {
         self.tree_version = next_tree_version();
     }
 
+    /// Monotonic revision of interaction state that participates in style and
+    /// hit testing without changing the tree (focus, hover, control state,
+    /// scrolling). Caches that read layout or hit boxes include this stamp so
+    /// direct document edits invalidate them even outside the DOM host.
+    #[must_use]
+    pub const fn state_version(&self) -> u64 {
+        self.state_version
+    }
+
+    pub(crate) fn touch_state(&mut self) {
+        self.state_version = self.state_version.wrapping_add(1);
+    }
+
     /// Document backed by the small embedder cage.
     ///
     /// # Errors
@@ -162,6 +175,7 @@ impl Document {
             animation_viewport: std::cell::Cell::new(None),
             suppress_transition_mutations: std::cell::Cell::new(false),
             tree_version: next_tree_version(),
+            state_version: 1,
             canvas_bitmaps: std::collections::HashMap::new(),
             canvas_revision: 0,
             canvas_slot_revisions: std::collections::HashMap::new(),
@@ -229,6 +243,7 @@ impl Document {
                 old_element,
                 new_element: slot,
             });
+            self.touch_state();
         }
     }
 

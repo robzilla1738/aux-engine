@@ -320,6 +320,10 @@ pub struct Document {
     /// Stamp of the last change to a tree link or an attribute, unique across
     /// documents.
     pub(crate) tree_version: u64,
+    /// Monotonic revision of interaction state that participates in style and
+    /// hit testing without changing the DOM tree: focus, `:focus-visible`,
+    /// hover, control value/checkedness/selection/disabledness and scrolling.
+    pub(crate) state_version: u64,
     /// Canvas 2D bitmaps keyed by the element that owns them.
     pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
     /// Monotonic revision bumped on every `<canvas>` bitmap mutation.

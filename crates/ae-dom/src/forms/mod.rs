@@ -282,7 +282,11 @@ impl Document {
             .entries
             .get_mut(&node)
             .ok_or(DomError::InvalidNode)?;
+        let changed = entry.flags.contains(ControlFlags::DISABLED) != disabled;
         entry.flags.set(ControlFlags::DISABLED, disabled);
+        if changed {
+            self.touch_state();
+        }
         Ok(())
     }
 
@@ -409,7 +413,9 @@ impl Document {
         self.select_mut(select, |state| {
             state.chosen = Some(vec![option]);
             state.phase = SelectPhase::Closed;
-        })
+        })?;
+        self.touch_state();
+        Ok(())
     }
 
     /// Builds the entry list for `form`.
@@ -520,7 +526,9 @@ impl Document {
                 }
             }
         }
-        self.select_mut(select, |state| state.chosen = Some(matched))
+        self.select_mut(select, |state| state.chosen = Some(matched))?;
+        self.touch_state();
+        Ok(())
     }
 
     fn uncheck_radio_peers(&mut self, node: NodeSlot) -> Result<(), DomError> {
@@ -599,7 +607,9 @@ impl Document {
         self.select_mut(select, |state| {
             state.chosen = Some(chosen);
             state.phase = SelectPhase::Open;
-        })
+        })?;
+        self.touch_state();
+        Ok(())
     }
 
     fn reject_submitter(&mut self, form: NodeSlot, submitter: NodeSlot) -> Result<(), DomError> {
@@ -1132,8 +1142,12 @@ impl Document {
             .entries
             .get_mut(&node)
             .ok_or(DomError::InvalidNode)?;
+        let changed = !entry.flags.contains(ControlFlags::DIRTY_VALUE) || entry.value != value;
         entry.value = value;
         entry.flags.set(ControlFlags::DIRTY_VALUE, true);
+        if changed {
+            self.touch_state();
+        }
         Ok(())
     }
 
@@ -1151,7 +1165,11 @@ impl Document {
             .entries
             .get_mut(&node)
             .ok_or(DomError::InvalidNode)?;
+        let changed = entry.flags.contains(ControlFlags::CHECKED) != checked;
         entry.flags.set(ControlFlags::CHECKED, checked);
+        if changed {
+            self.touch_state();
+        }
         Ok(())
     }
 

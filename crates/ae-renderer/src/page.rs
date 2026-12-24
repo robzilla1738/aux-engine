@@ -153,11 +153,16 @@ struct HitSceneKey {
     epoch: u64,
     resource_revision: u64,
     tree_version: u64,
+    state_version: u64,
+    width: u32,
+    height: u32,
+    scale_milli: u32,
     scroll: (i32, i32),
     element_scrolls: HashMap<NodeSlot, (f32, f32)>,
     hovered: Option<NodeSlot>,
     focused: Option<NodeSlot>,
-    transition_time_bits: u64,
+    focus_visible: bool,
+    transition_time_bits: Option<u64>,
 }
 
 /// One cached paint-order hit-test scene and the state it was built from.
@@ -501,6 +506,7 @@ impl Page {
         self.width = width;
         self.height = height;
         self.scale_milli = scale_milli;
+        self.hit_scene = None;
         self.render()
     }
 
@@ -1578,17 +1584,18 @@ impl Page {
             return element_from_hit_scene(&scene, viewport, &document, f64::from(x), f64::from(y))
                 .map_err(|err| PageError::new(err.to_string()));
         }
-        let (scene, key) = {
+        let scene = {
             let document = self
                 .embed
                 .document()
                 .ok_or_else(|| PageError::new("page has no live document"))?;
             let (styles, fragment) = self.live_layout(&document)?;
-            let scene = hit_test_scene(&document, &styles, &fragment)
-                .map_err(|err| PageError::new(err.to_string()))?;
-            let key = self.hit_scene_key()?;
-            (Arc::new(scene), key)
+            Arc::new(
+                hit_test_scene(&document, &styles, &fragment)
+                    .map_err(|err| PageError::new(err.to_string()))?,
+            )
         };
+        let key = self.hit_scene_key()?;
         let hit = {
             let document = self
                 .embed
@@ -1602,19 +1609,35 @@ impl Page {
     }
 
     fn hit_scene_key(&self) -> Result<HitSceneKey, PageError> {
+        // Drain host deltas before borrowing the document for the remaining
+        // fields: a held document borrow blocks the delta sync and would make
+        // the stored key stale on the very next query.
+        let epoch = self.embed.dom_mutation_epoch();
+        let resource_revision = self.render_cache.borrow().resource_revision();
         let document = self
             .embed
             .document()
             .ok_or_else(|| PageError::new("page has no live document"))?;
+        // The wall-clock fallback of `transition_time_ms` moves on every call,
+        // so it only belongs in the key while geometry-affecting motion is
+        // actually running.
+        let transition_time_bits = (document.has_geometry_affecting_transitions()
+            || document.has_active_css_animations())
+        .then(|| document.transition_time_ms().to_bits());
         Ok(HitSceneKey {
-            epoch: self.embed.dom_mutation_epoch(),
-            resource_revision: self.render_cache.borrow().resource_revision(),
+            epoch,
+            resource_revision,
             tree_version: document.tree_version(),
+            state_version: document.state_version(),
+            width: self.width,
+            height: self.height,
+            scale_milli: self.scale_milli,
             scroll: document.scroll_offset(),
             element_scrolls: document.element_scroll_offsets().clone(),
             hovered: document.hovered_element(),
             focused: document.focused_element(),
-            transition_time_bits: document.transition_time_ms().to_bits(),
+            focus_visible: document.focus_visible(),
+            transition_time_bits,
         })
     }
 
@@ -2442,6 +2465,137 @@ mod tests {
             .evaluate("document.getElementById('b').style.marginTop='-40px'; 1")
             .map_err(|error| error.to_string())?;
         assert_eq!(hit_id(&mut page)?, "b", "style mutation rebuilds the scene");
+        Ok(())
+    }
+
+    fn hit_id(
+        page: &mut super::Page,
+        x: f32,
+        y: f32,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        Ok(page
+            .hit_test(x, y)
+            .map_err(|error| error.to_string())?
+            .map(|hit| hit.dom_id)
+            .unwrap_or_default())
+    }
+
+    #[test]
+    fn hit_scene_key_is_stable_while_nothing_changes() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><body style='margin:0'><div id=a style='width:100px;height:40px'></div></body>",
+        )?;
+        let first = page.hit_scene_key().map_err(|error| error.to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = page.hit_scene_key().map_err(|error| error.to_string())?;
+        assert_eq!(
+            first, second,
+            "a static page's hit scene key must not follow the wall clock"
+        );
+        assert_eq!(hit_id(&mut page, 50.0, 20.0)?, "a");
+        let scene = page
+            .hit_scene
+            .as_ref()
+            .map(|cached| std::sync::Arc::as_ptr(&cached.scene))
+            .ok_or("missing cached hit scene")?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(hit_id(&mut page, 50.0, 20.0)?, "a");
+        let again = page
+            .hit_scene
+            .as_ref()
+            .map(|cached| std::sync::Arc::as_ptr(&cached.scene))
+            .ok_or("missing cached hit scene")?;
+        assert_eq!(
+            scene, again,
+            "an unchanged page must reuse its cached hit scene"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resize_invalidates_the_cached_hit_scene() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><style>body{margin:0}#a{width:100vw;height:50px}</style><div id=a></div>",
+        )?;
+        let _ = page.advance_animation_clock(0);
+        assert_eq!(
+            hit_id(&mut page, 920.0, 20.0)?,
+            "",
+            "outside the 800px viewport"
+        );
+        let _ = page
+            .resize(1000, 600, 1000)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            hit_id(&mut page, 920.0, 20.0)?,
+            "a",
+            "inside the resized viewport"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focus_visible_invalidates_the_cached_hit_scene() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><style>body{margin:0}#b{position:fixed;left:0;top:0;width:60px;height:40px;border:0;padding:0}#b:focus-visible{left:300px}</style><button id=b></button>",
+        )?;
+        let _ = page.advance_animation_clock(0);
+        assert_eq!(hit_id(&mut page, 20.0, 20.0)?, "b");
+        let _ = page
+            .dom(ae_ipc_schema::DomOp::Focus(
+                ae_ipc_schema::FocusAction::ElementId("b".to_owned()),
+            ))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            hit_id(&mut page, 20.0, 20.0)?,
+            "b",
+            "script focus is not focus-visible"
+        );
+        let _ = page
+            .dom(ae_ipc_schema::DomOp::Focus(
+                ae_ipc_schema::FocusAction::SetVisible(true),
+            ))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            hit_id(&mut page, 20.0, 20.0)?,
+            "",
+            "old location after focus-visible moves it"
+        );
+        assert_eq!(
+            hit_id(&mut page, 320.0, 20.0)?,
+            "b",
+            "new focus-visible location"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn control_state_edit_invalidates_the_cached_hit_scene()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><style>body{margin:0}#i{position:fixed;left:0;top:0;width:100px;height:40px;padding:0;border:0}#i:placeholder-shown{pointer-events:none}#under{position:fixed;left:0;top:0;width:100px;height:40px}</style><div id=under></div><input id=i placeholder=p>",
+        )?;
+        let _ = page
+            .dom(ae_ipc_schema::DomOp::Focus(
+                ae_ipc_schema::FocusAction::ElementId("i".to_owned()),
+            ))
+            .map_err(|error| error.to_string())?;
+        let _ = page.advance_animation_clock(0);
+        assert_eq!(hit_id(&mut page, 50.0, 20.0)?, "under");
+        assert_eq!(hit_id(&mut page, 50.0, 20.0)?, "under");
+        let _ = page
+            .key(ae_ipc_schema::KeyKind::Down, "a", "KeyA", "a", 0, false)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            hit_id(&mut page, 50.0, 20.0)?,
+            "i",
+            "editing clears :placeholder-shown"
+        );
+        assert_eq!(
+            page.evaluate("document.getElementById('i').value")
+                .map_err(|error| error.to_string())?,
+            "a"
+        );
         Ok(())
     }
 

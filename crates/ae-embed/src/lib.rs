@@ -651,15 +651,11 @@ impl Embed {
             .clone()
             .unwrap_or_else(|| "about:blank".to_owned());
 
-        // Install HTMLScriptElement IDL attribute reflection (WHATWG HTML §4.12.1)
-        // and publish named elements before scripts run (WHATWG HTML §7.3.3).
+        // Install HTMLScriptElement IDL attribute reflection (WHATWG HTML §4.12.1).
         if let Err(error) = self
             .session
             .run_script(ae_runtime::SCRIPT_ELEMENT_REFLECTION)
         {
-            report.errors.push(error.to_string());
-        }
-        if let Err(error) = self.session.run_script(ae_runtime::WINDOW_NAMED_ELEMENTS) {
             report.errors.push(error.to_string());
         }
 
@@ -682,10 +678,6 @@ impl Embed {
         }
 
         self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
-        // Named access precedes `DOMContentLoaded` and `load` handlers (WHATWG HTML §7.3.3).
-        if let Err(error) = self.session.run_script(ae_runtime::WINDOW_NAMED_ELEMENTS) {
-            report.errors.push(error.to_string());
-        }
         if let Err(error) = self.session.fire_dom_content_loaded_and_window_load() {
             report.errors.push(error.to_string());
         }
@@ -2127,6 +2119,54 @@ mod tests {
             .eval_js("window.__seq.join(',')")
             .map_err(|e| e.to_string())?;
         assert_eq!(seq, "cur:s1,dyn-exec,dyn-load,dcl,load");
+        Ok(())
+    }
+
+    #[test]
+    fn live_document_ids_stay_reachable_as_window_named_properties() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .load_html(
+                r#"<!doctype html><html><body>
+                  <button id="target">b</button>
+                  <script>
+                    window.__named =
+                      window.target === document.getElementById('target');
+                  </script>
+                </body></html>"#,
+            )
+            .map_err(|e| e.to_string())?;
+        let report = embed
+            .run_document_scripts(&mut |_| None)
+            .map_err(|e| e.to_string())?;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            embed
+                .eval_js("String(window.__named)")
+                .map_err(|e| e.to_string())?,
+            "true"
+        );
+        assert_eq!(
+            embed
+                .eval_js("window.target === document.getElementById('target')")
+                .map_err(|e| e.to_string())?,
+            "true"
+        );
+        embed
+            .eval_js("document.getElementById('target').id = 'renamed'")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            embed
+                .eval_js("typeof window.target")
+                .map_err(|e| e.to_string())?,
+            "undefined"
+        );
+        assert_eq!(
+            embed
+                .eval_js("window.renamed === document.getElementById('renamed')")
+                .map_err(|e| e.to_string())?,
+            "true"
+        );
         Ok(())
     }
 

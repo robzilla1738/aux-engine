@@ -34,37 +34,37 @@ use crate::WireError;
 /// Wire identifier for `LegacyV5`.
 pub const INTERFACE_ID: u16 = 13;
 /// Frozen wire version for `LegacyV5`.
-pub const INTERFACE_VERSION: u16 = 5;
+pub const INTERFACE_VERSION: u16 = 6;
 
 /// Bound constant `MAX_STRING_BYTES`.
 pub const MAX_STRING_BYTES: usize = 4096;
 
-/// Bound constant `MAX_HTML_BYTES`.
+/// Longest URL either side may name (2 MiB).
+pub const MAX_URL_BYTES: usize = 2_097_152;
+
+/// Largest markup sent inline; anything longer travels in shared memory.
 pub const MAX_HTML_BYTES: usize = 262_144;
 
-/// Bound constant `MAX_HTML_SHM_BYTES`.
-pub const MAX_HTML_SHM_BYTES: usize = 33_554_432;
+/// Largest logical message, document or text value (512 MiB). A message
+/// longer than one transport frame travels as `BulkCommand` shared memory
+/// (kernel to renderer) or as a `BulkBegin`/`BulkChunk` stream (renderer to
+/// kernel); the receiver bounds and accounts for both.
+pub const MAX_BULK_BYTES: usize = 536_870_912;
 
 /// Bound constant `MAX_FONT_SHM_BYTES`.
 pub const MAX_FONT_SHM_BYTES: usize = 67_108_864;
 
-/// Bound constant `MAX_EXPR_BYTES`.
-pub const MAX_EXPR_BYTES: usize = 65536;
-
 /// Bound constant `MAX_FOCUS_STOPS`.
-pub const MAX_FOCUS_STOPS: usize = 512;
+pub const MAX_FOCUS_STOPS: usize = 1_048_576;
 
 /// Bound constant `MAX_A11Y_NODES`.
-pub const MAX_A11Y_NODES: usize = 1024;
+pub const MAX_A11Y_NODES: usize = 1_048_576;
 
 /// Bound constant `MAX_A11Y_TEXT_BYTES`.
-pub const MAX_A11Y_TEXT_BYTES: usize = 256;
+pub const MAX_A11Y_TEXT_BYTES: usize = 1_048_576;
 
 /// Bound constant `MAX_FIND_MATCHES`.
-pub const MAX_FIND_MATCHES: usize = 1024;
-
-/// Bound constant `MAX_FORM_BODY_BYTES`.
-pub const MAX_FORM_BODY_BYTES: usize = 65536;
+pub const MAX_FIND_MATCHES: usize = 1_048_576;
 
 /// Bound constant `MAX_CHUNK_BYTES`.
 pub const MAX_CHUNK_BYTES: usize = 65536;
@@ -129,8 +129,6 @@ pub enum LegacyErrorCode {
     UnexpectedMessage,
     /// Variant `UnknownView`.
     UnknownView,
-    /// Variant `TooManyViews`.
-    TooManyViews,
     /// Variant `TooManyChunks`.
     TooManyChunks,
     /// Variant `SequenceMismatch`.
@@ -155,9 +153,6 @@ impl LegacyErrorCode {
             }
             Self::UnknownView => {
                 w.write_u8(1);
-            }
-            Self::TooManyViews => {
-                w.write_u8(2);
             }
             Self::TooManyChunks => {
                 w.write_u8(3);
@@ -187,7 +182,6 @@ impl LegacyErrorCode {
         match r.read_u8()? {
             0 => Ok(Self::UnexpectedMessage),
             1 => Ok(Self::UnknownView),
-            2 => Ok(Self::TooManyViews),
             3 => Ok(Self::TooManyChunks),
             4 => Ok(Self::SequenceMismatch),
             5 => Ok(Self::RenderFailed),
@@ -202,7 +196,6 @@ impl LegacyErrorCode {
         match self {
             Self::UnexpectedMessage => "UnexpectedMessage".to_owned(),
             Self::UnknownView => "UnknownView".to_owned(),
-            Self::TooManyViews => "TooManyViews".to_owned(),
             Self::TooManyChunks => "TooManyChunks".to_owned(),
             Self::SequenceMismatch => "SequenceMismatch".to_owned(),
             Self::RenderFailed => "RenderFailed".to_owned(),
@@ -585,10 +578,8 @@ pub struct LegacyDocumentState {
     pub focused_is_text_entry: bool,
     /// Field `focused_is_editable`.
     pub focused_is_editable: bool,
-    /// Field `focused_value`.
-    pub focused_value: Vec<u8>,
-    /// Field `selected_text`.
-    pub selected_text: Vec<u8>,
+    /// Field `has_selected_text`.
+    pub has_selected_text: bool,
     /// Field `selected_fragments`.
     pub selected_fragments: u16,
     /// Field `hovered_handle`.
@@ -621,8 +612,7 @@ impl LegacyDocumentState {
         w.write_bool(self.focused_is_password);
         w.write_bool(self.focused_is_text_entry);
         w.write_bool(self.focused_is_editable);
-        w.write_bytes(&self.focused_value, MAX_EXPR_BYTES)?;
-        w.write_bytes(&self.selected_text, MAX_EXPR_BYTES)?;
+        w.write_bool(self.has_selected_text);
         w.write_u16(self.selected_fragments);
         match &self.hovered_handle {
             Some(item) => {
@@ -659,8 +649,7 @@ impl LegacyDocumentState {
             focused_is_password: r.read_bool()?,
             focused_is_text_entry: r.read_bool()?,
             focused_is_editable: r.read_bool()?,
-            focused_value: r.read_bytes(MAX_EXPR_BYTES)?.to_vec(),
-            selected_text: r.read_bytes(MAX_EXPR_BYTES)?.to_vec(),
+            has_selected_text: r.read_bool()?,
             selected_fragments: r.read_u16()?,
             hovered_handle: match r.read_u8()? {
                 0 => None,
@@ -679,7 +668,7 @@ impl LegacyDocumentState {
     }
     pub(crate) fn trace(&self) -> String {
         format!(
-            "LegacyDocumentState {{ scroll_x={}, scroll_y={}, focused_handle={}, focused_id={}, focused_tag={}, focused_input_type={}, focused_has_link={}, focused_is_password={}, focused_is_text_entry={}, focused_is_editable={}, focused_value={}, selected_text={}, selected_fragments={}, hovered_handle={}, active_transitions={}, pending_animation_events={}, next_wake_deadline_ms={}, title={} }}",
+            "LegacyDocumentState {{ scroll_x={}, scroll_y={}, focused_handle={}, focused_id={}, focused_tag={}, focused_input_type={}, focused_has_link={}, focused_is_password={}, focused_is_text_entry={}, focused_is_editable={}, has_selected_text={}, selected_fragments={}, hovered_handle={}, active_transitions={}, pending_animation_events={}, next_wake_deadline_ms={}, title={} }}",
             format!("{}", &self.scroll_x),
             format!("{}", &self.scroll_y),
             match &self.focused_handle {
@@ -693,8 +682,7 @@ impl LegacyDocumentState {
             format!("{}", &self.focused_is_password),
             format!("{}", &self.focused_is_text_entry),
             format!("{}", &self.focused_is_editable),
-            trace_bytes(&self.focused_value),
-            trace_bytes(&self.selected_text),
+            format!("{}", &self.has_selected_text),
             format!("{}", &self.selected_fragments),
             match &self.hovered_handle {
                 Some(item) => format!("Some({})", format!("{}", item)),
@@ -820,16 +808,16 @@ pub struct LegacySelectionReport {
 impl LegacySelectionReport {
     pub(crate) fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
         w.write_bool(self.changed);
-        w.write_bytes(&self.selected_text, MAX_EXPR_BYTES)?;
-        w.write_bytes(&self.copied_text, MAX_EXPR_BYTES)?;
+        w.write_bytes(&self.selected_text, MAX_BULK_BYTES)?;
+        w.write_bytes(&self.copied_text, MAX_BULK_BYTES)?;
         w.write_u16(self.highlighted_fragments);
         Ok(())
     }
     pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         Ok(Self {
             changed: r.read_bool()?,
-            selected_text: r.read_bytes(MAX_EXPR_BYTES)?.to_vec(),
-            copied_text: r.read_bytes(MAX_EXPR_BYTES)?.to_vec(),
+            selected_text: r.read_bytes(MAX_BULK_BYTES)?.to_vec(),
+            copied_text: r.read_bytes(MAX_BULK_BYTES)?.to_vec(),
             highlighted_fragments: r.read_u16()?,
         })
     }
@@ -964,7 +952,7 @@ impl LegacyControlWrite {
             }
             None => w.write_u8(0),
         }
-        w.write_bytes(&self.value, MAX_EXPR_BYTES)?;
+        w.write_bytes(&self.value, MAX_BULK_BYTES)?;
         w.write_bool(self.reflect_attribute);
         Ok(())
     }
@@ -975,7 +963,7 @@ impl LegacyControlWrite {
                 1 => Some(r.read_u64()?),
                 other => return Err(WireError::UnknownVariant(other)),
             },
-            value: r.read_bytes(MAX_EXPR_BYTES)?.to_vec(),
+            value: r.read_bytes(MAX_BULK_BYTES)?.to_vec(),
             reflect_attribute: r.read_bool()?,
         })
     }
@@ -1003,7 +991,7 @@ pub struct LegacyLink {
 
 impl LegacyLink {
     pub(crate) fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_str(&self.href, MAX_STRING_BYTES)?;
+        w.write_str(&self.href, MAX_URL_BYTES)?;
         match &self.target {
             Some(item) => {
                 w.write_u8(1);
@@ -1015,7 +1003,7 @@ impl LegacyLink {
     }
     pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         Ok(Self {
-            href: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            href: r.read_str(MAX_URL_BYTES)?.to_owned(),
             target: match r.read_u8()? {
                 0 => None,
                 1 => Some(r.read_str(MAX_STRING_BYTES)?.to_owned()),
@@ -1050,13 +1038,13 @@ pub struct LegacyForm {
 
 impl LegacyForm {
     pub(crate) fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_str(&self.action, MAX_STRING_BYTES)?;
+        w.write_str(&self.action, MAX_URL_BYTES)?;
         w.write_u8(self.method);
         w.write_u8(self.encoding);
         match &self.body {
             Some(item) => {
                 w.write_u8(1);
-                w.write_bytes(item, MAX_FORM_BODY_BYTES)?;
+                w.write_bytes(item, MAX_BULK_BYTES)?;
             }
             None => w.write_u8(0),
         }
@@ -1064,12 +1052,12 @@ impl LegacyForm {
     }
     pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         Ok(Self {
-            action: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            action: r.read_str(MAX_URL_BYTES)?.to_owned(),
             method: r.read_u8()?,
             encoding: r.read_u8()?,
             body: match r.read_u8()? {
                 0 => None,
-                1 => Some(r.read_bytes(MAX_FORM_BODY_BYTES)?.to_vec()),
+                1 => Some(r.read_bytes(MAX_BULK_BYTES)?.to_vec()),
                 other => return Err(WireError::UnknownVariant(other)),
             },
         })
@@ -1101,14 +1089,14 @@ pub struct LegacyPendingNavigation {
 
 impl LegacyPendingNavigation {
     pub(crate) fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_str(&self.url, MAX_STRING_BYTES)?;
+        w.write_str(&self.url, MAX_URL_BYTES)?;
         w.write_bool(self.replace);
         w.write_bool(self.reload);
         Ok(())
     }
     pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         Ok(Self {
-            url: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            url: r.read_str(MAX_URL_BYTES)?.to_owned(),
             replace: r.read_bool()?,
             reload: r.read_bool()?,
         })
@@ -1388,6 +1376,49 @@ impl LegacyActivationResult {
     }
 }
 
+/// Enum `LegacyTextSource`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyTextSource {
+    /// Variant `FocusedValue`.
+    FocusedValue,
+    /// Variant `Selection`.
+    Selection,
+    /// Variant `Document`.
+    Document,
+}
+
+impl LegacyTextSource {
+    pub(crate) fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        match self {
+            Self::FocusedValue => {
+                w.write_u8(0);
+            }
+            Self::Selection => {
+                w.write_u8(1);
+            }
+            Self::Document => {
+                w.write_u8(2);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        match r.read_u8()? {
+            0 => Ok(Self::FocusedValue),
+            1 => Ok(Self::Selection),
+            2 => Ok(Self::Document),
+            other => Err(WireError::UnknownVariant(other)),
+        }
+    }
+    pub(crate) fn trace(&self) -> String {
+        match self {
+            Self::FocusedValue => "FocusedValue".to_owned(),
+            Self::Selection => "Selection".to_owned(),
+            Self::Document => "Document".to_owned(),
+        }
+    }
+}
+
 /// Enum `LegacyEditableOp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacyEditableOp {
@@ -1402,7 +1433,7 @@ impl LegacyEditableOp {
         match self {
             Self::InsertText(v) => {
                 w.write_u8(0);
-                w.write_bytes(v, MAX_EXPR_BYTES)?;
+                w.write_bytes(v, MAX_BULK_BYTES)?;
             }
             Self::Backspace => {
                 w.write_u8(1);
@@ -1412,7 +1443,7 @@ impl LegacyEditableOp {
     }
     pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         match r.read_u8()? {
-            0 => Ok(Self::InsertText(r.read_bytes(MAX_EXPR_BYTES)?.to_vec())),
+            0 => Ok(Self::InsertText(r.read_bytes(MAX_BULK_BYTES)?.to_vec())),
             1 => Ok(Self::Backspace),
             other => Err(WireError::UnknownVariant(other)),
         }
@@ -1446,6 +1477,8 @@ pub enum LegacyDomOp {
     Editable(LegacyEditableOp),
     /// Variant `TakeNavigation`.
     TakeNavigation,
+    /// Variant `ReadText`.
+    ReadText(LegacyTextSource),
 }
 
 impl LegacyDomOp {
@@ -1486,6 +1519,10 @@ impl LegacyDomOp {
             Self::TakeNavigation => {
                 w.write_u8(8);
             }
+            Self::ReadText(v) => {
+                w.write_u8(9);
+                v.encode(w)?;
+            }
         }
         Ok(())
     }
@@ -1500,6 +1537,7 @@ impl LegacyDomOp {
             6 => Ok(Self::ControlWrite(LegacyControlWrite::decode(r)?)),
             7 => Ok(Self::Editable(LegacyEditableOp::decode(r)?)),
             8 => Ok(Self::TakeNavigation),
+            9 => Ok(Self::ReadText(LegacyTextSource::decode(r)?)),
             other => Err(WireError::UnknownVariant(other)),
         }
     }
@@ -1514,6 +1552,7 @@ impl LegacyDomOp {
             Self::ControlWrite(v) => format!("ControlWrite({})", v.trace()),
             Self::Editable(v) => format!("Editable({})", v.trace()),
             Self::TakeNavigation => "TakeNavigation".to_owned(),
+            Self::ReadText(v) => format!("ReadText({})", v.trace()),
         }
     }
 }
@@ -1562,7 +1601,7 @@ impl LegacyDomResult {
             }
             Self::Find(v) => {
                 w.write_u8(4);
-                w.write_len16(v.len(), MAX_FIND_MATCHES)?;
+                w.write_len(v.len(), MAX_FIND_MATCHES)?;
                 for item in v {
                     item.encode(w)?;
                 }
@@ -1577,7 +1616,7 @@ impl LegacyDomResult {
             }
             Self::Text(v) => {
                 w.write_u8(7);
-                w.write_bytes(v, MAX_EXPR_BYTES)?;
+                w.write_bytes(v, MAX_BULK_BYTES)?;
             }
             Self::Navigation(v) => {
                 w.write_u8(8);
@@ -1599,7 +1638,7 @@ impl LegacyDomResult {
             2 => Ok(Self::Geometry(LegacyGeometryReport::decode(r)?)),
             3 => Ok(Self::Selection(LegacySelectionReport::decode(r)?)),
             4 => Ok(Self::Find({
-                let count = r.read_vec16_len(MAX_FIND_MATCHES)?;
+                let count = r.read_vec_len(MAX_FIND_MATCHES)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     items.push(LegacyFindMatch::decode(r)?);
@@ -1608,7 +1647,7 @@ impl LegacyDomResult {
             })),
             5 => Ok(Self::Activation(LegacyActivationResult::decode(r)?)),
             6 => Ok(Self::Ack(r.read_bool()?)),
-            7 => Ok(Self::Text(r.read_bytes(MAX_EXPR_BYTES)?.to_vec())),
+            7 => Ok(Self::Text(r.read_bytes(MAX_BULK_BYTES)?.to_vec())),
             8 => Ok(Self::Navigation(match r.read_u8()? {
                 0 => None,
                 1 => Some(LegacyPendingNavigation::decode(r)?),
@@ -1878,10 +1917,13 @@ pub enum LegacyKernel {
         /// Field `frame`.
         frame: FrameSeq,
     },
-    /// Message `DestroyView`.
+    /// Drops the document of a view. The frame ring stays for the next
+    /// document unless the view itself is closing.
     DestroyView {
         /// Field `view`.
         view: ViewId,
+        /// Field `keep_ring`.
+        keep_ring: bool,
     },
     /// Message `Accessibility`.
     Accessibility {
@@ -1908,7 +1950,7 @@ pub enum LegacyKernel {
         /// Field `bytes`.
         bytes: u32,
     },
-    /// Message `LoadDocumentShm`.
+    /// The shared memory holds the URL followed directly by the markup.
     LoadDocumentShm {
         /// Field `view`.
         view: ViewId,
@@ -1918,8 +1960,8 @@ pub enum LegacyKernel {
         task: TaskId,
         /// Field `request`.
         request: u64,
-        /// Field `url`.
-        url: String,
+        /// Field `url_bytes`.
+        url_bytes: u32,
         /// Field `html_bytes`.
         html_bytes: u32,
         /// Field `scroll_x`.
@@ -1928,6 +1970,12 @@ pub enum LegacyKernel {
         scroll_y: i32,
         /// Field `first_frame`.
         first_frame: u64,
+    },
+    /// One encoded command longer than a transport frame, held in the
+    /// sealed shared memory whose descriptor accompanies this message.
+    BulkCommand {
+        /// Field `bytes`.
+        bytes: u32,
     },
 }
 
@@ -2068,7 +2116,7 @@ pub trait LegacyKernelHandler {
     /// Handles [`LegacyKernel::FrameRelease`].
     fn on_frame_release(&mut self, view: ViewId, frame: FrameSeq) -> Result<(), Self::Error>;
     /// Handles [`LegacyKernel::DestroyView`].
-    fn on_destroy_view(&mut self, view: ViewId) -> Result<(), Self::Error>;
+    fn on_destroy_view(&mut self, view: ViewId, keep_ring: bool) -> Result<(), Self::Error>;
     /// Handles [`LegacyKernel::Accessibility`].
     fn on_accessibility(
         &mut self,
@@ -2093,12 +2141,14 @@ pub trait LegacyKernelHandler {
         nav: NavId,
         task: TaskId,
         request: u64,
-        url: String,
+        url_bytes: u32,
         html_bytes: u32,
         scroll_x: i32,
         scroll_y: i32,
         first_frame: u64,
     ) -> Result<(), Self::Error>;
+    /// Handles [`LegacyKernel::BulkCommand`].
+    fn on_bulk_command(&mut self, bytes: u32) -> Result<(), Self::Error>;
 }
 
 /// Encodes a [`LegacyKernel`] message into caller-provided buffers.
@@ -2168,7 +2218,7 @@ pub fn encode_legacy_kernel_into(
             nav.encode(&mut w);
             task.encode(&mut w);
             w.write_u64(*request);
-            w.write_str(url, MAX_STRING_BYTES)?;
+            w.write_str(url, MAX_URL_BYTES)?;
             w.write_bytes(html, MAX_HTML_BYTES)?;
             w.write_i32(*scroll_x);
             w.write_i32(*scroll_y);
@@ -2238,7 +2288,7 @@ pub fn encode_legacy_kernel_into(
             nav.encode(&mut w);
             task.encode(&mut w);
             w.write_u64(*request);
-            w.write_bytes(expr, MAX_EXPR_BYTES)?;
+            w.write_bytes(expr, MAX_BULK_BYTES)?;
         }
         LegacyKernel::HitTest {
             view,
@@ -2326,7 +2376,7 @@ pub fn encode_legacy_kernel_into(
             nav.encode(&mut w);
             w.write_u64(*request);
             ime.encode(&mut w)?;
-            w.write_str(text, MAX_STRING_BYTES)?;
+            w.write_str(text, MAX_BULK_BYTES)?;
         }
         LegacyKernel::AttachRing { view, name, bytes } => {
             w.write_legacy_header(INTERFACE_VERSION, 19);
@@ -2339,9 +2389,10 @@ pub fn encode_legacy_kernel_into(
             view.encode(&mut w);
             frame.encode(&mut w);
         }
-        LegacyKernel::DestroyView { view } => {
+        LegacyKernel::DestroyView { view, keep_ring } => {
             w.write_legacy_header(INTERFACE_VERSION, 21);
             view.encode(&mut w);
+            w.write_bool(*keep_ring);
         }
         LegacyKernel::Accessibility { view, nav, request } => {
             w.write_legacy_header(INTERFACE_VERSION, 22);
@@ -2370,7 +2421,7 @@ pub fn encode_legacy_kernel_into(
             nav,
             task,
             request,
-            url,
+            url_bytes,
             html_bytes,
             scroll_x,
             scroll_y,
@@ -2381,14 +2432,18 @@ pub fn encode_legacy_kernel_into(
             nav.encode(&mut w);
             task.encode(&mut w);
             w.write_u64(*request);
-            w.write_str(url, MAX_STRING_BYTES)?;
+            w.write_u32(*url_bytes);
             w.write_u32(*html_bytes);
             w.write_i32(*scroll_x);
             w.write_i32(*scroll_y);
             w.write_u64(*first_frame);
         }
+        LegacyKernel::BulkCommand { bytes } => {
+            w.write_legacy_header(INTERFACE_VERSION, 26);
+            w.write_u32(*bytes);
+        }
     }
-    if out.len() > crate::MAX_MESSAGE_BYTES {
+    if out.len() > crate::MAX_BULK_BYTES {
         return Err(WireError::FrameTooLarge);
     }
     Ok(())
@@ -2408,7 +2463,7 @@ pub fn decode_legacy_kernel(
     handles: &[RawHandle],
 ) -> Result<LegacyKernel, WireError> {
     let mut r = WireReader::new(bytes, handles);
-    if bytes.len() > crate::MAX_MESSAGE_BYTES {
+    if bytes.len() > crate::MAX_BULK_BYTES {
         return Err(WireError::FrameTooLarge);
     }
     let tag = r.read_legacy_header(INTERFACE_VERSION, &[1])?;
@@ -2438,7 +2493,7 @@ pub fn decode_legacy_kernel(
             nav: NavId::decode(&mut r)?,
             task: TaskId::decode(&mut r)?,
             request: r.read_u64()?,
-            url: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            url: r.read_str(MAX_URL_BYTES)?.to_owned(),
             html: r.read_bytes(MAX_HTML_BYTES)?.to_vec(),
             scroll_x: r.read_i32()?,
             scroll_y: r.read_i32()?,
@@ -2478,7 +2533,7 @@ pub fn decode_legacy_kernel(
             nav: NavId::decode(&mut r)?,
             task: TaskId::decode(&mut r)?,
             request: r.read_u64()?,
-            expr: r.read_bytes(MAX_EXPR_BYTES)?.to_vec(),
+            expr: r.read_bytes(MAX_BULK_BYTES)?.to_vec(),
         },
         13 => LegacyKernel::HitTest {
             view: ViewId::decode(&mut r)?,
@@ -2526,7 +2581,7 @@ pub fn decode_legacy_kernel(
             nav: NavId::decode(&mut r)?,
             request: r.read_u64()?,
             ime: LegacyImeKind::decode(&mut r)?,
-            text: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            text: r.read_str(MAX_BULK_BYTES)?.to_owned(),
         },
         19 => LegacyKernel::AttachRing {
             view: ViewId::decode(&mut r)?,
@@ -2539,6 +2594,7 @@ pub fn decode_legacy_kernel(
         },
         21 => LegacyKernel::DestroyView {
             view: ViewId::decode(&mut r)?,
+            keep_ring: r.read_bool()?,
         },
         22 => LegacyKernel::Accessibility {
             view: ViewId::decode(&mut r)?,
@@ -2559,11 +2615,14 @@ pub fn decode_legacy_kernel(
             nav: NavId::decode(&mut r)?,
             task: TaskId::decode(&mut r)?,
             request: r.read_u64()?,
-            url: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            url_bytes: r.read_u32()?,
             html_bytes: r.read_u32()?,
             scroll_x: r.read_i32()?,
             scroll_y: r.read_i32()?,
             first_frame: r.read_u64()?,
+        },
+        26 => LegacyKernel::BulkCommand {
+            bytes: r.read_u32()?,
         },
         other => return Err(WireError::UnknownTag(other)),
     };
@@ -2710,7 +2769,7 @@ pub fn dispatch_legacy_kernel<H: LegacyKernelHandler>(
             receiver.on_attach_ring(view, name, bytes)
         }
         LegacyKernel::FrameRelease { view, frame } => receiver.on_frame_release(view, frame),
-        LegacyKernel::DestroyView { view } => receiver.on_destroy_view(view),
+        LegacyKernel::DestroyView { view, keep_ring } => receiver.on_destroy_view(view, keep_ring),
         LegacyKernel::Accessibility { view, nav, request } => {
             receiver.on_accessibility(view, nav, request)
         }
@@ -2726,7 +2785,7 @@ pub fn dispatch_legacy_kernel<H: LegacyKernelHandler>(
             nav,
             task,
             request,
-            url,
+            url_bytes,
             html_bytes,
             scroll_x,
             scroll_y,
@@ -2736,12 +2795,13 @@ pub fn dispatch_legacy_kernel<H: LegacyKernelHandler>(
             nav,
             task,
             request,
-            url,
+            url_bytes,
             html_bytes,
             scroll_x,
             scroll_y,
             first_frame,
         ),
+        LegacyKernel::BulkCommand { bytes } => receiver.on_bulk_command(bytes),
     }
 }
 
@@ -2967,7 +3027,11 @@ pub fn trace_legacy_kernel(bytes: &[u8], handles: &[RawHandle]) -> Result<String
             view.trace(),
             frame.trace()
         ),
-        LegacyKernel::DestroyView { view } => format!("DestroyView {{ view={} }}", view.trace()),
+        LegacyKernel::DestroyView { view, keep_ring } => format!(
+            "DestroyView {{ view={}, keep_ring={} }}",
+            view.trace(),
+            format!("{}", keep_ring)
+        ),
         LegacyKernel::Accessibility { view, nav, request } => format!(
             "Accessibility {{ view={}, nav={}, request={} }}",
             view.trace(),
@@ -2994,25 +3058,28 @@ pub fn trace_legacy_kernel(bytes: &[u8], handles: &[RawHandle]) -> Result<String
             nav,
             task,
             request,
-            url,
+            url_bytes,
             html_bytes,
             scroll_x,
             scroll_y,
             first_frame,
         } => format!(
-            "LoadDocumentShm {{ view={}, nav={}, task={}, request={}, url={}, html_bytes={}, scroll_x={}, scroll_y={}, first_frame={} }}",
+            "LoadDocumentShm {{ view={}, nav={}, task={}, request={}, url_bytes={}, html_bytes={}, scroll_x={}, scroll_y={}, first_frame={} }}",
             view.trace(),
             nav.trace(),
             task.trace(),
             format!("{}", request),
-            trace_str(url),
+            format!("{}", url_bytes),
             format!("{}", html_bytes),
             format!("{}", scroll_x),
             format!("{}", scroll_y),
             format!("{}", first_frame)
         ),
+        LegacyKernel::BulkCommand { bytes } => {
+            format!("BulkCommand {{ bytes={} }}", format!("{}", bytes))
+        }
     };
-    Ok(format!("LegacyV5.v5 LegacyKernel::{body}"))
+    Ok(format!("LegacyV5.v6 LegacyKernel::{body}"))
 }
 
 /// Messages for `LegacyRenderer`.
@@ -3274,6 +3341,20 @@ pub enum LegacyRenderer {
         /// Field `result`.
         result: LegacyDomResult,
     },
+    /// Opens the stream carrying one encoded answer longer than a frame.
+    BulkBegin {
+        /// Field `request`.
+        request: u64,
+        /// Field `bytes`.
+        bytes: u32,
+    },
+    /// The next bytes of the open stream, in order.
+    BulkChunk {
+        /// Field `request`.
+        request: u64,
+        /// Field `bytes`.
+        bytes: Vec<u8>,
+    },
 }
 
 /// Endpoint receiver trait for [`LegacyRenderer`] messages.
@@ -3438,6 +3519,10 @@ pub trait LegacyRendererHandler {
         request: u64,
         result: LegacyDomResult,
     ) -> Result<(), Self::Error>;
+    /// Handles [`LegacyRenderer::BulkBegin`].
+    fn on_bulk_begin(&mut self, request: u64, bytes: u32) -> Result<(), Self::Error>;
+    /// Handles [`LegacyRenderer::BulkChunk`].
+    fn on_bulk_chunk(&mut self, request: u64, bytes: Vec<u8>) -> Result<(), Self::Error>;
 }
 
 /// Encodes a [`LegacyRenderer`] message into caller-provided buffers.
@@ -3589,7 +3674,7 @@ pub fn encode_legacy_renderer_into(
             w.write_u64(*request);
             w.write_u32(*dom_mutations);
             w.write_bool(*painted);
-            w.write_bytes(value, MAX_EXPR_BYTES)?;
+            w.write_bytes(value, MAX_BULK_BYTES)?;
         }
         LegacyRenderer::HitTestDone {
             view,
@@ -3613,7 +3698,7 @@ pub fn encode_legacy_renderer_into(
             w.write_str(tag, MAX_STRING_BYTES)?;
             w.write_str(dom_id, MAX_STRING_BYTES)?;
             w.write_u64(*handle);
-            w.write_str(href, MAX_STRING_BYTES)?;
+            w.write_str(href, MAX_URL_BYTES)?;
             w.write_f32(*x)?;
             w.write_f32(*y)?;
             w.write_f32(*width)?;
@@ -3629,7 +3714,7 @@ pub fn encode_legacy_renderer_into(
             view.encode(&mut w);
             nav.encode(&mut w);
             w.write_u64(*request);
-            w.write_len16(stops.len(), MAX_FOCUS_STOPS)?;
+            w.write_len(stops.len(), MAX_FOCUS_STOPS)?;
             for item in stops {
                 item.encode(&mut w)?;
             }
@@ -3644,7 +3729,7 @@ pub fn encode_legacy_renderer_into(
             view.encode(&mut w);
             nav.encode(&mut w);
             w.write_u64(*request);
-            w.write_bytes(text, MAX_EXPR_BYTES)?;
+            w.write_bytes(text, MAX_BULK_BYTES)?;
         }
         LegacyRenderer::InputDone {
             view,
@@ -3702,7 +3787,7 @@ pub fn encode_legacy_renderer_into(
             view.encode(&mut w);
             nav.encode(&mut w);
             w.write_u64(*request);
-            w.write_len16(nodes.len(), MAX_A11Y_NODES)?;
+            w.write_len(nodes.len(), MAX_A11Y_NODES)?;
             for item in nodes {
                 item.encode(&mut w)?;
             }
@@ -3719,8 +3804,18 @@ pub fn encode_legacy_renderer_into(
             w.write_u64(*request);
             result.encode(&mut w)?;
         }
+        LegacyRenderer::BulkBegin { request, bytes } => {
+            w.write_legacy_header(INTERFACE_VERSION, 23);
+            w.write_u64(*request);
+            w.write_u32(*bytes);
+        }
+        LegacyRenderer::BulkChunk { request, bytes } => {
+            w.write_legacy_header(INTERFACE_VERSION, 24);
+            w.write_u64(*request);
+            w.write_bytes(bytes, MAX_CHUNK_BYTES)?;
+        }
     }
-    if out.len() > crate::MAX_MESSAGE_BYTES {
+    if out.len() > crate::MAX_BULK_BYTES {
         return Err(WireError::FrameTooLarge);
     }
     Ok(())
@@ -3740,7 +3835,7 @@ pub fn decode_legacy_renderer(
     handles: &[RawHandle],
 ) -> Result<LegacyRenderer, WireError> {
     let mut r = WireReader::new(bytes, handles);
-    if bytes.len() > crate::MAX_MESSAGE_BYTES {
+    if bytes.len() > crate::MAX_BULK_BYTES {
         return Err(WireError::FrameTooLarge);
     }
     let tag = r.read_legacy_header(INTERFACE_VERSION, &[1, 2])?;
@@ -3819,7 +3914,7 @@ pub fn decode_legacy_renderer(
             request: r.read_u64()?,
             dom_mutations: r.read_u32()?,
             painted: r.read_bool()?,
-            value: r.read_bytes(MAX_EXPR_BYTES)?.to_vec(),
+            value: r.read_bytes(MAX_BULK_BYTES)?.to_vec(),
         },
         14 => LegacyRenderer::HitTestDone {
             view: ViewId::decode(&mut r)?,
@@ -3829,7 +3924,7 @@ pub fn decode_legacy_renderer(
             tag: r.read_str(MAX_STRING_BYTES)?.to_owned(),
             dom_id: r.read_str(MAX_STRING_BYTES)?.to_owned(),
             handle: r.read_u64()?,
-            href: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            href: r.read_str(MAX_URL_BYTES)?.to_owned(),
             x: r.read_f32()?,
             y: r.read_f32()?,
             width: r.read_f32()?,
@@ -3840,7 +3935,7 @@ pub fn decode_legacy_renderer(
             nav: NavId::decode(&mut r)?,
             request: r.read_u64()?,
             stops: {
-                let count = r.read_vec16_len(MAX_FOCUS_STOPS)?;
+                let count = r.read_vec_len(MAX_FOCUS_STOPS)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     items.push(LegacyFocusStop::decode(&mut r)?);
@@ -3852,7 +3947,7 @@ pub fn decode_legacy_renderer(
             view: ViewId::decode(&mut r)?,
             nav: NavId::decode(&mut r)?,
             request: r.read_u64()?,
-            text: r.read_bytes(MAX_EXPR_BYTES)?.to_vec(),
+            text: r.read_bytes(MAX_BULK_BYTES)?.to_vec(),
         },
         17 => LegacyRenderer::InputDone {
             view: ViewId::decode(&mut r)?,
@@ -3891,7 +3986,7 @@ pub fn decode_legacy_renderer(
             nav: NavId::decode(&mut r)?,
             request: r.read_u64()?,
             nodes: {
-                let count = r.read_vec16_len(MAX_A11Y_NODES)?;
+                let count = r.read_vec_len(MAX_A11Y_NODES)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     items.push(LegacyA11yNode::decode(&mut r)?);
@@ -3904,6 +3999,14 @@ pub fn decode_legacy_renderer(
             nav: NavId::decode(&mut r)?,
             request: r.read_u64()?,
             result: LegacyDomResult::decode(&mut r)?,
+        },
+        23 => LegacyRenderer::BulkBegin {
+            request: r.read_u64()?,
+            bytes: r.read_u32()?,
+        },
+        24 => LegacyRenderer::BulkChunk {
+            request: r.read_u64()?,
+            bytes: r.read_bytes(MAX_CHUNK_BYTES)?.to_vec(),
         },
         other => return Err(WireError::UnknownTag(other)),
     };
@@ -4064,6 +4167,8 @@ pub fn dispatch_legacy_renderer<H: LegacyRendererHandler>(
             request,
             result,
         } => receiver.on_dom_done(view, nav, request, result),
+        LegacyRenderer::BulkBegin { request, bytes } => receiver.on_bulk_begin(request, bytes),
+        LegacyRenderer::BulkChunk { request, bytes } => receiver.on_bulk_chunk(request, bytes),
     }
 }
 
@@ -4347,8 +4452,18 @@ pub fn trace_legacy_renderer(bytes: &[u8], handles: &[RawHandle]) -> Result<Stri
             format!("{}", request),
             result.trace()
         ),
+        LegacyRenderer::BulkBegin { request, bytes } => format!(
+            "BulkBegin {{ request={}, bytes={} }}",
+            format!("{}", request),
+            format!("{}", bytes)
+        ),
+        LegacyRenderer::BulkChunk { request, bytes } => format!(
+            "BulkChunk {{ request={}, bytes={} }}",
+            format!("{}", request),
+            trace_bytes(bytes)
+        ),
     };
-    Ok(format!("LegacyV5.v5 LegacyRenderer::{body}"))
+    Ok(format!("LegacyV5.v6 LegacyRenderer::{body}"))
 }
 
 #[cfg(test)]
@@ -4488,6 +4603,7 @@ mod generated_tests {
             },
             LegacyKernel::DestroyView {
                 view: ViewId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                keep_ring: true,
             },
             LegacyKernel::Accessibility {
                 view: ViewId::new(1).ok_or(WireError::InvalidDomainValue)?,
@@ -4506,12 +4622,13 @@ mod generated_tests {
                 nav: NavId::new(1),
                 task: TaskId::new(1).ok_or(WireError::InvalidDomainValue)?,
                 request: 4,
-                url: "sample".to_owned(),
+                url_bytes: 3,
                 html_bytes: 3,
                 scroll_x: -5,
                 scroll_y: -5,
                 first_frame: 4,
             },
+            LegacyKernel::BulkCommand { bytes: 3 },
         ])
     }
 
@@ -4757,8 +4874,7 @@ mod generated_tests {
                     focused_is_password: true,
                     focused_is_text_entry: true,
                     focused_is_editable: true,
-                    focused_value: vec![1_u8, 2_u8],
-                    selected_text: vec![1_u8, 2_u8],
+                    has_selected_text: true,
                     selected_fragments: 2,
                     hovered_handle: Some(4),
                     active_transitions: true,
@@ -4766,6 +4882,14 @@ mod generated_tests {
                     next_wake_deadline_ms: Some(-6),
                     title: "sample".to_owned(),
                 }),
+            },
+            LegacyRenderer::BulkBegin {
+                request: 4,
+                bytes: 3,
+            },
+            LegacyRenderer::BulkChunk {
+                request: 4,
+                bytes: vec![1_u8, 2_u8],
             },
         ])
     }

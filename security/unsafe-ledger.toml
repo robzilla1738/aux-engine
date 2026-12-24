@@ -19,7 +19,7 @@ schema_version = 1
 name = "ae-ipc"
 tier = 1
 max_unsafe_blocks = 20
-justification = "Reconstructs OwnedFd from validated inherited IPC file descriptor passed by ae-sandbox, and owns the shared-memory frame ring (anonymous `memfd_create` sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` on Linux; mode-`0o600` POSIX shm with a 128-bit random name unlinked immediately on creation on macOS pending Mach memory entries in HOST-10b) plus `SCM_RIGHTS` descriptor passing (`send_fd`/`recv_fd`) so pixels never travel as socket copies. Every block carries a SAFETY proof; magic, version, geometry, damage, and copied byte counts are copied once into local memory and validated before use, and every received descriptor is checked for count and truncated payloads before adoption."
+justification = "Reconstructs OwnedFd from validated inherited IPC file descriptor passed by ae-sandbox, and owns the shared-memory frame ring (anonymous `memfd_create` sealed with `F_SEAL_GROW | F_SEAL_SEAL` and `F_SEAL_SHRINK` or `F_SEAL_WRITE` on Linux; mode-`0o600` POSIX shm with a 128-bit random name unlinked immediately on creation on macOS pending Mach memory entries in HOST-10b) plus `SCM_RIGHTS` descriptor passing (`send_fd`/`recv_fd`) so pixels never travel as socket copies. Every block carries a SAFETY proof; magic, version, geometry, damage, and copied byte counts are copied once into local memory and validated before use, and every received descriptor is checked for count and truncated payloads before adoption."
 evidence = [
   { command = "cargo test -p ae-ipc", receipt = "evidence/moonshot05/verify-linux-x86_64-final.log" },
   { command = "cargo xtask verify", receipt = "evidence/moonshot05/receipts/verify-linux-x86_64.json" },

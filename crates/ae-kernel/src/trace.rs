@@ -54,7 +54,8 @@ pub struct Counters {
 /// Appending trace writer.
 #[derive(Debug)]
 pub struct Trace {
-    file: File,
+    /// `None` when the trace only counts.
+    file: Option<File>,
     base: Instant,
     seq: u64,
     node: &'static str,
@@ -73,7 +74,7 @@ impl Trace {
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
-            file,
+            file: Some(file),
             base: Instant::now(),
             seq: 0,
             node,
@@ -82,26 +83,12 @@ impl Trace {
         })
     }
 
-    /// A trace that only counts, for callers that have no file to write.
-    ///
-    /// Writes to a per-process sink so the counters stay meaningful in tests and
-    /// in shutdown paths that run outside a measurement.
-    ///
-    /// # Panics
-    /// Panics when even `/dev/null` cannot be opened.
+    /// A trace that only counts, for callers that have no file to write. It
+    /// holds no descriptor, so every tab of a browser can have one.
     #[must_use]
-    #[allow(clippy::unwrap_used)]
     pub fn sink() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("ae-kernel-trace-sink-{}.jsonl", std::process::id()));
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .or_else(|_| File::create(&path))
-            .unwrap_or_else(|_| File::create("/dev/null").unwrap());
         Self {
-            file,
+            file: None,
             base: Instant::now(),
             seq: 0,
             node: "P",
@@ -128,6 +115,9 @@ impl Trace {
         fields: &[(&str, Val)],
     ) -> io::Result<()> {
         self.seq = self.seq.saturating_add(1);
+        let Some(file) = &mut self.file else {
+            return Ok(());
+        };
         let t_ns = u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut line = String::with_capacity(128);
         line.push_str("{\"schema\":\"");
@@ -160,8 +150,8 @@ impl Trace {
             write_value(&mut line, value);
         }
         line.push_str("}\n");
-        self.file.write_all(line.as_bytes())?;
-        self.file.flush()
+        file.write_all(line.as_bytes())?;
+        file.flush()
     }
 
     /// Records a counter increment and its event.

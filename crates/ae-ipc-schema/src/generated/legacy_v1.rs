@@ -128,7 +128,7 @@ pub fn encode_legacy_v1_kernel_into(
             w.write_legacy_header(INTERFACE_VERSION, 4);
         }
     }
-    if out.len() > crate::MAX_MESSAGE_BYTES {
+    if out.len() > crate::MAX_BULK_BYTES {
         return Err(WireError::FrameTooLarge);
     }
     Ok(())
@@ -148,7 +148,7 @@ pub fn decode_legacy_v1_kernel(
     handles: &[RawHandle],
 ) -> Result<LegacyV1Kernel, WireError> {
     let mut r = WireReader::new(bytes, handles);
-    if bytes.len() > crate::MAX_MESSAGE_BYTES {
+    if bytes.len() > crate::MAX_BULK_BYTES {
         return Err(WireError::FrameTooLarge);
     }
     let tag = r.read_legacy_header(INTERFACE_VERSION, &[1, 2, 3, 4])?;
@@ -302,7 +302,7 @@ pub fn encode_legacy_v1_renderer_into(
             w.write_legacy_header(INTERFACE_VERSION, 4);
         }
     }
-    if out.len() > crate::MAX_MESSAGE_BYTES {
+    if out.len() > crate::MAX_BULK_BYTES {
         return Err(WireError::FrameTooLarge);
     }
     Ok(())
@@ -322,7 +322,7 @@ pub fn decode_legacy_v1_renderer(
     handles: &[RawHandle],
 ) -> Result<LegacyV1Renderer, WireError> {
     let mut r = WireReader::new(bytes, handles);
-    if bytes.len() > crate::MAX_MESSAGE_BYTES {
+    if bytes.len() > crate::MAX_BULK_BYTES {
         return Err(WireError::FrameTooLarge);
     }
     let tag = r.read_legacy_header(INTERFACE_VERSION, &[1, 2, 3, 4])?;

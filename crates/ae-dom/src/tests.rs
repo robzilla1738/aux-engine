@@ -2703,3 +2703,53 @@ fn suppress_transition_state_updates_preserves_existing_transitions_and_animatio
     assert!(!doc.has_any_tracked_animations());
     Ok(())
 }
+
+#[test]
+fn session_html_carries_live_form_state_and_never_a_password() -> Result<(), DomError> {
+    let markup = "<!DOCTYPE html><html><head></head><body>\
+        <input id=\"text\" value=\"old\"><input id=\"same\" value=\"kept\">\
+        <input id=\"secret\" type=\"password\"><input id=\"on\" type=\"checkbox\">\
+        <input id=\"off\" type=\"checkbox\" checked=\"\"><textarea id=\"area\">before</textarea>\
+        <select id=\"pick\"><option selected=\"\">a</option><option>b</option></select>\
+        </body></html>";
+    let mut doc = document()?;
+    doc.set_document_html(markup)?;
+    assert_eq!(
+        doc.session_html()?,
+        markup,
+        "untouched controls keep their markup"
+    );
+
+    let find = |doc: &Document, id: &str| -> Result<NodeSlot, DomError> {
+        doc.get_element_by_id(id)?.ok_or(DomError::NotFound)
+    };
+    let edits = [
+        ("text", "new \"<&"),
+        ("secret", "hunter2"),
+        ("area", "\nline <b>"),
+        ("pick", "b"),
+    ];
+    for (id, value) in edits {
+        let node = find(&doc, id)?;
+        doc.set_control_value(node, value)?;
+    }
+    for (id, checked) in [("on", true), ("off", false)] {
+        let node = find(&doc, id)?;
+        doc.set_checked(node, checked)?;
+    }
+    let saved = doc.session_html()?;
+    assert!(!saved.contains("hunter2"));
+
+    let mut restored = document()?;
+    restored.set_document_html(&saved)?;
+    for (id, value) in edits {
+        let node = find(&restored, id)?;
+        let expected = if id == "secret" { "" } else { value };
+        assert_eq!(restored.control_value(node)?, expected, "{id}");
+    }
+    for (id, checked) in [("on", true), ("off", false)] {
+        let node = find(&restored, id)?;
+        assert_eq!(restored.checkedness(node)?, checked, "{id}");
+    }
+    Ok(())
+}

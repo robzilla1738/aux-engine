@@ -18,7 +18,7 @@ reference its declared crate, or any `fuzz_targets/*.rs` file is unregistered or
 
 ## Targets
 
-There are 42 libFuzzer targets covering every parser and decoder crate on `main`, plus the
+There are 62 libFuzzer targets covering every parser and decoder crate on `main`, plus the
 standalone [`jit_diff`](targets/jit_diff/README.md) differential binary:
 
 - **Web core:** `html_parse`, `css_parse`, `style_parse`, `svg_parse`, `url_parse`, `js_parse`,
@@ -33,7 +33,7 @@ standalone [`jit_diff`](targets/jit_diff/README.md) differential binary:
 - **Fonts:** `font_opentype_parse`, `font_woff_decode`
 - **Storage, runtime & IPC:** `storage_durable_decode`, `structured_clone_decode`,
   `extensions_parse`, `shader_parse`, `gc_snapshot_decode`, `agent_replay_decode`,
-  `ipc_schema_decode`
+  `ipc_schema_decode`, `ipc_recv_long`, `kernel_bulk_ledger`
 
 Malformed input is expected. Every target enforces totality: no panic, hang, out-of-bounds read,
 or unbounded allocation. `url_parse` additionally asserts Verus structural invariants on accepted

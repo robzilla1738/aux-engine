@@ -616,7 +616,11 @@ impl<'gc> Interp<'gc> {
         outcome: &mut TimerOutcome,
     ) -> Result<(), Fail<'gc>> {
         let rooted = self.root_native(reason);
+        let stack_overflow = self.is_stack_overflow_value(rooted.get(self));
         let _ = self.dom_report_error(rooted.get(self))?;
+        if stack_overflow {
+            self.idb.cut = true;
+        }
         let reported = self.fail_to_vm(Fail::Throw(rooted.get(self)));
         outcome.errors.push(reported.to_string());
         Ok(())
@@ -624,6 +628,7 @@ impl<'gc> Interp<'gc> {
 
     /// The earliest pending deadline, if any.
     pub(crate) fn timers_next_deadline(&mut self) -> Result<Option<i64>, Fail<'gc>> {
+        let _ = self.idb_poll();
         let registry = self.timer_registry()?;
         let mut earliest = self.timers_only_next_deadline()?;
         let idle_queue = self.get_str(registry, IDLE_QUEUE_KEY)?;
@@ -727,7 +732,10 @@ impl<'gc> Interp<'gc> {
                 match call_outcome {
                     Ok(_) => {}
                     Err(Fail::Throw(reason)) => vm.report_callback_error(reason, &mut outcome)?,
-                    Err(fail @ Fail::Host(_)) => return Err(fail),
+                    Err(fail @ Fail::Host(_)) => {
+                        vm.idb_release_pump();
+                        return Err(fail);
+                    }
                 }
                 if repeating {
                     // The callback may have cleared its own timer; only reschedule
@@ -816,7 +824,10 @@ impl<'gc> Interp<'gc> {
                         Err(Fail::Throw(reason)) => {
                             vm.report_callback_error(reason, &mut outcome)?;
                         }
-                        Err(fail @ Fail::Host(_)) => return Err(fail),
+                        Err(fail @ Fail::Host(_)) => {
+                            vm.idb_release_pump();
+                            return Err(fail);
+                        }
                     }
                     outcome.fired += 1;
                     vm.drain_microtasks()?;

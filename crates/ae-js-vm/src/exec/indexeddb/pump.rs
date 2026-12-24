@@ -13,6 +13,7 @@
 //! there is little to read and copy. The task that placed them is the page's
 //! own, which it lengthens; the later ones stay short.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use ae_storage::idb::{ErrorKind, Event, Output, Record, Schema};
@@ -39,6 +40,9 @@ impl IdbState {
     /// Sends `Commit` once a transaction is inactive with nothing left to
     /// answer.
     pub(super) fn maybe_commit(&mut self, txn: u64) {
+        if self.cut {
+            return;
+        }
         let Some(found) = self.transactions.get_mut(&txn) else {
             return;
         };
@@ -57,6 +61,12 @@ impl<'gc> Interp<'gc> {
         if self.idb.pump_scheduled {
             return Ok(());
         }
+        if self
+            .eval_deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Ok(());
+        }
         let pump = cache_get(self, KEY_PUMP_FN)?;
         self.queue_event_loop_task_after(pump, delay_ms)?;
         self.idb.pump_scheduled = true;
@@ -71,6 +81,9 @@ impl<'gc> Interp<'gc> {
     /// The end of a task and its microtasks: transactions it created become
     /// inactive, and what it queued is sent.
     pub(crate) fn idb_checkpoint(&mut self) -> Result<(), Fail<'gc>> {
+        if self.idb.cut {
+            self.idb_abort_cut()?;
+        }
         if self.idb.fresh.is_empty() && self.idb.outbox.is_empty() {
             return Ok(());
         }
@@ -102,8 +115,76 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    /// Aborts the transactions a cut-short task wrote. The server hears
+    /// before any page object is built, so a failure while reporting the
+    /// abort cannot leave the writes behind.
+    /// A host failure stopped a timer task before it could finish; a pump
+    /// task that was not entered may have to be queued again later.
+    pub(crate) const fn idb_release_pump(&mut self) {
+        self.idb.pump_scheduled = false;
+    }
+
+    fn idb_abort_cut(&mut self) -> Result<(), Fail<'gc>> {
+        if !self.idb.cut {
+            return Ok(());
+        }
+        self.idb.cut = false;
+        let fresh: BTreeSet<u64> = self.idb.fresh.drain(..).collect();
+        let victims: Vec<u64> = self
+            .idb
+            .transactions
+            .iter()
+            .filter(|(id, found)| {
+                (found.active || fresh.contains(id))
+                    && !found.aborted
+                    && !found.completed
+                    && !found.commit_sent
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let victims_empty = victims.is_empty();
+        for &txn in &victims {
+            self.idb.outbox.push(Command::Abort { txn });
+            self.idb.uncollected = self.idb.uncollected.saturating_add(1);
+        }
+        self.idb.flush();
+        let mut error = None;
+        for txn in victims {
+            let outcome = roll_back(
+                self,
+                txn,
+                Some(("AbortError", "The transaction was aborted.".to_owned())),
+            );
+            if let Err(fail) = outcome
+                && error.is_none()
+            {
+                error = Some(fail);
+            }
+            self.idb.inbox.push_back(Incoming::Aborted(txn));
+        }
+        if !victims_empty
+            && let Err(fail) = self.idb_schedule(0)
+            && error.is_none()
+        {
+            error = Some(fail);
+        }
+        match error {
+            Some(fail) => Err(fail),
+            None => Ok(()),
+        }
+    }
+
     /// Picks up events another page's action produced for this one.
     pub(crate) fn idb_poll(&mut self) -> Result<(), Fail<'gc>> {
+        if self
+            .eval_deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Ok(());
+        }
+        if !self.idb.inbox.is_empty() {
+            return self.idb_schedule(0);
+        }
         if self.idb.pump_scheduled || !self.idb.listening() {
             return Ok(());
         }
@@ -154,7 +235,12 @@ fn deliver_slice<'gc>(vm: &mut Interp<'gc>) -> Result<usize, Fail<'gc>> {
         let queued = vm.script_tasks;
         match next {
             Incoming::Server(event) => deliver(vm, event)?,
-            Incoming::Aborted(txn) => finish_abort(vm, txn)?,
+            Incoming::Aborted(txn) => {
+                if let Err(fail) = finish_abort(vm, txn) {
+                    vm.idb.inbox.push_front(Incoming::Aborted(txn));
+                    return Err(fail);
+                }
+            }
         }
         delivered += 1;
         vm.idb.flush();
@@ -372,7 +458,8 @@ fn deliver<'gc>(vm: &mut Interp<'gc>, event: Event) -> Result<(), Fail<'gc>> {
         Event::Aborted { txn, error } => {
             // The server rolled it back; the page has not heard yet.
             let error = error.map(|kind| (kind.name(), "The transaction failed.".to_owned()));
-            if roll_back(vm, txn, error)? {
+            let _ = roll_back(vm, txn, error)?;
+            if vm.idb.transactions.contains_key(&txn) {
                 finish_abort(vm, txn)?;
             }
             Ok(())

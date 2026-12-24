@@ -538,7 +538,7 @@ fn commit<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'g
         Some(found) if found.active && !found.aborted && !found.committing => {
             found.active = false;
             found.committing = true;
-            vm.idb.maybe_commit(txn);
+            vm.idb.fresh.push(txn);
             vm.idb_wake()?;
             Ok(Val::undef())
         }

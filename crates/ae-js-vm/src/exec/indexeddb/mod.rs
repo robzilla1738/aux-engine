@@ -368,6 +368,8 @@ pub(crate) struct IdbState {
     pump_scheduled: bool,
     /// The delivery task is running; it schedules its own continuation.
     delivering: bool,
+    /// The task that just ended was cut short; its transactions abort.
+    pub(crate) cut: bool,
     /// Requests placed and events delivered since a task last ended with a
     /// collection.
     uncollected: usize,

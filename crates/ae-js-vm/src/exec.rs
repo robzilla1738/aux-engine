@@ -1526,6 +1526,11 @@ impl Realm {
                 }
             }
             let result = run(&mut vm);
+            if matches!(&result, Err(VmError::Host(_))) {
+                vm.idb.cut = true;
+                let _ = vm.idb_checkpoint();
+                let _ = vm.idb_poll();
+            }
             let saved_out: Result<Option<PageModuleState>, VmError> = if preserve_modules {
                 (|| {
                     let mut envs = page_modules.take().map(|s| s.envs).unwrap_or_default();

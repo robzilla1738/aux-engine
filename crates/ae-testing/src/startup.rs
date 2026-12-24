@@ -295,48 +295,50 @@ pub fn control_page_html(delay_ms: u64) -> String {
 /// Drops the OS page cache so the next launch reads binaries and profile
 /// state cold.
 ///
-/// Linux writes `3` to `/proc/sys/vm/drop_caches`, directly when running as
-/// root and through passwordless `sudo -n` otherwise. macOS runs `purge`.
+/// Linux writes `3` to `/proc/sys/vm/drop_caches`, and macOS runs `purge`.
+/// Both need root: directly when running as root, and through passwordless
+/// `sudo -n` otherwise.
 ///
 /// # Errors
 /// Returns [`StartupError::ColdCacheUnavailable`] when the host denies it.
 pub fn drop_page_cache() -> Result<(), StartupError> {
-    #[cfg(target_os = "linux")]
-    {
+    let (direct, elevated): (&[&str], &[&str]) = if cfg!(target_os = "linux") {
         if std::fs::write("/proc/sys/vm/drop_caches", b"3\n").is_ok() {
             return Ok(());
         }
-        let status = Command::new("sudo")
-            .args(["-n", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|error| StartupError::ColdCacheUnavailable(error.to_string()))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(StartupError::ColdCacheUnavailable(format!(
-                "sudo -n drop_caches exited with {status}"
-            )))
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
+        (
+            &[],
+            &["sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"],
+        )
+    } else {
+        (&["purge"], &["purge"])
+    };
+    if let [program, arguments @ ..] = direct
+        && quiet_status(program, arguments)?.success()
     {
-        let status = Command::new("purge")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|error| StartupError::ColdCacheUnavailable(error.to_string()))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(StartupError::ColdCacheUnavailable(format!(
-                "purge exited with {status}"
-            )))
-        }
+        return Ok(());
     }
+    let status = quiet_status("sudo", &[&["-n"], elevated].concat())?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(StartupError::ColdCacheUnavailable(format!(
+        "sudo -n {} exited with {status}",
+        elevated.join(" ")
+    )))
+}
+
+fn quiet_status(
+    program: &str,
+    arguments: &[&str],
+) -> Result<std::process::ExitStatus, StartupError> {
+    Command::new(program)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| StartupError::ColdCacheUnavailable(error.to_string()))
 }
 
 /// Refuses while a process runs one of the browser's binaries: it holds them

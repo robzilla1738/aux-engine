@@ -37,6 +37,9 @@ pub const MEMORY_TAB_COUNTS: [usize; 3] = [1, 10, 50];
 /// PSS ratio budget: Aux Engine must be at or below 70% of Chromium.
 pub const MEMORY_RATIO_BUDGET: f64 = 0.70;
 
+/// Memory left to the rest of the host while tabs open.
+const HOST_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Default per-tab article content target in bytes, built inside the tab's
 /// renderer by the fixture page's `__aePerfLabGrow` hook.
 pub const FIXTURE_PAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -1432,6 +1435,55 @@ fn steal_delta(before: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Memory the host can still give to a browser, or `None` where it does not
+/// say. macOS reports only its size, of which a quarter is left out.
+#[must_use]
+pub fn host_room_bytes() -> Option<u64> {
+    if cfg!(target_os = "linux") {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+        let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+        return kib.checked_mul(1024);
+    }
+    let output = Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    let size: u64 = String::from_utf8(output.stdout).ok()?.trim().parse().ok()?;
+    Some(size / 4 * 3)
+}
+
+/// Refuses a tab count that the rows so far say the host cannot hold.
+///
+/// Opening it anyway ends with the kernel killing the browser, or the runner
+/// that was to report the result.
+///
+/// # Errors
+/// When the projected tree and [`HOST_RESERVE_BYTES`] do not fit in `room`.
+pub fn check_host_room(
+    rows: &[MemoryRow],
+    tabs: usize,
+    room: Option<u64>,
+) -> Result<(), MemoryError> {
+    let (Some(last), Some(room), Ok(per_tab)) = (rows.last(), room, marginal_pss_per_tab(rows))
+    else {
+        return Ok(());
+    };
+    let added = u64::try_from(tabs.saturating_sub(last.tabs)).unwrap_or(u64::MAX);
+    let needed = last.pss_bytes.saturating_add(per_tab.saturating_mul(added));
+    if needed.saturating_add(HOST_RESERVE_BYTES) <= room {
+        return Ok(());
+    }
+    Err(harness(format!(
+        "{tabs} tabs would need about {} MiB at {} MiB a tab, and the host has {} MiB",
+        needed >> 20,
+        per_tab >> 20,
+        room >> 20
+    )))
+}
+
 /// Largest marginal PSS per added tab across consecutive rows, in bytes.
 ///
 /// # Errors
@@ -1580,6 +1632,24 @@ mod tests {
         assert_eq!(marginal, (900u64 << 20) / 40);
         assert!(marginal_pss_per_tab(&rows[..1]).is_err());
         assert!(marginal_pss_per_tab(&[row(10, 1), row(10, 2)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_tab_count_the_host_cannot_hold_is_refused_before_it_opens() -> Result<(), MemoryError> {
+        let gib = 1u64 << 30;
+        let rows = [row(1, 400 << 20), row(10, 3400 << 20)];
+        // 333 MiB a tab: fifty tabs need about 16.3 GiB, and the host one more.
+        assert!(check_host_room(&rows, 50, Some(18 * gib)).is_ok());
+        let refused = check_host_room(&rows, 50, Some(16 * gib));
+        assert!(
+            matches!(&refused, Err(MemoryError::Harness(text)) if text.contains("50 tabs would need")),
+            "{refused:?}"
+        );
+        // One row has no rate yet, and a host that does not say cannot refuse.
+        check_host_room(&rows[..1], 10, Some(gib))?;
+        check_host_room(&rows, 50, None)?;
+        assert!(host_room_bytes().is_some_and(|room| room > gib / 4));
         Ok(())
     }
 

@@ -6,8 +6,8 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,30 @@ struct TestServer {
     chunk2_sent: Arc<AtomicBool>,
     beacon_hits: Arc<AtomicUsize>,
     abort_disconnected: Arc<AtomicBool>,
+    delays: Arc<DelayLog>,
+}
+
+/// When the last `/delay` request came in and the last answer went out.
+#[derive(Default)]
+struct DelayLog {
+    last_request: Mutex<Option<Instant>>,
+    last_response: Mutex<Option<Instant>>,
+}
+
+impl DelayLog {
+    fn stamp(slot: &Mutex<Option<Instant>>) {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(Instant::now());
+        }
+    }
+
+    /// How long the server kept the client waiting once every request was in.
+    fn held(&self) -> TestResult<Duration> {
+        let read = |slot: &Mutex<Option<Instant>>| slot.lock().ok().and_then(|slot| *slot);
+        let request = read(&self.last_request).ok_or("no request arrived")?;
+        let response = read(&self.last_response).ok_or("no response was sent")?;
+        Ok(response.saturating_duration_since(request))
+    }
 }
 
 impl Drop for TestServer {
@@ -62,6 +86,7 @@ impl TestServer {
         let gathered = Arc::new(AtomicUsize::new(0));
         let beacon_hits = Arc::new(AtomicUsize::new(0));
         let abort_disconnected = Arc::new(AtomicBool::new(false));
+        let delays = Arc::new(DelayLog::default());
 
         let stop_bg = Arc::clone(&stop);
         let c1_bg = Arc::clone(&chunk1_read);
@@ -69,6 +94,7 @@ impl TestServer {
         let ga_bg = gathered;
         let bh_bg = Arc::clone(&beacon_hits);
         let ab_bg = Arc::clone(&abort_disconnected);
+        let de_bg = Arc::clone(&delays);
 
         thread::spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
@@ -82,7 +108,10 @@ impl TestServer {
                             let ga = Arc::clone(&ga_bg);
                             let bh = Arc::clone(&bh_bg);
                             let ab = Arc::clone(&ab_bg);
-                            thread::spawn(move || handle_conn(stream, &c1, &c2, &ga, &bh, &ab));
+                            let de = Arc::clone(&de_bg);
+                            thread::spawn(move || {
+                                handle_conn(stream, &c1, &c2, &ga, &bh, &ab, &de);
+                            });
                         }
                         Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(_) => return,
@@ -101,6 +130,7 @@ impl TestServer {
             chunk2_sent,
             beacon_hits,
             abort_disconnected,
+            delays,
         })
     }
 }
@@ -112,6 +142,7 @@ fn handle_conn(
     gathered: &AtomicUsize,
     beacon_hits: &AtomicUsize,
     abort_disconnected: &AtomicBool,
+    delays: &DelayLog,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -156,7 +187,7 @@ fn handle_conn(
     }
 
     if let Some(q) = path.strip_prefix("/delay?") {
-        serve_delay(&mut stream, q, abort_disconnected);
+        serve_delay(&mut stream, q, abort_disconnected, delays);
         return;
     }
 
@@ -216,7 +247,13 @@ fn handle_conn(
         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 }
 
-fn serve_delay(stream: &mut std::net::TcpStream, query: &str, abort_disconnected: &AtomicBool) {
+fn serve_delay(
+    stream: &mut std::net::TcpStream,
+    query: &str,
+    abort_disconnected: &AtomicBool,
+    delays: &DelayLog,
+) {
+    DelayLog::stamp(&delays.last_request);
     let mut ms = 100u64;
     let mut id = "";
     for pair in query.split('&') {
@@ -253,6 +290,8 @@ fn serve_delay(stream: &mut std::net::TcpStream, query: &str, abort_disconnected
         body.len(),
         body
     );
+    // Before the write: once the bytes are out, the engine's time runs.
+    DelayLog::stamp(&delays.last_response);
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
@@ -300,29 +339,43 @@ fn twenty_fetches_are_in_flight_together() -> TestResult {
     Ok(())
 }
 
-/// Twenty 100 ms fetches take the time of one, plus what the engine adds.
+/// Twenty 100 ms fetches take the time of one, plus at most 50 ms that the
+/// engine adds. The server reports how long it held them, because a sleep of
+/// 100 ms takes up to 180 ms on some virtual machines. Fetches made one after
+/// the other fail: the server holds only the last one after all have arrived.
 /// Every round starts from nothing, and the best one counts: a busy host can
 /// only add time, while time that the engine itself spends is in every round.
 #[test]
-fn twenty_concurrent_100ms_fetches_complete_under_150ms_while_raf_fires() -> TestResult {
+fn twenty_concurrent_100ms_fetches_take_the_time_of_one_while_raf_fires() -> TestResult {
     const ROUNDS: usize = 8;
     let mut rounds = Vec::with_capacity(ROUNDS);
     for _ in 0..ROUNDS {
         let round = time_twenty_fetches()?;
-        rounds.push(round);
-        if round.0 < Duration::from_millis(150) && round.1 < Duration::from_millis(250) {
+        if round.pump < round.held + Duration::from_millis(50)
+            && round.total < round.held + Duration::from_millis(150)
+        {
             return Ok(());
         }
+        rounds.push(round);
     }
     Err(format!(
-        "expected 20 x 100ms concurrent fetches in < 150ms, and < 250ms with their script, in one of {ROUNDS} rounds: {rounds:?}"
+        "expected 20 concurrent fetches within 50ms of the time the server held them, and within 150ms with their script, in one of {ROUNDS} rounds: {rounds:?}"
     )
     .into())
 }
 
-/// Runs twenty 100 ms fetches beside animation frames. Returns the time the
-/// event loop took, and the same with the script that started them.
-fn time_twenty_fetches() -> TestResult<(Duration, Duration)> {
+#[derive(Debug)]
+struct FetchRound {
+    /// How long the server held the requests.
+    held: Duration,
+    /// How long the event loop took.
+    pump: Duration,
+    /// The same with the script that started the fetches.
+    total: Duration,
+}
+
+/// Runs twenty 100 ms fetches beside animation frames.
+fn time_twenty_fetches() -> TestResult<FetchRound> {
     let server = TestServer::start()?;
     let mut event_loop = setup_loop(&server.origin)?;
     let eval_start = Instant::now();
@@ -360,7 +413,11 @@ fn time_twenty_fetches() -> TestResult<(Duration, Duration)> {
         raf_count >= 2,
         "expected rAF to keep firing during concurrent fetches, got {raf_count}"
     );
-    Ok((pump_elapsed, total_elapsed))
+    Ok(FetchRound {
+        held: server.delays.held()?,
+        pump: pump_elapsed,
+        total: total_elapsed,
+    })
 }
 
 #[test]

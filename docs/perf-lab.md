@@ -17,18 +17,25 @@ Each job builds the release versions of `perf_lab`, `perf_harness`,
 `ae-shell-headless`, `ae-shell` and `ae-renderer` together. The lab finds the
 [renderer beside its executable](../crates/ae-testing/src/startup.rs)
 and measures assignment to a pre-warmed process separately from spawning
-it. The workflow runs `perf_lab --enforce` and uses `perf_harness` to
+it. The workflow runs `perf_lab` and uses `perf_harness` to
 compare the [local workload](../crates/ae-testing/src/perf.rs) with the
 [development baseline](../evidence/perf-lab-local-baseline.json).
 Each scenario verifies its operation count. The workflow uploads available
 reports and comparison results for 90 days. Serialization does not pin the
 physical machine, power state or background load.
 
-`--enforce` fails on a gate that fails and on a gate that could not be
-measured. The hosted jobs do not provide the pinned Chrome, so the memory
-ratio gate is unmeasured there and the lab step fails until they do. Use
-these results to investigate regressions. Reserve browser comparisons for
-the lab below.
+**A green hosted run is a smoke test.** It says that the lab works on that
+machine: both labs measured, and the gates that run on simulated clocks
+passed ([perf_smoke.py](../tools/ci/perf_smoke.py)). It does not say that a
+product target is met. Startup, memory and spare-assignment targets are
+listed with their real result in the run's summary, and today cold start and
+memory per tab miss theirs. Only `perf_lab --enforce` on a pinned host
+decides them. The hosted jobs do not provide the pinned Chrome, so the
+memory ratio is unmeasured there.
+
+The memory lab stops before a tab count that its own measurements say the
+host cannot hold, and records that as a failed gate. On a 16 GB runner that
+is the case for 50 tabs.
 
 ## Pinned hardware (authoritative runs only)
 

@@ -110,7 +110,8 @@ impl EdgeSpan {
 /// physical horizontal margin, border, and padding totals. `span` marks the
 /// first and last in-flow item of the inline so fragmented edges are applied
 /// once across line breaks. `rtl` selects which physical side is the
-/// inline-start/end edge.
+/// inline-start/end edge. `cloned` marks `box-decoration-break: clone`, whose
+/// edges wrap every line fragment (CSS Fragmentation 3 §5.4).
 #[derive(Clone)]
 pub(crate) struct RelEdge {
     pub path: Vec<usize>,
@@ -119,6 +120,7 @@ pub(crate) struct RelEdge {
     pub right: f64,
     pub span: EdgeSpan,
     pub rtl: bool,
+    pub cloned: bool,
     pub margin_left: f64,
     pub pad_left: f64,
     pub pad_right: f64,
@@ -1312,6 +1314,52 @@ fn edge_end_width(edges: &[RelEdge]) -> f64 {
         .sum()
 }
 
+/// Whether `style` is `box-decoration-break: clone`.
+pub(crate) fn clones_decorations(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("box-decoration-break"),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("clone")
+    )
+}
+
+/// Inline-start room a line needs for cloned boxes it continues: those that did
+/// not start at `cursor`, whose start edge the run's `lead` does not hold.
+///
+/// Spec: CSS Fragmentation 3 §5.4 — with `box-decoration-break: clone` each box
+/// fragment is wrapped with its own margin, border, and padding.
+fn continued_start_width(run: &Run, cursor_cluster: usize) -> f64 {
+    run.edges
+        .iter()
+        .filter(|edge| edge.cloned && !(cursor_cluster == 0 && edge.span.starts()))
+        .map(|edge| if edge.rtl { edge.right } else { edge.left })
+        .sum()
+}
+
+/// Inline-end widths of the cloned boxes around `run`. With `finished` set,
+/// only of those that continue past it, because `tail` already holds the rest.
+fn cloned_end_width(run: &Run, finished: bool) -> f64 {
+    run.edges
+        .iter()
+        .filter(|edge| edge.cloned && !(finished && edge.span.ends()))
+        .map(|edge| if edge.rtl { edge.left } else { edge.right })
+        .sum()
+}
+
+/// Inline-end room taken by the cloned boxes still open where a line ends.
+fn open_clone_width(runs: &[Run], end: Cursor, first_line: bool) -> f64 {
+    if end.cluster > 0 {
+        return runs.get(end.item).map_or(0.0, |run| {
+            let total = shaped_for(run, first_line).map_or(0, |shaped| shaped.clusters.len());
+            cloned_end_width(run, end.cluster >= total)
+        });
+    }
+    runs.iter()
+        .take(end.item)
+        .rev()
+        .find(|run| !run.is_float && !run.is_break && run.static_mark.is_none())
+        .map_or(0.0, |run| cloned_end_width(run, true))
+}
+
 fn edge_font(edges: &[RelEdge]) -> (f64, f64) {
     let ascent = edges.iter().map(|edge| edge.ascent).fold(0.0, f64::max);
     let descent = edges.iter().map(|edge| edge.descent).fold(0.0, f64::max);
@@ -1645,8 +1693,13 @@ fn fit_line_with_hyphens(
             break;
         }
         if runs[line.end.item].is_marker {
-            let extra = runs[line.end.item].lead + runs[line.end.item].tail;
-            if line.progressed && line.ink + extra > available + EPS {
+            let run = &runs[line.end.item];
+            let mut extra = run.lead + run.tail;
+            if !line.progressed {
+                extra += continued_start_width(run, 0);
+            }
+            if line.progressed && line.ink + extra + cloned_end_width(run, false) > available + EPS
+            {
                 break;
             }
             line.ink += extra;
@@ -1664,10 +1717,14 @@ fn fit_line_with_hyphens(
         }
         if let Some(atomic) = runs[line.end.item].atomic.as_ref() {
             let run = &runs[line.end.item];
-            let lead = run.lead;
+            let mut lead = run.lead;
             let tail = run.tail;
+            if !line.progressed {
+                lead += continued_start_width(run, 0);
+            }
+            let room = available - cloned_end_width(run, false);
             let Some(next_ink) =
-                absorb_atomic(atomic, run, line.ink + lead, available, strut, &mut line)
+                absorb_atomic(atomic, run, line.ink + lead, room, strut, &mut line)
             else {
                 break;
             };
@@ -1708,6 +1765,7 @@ fn fit_line_with_hyphens(
         };
     }
     trim_trailing_collapsible_spaces(&mut line);
+    line.ink += open_clone_width(runs, line.content_end, first_line);
     let broke_hyphen = line
         .last_break
         .filter(|b| b.is_hyphen && b.content_end == line.content_end);
@@ -1752,11 +1810,15 @@ fn consume_text(
         return false;
     }
     record_soft_break(line, cluster, shaped, consecutive_hyphens);
-    let lead = if line.end.cluster == 0 {
+    let mut lead = if line.end.cluster == 0 {
         runs[line.end.item].lead
     } else {
         0.0
     };
+    if at_start {
+        lead += continued_start_width(&runs[line.end.item], line.end.cluster);
+    }
+    let reserved = cloned_end_width(&runs[line.end.item], false);
     let autospace = shaped
         .autospace_before
         .get(line.end.cluster)
@@ -1770,7 +1832,7 @@ fn consume_text(
     } else {
         line.ink + lead + cluster.advance + spacing
     };
-    if !cluster.is_newline && next > available + EPS && !at_start {
+    if !cluster.is_newline && next + reserved > available + EPS && !at_start {
         if let Some(point) = line.last_break {
             line.end = point.resume;
             line.content_end = point.content_end;
@@ -2291,10 +2353,11 @@ impl<'a, 'b> Painter<'a, 'b> {
             }
             let (starts_here, ends_here) = extents[index];
             for edge in &run.edges {
-                if starts_here && edge.span.starts() {
+                // Every line fragment of a cloned box has both of its edges.
+                if edge.cloned || starts_here && edge.span.starts() {
                     edge_starts.insert(edge.path.clone(), true);
                 }
-                if ends_here && edge.span.ends() {
+                if edge.cloned || ends_here && edge.span.ends() {
                     edge_ends.insert(edge.path.clone(), true);
                 }
                 if ends_here {

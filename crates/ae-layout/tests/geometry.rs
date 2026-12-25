@@ -17854,3 +17854,28 @@ fn inline_table_with_only_a_caption_uses_the_caption_baseline() -> Result<(), St
     }
     Ok(())
 }
+
+#[test]
+fn vertical_text_does_not_apply_horizontal_autospacing() -> Result<(), String> {
+    // Spec: CSS Text 4 §8.4.1 — characters typeset upright in vertical text
+    // are not non-ideographic letters, so no inter-script spacing is inserted
+    // between them. The horizontal layout of the transposed formatter keeps
+    // the vertical context so it does not add the 0.125em gap.
+    let root_style = styles(&[
+        ("display", "block"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("writing-mode", "vertical-rl"),
+        ("text-orientation", "upright"),
+    ]);
+    let root = element(&root_style, vec![Node::Text("国A")]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    if glyphs.len() != 2 {
+        return Err(format!("{} glyphs", glyphs.len()));
+    }
+    near("first glyph advance", glyphs[0].1, 0.0)?;
+    near("second glyph advance", glyphs[1].1, 20.0)?;
+    Ok(())
+}

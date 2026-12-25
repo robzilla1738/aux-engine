@@ -14,6 +14,8 @@ use crate::tree::ElementNode;
 use crate::tree::Node;
 use crate::used::CENTRAL_BASELINE;
 use crate::used::UsedStyle;
+use crate::used::VERTICAL_CONTEXT;
+use crate::used::VERTICAL_UPRIGHT;
 use crate::used::margin_px;
 use crate::used::resolve;
 use ae_base::NodeSlot;
@@ -361,6 +363,18 @@ fn transposed_style(
             style.get("text-orientation"),
             Some(PropertyValue::Keyword(value)) if value.eq_ignore_ascii_case("sideways")
         );
+    let upright = !matches!(mode, WritingMode::SidewaysRl | WritingMode::SidewaysLr)
+        && matches!(
+            style.get("text-orientation"),
+            Some(PropertyValue::Keyword(value)) if value.eq_ignore_ascii_case("upright")
+        );
+    let marker = ae_css::parser::parse_component_values_str("1");
+    out.custom_properties
+        .insert(VERTICAL_CONTEXT.to_owned(), marker.clone());
+    if upright {
+        out.custom_properties
+            .insert(VERTICAL_UPRIGHT.to_owned(), marker);
+    }
     if !sideways {
         out.custom_properties.insert(
             CENTRAL_BASELINE.to_owned(),

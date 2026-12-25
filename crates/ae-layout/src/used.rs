@@ -542,6 +542,7 @@ fn resolve_font_query(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_with_fonts(
     style: &ComputedStyle,
     inherited: &Inherited,
@@ -636,7 +637,8 @@ pub(crate) fn resolve_with_fonts(
         emphasis_skip: (style.get("text-emphasis-style").is_some()
             || style.get("text-emphasis").is_some())
         .then(|| emphasis_skip_of(style)),
-        is_vertical: is_vertical_writing_mode(style),
+        is_vertical: is_vertical_writing_mode(style)
+            || style.custom_properties.contains_key(VERTICAL_CONTEXT),
         central_baseline: style.custom_properties.get(CENTRAL_BASELINE).is_some(),
         font,
         features: or_fallback_with(crate::font_tuning::features(style), BTreeMap::new)?,
@@ -2191,6 +2193,18 @@ fn finite_u16(value: f64, min: u16, max: u16) -> Option<u16> {
 /// Set on the transposed style of a box in vertical text that is not
 /// `sideways`, whose dominant baseline is central (CSS Writing Modes 3 §4.1).
 pub(crate) const CENTRAL_BASELINE: &str = "--ae-central-baseline";
+
+/// Set on the transposed style of every box inside a vertical writing mode.
+///
+/// The layout formatters consume horizontal styles, so
+/// [`crate::block::vertical`] rewrites `writing-mode` to `horizontal-tb`; this
+/// marker keeps the vertical context visible to shaping and text spacing.
+pub(crate) const VERTICAL_CONTEXT: &str = "--ae-vertical-context";
+
+/// Set on a vertical box whose `text-orientation` is `upright`, so reshaping
+/// selects the `vert` OpenType feature for upright glyphs (CSS Fonts 3 §6.11,
+/// CSS Writing Modes 4 §5.1).
+pub(crate) const VERTICAL_UPRIGHT: &str = "--ae-vertical-upright";
 
 fn is_vertical_writing_mode(style: &ComputedStyle) -> bool {
     matches!(

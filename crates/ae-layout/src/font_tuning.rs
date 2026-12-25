@@ -75,6 +75,14 @@ const ALTERNATES: &[KeywordFeatures] = &[("historical-forms", &[(*b"hist", 1)])]
 /// `font-variant-*` and `font-kerning` properties.
 pub(crate) fn features(style: &ComputedStyle) -> Result<BTreeMap<[u8; 4], u32>, LayoutError> {
     let mut features = BTreeMap::new();
+    // Spec: CSS Fonts 3 §6.11 and CSS Writing Modes 4 §5.1 — upright text in a
+    // vertical writing mode enables the `vert` feature by default.
+    if style
+        .custom_properties
+        .contains_key(crate::used::VERTICAL_UPRIGHT)
+    {
+        features.insert(*b"vert", 1);
+    }
     for (property, table) in [
         ("font-variant-ligatures", LIGATURES),
         ("font-variant-numeric", NUMERIC),
@@ -291,6 +299,31 @@ mod tests {
         assert_eq!(found[b"ruby"], 1);
         assert_eq!(found[b"hist"], 1);
         assert_eq!(found[b"kern"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn upright_vertical_text_enables_vert_unless_the_author_overrides_it()
+    -> Result<(), crate::LayoutError> {
+        let mut style = styled(&[("font-feature-settings", "normal")]);
+        style.custom_properties.insert(
+            crate::used::VERTICAL_UPRIGHT.to_owned(),
+            parse_component_values_str("1"),
+        );
+        let found = features(&style)?;
+        assert_eq!(found.get(b"vert"), Some(&1));
+        let overridden = styled(&[("font-feature-settings", "'vert' 2")]);
+        let mut overridden = overridden;
+        overridden.custom_properties.insert(
+            crate::used::VERTICAL_UPRIGHT.to_owned(),
+            parse_component_values_str("1"),
+        );
+        let found = features(&overridden)?;
+        assert_eq!(found.get(b"vert"), Some(&2));
+        assert_eq!(
+            features(&styled(&[("font-feature-settings", "normal")]))?.get(b"vert"),
+            None
+        );
         Ok(())
     }
 

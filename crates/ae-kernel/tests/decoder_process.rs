@@ -2,10 +2,23 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use ae_kernel::decoder::{DecoderError, DecoderPool, DecoderService};
+
+/// Serializes these tests because a fork started by one test thread inherits
+/// another thread's still-open write descriptor for a probe script, making
+/// `exec` of that script fail with `ETXTBSY` on Linux. Holding this for the
+/// whole test also covers the `kill` commands and decoder restarts each test
+/// can launch.
+static PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn serial_process_test() -> MutexGuard<'static, ()> {
+    PROCESS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Creates a fresh probe directory, clearing any stale copy from a reaped run
 /// that had the same process id.
@@ -45,6 +58,7 @@ fn wait_for_pid(pid_file: &Path, limit: Duration) -> Result<String, Box<dyn std:
 
 #[test]
 fn a_child_with_a_malformed_handshake_is_reaped() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = serial_process_test();
     let dir = probe_dir("handshake")?;
     let pid_file = dir.join("pid");
     let go_file = dir.join("go");
@@ -126,6 +140,7 @@ fn a_child_with_a_malformed_handshake_is_reaped() -> Result<(), Box<dyn std::err
 /// Spec: Aux Engine SPEC §4 — a decoder is spawned per site.
 #[test]
 fn each_site_has_a_decoder_of_its_own() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = serial_process_test();
     let pool = DecoderPool::new(env!("CARGO_BIN_EXE_ae-decoder").into());
     let pid = |site: &str| {
         let service = pool.for_site(site);
@@ -146,6 +161,7 @@ fn each_site_has_a_decoder_of_its_own() -> Result<(), Box<dyn std::error::Error>
 #[test]
 fn a_decoder_that_never_becomes_ready_is_reaped_and_backs_off()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = serial_process_test();
     let dir = probe_dir("mute")?;
     let starts = dir.join("starts");
     let pid_file = dir.join("pid");
@@ -228,6 +244,7 @@ fn make_bmp_1x1(r: u8, g: u8, b: u8) -> Vec<u8> {
 
 #[test]
 fn an_exited_decoder_is_reported_and_replaced() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = serial_process_test();
     let mut service = DecoderService::new(env!("CARGO_BIN_EXE_ae-decoder").into());
     let first_pid = service.warm()?;
     let bmp = make_bmp_1x1(0x12, 0x34, 0x56);

@@ -1328,7 +1328,8 @@ fn rewrite_rule_urls(
             .block
             .as_mut()
             .is_some_and(|b| rewrite_values_urls(b, sheet_url, loader)),
-        CssRule::Import(_)
+        CssRule::FontPaletteValues(_)
+        | CssRule::Import(_)
         | CssRule::Namespace(_)
         | CssRule::LayerStatement(_)
         | CssRule::CounterStyle(_) => false,

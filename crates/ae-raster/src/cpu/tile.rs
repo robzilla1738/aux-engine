@@ -21,6 +21,7 @@ use super::layer::{
     composite_top_layer, compute_layer_bounds, current_frame, transparent,
 };
 use super::path::{axis_coverage, rasterize_path};
+use super::projected::{self, Occlusion, Projected};
 use super::simd::{SimdBackend, blend_uniform_srgb_cov_row, blend_uniform_srgb_row};
 use super::{
     REFERENCE_FLATTEN_TOLERANCE, SrgbBlender, SrgbSpriteSurface, draw_command,
@@ -364,6 +365,7 @@ fn has_cross_tile_effect(commands: &[DisplayCommand]) -> bool {
         | DisplayCommand::GlyphRun { .. }
         | DisplayCommand::Image { .. }
         | DisplayCommand::RepeatedImage { .. }
+        | DisplayCommand::ProjectedImage { .. }
         | DisplayCommand::BeginLayer
         | DisplayCommand::BeginClipLayer
         | DisplayCommand::EndClipLayer { .. }
@@ -405,6 +407,8 @@ struct PreparedScene {
     /// Effect-padded bounds per `Begin*` command when the scene is one surface.
     /// Empty for a tiled scene, whose layers are as large as their tile.
     layer_bounds: Vec<Option<PixelBounds>>,
+    /// Which projected images hide all they cover, by command index.
+    opaque: Vec<bool>,
 }
 
 impl PreparedScene {
@@ -426,6 +430,7 @@ impl PreparedScene {
             flattened,
             tile_bins: vec![(0..scene.commands.len()).collect()],
             layer_bounds,
+            opaque: projected::opaque_commands(&scene.commands),
         })
     }
 
@@ -522,6 +527,7 @@ impl PreparedScene {
             flattened,
             tile_bins,
             layer_bounds: Vec::new(),
+            opaque: projected::opaque_commands(&scene.commands),
         })
     }
 }
@@ -661,6 +667,7 @@ struct TileWorker<'a> {
     scratch: AnalyticScratch,
     blender: SrgbBlender,
     reusable_tile: Vec<PremulLinearColor>,
+    occlusion: Occlusion,
     /// The row a repeated decoration layer started from.
     row_before: Vec<PremulLinearColor>,
 }
@@ -680,6 +687,7 @@ impl<'a> TileWorker<'a> {
             dec_lut,
             scratch: AnalyticScratch::default(),
             blender: SrgbBlender::new(),
+            occlusion: Occlusion::default(),
             reusable_tile: Vec::with_capacity(cap),
             row_before: Vec::new(),
         }
@@ -782,6 +790,24 @@ impl<'a> TileWorker<'a> {
         Ok(())
     }
 
+    /// A tile filled with the background, in the buffer of the last one.
+    fn tile_surface(&mut self, bounds: PixelBounds, background: LinearColor) -> LayerSurface {
+        let (width, height) = (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+        let mut pixels = std::mem::take(&mut self.reusable_tile);
+        pixels.clear();
+        pixels.resize(
+            (width as usize) * (height as usize),
+            PremulLinearColor::from_straight(background),
+        );
+        LayerSurface {
+            ox: bounds.x0,
+            oy: bounds.y0,
+            width,
+            height,
+            pixels,
+        }
+    }
+
     fn render_one_tile(
         &mut self,
         prepared: &PreparedScene,
@@ -790,23 +816,13 @@ impl<'a> TileWorker<'a> {
         ty: usize,
         bounds: PixelBounds,
     ) -> Result<LayerSurface, RasterError> {
-        let tw = bounds.x1 - bounds.x0;
-        let th = bounds.y1 - bounds.y0;
-        let bg = PremulLinearColor::from_straight(scene.background);
-        let pixel_count = (tw as usize) * (th as usize);
-        let mut pixels = std::mem::take(&mut self.reusable_tile);
-        pixels.clear();
-        pixels.resize(pixel_count, bg);
-        let root = LayerSurface {
-            ox: bounds.x0,
-            oy: bounds.y0,
-            width: tw,
-            height: th,
-            pixels,
-        };
+        let root = self.tile_surface(bounds, scene.background);
         let mut stack = vec![root];
-        let bin = &prepared.tile_bins[ty * prepared.tile_cols + tx];
-        for &cmd_idx in bin {
+        let mut bin = prepared.tile_bins[ty * prepared.tile_cols + tx]
+            .iter()
+            .copied()
+            .peekable();
+        while let Some(cmd_idx) = bin.next() {
             let cmd = &scene.commands[cmd_idx];
             match cmd {
                 DisplayCommand::BeginLayer
@@ -862,6 +878,15 @@ impl<'a> TileWorker<'a> {
                         *clip,
                     )?;
                 }
+                DisplayCommand::ProjectedImage { .. } => {
+                    self.draw_projected_run(
+                        current_frame(&mut stack)?,
+                        prepared,
+                        scene,
+                        cmd_idx,
+                        &mut bin,
+                    )?;
+                }
                 drawn => {
                     let frame = current_frame(&mut stack)?;
                     self.draw_tile_command(
@@ -882,6 +907,34 @@ impl<'a> TileWorker<'a> {
         stack
             .pop()
             .ok_or_else(|| RasterError::Validation("tile framebuffer is missing".into()))
+    }
+
+    /// Draws the projected image at `first` and those that follow it in the
+    /// bin together, so that hidden pixels are never sampled.
+    fn draw_projected_run(
+        &mut self,
+        framebuffer: &mut LayerSurface,
+        prepared: &PreparedScene,
+        scene: &DisplayScene,
+        first: usize,
+        bin: &mut std::iter::Peekable<impl Iterator<Item = usize>>,
+    ) -> Result<(), RasterError> {
+        let mut run = Vec::new();
+        let mut next = Some(first);
+        while let Some(index) = next {
+            if let Some(image) = Projected::of(&scene.commands[index]) {
+                run.push((image, prepared.opaque[index]));
+            }
+            next = bin.next_if(|&index| Projected::of(&scene.commands[index]).is_some());
+        }
+        projected::draw_run(
+            framebuffer,
+            scene.width,
+            scene.height,
+            &run,
+            &mut self.blender,
+            &mut self.occlusion,
+        )
     }
 
     fn end_layer(
@@ -1204,6 +1257,7 @@ impl<'a> TileWorker<'a> {
                 )?;
             }
             DisplayCommand::BackdropFilter { .. }
+            | DisplayCommand::ProjectedImage { .. }
             | DisplayCommand::BeginLayer
             | DisplayCommand::EndLayer { .. }
             | DisplayCommand::EndBlendLayer { .. }

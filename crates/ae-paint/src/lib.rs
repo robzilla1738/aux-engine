@@ -15,15 +15,21 @@ pub mod builder;
 pub mod cache;
 pub mod display;
 pub mod lower;
+mod lower_3d;
+mod pass;
 pub mod properties;
+mod surface_3d;
 
 pub use builder::FilteredContent;
 pub use builder::decorators::{DecoratedRun, TextDecorators};
-pub use builder::effects::{AnimatedPropertyHandles, resolve_animated_property_values};
+pub use builder::effects::{
+    AnimatedLocalTransform, AnimatedPropertyHandles, resolve_animated_property_values,
+};
 pub use builder::text::{
-    DecorationMetric, FontFaceId, GlyphRun, LineOrientation, PropagatedDecorations, ShapedGlyph,
-    TextDecoration, TextDecorationLine, TextDecorationStyle, TextDiagnostics, TextEmphasis,
-    TextEmphasisFill, TextEmphasisMark, TextEmphasisShape, TextShadow,
+    DecorationMetric, FontFaceId, FontPaletteMode, FontSynthesisFlags, GlyphRun, LineOrientation,
+    PropagatedDecorations, ShapedGlyph, TextDecoration, TextDecorationLine, TextDecorationStyle,
+    TextDiagnostics, TextEmphasis, TextEmphasisFill, TextEmphasisMark, TextEmphasisShape,
+    TextShadow,
 };
 pub use builder::{
     BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,
@@ -42,7 +48,7 @@ pub use lower::{
 };
 pub use properties::{
     ClipNode, ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect,
-    ScrollNode, ScrollNodeId, ScrollTree, TransformNode, TransformNodeId, TransformTree,
+    Matrix4, ScrollNode, ScrollNodeId, ScrollTree, TransformNode, TransformNodeId, TransformTree,
 };
 
 /// Errors returned by paint validation, hit testing, and lowering.

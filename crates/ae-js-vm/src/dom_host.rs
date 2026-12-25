@@ -2443,6 +2443,16 @@ pub trait DomHost {
         (0.0, 0.0)
     }
 
+    /// The viewport of the document that owns `element`: the frame's content
+    /// box for a nested document (CSSOM View §6, `clientWidth` of the root
+    /// element).
+    ///
+    /// # Errors
+    /// Returns the host's cascade or layout failure.
+    fn element_viewport_size(&mut self, _element: u64) -> Result<(f64, f64), DomHostError> {
+        Ok(self.viewport_size())
+    }
+
     /// Spec: CSSOM §7.2. Resolve the element's current marker image.
     ///
     /// # Errors

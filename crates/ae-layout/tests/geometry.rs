@@ -5552,6 +5552,55 @@ fn inline_block_sits_on_the_line_and_wraps_when_it_does_not_fit() -> Result<(), 
     Ok(())
 }
 
+/// Spec: CSS Text 3 §5.1. `nowrap` allows no break between atomic inlines.
+#[test]
+fn inline_blocks_do_not_wrap_under_nowrap() -> Result<(), String> {
+    let root_style = styles(&[("width", "50px"), ("white-space", "nowrap")]);
+    let box_style = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("white-space", "nowrap"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&box_style, Vec::new())),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(50.0))
+        .map_err(|err| err.to_string())?;
+    let boxes = inline_blocks(&laid.fragment_tree.root);
+    let second = boxes.get(1).ok_or("missing second inline-block")?;
+    near("second x", second.rect.x, 40.0)?;
+    near("second y", second.rect.y, boxes[0].rect.y)?;
+
+    // Between two `nowrap` inlines the block around them decides.
+    let block = styles(&[("width", "50px")]);
+    let span = styles(&[("display", "inline"), ("white-space", "nowrap")]);
+    let root = element(
+        &block,
+        vec![
+            Node::Element(element(
+                &span,
+                vec![Node::Element(element(&box_style, Vec::new()))],
+            )),
+            Node::Element(element(
+                &span,
+                vec![Node::Element(element(&box_style, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(50.0))
+        .map_err(|err| err.to_string())?;
+    let boxes = inline_blocks(&laid.fragment_tree.root);
+    let second = boxes.get(1).ok_or("missing second wrapped box")?;
+    near("wrapped x", second.rect.x, 0.0)?;
+    assert!(second.rect.y > boxes[0].rect.y, "the second box must wrap");
+    Ok(())
+}
+
 #[test]
 fn inline_block_width_auto_is_shrink_to_fit() -> Result<(), String> {
     let root_style = styles(&[("font-size", "16px"), ("font-family", "Aux Mono")]);

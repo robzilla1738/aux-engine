@@ -173,6 +173,15 @@ pub struct FontFaceRule {
     pub descriptors: Vec<RawDeclaration>,
 }
 
+/// `@font-palette-values` rule (CSS Fonts 4 §9.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontPaletteValuesRule {
+    /// Case-sensitive `<dashed-ident>` palette name, including the `--`.
+    pub name: String,
+    /// Raw descriptors (`font-family`, `base-palette`, `override-colors`).
+    pub descriptors: Vec<RawDeclaration>,
+}
+
 /// Registered custom property (`@property`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PropertyRule {
@@ -290,6 +299,8 @@ pub enum CssRule {
     StartingStyle(StartingStyleRule),
     /// `@font-face`.
     FontFace(FontFaceRule),
+    /// `@font-palette-values`.
+    FontPaletteValues(FontPaletteValuesRule),
     /// `@property`.
     Property(PropertyRule),
     /// `@keyframes` including standard vendor aliases.
@@ -313,6 +324,8 @@ pub struct Stylesheet {
     pub namespaces: HashMap<String, String>,
     /// Font faces.
     pub font_faces: Vec<FontFaceRule>,
+    /// `@font-palette-values` rules in source order.
+    pub font_palette_values: Vec<FontPaletteValuesRule>,
     /// Registered properties by exact `--name` (last parsed declaration per name).
     pub properties: HashMap<String, PropertyRule>,
     /// All `@property` rules in source order, retaining conditional gating for dynamic evaluation.
@@ -357,6 +370,7 @@ impl Stylesheet {
             imports: builder.imports,
             namespaces: builder.namespaces,
             font_faces: builder.font_faces,
+            font_palette_values: builder.font_palette_values,
             properties: builder.properties,
             property_rules: builder.property_rules,
             scoped_definitions: builder.scoped_definitions,
@@ -418,6 +432,7 @@ struct StylesheetBuilder {
     imports: Vec<ImportRule>,
     namespaces: HashMap<String, String>,
     font_faces: Vec<FontFaceRule>,
+    font_palette_values: Vec<FontPaletteValuesRule>,
     properties: HashMap<String, PropertyRule>,
     property_rules: Vec<PropertyRule>,
     scoped_definitions: Vec<ScopedDefinition>,
@@ -868,6 +883,36 @@ impl StylesheetBuilder {
                 let rule = FontFaceRule { descriptors };
                 self.font_faces.push(rule.clone());
                 Some(CssRule::FontFace(rule))
+            }
+            // Spec: CSS Fonts 4 §9.2 — the prelude is one case-sensitive
+            // `<dashed-ident>` naming the palette.
+            "font-palette-values" => {
+                let trimmed = trim_whitespace_slice(&at.prelude);
+                let Some(ComponentValue::PreservedToken(Token::Ident(name))) = trimmed.first()
+                else {
+                    self.diagnostic(
+                        "@font-palette-values missing dashed-ident name",
+                        serialize_component_values(&at.prelude),
+                    );
+                    return None;
+                };
+                if !name.starts_with("--") || name.len() == 2 || trimmed.len() != 1 {
+                    self.diagnostic(
+                        "invalid @font-palette-values prelude",
+                        serialize_component_values(&at.prelude),
+                    );
+                    return None;
+                }
+                let descriptors = at
+                    .block
+                    .as_ref()
+                    .map_or_else(Vec::new, |block| parse_declaration_list_from_values(block));
+                let rule = FontPaletteValuesRule {
+                    name: name.clone(),
+                    descriptors,
+                };
+                self.font_palette_values.push(rule.clone());
+                Some(CssRule::FontPaletteValues(rule))
             }
             "property" => self.build_property_rule(at, context),
             "keyframes" | "-webkit-keyframes" | "-moz-keyframes" | "-o-keyframes" => {

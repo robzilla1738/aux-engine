@@ -84,4 +84,6 @@ pub use tree::{
     ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_reusing,
     layout_tolerant_reusing, layout_with_break, layout_with_shape_images,
 };
-pub use used::font_families;
+pub use used::{
+    font_families, font_style_slant, font_variations, optical_sizing, synthesis_style_oblique_only,
+};

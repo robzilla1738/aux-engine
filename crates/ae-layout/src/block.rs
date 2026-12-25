@@ -846,6 +846,7 @@ fn inline_items<'a>(
                     basis,
                     ancestors: &[],
                     effect_groups: &[],
+                    wraps: flow::soft_wraps(element, inherited)?,
                 },
             )?,
         }

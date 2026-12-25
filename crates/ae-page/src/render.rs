@@ -635,6 +635,9 @@ pub struct LiveRenderCache {
     brokered_fonts: Option<Arc<FontSet>>,
     frames: HashMap<NodeSlot, LoadedFrame>,
     caches: PageRenderCaches,
+    /// Caches for script measurements of nested documents, so laying one out
+    /// never disturbs the containing page's frames and images.
+    nested_caches: PageRenderCaches,
     glyph_text: Option<GlyphText>,
     resource_revision: u64,
     last_resource_signature: Option<u64>,
@@ -681,11 +684,39 @@ impl LiveRenderCache {
     /// child renderers so no filesystem access is required.
     pub fn set_brokered_fonts(&mut self, fonts: Option<Arc<FontSet>>) {
         self.brokered_fonts.clone_from(&fonts);
+        self.nested_caches = PageRenderCaches {
+            brokered_fonts: fonts.clone(),
+            ..PageRenderCaches::default()
+        };
         self.caches.brokered_fonts = fonts;
         self.caches.font_set = None;
         self.glyph_text = None;
         self.last_resource_signature = None;
         self.resource_revision = self.resource_revision.wrapping_add(1);
+    }
+
+    /// Lays out a nested document (`iframe`, `object`) in its own `viewport`
+    /// for a script that measures it.
+    ///
+    /// # Errors
+    /// Returns [`RenderError`] if the loader, the cascade or layout fails.
+    pub fn layout_nested_document(
+        &mut self,
+        document: &Document,
+        base: &RenderOptions,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), RenderError> {
+        self.sync_loader(base)?;
+        lay_out_nested(
+            document,
+            base,
+            viewport,
+            (sheet_overrides, adopted_sheets),
+            self.opened.as_mut().and_then(OpenedLoader::as_page),
+            &mut self.nested_caches,
+        )
     }
 
     /// Synchronizes active CSSOM stylesheet rule overrides and
@@ -919,6 +950,33 @@ pub fn layout_live_document_with_cssom(
     Ok((layout.cascade.styles, layout.laid.fragment_tree.root))
 }
 
+/// One nested document laid out in its own viewport, as its frame is painted.
+fn lay_out_nested(
+    document: &Document,
+    base: &RenderOptions,
+    (width, height): (f64, f64),
+    (sheet_overrides, adopted_sheets): (&HashMap<NodeSlot, String>, &AdoptedSheetMap),
+    loader: Option<&mut dyn PageLoader>,
+    caches: &mut PageRenderCaches,
+) -> Result<(StyleMap, Fragment), RenderError> {
+    let mut options = base.clone();
+    // A zero-sized frame still has a layout.
+    options.viewport_width = width.max(f64::MIN_POSITIVE);
+    options.viewport_height = height;
+    caches.cssom_overrides.clone_from(sheet_overrides);
+    caches.adopted_sheets.clone_from(adopted_sheets);
+    let page = layout_page_with_frames(
+        document,
+        &options,
+        loader,
+        &HashMap::new(),
+        caches,
+        false,
+        None,
+    )?;
+    Ok((page.cascade.styles, page.laid.fragment_tree.root))
+}
+
 /// Prepares document-space styles, layout, and paint images using a persistent
 /// [`LiveRenderCache`], enabling interactive renderers to run incremental
 /// dirty-rect diffing and scroll-blitting on external-resource pages.
@@ -1119,6 +1177,8 @@ pub(crate) struct PageView {
     pub(crate) frames: RefCell<HashMap<NodeSlot, LoadedFrame>>,
     pub(crate) caches: RefCell<PageRenderCaches>,
     pub(crate) post_load: RefCell<PostLoadReport>,
+    /// See [`LiveRenderCache`]'s field of the same name.
+    nested_caches: RefCell<PageRenderCaches>,
 }
 impl PageView {
     pub(crate) fn new(options: RenderOptions, opened: OpenedLoader) -> Self {
@@ -1128,6 +1188,7 @@ impl PageView {
             frames: RefCell::new(HashMap::new()),
             caches: RefCell::new(PageRenderCaches::default()),
             post_load: RefCell::new(PostLoadReport::default()),
+            nested_caches: RefCell::new(PageRenderCaches::default()),
         }
     }
 }
@@ -1135,6 +1196,32 @@ impl PageView {
 impl DocumentView for PageView {
     fn viewport(&self) -> (f64, f64) {
         (self.options.viewport_width, self.options.viewport_height)
+    }
+
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
+        let mut opened = self
+            .opened
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        let mut caches = self
+            .nested_caches
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        lay_out_nested(
+            document,
+            &self.options,
+            viewport,
+            (sheet_overrides, adopted_sheets),
+            opened.as_page(),
+            &mut caches,
+        )
+        .map_err(|error| DomHostError::Host(error.to_string()))
     }
 
     fn samples_live_animation_clock(&self) -> bool {

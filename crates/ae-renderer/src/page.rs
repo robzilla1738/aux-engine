@@ -88,6 +88,25 @@ impl DocumentView for LiveView {
         self.layout_with_cssom(document, &HashMap::new(), &AdoptedSheetMap::new())
     }
 
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, ae_layout::Fragment), DomHostError> {
+        self.cache
+            .borrow_mut()
+            .layout_nested_document(
+                document,
+                &self.options,
+                viewport,
+                sheet_overrides,
+                adopted_sheets,
+            )
+            .map_err(host_error)
+    }
+
     fn layout_with_cssom(
         &self,
         document: &Document,
@@ -1984,6 +2003,7 @@ fn element_border_box(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
                 | ae_layout::FragmentKind::Flex
                 | ae_layout::FragmentKind::Grid
                 | ae_layout::FragmentKind::Table
+                | ae_layout::FragmentKind::TableRowGroup
                 | ae_layout::FragmentKind::TableRow
                 | ae_layout::FragmentKind::TableCell
                 | ae_layout::FragmentKind::Math

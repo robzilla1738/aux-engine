@@ -63,6 +63,18 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// Whether `value` is the engine's own uncaught stack-exhaustion error.
+    pub(crate) fn is_stack_overflow_value(&self, value: Val<'gc>) -> bool {
+        let Some(cell) = value.cell else {
+            return false;
+        };
+        self.scope.get(cell).is_ok_and(|cell| {
+            cell.kind() == KIND_ERROR
+                && cell.name() == "RangeError"
+                && cell.text() == stack::EXHAUSTED_MESSAGE
+        })
+    }
+
     fn exception_parts(&mut self, value: Val<'gc>) -> Result<(String, String), Fail<'gc>> {
         if !self.is_object(value)? {
             return Ok(("Error".to_owned(), self.display(value)?));

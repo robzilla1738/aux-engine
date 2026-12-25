@@ -17,6 +17,8 @@ use ae_storage_kv::{DurableOptions, DurableStore, KeyRange};
 
 use crate::crypto::{DigestAlgorithm, digest_bytes};
 use crate::error::StorageError;
+use crate::idb_server::IdbServer;
+use crate::idb_server::proto as idb;
 use crate::quota::StorageEstimate;
 use crate::{DurablePartition, Partition, StorageSnapshot, StorageTx, TxMode};
 
@@ -100,6 +102,16 @@ impl StorageBucketKey {
     }
 }
 
+/// `IndexedDB` keeps its records in a store of their own beside the bucket's,
+/// so the smaller Web Storage allowance does not apply to them. The control
+/// character keeps the name apart from any bucket a page can create.
+fn idb_bucket(key: &StorageBucketKey) -> StorageBucketKey {
+    StorageBucketKey {
+        bucket: format!("{}\u{1}idb", key.bucket),
+        ..key.clone()
+    }
+}
+
 #[derive(Debug)]
 enum BucketStore {
     Memory(Partition),
@@ -135,10 +147,10 @@ impl BucketStore {
         }
     }
 
-    fn commit(&mut self, tx: StorageTx) -> Result<u64, StorageError> {
+    fn commit(&mut self, tx: StorageTx, strict: bool) -> Result<u64, StorageError> {
         match self {
             Self::Memory(p) => p.commit(tx),
-            Self::Durable(p) => p.commit(tx),
+            Self::Durable(p) => p.commit_with_durability(tx, strict),
         }
     }
 
@@ -181,6 +193,13 @@ pub struct StorageService {
     profile_dir: Option<PathBuf>,
     registry: Option<DurableStore>,
     buckets: BTreeMap<StorageBucketKey, BucketEntry>,
+    idb: IdbServer,
+    /// Keys the database server had open when it was last taken out for a
+    /// step; a commit made during that step still sees them as in use.
+    idb_in_use: std::collections::BTreeSet<StorageBucketKey>,
+    /// How many strict commits synchronized the registry.
+    #[cfg(test)]
+    registry_syncs: u64,
 }
 
 impl StorageService {
@@ -193,6 +212,10 @@ impl StorageService {
             profile_dir: None,
             registry: None,
             buckets: BTreeMap::new(),
+            idb: IdbServer::default(),
+            idb_in_use: std::collections::BTreeSet::new(),
+            #[cfg(test)]
+            registry_syncs: 0,
         }
     }
 
@@ -201,14 +224,25 @@ impl StorageService {
     /// # Errors
     /// Returns [`StorageError::Corrupt`], [`StorageError::Busy`], or [`StorageError::Io`].
     pub fn open(profile_dir: &Path, total_quota: u64) -> Result<Self, StorageError> {
-        std::fs::create_dir_all(profile_dir.join(BUCKETS_DIR))
-            .map_err(|e| StorageError::Io(e.to_string()))?;
+        std::fs::create_dir_all(profile_dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        let buckets_dir = profile_dir.join(BUCKETS_DIR);
         let registry_dir = profile_dir.join(REGISTRY_DIR);
         let registry = if registry_dir.join("data.db").exists() {
             DurableStore::open(&registry_dir)?
+        } else if registry_dir.exists() {
+            return Err(StorageError::Corrupt);
         } else {
+            if buckets_dir.is_dir()
+                && std::fs::read_dir(&buckets_dir)
+                    .map_err(|e| StorageError::Io(e.to_string()))?
+                    .next()
+                    .is_some()
+            {
+                return Err(StorageError::Corrupt);
+            }
             DurableStore::create_with_options(&registry_dir, DurableOptions::default())?
         };
+        std::fs::create_dir_all(&buckets_dir).map_err(|e| StorageError::Io(e.to_string()))?;
 
         let mut service = Self {
             total_quota,
@@ -216,6 +250,10 @@ impl StorageService {
             profile_dir: Some(profile_dir.to_path_buf()),
             registry: Some(registry),
             buckets: BTreeMap::new(),
+            idb: IdbServer::default(),
+            idb_in_use: std::collections::BTreeSet::new(),
+            #[cfg(test)]
+            registry_syncs: 0,
         };
         service.load_registry()?;
         Ok(service)
@@ -262,6 +300,7 @@ impl StorageService {
                     key,
                     &entry.meta.dir_name,
                     entry.meta.per_bucket_quota,
+                    false,
                 )?;
                 entry.meta.cached_usage = opened.used();
                 entry.store = Some(opened);
@@ -269,11 +308,17 @@ impl StorageService {
             return Ok(());
         }
         let dir_name = key.storage_dir_name();
+        if let Some(root) = self.profile_dir.as_deref()
+            && root.join(BUCKETS_DIR).join(&dir_name).exists()
+        {
+            return Err(StorageError::Corrupt);
+        }
         let store = open_bucket_store(
             self.profile_dir.as_deref(),
             key,
             &dir_name,
             per_bucket_quota,
+            true,
         )?;
         let clock = self.next_clock();
         let meta = BucketMeta {
@@ -310,6 +355,13 @@ impl StorageService {
         key: &StorageBucketKey,
     ) -> Result<Option<StorageSnapshot>, StorageError> {
         let Some(entry) = self.buckets.get_mut(key) else {
+            // A store directory that the registry does not know is damage, not
+            // an empty bucket; never let a fresh database open over it.
+            if let Some(root) = self.profile_dir.as_deref()
+                && root.join(BUCKETS_DIR).join(key.storage_dir_name()).exists()
+            {
+                return Err(StorageError::Corrupt);
+            }
             return Ok(None);
         };
         if entry.store.is_none() {
@@ -318,6 +370,7 @@ impl StorageService {
                 key,
                 &entry.meta.dir_name,
                 entry.meta.per_bucket_quota,
+                false,
             )?;
             entry.meta.cached_usage = opened.used();
             entry.store = Some(opened);
@@ -378,6 +431,15 @@ impl StorageService {
     /// Returns [`StorageError::UnknownOrigin`], [`StorageError::Conflict`],
     /// [`StorageError::QuotaExceeded`], or persistence errors.
     pub fn commit(&mut self, key: &StorageBucketKey, tx: StorageTx) -> Result<u64, StorageError> {
+        self.commit_with_durability(key, tx, false)
+    }
+
+    fn commit_with_durability(
+        &mut self,
+        key: &StorageBucketKey,
+        tx: StorageTx,
+        strict: bool,
+    ) -> Result<u64, StorageError> {
         let clock = self.next_clock();
         let Some(target) = self.buckets.get(key) else {
             return Err(StorageError::UnknownOrigin);
@@ -403,7 +465,7 @@ impl StorageService {
             let evictable = self
                 .buckets
                 .iter()
-                .filter(|(k, entry)| *k != key && !entry.meta.persisted)
+                .filter(|(k, entry)| *k != key && !entry.meta.persisted && !self.bucket_in_use(k))
                 .fold(0u64, |acc, (_, entry)| {
                     acc.saturating_add(
                         entry
@@ -438,12 +500,134 @@ impl StorageService {
             .get_mut(key)
             .ok_or(StorageError::UnknownOrigin)?;
         let store = entry.store.as_mut().ok_or(StorageError::Corrupt)?;
-        let rev = store.commit(tx)?;
+        let rev = store.commit(tx, strict)?;
         entry.meta.last_used = clock;
         entry.meta.cached_usage = store.used();
         let meta_snapshot = entry.meta.clone();
         self.save_bucket_meta(key, &meta_snapshot)?;
+        if strict && let Some(registry) = self.registry.as_mut() {
+            registry.sync()?;
+            #[cfg(test)]
+            {
+                self.registry_syncs = self.registry_syncs.saturating_add(1);
+            }
+        }
         Ok(rev)
+    }
+
+    /// Runs `IndexedDB` commands from one page against the databases of `key`
+    /// and returns the events waiting for that page. The caller fixes `key`;
+    /// nothing in a command can name another.
+    pub fn idb(
+        &mut self,
+        key: &StorageBucketKey,
+        client: u64,
+        commands: Vec<idb::Command>,
+    ) -> Vec<idb::Event> {
+        let (mut events, mut more) = self.idb_step(key, client, commands);
+        while more {
+            let (next, again) = self.idb_step(key, client, Vec::new());
+            events.extend(next);
+            more = again;
+        }
+        events
+    }
+
+    /// [`Self::idb`] taking no more results at once than the server holds for a
+    /// page. The flag says that more are waiting.
+    pub fn idb_step(
+        &mut self,
+        key: &StorageBucketKey,
+        client: u64,
+        commands: Vec<idb::Command>,
+    ) -> (Vec<idb::Event>, bool) {
+        self.idb_in_use = self.idb.in_use_keys();
+        let mut server = std::mem::take(&mut self.idb);
+        server.submit(self, key, client, commands);
+        let events = server.take(client);
+        server.resume(self, client);
+        let more = server.has_events(client);
+        self.idb = server;
+        self.idb_in_use.clear();
+        (events, more)
+    }
+
+    /// Whether events wait for `client`.
+    #[must_use]
+    pub fn idb_has_events(&self, client: u64) -> bool {
+        self.idb.has_events(client)
+    }
+
+    /// [`Self::idb`] leaving the events queued for a later call.
+    pub fn idb_submit(&mut self, key: &StorageBucketKey, client: u64, commands: Vec<idb::Command>) {
+        self.idb_in_use = self.idb.in_use_keys();
+        let mut server = std::mem::take(&mut self.idb);
+        server.submit(self, key, client, commands);
+        self.idb = server;
+        self.idb_in_use.clear();
+    }
+
+    /// Bounds what one renderer process's pages can make the server hold.
+    pub fn set_idb_limits(&mut self, limits: crate::IdbLimits) {
+        self.idb.set_limits(limits);
+    }
+
+    /// Committed `IndexedDB` data of `key`; empty if nothing was ever written.
+    pub(crate) fn idb_snapshot(
+        &mut self,
+        key: &StorageBucketKey,
+    ) -> Result<ae_storage_kv::Snapshot, StorageError> {
+        Ok(match self.try_snapshot(&idb_bucket(key))? {
+            Some(snapshot) => snapshot.into_kv(),
+            None => ae_storage_kv::Store::new().snapshot(),
+        })
+    }
+
+    /// Writes one `IndexedDB` transaction's changes in a single commit.
+    pub(crate) fn idb_commit(
+        &mut self,
+        key: &StorageBucketKey,
+        writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        strict: bool,
+    ) -> Result<(), StorageError> {
+        let bucket = idb_bucket(key);
+        let mut tx = self.begin(&bucket, TxMode::ReadWrite, self.total_quota)?;
+        tx.apply(writes)?;
+        self.commit_with_durability(&bucket, tx, strict)?;
+        self.protect_databases(key)
+    }
+
+    /// Flushes and reclaims a persistent database bucket's unused disk.
+    pub(crate) fn idb_compact(&mut self, key: &StorageBucketKey) -> Result<(), StorageError> {
+        let bucket = idb_bucket(key);
+        let Some(entry) = self.buckets.get_mut(&bucket) else {
+            return Ok(());
+        };
+        if let Some(BucketStore::Durable(partition)) = entry.store.as_mut() {
+            partition.compact()?;
+        }
+        Ok(())
+    }
+
+    /// A persisted bucket's databases are persisted with it.
+    fn protect_databases(&mut self, key: &StorageBucketKey) -> Result<(), StorageError> {
+        if !self
+            .buckets
+            .get(key)
+            .is_some_and(|entry| entry.meta.persisted)
+        {
+            return Ok(());
+        }
+        let databases = idb_bucket(key);
+        let Some(entry) = self.buckets.get_mut(&databases) else {
+            return Ok(());
+        };
+        if entry.meta.persisted {
+            return Ok(());
+        }
+        entry.meta.persisted = true;
+        let meta = entry.meta.clone();
+        self.save_bucket_meta(&databases, &meta)
     }
 
     /// Returns usage and shared quota for `key` (`navigator.storage.estimate()`).
@@ -452,10 +636,14 @@ impl StorageService {
     /// Returns [`StorageError::UnknownOrigin`] when `key` has not been created.
     pub fn estimate(&self, key: &StorageBucketKey) -> Result<StorageEstimate, StorageError> {
         let entry = self.buckets.get(key).ok_or(StorageError::UnknownOrigin)?;
-        let usage = entry
-            .store
-            .as_ref()
-            .map_or(entry.meta.cached_usage, BucketStore::used);
+        let used = |entry: &BucketEntry| {
+            entry
+                .store
+                .as_ref()
+                .map_or(entry.meta.cached_usage, BucketStore::used)
+        };
+        let databases = self.buckets.get(&idb_bucket(key)).map_or(0, used);
+        let usage = used(entry).saturating_add(databases);
         Ok(StorageEstimate {
             usage,
             quota: self.total_quota,
@@ -474,6 +662,7 @@ impl StorageService {
         entry.meta.persisted = true;
         let meta_snapshot = entry.meta.clone();
         self.save_bucket_meta(key, &meta_snapshot)?;
+        self.protect_databases(key)?;
         Ok(true)
     }
 
@@ -504,6 +693,7 @@ impl StorageService {
                 key,
                 &entry.meta.dir_name,
                 entry.meta.per_bucket_quota,
+                false,
             )?;
             entry.store = Some(opened);
         }
@@ -512,6 +702,10 @@ impl StorageService {
         entry.meta.cached_usage = 0;
         let meta_snapshot = entry.meta.clone();
         self.save_bucket_meta(key, &meta_snapshot)?;
+        let databases = idb_bucket(key);
+        if self.buckets.contains_key(&databases) {
+            return Ok(removed.saturating_add(self.clear_bucket(&databases)?));
+        }
         Ok(removed)
     }
 
@@ -567,6 +761,21 @@ impl StorageService {
         Ok(())
     }
 
+    /// Whether a bucket is held by an open connection or live transaction.
+    /// A bucket's `IndexedDB` data is held by the same origin's server place.
+    fn bucket_in_use(&self, key: &StorageBucketKey) -> bool {
+        if self.idb_in_use.contains(key) || self.idb.in_use(key) {
+            return true;
+        }
+        key.bucket.strip_suffix("\u{1}idb").is_some_and(|bucket| {
+            let base = StorageBucketKey {
+                bucket: bucket.to_owned(),
+                ..key.clone()
+            };
+            self.idb_in_use.contains(&base) || self.idb.in_use(&base)
+        })
+    }
+
     fn evict_lru_except(
         &mut self,
         target: &StorageBucketKey,
@@ -575,7 +784,7 @@ impl StorageService {
         let mut candidates: Vec<(u64, StorageBucketKey)> = self
             .buckets
             .iter()
-            .filter(|(k, entry)| *k != target && !entry.meta.persisted)
+            .filter(|(k, entry)| *k != target && !entry.meta.persisted && !self.bucket_in_use(k))
             .map(|(k, entry)| (entry.meta.last_used, k.clone()))
             .collect();
         candidates.sort();
@@ -634,6 +843,7 @@ fn open_bucket_store(
     key: &StorageBucketKey,
     dir_name: &str,
     per_bucket_quota: u64,
+    create: bool,
 ) -> Result<BucketStore, StorageError> {
     let Some(root) = profile_dir else {
         return Ok(BucketStore::Memory(Partition::new(
@@ -644,6 +854,8 @@ fn open_bucket_store(
     let dir = root.join(BUCKETS_DIR).join(dir_name);
     let partition = if dir.join("data.db").exists() {
         DurablePartition::open(&dir)?
+    } else if dir.exists() || !create {
+        return Err(StorageError::Corrupt);
     } else {
         DurablePartition::create(&dir, key.partition, per_bucket_quota)?
     };
@@ -943,6 +1155,183 @@ mod tests {
         assert!(matches!(err, Err(StorageError::QuotaExceeded { .. })));
         assert_eq!(svc.estimate(&ka)?.usage, a_before);
         assert_eq!(svc.estimate(&kb)?.usage, b_before);
+        Ok(())
+    }
+    #[test]
+    fn missing_profile_files_are_reported_as_corrupt() -> Result<(), StorageError> {
+        let write_one = |svc: &mut StorageService| -> Result<(), StorageError> {
+            let area = WebStorageArea::local(b"default".to_vec())?;
+            let k = key(1, "a.example", "https://a.example", "default")?;
+            let mut tx = svc.begin(&k, TxMode::ReadWrite, 64 * 1024)?;
+            tx.web_storage_set_with_quota(
+                &area,
+                &"v".encode_utf16().collect::<Vec<_>>(),
+                &"value".encode_utf16().collect::<Vec<_>>(),
+                64 * 1024,
+            )?;
+            svc.commit(&k, tx)?;
+            svc.sync_all()
+        };
+
+        // A registry directory without its data file is damage.
+        let dir_a = TempDir::new("missing-registry-data");
+        let mut svc = StorageService::open(&dir_a.0, 1024 * 1024)?;
+        write_one(&mut svc)?;
+        drop(svc);
+        fs::remove_file(dir_a.0.join(REGISTRY_DIR).join("data.db"))
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        assert!(matches!(
+            StorageService::open(&dir_a.0, 1024 * 1024),
+            Err(StorageError::Corrupt)
+        ));
+
+        // A missing registry next to existing buckets is damage.
+        let dir_b = TempDir::new("missing-registry");
+        let mut svc = StorageService::open(&dir_b.0, 1024 * 1024)?;
+        write_one(&mut svc)?;
+        drop(svc);
+        fs::remove_dir_all(dir_b.0.join(REGISTRY_DIR))
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        assert!(matches!(
+            StorageService::open(&dir_b.0, 1024 * 1024),
+            Err(StorageError::Corrupt)
+        ));
+
+        // A bucket directory whose data file disappeared reports corrupt when
+        // opened, instead of becoming an empty bucket.
+        let dir_c = TempDir::new("missing-bucket-data");
+        let mut svc = StorageService::open(&dir_c.0, 1024 * 1024)?;
+        write_one(&mut svc)?;
+        drop(svc);
+        let bucket = key(1, "a.example", "https://a.example", "default")?;
+        let bucket_dir = dir_c.0.join(BUCKETS_DIR).join(bucket.storage_dir_name());
+        fs::remove_file(bucket_dir.join("data.db")).map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut reopened = StorageService::open(&dir_c.0, 1024 * 1024)?;
+        assert!(matches!(
+            reopened.try_snapshot(&bucket),
+            Err(StorageError::Corrupt)
+        ));
+        Ok(())
+    }
+    #[test]
+    fn a_strict_database_transaction_syncs_the_registry() -> Result<(), StorageError> {
+        use crate::idb::{Command, Durability, Mode, Op};
+
+        let dir = TempDir::new("strict-db");
+        let mut svc = StorageService::open(&dir.0, 1024 * 1024)?;
+        let key = key(1, "a.example", "https://a.example", "default")?;
+        let db_name: Vec<u16> = "db".encode_utf16().collect();
+        let store_name: Vec<u16> = "s".encode_utf16().collect();
+        let (events, _) = svc.idb_step(
+            &key,
+            1,
+            vec![Command::Open {
+                request: 1,
+                connection: 2,
+                upgrade: 3,
+                name: db_name,
+                version: Some(1),
+            }],
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::idb::Event::UpgradeNeeded { .. }))
+        );
+        let (events, _) = svc.idb_step(
+            &key,
+            1,
+            vec![
+                Command::Request {
+                    txn: 3,
+                    request: 0,
+                    op: Op::CreateStore {
+                        name: store_name.clone(),
+                        key_path: None,
+                        auto_increment: false,
+                    },
+                },
+                Command::Commit { txn: 3 },
+            ],
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::idb::Event::Opened { .. }))
+        );
+        let before = svc.registry_syncs;
+        let (events, _) = svc.idb_step(
+            &key,
+            1,
+            vec![
+                Command::Begin {
+                    txn: 4,
+                    connection: 2,
+                    scope: vec![store_name.clone()],
+                    mode: Mode::ReadWrite,
+                    durability: Durability::Strict,
+                },
+                Command::Request {
+                    txn: 4,
+                    request: 5,
+                    op: Op::Put {
+                        store: store_name,
+                        value: Vec::new(),
+                        key: Some(crate::IdbKey::number(1.0)?.encode()?),
+                        overwrite: true,
+                    },
+                },
+                Command::Commit { txn: 4 },
+            ],
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::idb::Event::Committed { txn: 4 }))
+        );
+        assert!(svc.registry_syncs > before);
+        Ok(())
+    }
+    #[test]
+    fn clear_bucket_keeps_a_blob_for_a_pinned_snapshot() -> Result<(), StorageError> {
+        let dir = TempDir::new("clear-pinned");
+        let mut svc = StorageService::open(&dir.0, 1024 * 1024)?;
+        let key = key(1, "a.example", "https://a.example", "default")?;
+        let area = WebStorageArea::local(b"default".to_vec())?;
+        let name: Vec<u16> = "k".encode_utf16().collect();
+        let value: Vec<u16> = "v".repeat(20_000).encode_utf16().collect();
+        let mut tx = svc.begin(&key, TxMode::ReadWrite, 64 * 1024)?;
+        tx.web_storage_set_with_quota(&area, &name, &value, 64 * 1024)?;
+        svc.commit(&key, tx)?;
+        let snapshot = svc.try_snapshot(&key)?.ok_or(StorageError::Corrupt)?;
+        svc.clear_bucket(&key)?;
+        assert_eq!(snapshot.web_storage_get(&area, &name)?, Some(value));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_bucket_directory_is_reported_as_corrupt() -> Result<(), StorageError> {
+        let dir = TempDir::new("missing-bucket-dir");
+        let mut svc = StorageService::open(&dir.0, 1024 * 1024)?;
+        let key = key(1, "a.example", "https://a.example", "default")?;
+        let area = WebStorageArea::local(b"default".to_vec())?;
+        let mut tx = svc.begin(&key, TxMode::ReadWrite, 64 * 1024)?;
+        tx.web_storage_set_with_quota(
+            &area,
+            &"k".encode_utf16().collect::<Vec<_>>(),
+            &"value".encode_utf16().collect::<Vec<_>>(),
+            64 * 1024,
+        )?;
+        svc.commit(&key, tx)?;
+        svc.sync_all()?;
+        drop(svc);
+        let bucket_dir = dir.0.join(BUCKETS_DIR).join(key.storage_dir_name());
+        fs::remove_dir_all(&bucket_dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut reopened = StorageService::open(&dir.0, 1024 * 1024)?;
+        assert!(matches!(
+            reopened.try_snapshot(&key),
+            Err(StorageError::Corrupt)
+        ));
         Ok(())
     }
 }

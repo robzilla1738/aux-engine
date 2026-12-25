@@ -96,6 +96,25 @@ impl DocumentView for LiveView {
         self.layout_with_cssom(document, &HashMap::new(), &AdoptedSheetMap::new())
     }
 
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, ae_layout::Fragment), DomHostError> {
+        self.cache
+            .borrow_mut()
+            .layout_nested_document(
+                document,
+                &self.options,
+                viewport,
+                sheet_overrides,
+                adopted_sheets,
+            )
+            .map_err(host_error)
+    }
+
     fn layout_with_cssom(
         &self,
         document: &Document,
@@ -263,6 +282,7 @@ impl Page {
         scroll: (i32, i32),
         first_frame: u64,
         brokered_fonts: Option<Arc<ae_text::FontSet>>,
+        storage: Option<ae_runtime::WebStorageRuntime>,
         on_interrupt_handle: impl FnOnce(Arc<AtomicBool>),
     ) -> Result<(Self, LoadReport), PageError> {
         let started = Instant::now();
@@ -278,6 +298,9 @@ impl Page {
         options.document_dir.clone_from(&document_dir);
 
         let mut embed = Embed::empty().map_err(|err| PageError::new(err.to_string()))?;
+        if let Some(storage) = storage {
+            embed.set_storage_runtime(storage);
+        }
         embed
             .load_html(html)
             .map_err(|err| PageError::new(err.to_string()))?;
@@ -2187,6 +2210,7 @@ fn element_border_box(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
                 | ae_layout::FragmentKind::Flex
                 | ae_layout::FragmentKind::Grid
                 | ae_layout::FragmentKind::Table
+                | ae_layout::FragmentKind::TableRowGroup
                 | ae_layout::FragmentKind::TableRow
                 | ae_layout::FragmentKind::TableCell
                 | ae_layout::FragmentKind::Math
@@ -2546,6 +2570,7 @@ mod tests {
             (0, 0),
             1,
             None,
+            None,
             |_| {},
         )
         .map_err(|error| error.to_string())?;
@@ -2815,6 +2840,7 @@ mod tests {
             (0, 0),
             1,
             None,
+            None,
             |_| {},
         )
         .map_err(|error| error.to_string())?;
@@ -2892,6 +2918,7 @@ mod tests {
             1000,
             (0, 0),
             1,
+            None,
             None,
             |_| {},
         );

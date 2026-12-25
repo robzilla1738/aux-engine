@@ -433,11 +433,13 @@ impl Drop for ActiveTaskGuard<'_> {
 /// A socket read can coalesce several frames, so a descriptor may already be
 /// queued while an earlier descriptor-less frame is decoded. Popping the fd
 /// queue only for the commands that carry one keeps each descriptor paired
-/// with its own frame.
+/// with its own frame. `AssignSite` may carry the database socket: the kernel
+/// sends nothing with a descriptor before its answer.
 const fn command_carries_fd(cmd: &KernelToRenderer) -> bool {
     matches!(
         cmd,
-        KernelToRenderer::AttachRing { .. }
+        KernelToRenderer::AssignSite { .. }
+            | KernelToRenderer::AttachRing { .. }
             | KernelToRenderer::LoadDocumentShm { .. }
             | KernelToRenderer::AttachFonts { .. }
             | KernelToRenderer::BulkCommand { .. }
@@ -786,6 +788,8 @@ struct State {
     rings: HashMap<ViewId, ae_ipc::shm::Ring>,
     /// Host-brokered read-only system font set shared across views (`R03`).
     brokered_fonts: Option<std::sync::Arc<ae_text::FontSet>>,
+    /// The browser's databases, passed with the site assignment.
+    databases: Option<ae_embed::BrokeredDatabases>,
     running: Option<(TaskId, u64)>,
 }
 
@@ -807,6 +811,7 @@ impl State {
                     return Ok(Some(ShutdownReason::ProtocolViolation));
                 }
                 self.locked_site = Some(site.clone());
+                self.databases = fd.map(ae_embed::BrokeredDatabases::new);
                 send(channel, wire, &RendererToKernel::SiteAssigned { site })?;
             }
             KernelToRenderer::CreateView {
@@ -1623,6 +1628,9 @@ impl State {
             scroll,
             first_frame,
             self.brokered_fonts.clone(),
+            self.databases
+                .as_ref()
+                .map(|databases| databases.runtime_for(view.raw())),
             |flag| control.attach_interrupt(flag),
         );
         let cancelled = control.finish_active();

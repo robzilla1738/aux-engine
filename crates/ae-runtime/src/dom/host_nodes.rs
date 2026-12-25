@@ -2388,6 +2388,12 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<Vec<u64>, DomHostError> {
         self.dh_elements_from_point(document, x, y)
     }
+    fn element_viewport_size(&mut self, element: u64) -> Result<(f64, f64), DomHostError> {
+        match unpack(element).0 {
+            0 => Ok(self.view().viewport()),
+            index => Ok(self.nested_viewport(index)?.unwrap_or((0.0, 0.0))),
+        }
+    }
     fn viewport_size(&mut self) -> (f64, f64) {
         self.dh_viewport_size()
     }

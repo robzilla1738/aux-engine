@@ -2260,6 +2260,12 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
                 if ident.eq_ignore_ascii_case("currentcolor") {
                     return PropertyValue::Keyword("currentcolor".to_owned());
                 }
+                // Spec: CSS Values 4 §4.3 — a `<dashed-ident>` is a
+                // case-sensitive author-defined name (`font-palette`,
+                // `anchor-name`, ...); never case-fold it.
+                if ident.starts_with("--") {
+                    return PropertyValue::Keyword(ident.clone());
+                }
                 if is_color_property(name)
                     && let Ok(color) = parse_color_from_values(trimmed)
                 {

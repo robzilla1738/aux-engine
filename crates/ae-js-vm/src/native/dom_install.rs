@@ -2289,6 +2289,18 @@ pub(crate) fn install_dom<'gc>(
         string_proto,
         function_proto,
     )?;
+    crate::exec::indexeddb::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+        event_target_proto,
+        event_target_ctor,
+        event_proto,
+        event_ctor,
+    )?;
     let installed_storage = install_web_storage(scope)?;
     Ok(InstalledDom {
         document: scope.root(document)?,

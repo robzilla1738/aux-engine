@@ -99,6 +99,8 @@ pub enum FragmentKind {
     Table,
     /// A table row.
     TableRow,
+    /// A table row group's border box (`thead`, `tbody`, `tfoot`).
+    TableRowGroup,
     /// A table cell.
     TableCell,
     /// A `MathML` layout box (`display: math`).
@@ -111,6 +113,11 @@ pub enum FragmentKind {
     /// the multicol container, inserted before that segment's column content so
     /// the columns paint over it (CSS Multicol 1 §4).
     ColumnRule,
+    /// A non-replaced inline element split around in-flow block children
+    /// (CSS 2.2 §9.2.1.1). Wraps the block fragments its DOM descendants place
+    /// so paint installs the inline element's transform context and grouping
+    /// boundary (CSS Transforms 2 §4).
+    InlineBoundary,
     /// An inline that establishes an opacity or filter group around an
     /// out-of-flow descendant.
     ///

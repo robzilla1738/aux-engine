@@ -633,6 +633,9 @@ impl<'gc> Interp<'gc> {
             microtasks: std::collections::VecDeque::new(),
             performance: super::perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
+            idb: super::indexeddb::IdbState::default(),
+            listener_errors: 0,
+            script_tasks: 0,
             web_storage_host: None,
             fetch_host: None,
             pending_fetches: super::fetch_api::PendingFetches::default(),
@@ -792,6 +795,14 @@ impl<'gc> Interp<'gc> {
             Err(fail) => return Err(self.fail_to_vm(fail)),
         };
         let script_result = self.run_loop();
+        let cut = match &script_result {
+            Ok(()) => false,
+            Err(Fail::Host(_)) => true,
+            Err(Fail::Throw(value)) => self.is_stack_overflow_value(*value),
+        };
+        if cut {
+            self.idb.cut = true;
+        }
         let mut preserved = self.returned.take().unwrap_or_else(Val::undef);
         // ECMA-262 §27.2 jobs are checkpointed after the outermost script, even
         // when that script completed abruptly. Promise reaction jobs catch script
@@ -967,6 +978,7 @@ impl<'gc> Interp<'gc> {
     #[inline]
     pub(crate) fn check_interrupt(&mut self) -> Result<(), Fail<'gc>> {
         if self.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            self.idb.cut = true;
             return Err(host("script interrupted"));
         }
         if self.eval_deadline.is_some() {
@@ -986,20 +998,22 @@ impl<'gc> Interp<'gc> {
         if self.fuel == u64::MAX {
             return Ok(());
         }
-        self.fuel = self
-            .fuel
-            .checked_sub(1)
-            .ok_or_else(|| host("instruction fuel exhausted"))?;
+        let Some(next) = self.fuel.checked_sub(1) else {
+            self.idb.cut = true;
+            return Err(host("instruction fuel exhausted"));
+        };
+        self.fuel = next;
         Ok(())
     }
 
     /// Reads the clock, so [`Self::check_interrupt`] asks only once in 4,096 checks.
     #[cold]
     #[inline(never)]
-    fn check_deadline(&self) -> Result<(), Fail<'gc>> {
+    fn check_deadline(&mut self) -> Result<(), Fail<'gc>> {
         if let Some(deadline) = self.eval_deadline
             && std::time::Instant::now() >= deadline
         {
+            self.idb.cut = true;
             return Err(host("evaluation wall-clock deadline exceeded"));
         }
         Ok(())

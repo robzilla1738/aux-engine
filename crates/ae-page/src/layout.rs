@@ -566,30 +566,6 @@ fn re_layout_for_container_queries(
         .map_err(RenderError::Layout)
 }
 
-/// Spec: CSS Backgrounds 3 §2.11.2. Only the first direct body in the
-/// HTML namespace may supply the background of an HTML document.
-pub(crate) fn first_html_body(
-    document: &Document,
-    root: NodeSlot,
-) -> Result<Option<NodeSlot>, DomError> {
-    const HTML: &str = "http://www.w3.org/1999/xhtml";
-    if document.element_namespace_uri(root)? != Some(HTML)
-        || document.element_local_name(root)? != "html"
-    {
-        return Ok(None);
-    }
-    let mut child = document.first_child(root)?;
-    while let Some(node) = child {
-        if document.node_type(node)? == 1
-            && document.element_namespace_uri(node)? == Some(HTML)
-            && document.element_local_name(node)? == "body"
-        {
-            return Ok(Some(node));
-        }
-        child = document.next_sibling(node)?;
-    }
-    Ok(None)
-}
 /// Media features for the viewport this render uses.
 pub(crate) fn media_environment(options: &RenderOptions) -> MediaEnvironment {
     MediaEnvironment {

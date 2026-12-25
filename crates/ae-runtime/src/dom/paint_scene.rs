@@ -9,16 +9,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
+use ae_css::parse_component_values_str;
+use ae_css::values::ValueContext;
 use ae_dom::{Document, DomError, SlotAssignments};
 use ae_layout::{Fragment, FragmentKind, FragmentTree};
-use ae_paint::DisplayListBuilder;
 pub use ae_paint::HitTestScene;
+use ae_paint::{DisplayListBuilder, fragment_slot};
 use ae_raster::Point;
 use ae_render_tree::StyleMap;
 use ae_style::{ComputedStyle, PropertyValue};
 
-/// Hands `builder` what it cannot read from fragments and styles: the
-/// selection, element scroll offsets and tree order.
+const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+
+/// Hands `builder` what it cannot read from fragments and styles: DOM
+/// parentage, the selection, element scroll offsets and tree order.
 ///
 /// # Errors
 /// Returns a boundary error when a fragment's node or the stored selection is
@@ -29,6 +33,7 @@ pub fn configure_builder(
     cascade: &StyleMap,
     tree: &FragmentTree,
 ) -> Result<(), DomError> {
+    builder.set_dom_parents(dom_parent_map(document, tree));
     builder.set_selected_fragments(selected_text_slots(&tree.root, document)?);
     if !document.element_scroll_offsets().is_empty() {
         let offsets = document
@@ -39,6 +44,30 @@ pub fn configure_builder(
         builder.set_element_scroll_offsets(offsets);
     }
     builder.set_tree_order(document_tree_order(document, cascade)?);
+    Ok(())
+}
+
+/// Sets the canvas background source, `width` by `height` CSS pixels.
+///
+/// Spec: CSS Backgrounds 3 §2.11.
+///
+/// # Errors
+/// Returns a boundary error when the root element is not in `document`.
+pub fn set_canvas_background<'a>(
+    builder: &mut DisplayListBuilder<'a>,
+    document: &Document,
+    cascade: &'a StyleMap,
+    tree: &FragmentTree,
+    width: u32,
+    height: u32,
+) -> Result<(), DomError> {
+    if let Some(root) = tree.root.node
+        && let Some(style) = cascade.style(root)
+    {
+        let body = first_html_body(document, root)?
+            .and_then(|slot| Some((slot, cascade.style(slot)?.as_ref())));
+        builder.set_canvas_background((root, style), body, width, height);
+    }
     Ok(())
 }
 
@@ -110,10 +139,86 @@ pub fn hit_test_scene(
     scroll_into_viewport(&mut tree, cascade, document.scroll_offset());
     let (styles, _keying, decorators) = paint_styles(&tree, cascade, document);
     let mut builder = DisplayListBuilder::new(&tree, &styles);
-    configure_builder(&mut builder, document, cascade, &tree)?;
     builder.set_text_decorators(decorators);
+    configure_builder(&mut builder, document, cascade, &tree)?;
     let _items = builder.build();
     Ok(builder.hit_test_scene())
+}
+
+/// The content box of each fragment whose element `is_frame` names: the size of
+/// the viewport a nested browsing context is shown in.
+///
+/// Spec: WHATWG HTML §15.4.1.
+#[must_use]
+pub fn frame_content_sizes(
+    cascade: &StyleMap,
+    root: &Fragment,
+    viewport: (f64, f64),
+    is_frame: impl Fn(NodeSlot) -> bool,
+) -> Vec<(NodeSlot, f64, f64)> {
+    let mut sizes = Vec::new();
+    // Each fragment with the width percentage padding resolves against.
+    let mut stack = vec![(root, viewport.0)];
+    while let Some((fragment, basis)) = stack.pop() {
+        let style = fragment.node.and_then(|node| cascade.style(node));
+        let padding = |name: &str| match style.and_then(|style| style.get(name)) {
+            Some(PropertyValue::LengthPercentage(value)) => {
+                let mut ctx = ValueContext::with_viewport(viewport.0, viewport.1);
+                if let Some(style) = style {
+                    ctx.font_size = style.computed_font_size_px(ctx.root_font_size, viewport);
+                }
+                ctx.percentage_basis = Some(basis);
+                value.resolve(&ctx).unwrap_or(0.0).max(0.0)
+            }
+            _ => 0.0,
+        };
+        let width = (fragment.rect.width
+            - fragment.border.left
+            - fragment.border.right
+            - padding("padding-left")
+            - padding("padding-right"))
+        .max(0.0);
+        if let Some(slot) = fragment.node
+            && fragment.box_pseudo.is_none()
+            && !matches!(fragment.kind, FragmentKind::Text)
+            && is_frame(slot)
+        {
+            let height = (fragment.rect.height
+                - fragment.border.top
+                - fragment.border.bottom
+                - padding("padding-top")
+                - padding("padding-bottom"))
+            .max(0.0);
+            sizes.push((slot, width, height));
+        }
+        for child in fragment.children.iter().rev() {
+            stack.push((child, width));
+        }
+    }
+    sizes
+}
+
+/// The first `body` child of an HTML root element.
+///
+/// Spec: CSS Backgrounds 3 §2.11.2. Only the first direct body in the HTML
+/// namespace may supply the background of an HTML document.
+fn first_html_body(document: &Document, root: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+    if document.element_namespace_uri(root)? != Some(HTML_NAMESPACE)
+        || document.element_local_name(root)? != "html"
+    {
+        return Ok(None);
+    }
+    let mut child = document.first_child(root)?;
+    while let Some(node) = child {
+        if document.node_type(node)? == 1
+            && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE)
+            && document.element_local_name(node)? == "body"
+        {
+            return Ok(Some(node));
+        }
+        child = document.next_sibling(node)?;
+    }
+    Ok(None)
 }
 
 /// Counters for the fragment-to-style keying pass.
@@ -153,6 +258,39 @@ struct KeyCtx<'a> {
 
 /// WHATWG DOM node type of a `Text` node.
 const TEXT_NODE: u16 = 3;
+
+/// DOM parent of every fragment node and its element ancestors, so paint can
+/// follow the DOM tree for 3D rendering-context membership even where the
+/// fragment tree hoists positioned boxes (CSS Transforms 2 §4).
+fn dom_parent_map(document: &Document, tree: &FragmentTree) -> HashMap<NodeSlot, NodeSlot> {
+    fn collect(fragment: &Fragment, out: &mut Vec<NodeSlot>) {
+        if let Some(node) = fragment.node {
+            out.push(node);
+        }
+        for child in &fragment.children {
+            collect(child, out);
+        }
+    }
+    let mut nodes = Vec::new();
+    collect(&tree.root, &mut nodes);
+    let mut parents = HashMap::new();
+    for node in nodes {
+        let mut cursor = node;
+        loop {
+            if parents.contains_key(&cursor) {
+                break;
+            }
+            match document.parent(cursor) {
+                Ok(Some(parent)) => {
+                    parents.insert(cursor, parent);
+                    cursor = parent;
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    parents
+}
 
 /// Spec: CSS 2.2 Appendix E and CSS Scoping §4. Positioned paint follows
 /// flattened preorder, including assigned nodes at their slot position.
@@ -523,6 +661,7 @@ fn element_box(kind: &FragmentKind) -> bool {
             | FragmentKind::Flex
             | FragmentKind::Grid
             | FragmentKind::Table
+            | FragmentKind::TableRowGroup
             | FragmentKind::TableRow
             | FragmentKind::TableCell
             | FragmentKind::Math
@@ -586,4 +725,37 @@ fn first_line_text_color(
         slot = ctx.document.parent(current).ok().flatten();
     }
     None
+}
+
+/// Replaces the transform properties of each fragment named in `transforms`
+/// with its SMIL-animated outer SVG matrix.
+pub fn apply_svg_root_transforms<S: std::hash::BuildHasher>(
+    styles: &mut ae_paint::StyleMap,
+    transforms: &HashMap<NodeSlot, [f64; 6], S>,
+    tree: &FragmentTree,
+) {
+    if transforms.is_empty() {
+        return;
+    }
+    let mut index = 0u32;
+    let mut stack = vec![&tree.root];
+    while let Some(fragment) = stack.pop() {
+        let slot = fragment_slot(index);
+        index = index.saturating_add(1);
+        if let Some(node) = fragment.node
+            && let Some(matrix) = transforms.get(&node)
+            && let Some(style) = styles.get_mut(&slot)
+        {
+            let style = Arc::make_mut(style);
+            style.properties.remove("transform");
+            let [m0, m1, m2, m3, m4, m5] = *matrix;
+            style.properties.insert(
+                "transform",
+                PropertyValue::Tokens(parse_component_values_str(&format!(
+                    "matrix({m0}, {m1}, {m2}, {m3}, {m4}, {m5})"
+                ))),
+            );
+        }
+        stack.extend(fragment.children.iter().rev());
+    }
 }

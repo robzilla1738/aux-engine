@@ -356,6 +356,10 @@ pub struct FontFaceDescriptors {
     pub unicode_ranges: Vec<UnicodeRange>,
     /// `font-display`.
     pub display: FontFaceDisplay,
+    /// `font-variation-settings` design-axis defaults, one entry per axis
+    /// tag with the last declared value winning (CSS Fonts 4 §4.3). Empty
+    /// means `normal`.
+    pub variation_settings: Vec<(String, f32)>,
     /// Parse errors for invalid descriptor declarations, in parse order.
     pub diagnostics: Vec<FontFaceDiagnostic>,
 }
@@ -370,6 +374,7 @@ impl Default for FontFaceDescriptors {
             stretch: FontFaceStretch::Auto,
             unicode_ranges: Vec::new(),
             display: FontFaceDisplay::Auto,
+            variation_settings: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -477,7 +482,63 @@ pub fn parse_font_face_descriptors(descriptors: &[RawDeclaration]) -> FontFaceDe
             Err(message) => out.diagnostic("font-display", message),
         }
     }
+    if let Some(declaration) = selected.variation_settings {
+        match parse_variation_settings_descriptor(&declaration.value) {
+            Ok(variations) => out.variation_settings = variations,
+            Err(message) => out.diagnostic("font-variation-settings", message),
+        }
+    }
     out
+}
+
+/// Parses the `font-variation-settings` descriptor.
+///
+/// Spec: CSS Fonts 4 §4.3 and §8.2 — `normal` or a comma-separated list of
+/// `<string> <number>` pairs; each tag is exactly four U+0020–U+007E
+/// characters. The whole declaration is invalid when any pair is. The
+/// computed list keeps one entry per axis with the last value winning.
+fn parse_variation_settings_descriptor(
+    values: &[ComponentValue],
+) -> Result<Vec<(String, f32)>, &'static str> {
+    let items = significant(values);
+    if let [single] = items.as_slice()
+        && ident_of(single).is_some_and(|kw| kw.eq_ignore_ascii_case("normal"))
+    {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<(String, f32)> = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        let Some(ComponentValue::PreservedToken(Token::String(tag))) = items.get(index).copied()
+        else {
+            return Err("expected a '<string> <number>' axis pair");
+        };
+        let Some(ComponentValue::PreservedToken(Token::Number { value, .. })) =
+            items.get(index + 1).copied()
+        else {
+            return Err("expected a '<string> <number>' axis pair");
+        };
+        if tag.len() != 4 || !tag.bytes().all(|byte| (0x20..=0x7E).contains(&byte)) {
+            return Err("an axis tag is four printable ASCII characters");
+        }
+        if !value.is_finite() {
+            return Err("axis values must be finite numbers");
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let number = *value as f32;
+        if let Some(slot) = out.iter_mut().find(|(seen, _)| seen == tag) {
+            slot.1 = number;
+        } else {
+            out.push((tag.clone(), number));
+        }
+        index += 2;
+        match items.get(index).copied() {
+            None => return Ok(out),
+            Some(ComponentValue::PreservedToken(Token::Comma)) => index += 1,
+            Some(_) => return Err("axis pairs are comma-separated"),
+        }
+    }
+    Err("expected a '<string> <number>' axis pair")
 }
 
 /// Last declaration of each supported descriptor.
@@ -490,6 +551,7 @@ struct SelectedDescriptors<'a> {
     stretch: Option<&'a RawDeclaration>,
     unicode_range: Option<&'a RawDeclaration>,
     display: Option<&'a RawDeclaration>,
+    variation_settings: Option<&'a RawDeclaration>,
 }
 
 /// Selects the last declaration of each supported descriptor.
@@ -508,6 +570,7 @@ fn select_descriptors(descriptors: &[RawDeclaration]) -> SelectedDescriptors<'_>
             "font-stretch" | "font-width" => selected.stretch = Some(declaration),
             "unicode-range" => selected.unicode_range = Some(declaration),
             "font-display" => selected.display = Some(declaration),
+            "font-variation-settings" => selected.variation_settings = Some(declaration),
             _ => {}
         }
     }
@@ -1158,6 +1221,161 @@ fn percentage_of(value: &ComponentValue) -> Option<f64> {
         ComponentValue::PreservedToken(Token::Percentage { value, .. }) => Some(*value),
         _ => None,
     }
+}
+
+/// Parsed `@font-palette-values` descriptors (CSS Fonts 4 §9.2).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FontPaletteValues {
+    /// `font-family` names the palette applies to, in declared order and
+    /// original case; empty when the descriptor is missing or invalid, which
+    /// makes the rule apply to no family.
+    pub families: Vec<String>,
+    /// `base-palette` choice; the default is `CPAL` palette `0`.
+    pub base_palette: PaletteBase,
+    /// `override-colors` entries as `(palette_entry_index, srgba)` in
+    /// declared order. An index past the palette's entries overrides
+    /// nothing but stays valid (CSS Fonts 4 §9.2).
+    pub override_colors: Vec<(u32, crate::color::Rgba)>,
+}
+
+/// `base-palette` descriptor value (CSS Fonts 4 §9.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaletteBase {
+    /// First palette marked usable with a light background.
+    Light,
+    /// First palette marked usable with a dark background.
+    Dark,
+    /// Zero-based `CPAL` palette index; the initial value is `0`.
+    #[default]
+    Index0,
+    /// Explicit zero-based `CPAL` palette index.
+    Index(u16),
+}
+
+/// Parses the descriptors of one `@font-palette-values` rule.
+///
+/// Spec: CSS Fonts 4 §9.2. Invalid descriptor declarations leave that
+/// descriptor at its initial value; within one descriptor the last valid
+/// declaration wins.
+#[must_use]
+pub fn parse_font_palette_values(descriptors: &[RawDeclaration]) -> FontPaletteValues {
+    let mut out = FontPaletteValues::default();
+    for declaration in descriptors {
+        match declaration.name.to_ascii_lowercase().as_str() {
+            "font-family" => {
+                let mut families = Vec::new();
+                let mut valid = true;
+                for group in split_on_commas(&declaration.value) {
+                    if let Ok(name) = parse_family_name(group, true) {
+                        families.push(name);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid && !families.is_empty() {
+                    out.families = families;
+                }
+            }
+            "base-palette" => {
+                let items = significant(&declaration.value);
+                match items.as_slice() {
+                    [single]
+                        if ident_of(single).is_some_and(|k| k.eq_ignore_ascii_case("light")) =>
+                    {
+                        out.base_palette = PaletteBase::Light;
+                    }
+                    [single]
+                        if ident_of(single).is_some_and(|k| k.eq_ignore_ascii_case("dark")) =>
+                    {
+                        out.base_palette = PaletteBase::Dark;
+                    }
+                    [single] => {
+                        if let Some(index) = palette_entry_index(single)
+                            && let Ok(index) = u16::try_from(index)
+                        {
+                            out.base_palette = PaletteBase::Index(index);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "override-colors" => {
+                let mut overrides = Vec::new();
+                let mut valid = true;
+                for group in split_on_commas(&declaration.value) {
+                    let items = significant(group);
+                    let Some((first, color_values)) = items.split_first() else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(index) = palette_entry_index(first) else {
+                        valid = false;
+                        break;
+                    };
+                    let Ok(entry) = u32::try_from(index) else {
+                        valid = false;
+                        break;
+                    };
+                    let owned: Vec<ComponentValue> =
+                        color_values.iter().map(|value| (*value).clone()).collect();
+                    let Ok(color) = crate::color::parse_color_from_values(&owned) else {
+                        valid = false;
+                        break;
+                    };
+                    overrides.push((
+                        entry,
+                        color.resolve(crate::color::Rgba::from_u8(0, 0, 0, 255), false),
+                    ));
+                }
+                if valid && !overrides.is_empty() {
+                    out.override_colors = overrides;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A non-negative integer palette-entry index: a plain `<integer>` or a math
+/// function resolved against the initial typographic context (CSS Fonts 4
+/// §9.2, CSS Values 4 §10).
+fn palette_entry_index(value: &ComponentValue) -> Option<i64> {
+    match value {
+        ComponentValue::PreservedToken(Token::Number {
+            int_value: Some(index),
+            has_sign: false,
+            ..
+        }) => Some(*index),
+        ComponentValue::Function { name, value } => {
+            let expr = crate::values::CalcExpr::parse_function(name, value).ok()?;
+            let number =
+                expr.resolve_number_with(&crate::values::ValueContext::default(), &|_| 0.0)?;
+            (number.is_finite() && number >= 0.0).then(|| {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    number.round() as i64
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Splits a component-value list on top-level commas, trimming whitespace.
+fn split_on_commas(values: &[ComponentValue]) -> Vec<&[ComponentValue]> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for (index, value) in values.iter().enumerate() {
+        if matches!(value, ComponentValue::PreservedToken(Token::Comma)) {
+            groups.push(trim_whitespace_slice(&values[start..index]));
+            start = index + 1;
+        }
+    }
+    groups.push(trim_whitespace_slice(&values[start..]));
+    groups.retain(|group| !group.is_empty());
+    groups
 }
 
 /// Returns the angle of a `<dimension-token>` or angle math function in degrees.

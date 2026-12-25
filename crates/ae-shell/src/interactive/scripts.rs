@@ -532,6 +532,26 @@ impl DocumentView for ShellDocumentView {
             .map_err(|err| DomHostError::Host(err.to_string()))
     }
 
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &ae_runtime::dom::AdoptedSheetMap,
+    ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), DomHostError> {
+        self.cache
+            .try_borrow_mut()
+            .map_err(|err| DomHostError::Host(err.to_string()))?
+            .layout_nested_document(
+                document,
+                &self.render_options(),
+                viewport,
+                sheet_overrides,
+                adopted_sheets,
+            )
+            .map_err(|err| DomHostError::Host(err.to_string()))
+    }
+
     fn layout_with_cssom_classified(
         &self,
         document: &Document,

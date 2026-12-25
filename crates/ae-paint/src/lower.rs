@@ -15,6 +15,7 @@ use crate::PaintError;
 use crate::builder::text::{FontFaceId, GlyphRun, TextDecorationLine};
 use crate::builder::{FilterPass, FilteredContent, lower_filtered};
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
+use crate::pass::SurfaceBudget;
 use crate::properties::{ClipNodeId, ClipShape, EffectNode, EffectNodeId, FilterEffect};
 
 mod lines;
@@ -109,6 +110,26 @@ pub trait TextProvider: Send {
 
     /// Automatic decoration geometry for `face_key` at `size_px`.
     fn decoration_metrics(&mut self, face_key: u32, size_px: f32) -> Option<DecorationMetrics>;
+
+    /// Lowers a color glyph (`COLR` v0/v1, `sbix`, `CBDT`, or `SVG `) directly
+    /// into `commands` when present. Returns `Ok(true)` when handled.
+    ///
+    /// # Errors
+    /// Returns a paint error if decoding or lowering a present color glyph fails.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_color_glyph(
+        &mut self,
+        _face_key: u32,
+        _glyph_id: u32,
+        _size_px: f32,
+        _origin: Point,
+        _transform: AffineTransform,
+        _foreground: LinearColor,
+        _clip: Option<Rect>,
+        _commands: &mut Vec<DisplayCommand>,
+    ) -> Result<bool, PaintError> {
+        Ok(false)
+    }
 }
 
 /// Provider used by the font-free entry point: it resolves nothing.
@@ -255,7 +276,27 @@ pub fn lower_display_list_sharing_lines(
     )
 }
 
-fn scale_dimension(dim: u32, scale: f64) -> Result<u32, PaintError> {
+/// The device scale as `f32` and the scene's device extent.
+fn scaled_scene(width: u32, height: u32, device_scale: f64) -> Result<(f32, u32, u32), PaintError> {
+    #[allow(clippy::cast_possible_truncation)]
+    let scale = device_scale as f32;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(PaintError::Validation("device_scale overflows f32".into()));
+    }
+    if (device_scale - 1.0).abs() > f64::EPSILON {
+        Ok((
+            scale,
+            scale_dimension(width, device_scale)?,
+            scale_dimension(height, device_scale)?,
+        ))
+    } else {
+        Ok((scale, width, height))
+    }
+}
+
+/// The device pixels one CSS-pixel axis occupies at `scale`, rounded to the
+/// nearest pixel.
+pub(crate) fn scale_dimension(dim: u32, scale: f64) -> Result<u32, PaintError> {
     if dim == 0 {
         return Ok(0);
     }
@@ -377,6 +418,7 @@ fn scale_filter_lengths(commands: &mut [DisplayCommand], scale_f32: f32) {
             | DisplayCommand::GlyphRun { .. }
             | DisplayCommand::Image { .. }
             | DisplayCommand::RepeatedImage { .. }
+            | DisplayCommand::ProjectedImage { .. }
             | DisplayCommand::BeginLayer
             | DisplayCommand::BeginClipLayer
             | DisplayCommand::EndClipLayer { .. }
@@ -432,13 +474,15 @@ fn lower_with(
     lines: &mut DecorationCache,
 ) -> Result<DisplayScene, PaintError> {
     ae_layout::run_nested_result(display_nesting(display_list), || {
-        lower_with_inner(
-            width,
-            height,
+        let (_, scene_w, scene_h) = scaled_scene(width, height, device_scale)?;
+        lower_surface(
+            (width, height),
             device_scale,
             background,
             display_list,
             trees,
+            0,
+            &mut SurfaceBudget::new(scene_w, scene_h),
             text,
             lines,
         )
@@ -450,65 +494,103 @@ fn lower_with(
     })
 }
 
+/// [`lower_display_list_with_text_scaled`] for a scene `depth` 3D surfaces
+/// inside the page's.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn lower_with_inner(
-    width: u32,
-    height: u32,
+pub(crate) fn lower_surface(
+    (width, height): (u32, u32),
     device_scale: f64,
     background: LinearColor,
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
+    depth: u32,
+    pass: &mut SurfaceBudget,
     text: &mut dyn TextProvider,
     lines: &mut DecorationCache,
 ) -> Result<DisplayScene, PaintError> {
-    #[allow(clippy::cast_possible_truncation)]
-    let scale_f32 = device_scale as f32;
-    if !scale_f32.is_finite() || scale_f32 <= 0.0 {
-        return Err(PaintError::Validation("device_scale overflows f32".into()));
-    }
+    let (scale_f32, scene_w, scene_h) = scaled_scene(width, height, device_scale)?;
     let has_scale = (device_scale - 1.0).abs() > f64::EPSILON;
-    let scene_w = if has_scale {
-        scale_dimension(width, device_scale)?
-    } else {
-        width
-    };
-    let scene_h = if has_scale {
-        scale_dimension(height, device_scale)?
-    } else {
-        height
-    };
     let scale_tx = AffineTransform::scale(scale_f32, scale_f32);
     let layers = isolation_layers(display_list, trees)?;
+    let extent = crate::surface_3d::SceneExtent {
+        width: scene_w,
+        height: scene_h,
+        scale: scale_f32,
+        depth,
+    };
+    let flattened =
+        crate::surface_3d::flatten_planes(display_list, trees, &layers, extent, pass, text, lines)?;
+    let (display_list, trees, layers) = match &flattened {
+        Some(planes) => (&planes.list, &planes.trees, &planes.layers),
+        None => (display_list, trees, &layers),
+    };
     let mut commands = Vec::with_capacity(display_list.items.len());
     let mut cursor = LayerCursor::default();
     let mut caches = LowerCaches::new();
+    let all_2d = trees.transforms.is_all_2d();
     let mut filters = FilterPass::new(scene_w, scene_h);
     let mut last_scope: Option<(EffectNodeId, Option<ClipNodeId>)> = None;
-    for item in &display_list.items {
+    let mut idx = 0_usize;
+    while idx < display_list.items.len() {
+        let item = &display_list.items[idx];
         if caches.root_opacity(trees, item.effect)? == 0.0 {
+            idx += 1;
             continue;
         }
-        let resolved_clip = caches.resolved_clip(item, trees, has_scale, scale_tx)?;
-        let scope_key = (item.effect, item.clip);
-        if last_scope != Some(scope_key) {
-            sync_scopes(
-                &mut cursor,
-                item.effect,
-                &resolved_clip.complex,
-                resolved_clip.rect,
+        if !all_2d && let Some(ctx_root) = crate::lower_3d::item_context_root(item, trees)? {
+            idx = lower_preserve_3d_run(
+                display_list,
+                idx,
+                ctx_root,
+                scale_f32,
+                has_scale,
                 scale_tx,
+                scene_w,
+                scene_h,
                 trees,
-                &layers,
+                layers,
+                &mut caches,
+                &mut cursor,
+                &mut last_scope,
+                text,
                 &mut commands,
             )?;
-            last_scope = Some(scope_key);
+            continue;
         }
-        let opacity = caches.baked_opacity(trees, item.effect, &layers)?;
+        let resolved_clip = sync_item_scope(
+            item,
+            has_scale,
+            scale_tx,
+            trees,
+            layers,
+            &mut caches,
+            &mut cursor,
+            &mut last_scope,
+            &mut commands,
+        )?;
+        let opacity = caches.baked_opacity(trees, item.effect, layers)?;
         let item_clip = if resolved_clip.complex.is_empty() {
             resolved_clip.rect
         } else {
             None
         };
+        if !all_2d && trees.transforms.has_3d(item.transform)? {
+            lower_single_3d_item(
+                idx,
+                item,
+                scale_f32,
+                opacity,
+                item_clip,
+                scene_w,
+                scene_h,
+                trees,
+                layers,
+                text,
+                &mut commands,
+            )?;
+            idx += 1;
+            continue;
+        }
         push_item(
             item,
             &mut filters,
@@ -516,11 +598,12 @@ fn lower_with_inner(
             opacity,
             item_clip,
             trees,
-            &layers,
+            layers,
             text,
             lines,
             &mut commands,
         )?;
+        idx += 1;
     }
     close_scopes(&mut cursor, 0, scale_tx, trees, &mut commands)?;
     if has_scale {
@@ -528,6 +611,146 @@ fn lower_with_inner(
     }
     DisplayScene::new(scene_w, scene_h, background, commands)
         .map_err(|err| PaintError::Raster(err.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_single_3d_item(
+    orig_idx: usize,
+    item: &DisplayItem,
+    scale_f32: f32,
+    opacity: f32,
+    clip: Option<Rect>,
+    scene_w: u32,
+    scene_h: u32,
+    trees: &PaintPropertyTrees,
+    layers: &HashSet<EffectNodeId>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let world = trees.transforms.to_root_3d(item.transform)?;
+    if crate::lower_3d::is_culled_backface(item, trees) {
+        return Ok(());
+    }
+    let transfers = direct_transfers(trees, item.effect, layers)?;
+    let poly = crate::lower_3d::item_local_rect(item)
+        .map_or_else(Vec::new, |r| crate::lower_3d::rect_poly_3d(r, world));
+    let scene_item = crate::lower_3d::SceneItem3d {
+        orig_idx,
+        item,
+        world,
+        scale_f32,
+        opacity,
+        clip,
+        transfers,
+        poly,
+        split: false,
+    };
+    crate::lower_3d::lower_item_3d(&scene_item, scene_w, scene_h, text, commands)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_preserve_3d_run(
+    display_list: &DisplayList,
+    start: usize,
+    ctx_root: crate::properties::TransformNodeId,
+    scale_f32: f32,
+    has_scale: bool,
+    scale_tx: AffineTransform,
+    scene_w: u32,
+    scene_h: u32,
+    trees: &PaintPropertyTrees,
+    layers: &HashSet<EffectNodeId>,
+    caches: &mut LowerCaches,
+    cursor: &mut LayerCursor,
+    last_scope: &mut Option<(EffectNodeId, Option<ClipNodeId>)>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<usize, PaintError> {
+    let mut end = start + 1;
+    while end < display_list.items.len() {
+        if crate::lower_3d::item_context_root(&display_list.items[end], trees)? == Some(ctx_root) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let mut batch = Vec::with_capacity(end - start);
+    for (offset, entry) in display_list.items[start..end].iter().enumerate() {
+        if caches.root_opacity(trees, entry.effect)? == 0.0 {
+            continue;
+        }
+        let world = trees.transforms.context_depth_matrix(entry.transform)?;
+        if crate::lower_3d::is_culled_backface(entry, trees) {
+            continue;
+        }
+        let resolved_clip = caches.resolved_clip(entry, trees, has_scale, scale_tx)?;
+        let item_clip = if resolved_clip.complex.is_empty() {
+            resolved_clip.rect
+        } else {
+            None
+        };
+        let opacity = caches.baked_opacity(trees, entry.effect, layers)?;
+        let transfers = direct_transfers(trees, entry.effect, layers)?;
+        let poly = crate::lower_3d::item_local_rect(entry)
+            .map_or_else(Vec::new, |r| crate::lower_3d::rect_poly_3d(r, world));
+        batch.push(crate::lower_3d::SceneItem3d {
+            orig_idx: start + offset,
+            item: entry,
+            world,
+            scale_f32,
+            opacity,
+            clip: item_clip,
+            transfers,
+            poly,
+            split: false,
+        });
+    }
+    let sorted = crate::lower_3d::sort_and_split_preserve_3d(batch);
+    for scene_item in &sorted {
+        let _ = sync_item_scope(
+            scene_item.item,
+            has_scale,
+            scale_tx,
+            trees,
+            layers,
+            caches,
+            cursor,
+            last_scope,
+            commands,
+        )?;
+        crate::lower_3d::lower_item_3d(scene_item, scene_w, scene_h, text, commands)?;
+    }
+    Ok(end)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_item_scope(
+    item: &DisplayItem,
+    has_scale: bool,
+    scale_tx: AffineTransform,
+    trees: &PaintPropertyTrees,
+    layers: &HashSet<EffectNodeId>,
+    caches: &mut LowerCaches,
+    cursor: &mut LayerCursor,
+    last_scope: &mut Option<(EffectNodeId, Option<ClipNodeId>)>,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<Arc<ResolvedClip>, PaintError> {
+    let resolved_clip = caches.resolved_clip(item, trees, has_scale, scale_tx)?;
+    let scope_key = (item.effect, item.clip);
+    if *last_scope != Some(scope_key) {
+        sync_scopes(
+            cursor,
+            item.effect,
+            &resolved_clip.complex,
+            resolved_clip.rect,
+            scale_tx,
+            trees,
+            layers,
+            commands,
+        )?;
+        *last_scope = Some(scope_key);
+    }
+    Ok(resolved_clip)
 }
 
 #[derive(Clone, PartialEq)]
@@ -599,17 +822,66 @@ fn lower_glyph_run(
         && transform.a > 0.0
         && transform.a.to_bits() == transform.d.to_bits();
     if plain {
-        emit_plain_glyph_run(
-            run,
-            face_key,
-            run.color,
-            (0.0, 0.0),
-            paint,
-            transform,
-            clip,
-            text,
-            commands,
-        )?;
+        let device_ppem = run.face.size_px * transform.a;
+        if !device_ppem.is_finite() || device_ppem <= 0.0 {
+            return Ok(());
+        }
+        let run_color = tone(run.color, paint);
+        let mut placements = Vec::with_capacity(run.glyphs.len());
+        for glyph in &run.glyphs {
+            // A cluster the face does not cover was kept by layout with the missing
+            // sentinel. It draws nothing: substitution is forbidden.
+            if glyph.missing || glyph.glyph_id == u32::MAX {
+                continue;
+            }
+            let origin = transform.transform_point(Point {
+                x: glyph.x,
+                y: glyph.y,
+            });
+            let mut color_cmds = Vec::new();
+            if text.lower_color_glyph(
+                face_key,
+                glyph.glyph_id,
+                run.face.size_px,
+                origin,
+                transform,
+                run_color,
+                clip,
+                &mut color_cmds,
+            )? {
+                if !placements.is_empty() {
+                    commands.push(DisplayCommand::GlyphRun {
+                        glyphs: std::mem::take(&mut placements),
+                        color: run_color,
+                        clip,
+                    });
+                }
+                commands.extend(color_cmds);
+                continue;
+            }
+            let Some(mask) = text.glyph_mask(face_key, glyph.glyph_id, device_ppem)? else {
+                // An outline-less glyph (a space, or a face entry with no ink)
+                // draws nothing. Layout already marks clusters the face does not
+                // cover with the missing sentinel; a mapped glyph with an empty
+                // outline is blank by definition, not a page failure.
+                continue;
+            };
+            if mask.is_empty() {
+                continue;
+            }
+            placements.push(GlyphPlacement {
+                mask,
+                x: origin.x,
+                y: origin.y,
+            });
+        }
+        if !placements.is_empty() {
+            commands.push(DisplayCommand::GlyphRun {
+                glyphs: placements,
+                color: run_color,
+                clip,
+            });
+        }
     } else {
         lower_glyph_outlines(run, face_key, paint, transform, clip, text, commands)?;
     }
@@ -931,8 +1203,37 @@ fn lower_glyph_outlines(
 ) -> Result<(), PaintError> {
     let mut builder = Path::builder();
     let mut painted = false;
+    let run_color = tone(run.color, paint);
     for glyph in &run.glyphs {
         if glyph.missing || glyph.glyph_id == u32::MAX {
+            continue;
+        }
+        let origin = transform.transform_point(Point {
+            x: glyph.x,
+            y: glyph.y,
+        });
+        let mut color_cmds = Vec::new();
+        if text.lower_color_glyph(
+            face_key,
+            glyph.glyph_id,
+            run.face.size_px,
+            origin,
+            transform,
+            run_color,
+            clip,
+            &mut color_cmds,
+        )? {
+            if painted {
+                commands.push(DisplayCommand::FillPath {
+                    path: builder.finish(),
+                    fill_rule: FillRule::NonZero,
+                    color: run_color,
+                    clip,
+                });
+                builder = Path::builder();
+                painted = false;
+            }
+            commands.extend(color_cmds);
             continue;
         }
         let Some(outline) = text.glyph_outline(face_key, glyph.glyph_id, run.face.size_px)? else {
@@ -1006,7 +1307,7 @@ fn face_description(face: &FontFaceId) -> String {
     )
 }
 
-fn isolation_layers(
+pub(crate) fn isolation_layers(
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
 ) -> Result<HashSet<EffectNodeId>, PaintError> {
@@ -1205,7 +1506,7 @@ fn raster_filter(filter: FilterEffect) -> LayerFilter {
 }
 
 #[derive(Clone, Copy)]
-enum ColorTransfer {
+pub(crate) enum ColorTransfer {
     Invert(f32),
     Grayscale(f32),
     Brightness(f32),
@@ -1217,7 +1518,7 @@ enum ColorTransfer {
 }
 
 impl ColorTransfer {
-    fn layer_filter(self) -> LayerFilter {
+    pub(crate) fn layer_filter(self) -> LayerFilter {
         match self {
             Self::Invert(amount) => LayerFilter::Invert { amount },
             Self::Grayscale(amount) => LayerFilter::Grayscale { amount },
@@ -1233,9 +1534,9 @@ impl ColorTransfer {
 
 /// Opacity and single-item color transfers applied to one item's own color.
 #[derive(Clone, Copy)]
-struct DirectPaint<'a> {
-    opacity: f32,
-    transfers: &'a [ColorTransfer],
+pub(crate) struct DirectPaint<'a> {
+    pub(crate) opacity: f32,
+    pub(crate) transfers: &'a [ColorTransfer],
 }
 
 impl DirectPaint<'_> {
@@ -1304,7 +1605,7 @@ fn direct_transfers(
     Ok(transfers)
 }
 
-fn transfer_color(mut color: LinearColor, transfers: &[ColorTransfer]) -> LinearColor {
+pub(crate) fn transfer_color(mut color: LinearColor, transfers: &[ColorTransfer]) -> LinearColor {
     for transfer in transfers {
         match *transfer {
             ColorTransfer::Invert(amount) => {
@@ -2193,7 +2494,7 @@ fn resolve_clip(
     })
 }
 
-fn scale_opacity(mut color: LinearColor, opacity: f32) -> LinearColor {
+pub(crate) fn scale_opacity(mut color: LinearColor, opacity: f32) -> LinearColor {
     color.a *= opacity;
     color
 }
@@ -2255,5 +2556,170 @@ mod tests {
             .map_err(|err| err.to_string())?;
         assert_eq!(scene.commands.len(), 0);
         Ok(())
+    }
+
+    fn run_on_8mib_stack<T: Send + 'static>(
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        const STACK_BYTES: usize = 8 * 1024 * 1024;
+        std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn(move || {
+                ae_base::stack::declare_thread(STACK_BYTES);
+                work()
+            })
+            .map_err(|err| err.to_string())?
+            .join()
+            .map_err(|_| "8 MiB nested 3D budget test panicked".to_owned())?
+    }
+
+    #[test]
+    fn deeply_nested_3d_groups_stay_within_the_filter_budget() -> Result<(), String> {
+        run_on_8mib_stack(|| {
+            for (width, height) in [(80, 80), (6000, 400), (400, 6000), (6000, 1), (1, 6000)] {
+                nested_3d_budget_case(width, height, 300_000.0)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn nested_3d_budget_case(width: u32, height: u32, limit: f64) -> Result<(), String> {
+        let pass = run_nested_3d_lowering(width, height, "0.01px", |_| {
+            crate::pass::SurfaceBudget::with_limit(limit)
+        })?;
+        let bound = pass.limit();
+        assert!(
+            pass.deepest_layers() >= 2.0,
+            "the nesting past the surface limit must lower as nested layers"
+        );
+        assert!(
+            pass.peak_held() <= bound,
+            "held planes exceeded the budget: {} > {bound}",
+            pass.peak_held()
+        );
+        assert!(
+            pass.work() <= bound,
+            "nested layer work exceeded the budget: {} > {bound}",
+            pass.work()
+        );
+        assert!(pass.work() > 0.0, "nested layer work was not charged");
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_nested_3d_lowering(
+        width: u32,
+        height: u32,
+        blur: &str,
+        make_pass: impl FnOnce((u32, u32)) -> crate::pass::SurfaceBudget,
+    ) -> Result<crate::pass::SurfaceBudget, String> {
+        use ae_css::parse_component_values_str;
+        use ae_layout::{ConstraintSpace, ElementNode, FragmentTree, Node, layout};
+        use ae_style::computed::{ComputedStyle, compute_value};
+        use ae_text::{FontSet, builtin_face};
+
+        use crate::builder::{DisplayListBuilder, StyleMap, fragment_slot};
+        use crate::lower::{DecorationCache, NoText, lower_surface};
+
+        fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
+            let mut properties = ae_style::PropertyMap::default();
+            for (name, value) in pairs {
+                properties.insert(
+                    *name,
+                    compute_value(name, &parse_component_values_str(value)),
+                );
+            }
+            ComputedStyle {
+                properties,
+                had_invalid_var: false,
+                ..ComputedStyle::default()
+            }
+        }
+
+        const DEPTH: usize = 48;
+        let width_px = format!("{width}px");
+        let height_px = format!("{height}px");
+        let filter = format!("blur({blur})");
+        let root_style = styles(&[
+            ("display", "block"),
+            ("width", &width_px),
+            ("height", &height_px),
+        ]);
+        let group = styles(&[
+            ("display", "block"),
+            ("width", &width_px),
+            ("height", &height_px),
+            ("background-color", "rgba(0, 0, 255, 0.1)"),
+            ("filter", &filter),
+            ("transform", "perspective(500px) rotateY(1deg)"),
+        ]);
+        let mut child = Node::Element(ElementNode {
+            name: "div",
+            style: &group,
+            node: None,
+            first_line: None,
+            marker: None,
+            children: Vec::new(),
+        });
+        for _ in 0..DEPTH {
+            child = Node::Element(ElementNode {
+                name: "div",
+                style: &group,
+                node: None,
+                first_line: None,
+                marker: None,
+                children: vec![child],
+            });
+        }
+        let root = ElementNode {
+            name: "html",
+            style: &root_style,
+            node: None,
+            first_line: None,
+            marker: None,
+            children: vec![child],
+        };
+        let fonts = FontSet::new(vec![builtin_face().map_err(|err| err.to_string())?]);
+        let tree: FragmentTree = layout(
+            &root,
+            &fonts,
+            &ConstraintSpace::horizontal(f64::from(width)),
+        )
+        .map_err(|err| err.to_string())?
+        .fragment_tree;
+        let mut fragments = Vec::new();
+        let mut stack = vec![&tree.root];
+        while let Some(fragment) = stack.pop() {
+            fragments.push(fragment);
+            stack.extend(fragment.children.iter());
+        }
+        let mut map = StyleMap::default();
+        for index in 0..fragments.len() {
+            let slot = fragment_slot(u32::try_from(index).map_err(|err| err.to_string())?);
+            let style = if index == 0 { &root_style } else { &group };
+            map.insert(slot, Arc::new(style.clone()));
+        }
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let trees = builder.properties().clone();
+        let mut pass = make_pass((width, height));
+        let mut lines = DecorationCache::default();
+        let scene = lower_surface(
+            (width, height),
+            1.0,
+            LinearColor::WHITE,
+            &list,
+            &trees,
+            0,
+            &mut pass,
+            &mut NoText,
+            &mut lines,
+        )
+        .map_err(|err| err.to_string())?;
+        assert!(
+            !scene.commands.is_empty(),
+            "nested content must still paint"
+        );
+        Ok(pass)
     }
 }

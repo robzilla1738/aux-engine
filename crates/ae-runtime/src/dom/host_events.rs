@@ -424,10 +424,10 @@ impl RuntimeDomHost {
         x: f64,
         y: f64,
     ) -> Result<(), DomHostError> {
+        // Every live document scrolls — nested `iframe`/`object` documents
+        // included (CSSOM View §6.5); the paint epoch is shared, so one bump
+        // repaints whichever frame shows the scroller.
         let (index, slot) = unpack(element);
-        if index != 0 {
-            return Ok(());
-        }
         let doc = self.document_at(index)?;
         let mut borrowed = doc
             .try_borrow_mut()
@@ -491,7 +491,15 @@ impl RuntimeDomHost {
     ) -> Result<ae_js_vm::LayoutBoxMetrics, DomHostError> {
         let (index, slot) = unpack(element);
         if index != 0 {
-            return Ok(ae_js_vm::LayoutBoxMetrics::EMPTY);
+            // A nested (`iframe`/`object`) document is measured in its own
+            // viewport; one that nothing renders has no boxes (CSSOM View §6).
+            let Some(viewport) = self.nested_viewport(index)? else {
+                return Ok(ae_js_vm::LayoutBoxMetrics::EMPTY);
+            };
+            let cached = self.cached_nested_layout(index, viewport)?;
+            return self.read_host_at(index, |document| {
+                hit_test::box_metrics_in(&cached.0, &cached.1, viewport, document, slot)
+            });
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         let viewport = self.view().viewport();

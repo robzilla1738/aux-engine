@@ -112,6 +112,95 @@ fn only_the_root_blockifies_shared_contents_styles() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// Runs `script` after the document and returns the string it left in
+/// `window.__out`.
+fn probe(body: &str, script: &str) -> Result<String, Box<dyn Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    let window = event_loop.window();
+    window.install_dom()?;
+    window.set_document_html(&format!(
+        "<!doctype html><style>body{{margin:0}}</style>{body}"
+    ))?;
+    let out = window.eval(&format!(
+        "const at = (x, y) => {{
+             const e = document.elementFromPoint(x, y);
+             return e ? (e.id || e.tagName) : 'null';
+         }};
+         const all = (x, y) => document.elementsFromPoint(x, y)
+             .map(e => e.id || e.tagName).join(' ');
+         {script}"
+    ))?;
+    Ok(out.value)
+}
+
+/// Spec: CSS Transforms 2 §§3–4. A click lands where the plane is painted.
+#[test]
+fn element_from_point_follows_the_projection_of_a_3d_transform() -> Result<(), Box<dyn Error>> {
+    let body = r#"
+        <div id="tilted" style="position:absolute;left:100px;top:100px;width:400px;height:200px;
+            transform:perspective(400px) rotateY(80deg)"></div>
+        <div id="behind" style="position:absolute;left:600px;top:0;width:100px;height:100px;
+            transform:perspective(10px) translateZ(50px)"></div>
+        <div style="position:absolute;left:0;top:400px;width:100px;height:100px;perspective:100px">
+          <div id="grown" style="width:100px;height:100px;transform:translateZ(50px)"></div></div>
+        <div id="turned" style="position:absolute;left:200px;top:400px;width:100px;height:100px;
+            backface-visibility:hidden;transform:rotateY(180deg)"></div>"#;
+    assert_eq!(
+        probe(
+            body,
+            "[at(280, 200), at(110, 200), at(650, 50), at(140, 520), at(250, 450)].join()"
+        )?,
+        "tilted,HTML,HTML,grown,HTML"
+    );
+    Ok(())
+}
+
+/// Spec: CSS Transforms 2 §4.1. The front-most plane of a rendering context is
+/// the target even when an earlier sibling.
+#[test]
+fn element_from_point_orders_a_preserve_3d_context_by_depth() -> Result<(), Box<dyn Error>> {
+    let body = r#"
+        <style>.f{position:absolute;left:0;top:0;width:100px;height:100px}</style>
+        <div style="perspective:500px;width:100px;height:100px">
+          <div id="scene" style="position:relative;width:100px;height:100px;transform-style:preserve-3d">
+            <div id="near" class="f" style="transform:translateZ(30px)"></div>
+            <div id="far" class="f" style="transform:translateZ(-30px)"></div>
+          </div></div>"#;
+    assert_eq!(
+        probe(body, "at(50, 50) + '|' + all(50, 50)")?,
+        "near|near scene far DIV BODY HTML"
+    );
+    Ok(())
+}
+
+/// Spec: CSSOM View §5 (topmost in paint order) and CSS 2.2 Appendix E.
+#[test]
+fn element_from_point_answers_in_paint_order() -> Result<(), Box<dyn Error>> {
+    let body = r#"
+        <style>
+          #gen::after{content:'';position:absolute;left:0;top:100px;width:50px;height:50px}
+          .box{position:absolute;width:50px;height:50px;top:0}
+        </style>
+        <div id="raised" class="box" style="left:0;z-index:2"></div>
+        <div id="later" class="box" style="left:0"></div>
+        <div style="position:absolute;left:100px;top:0;width:20px;height:20px;overflow:hidden">
+          <div id="clipped" style="width:80px;height:80px"></div></div>
+        <div id="hidden" class="box" style="left:200px;visibility:hidden"></div>
+        <div id="through" class="box" style="left:300px;pointer-events:none"></div>
+        <div id="gen"></div>
+        <p style="position:absolute;left:0;top:200px;margin:0;font:20px/20px sans-serif">
+          <span id="word">word</span></p>"#;
+    assert_eq!(
+        probe(
+            body,
+            "[at(10, 10), at(150, 50), at(110, 10), at(225, 25), at(325, 25),
+              at(10, 125), at(10, 210)].join()"
+        )?,
+        "raised,HTML,clipped,HTML,HTML,gen,word"
+    );
+    Ok(())
+}
+
 /// `elementFromPoint` answers with what is painted on top: `z-index`, inline
 /// boxes and `visibility` all decide, as they do for a click.
 ///

@@ -956,7 +956,7 @@ impl InteractiveBrowser {
                     .unwrap_or_default()
             });
             if !bundle.is_empty() {
-                kernel.attach_font_bundle(kernel.root_process()?, bundle)?;
+                kernel.attach_font_bundle(bundle)?;
             }
         }
 

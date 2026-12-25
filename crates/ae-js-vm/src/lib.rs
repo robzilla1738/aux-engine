@@ -105,6 +105,8 @@ pub use exec::{
 
 pub use exec::jit;
 
+pub use exec::indexeddb::IdbHost;
+
 mod dom_host;
 pub use self::dom_host::*;
 

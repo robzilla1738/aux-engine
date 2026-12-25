@@ -1,7 +1,6 @@
 use super::SrgbBlender;
 use super::SrgbSpriteSurface;
 use super::layer::LayerSurface;
-use super::layer::transparent;
 use crate::RasterError;
 use crate::color::LinearColor;
 use crate::color::PremulLinearColor;
@@ -792,8 +791,6 @@ fn blend_image_row(
     decode_lut: &[f32; 256],
     blender: &mut SrgbBlender,
 ) -> Result<(), RasterError> {
-    let mut last_rgba: Option<[u8; 4]> = None;
-    let mut last_premul = transparent();
     for &(lx, px_off) in x_samples {
         let pixel = [
             src_row[px_off],
@@ -801,40 +798,45 @@ fn blend_image_row(
             src_row[px_off + 2],
             src_row[px_off + 3],
         ];
-        if pixel[3] == 0 {
-            continue;
-        }
-        let premul = if last_rgba == Some(pixel) {
-            last_premul
-        } else {
-            let alpha = f32::from(pixel[3]) / 255.0 * opacity;
-            if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
-                return Err(RasterError::Validation(
-                    "image pixel is not representable".into(),
-                ));
-            }
-            let p = PremulLinearColor::from_straight(LinearColor {
-                r: decode_lut[usize::from(pixel[0])],
-                g: decode_lut[usize::from(pixel[1])],
-                b: decode_lut[usize::from(pixel[2])],
-                a: alpha,
-            });
-            last_rgba = Some(pixel);
-            last_premul = p;
-            p
+        blend_image_pixel(pixel, &mut dst_row[lx], opacity, decode_lut, blender)?;
+    }
+    Ok(())
+}
+
+/// Composites one straight-alpha sRGB source pixel over `dst`.
+#[inline]
+pub(super) fn blend_image_pixel(
+    pixel: [u8; 4],
+    dst: &mut PremulLinearColor,
+    opacity: f32,
+    decode_lut: &[f32; 256],
+    blender: &mut SrgbBlender,
+) -> Result<(), RasterError> {
+    if pixel[3] == 0 {
+        return Ok(());
+    }
+    let alpha = f32::from(pixel[3]) / 255.0 * opacity;
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return Err(RasterError::Validation(
+            "image pixel is not representable".into(),
+        ));
+    }
+    let premul = PremulLinearColor::from_straight(LinearColor {
+        r: decode_lut[usize::from(pixel[0])],
+        g: decode_lut[usize::from(pixel[1])],
+        b: decode_lut[usize::from(pixel[2])],
+        a: alpha,
+    });
+    if dst.a <= 0.0 && premul.a < 1.0 {
+        let src_a = premul.a.clamp(0.0, 1.0);
+        *dst = PremulLinearColor {
+            r: premul.r.clamp(0.0, src_a),
+            g: premul.g.clamp(0.0, src_a),
+            b: premul.b.clamp(0.0, src_a),
+            a: src_a,
         };
-        let dst = &mut dst_row[lx];
-        if dst.a <= 0.0 && premul.a < 1.0 {
-            let src_a = premul.a.clamp(0.0, 1.0);
-            *dst = PremulLinearColor {
-                r: premul.r.clamp(0.0, src_a),
-                g: premul.g.clamp(0.0, src_a),
-                b: premul.b.clamp(0.0, src_a),
-                a: src_a,
-            };
-        } else {
-            *dst = blender.blend(premul, *dst);
-        }
+    } else {
+        *dst = blender.blend(premul, *dst);
     }
     Ok(())
 }

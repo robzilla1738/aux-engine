@@ -49,7 +49,7 @@ mod window_ui;
 
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
                      eval <expression> | snapshot <html-file> | \
-                     window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] [--allow-unsandboxed-web] | \
+                     window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] [--profile-dir <dir>] [--allow-unsandboxed-web] | \
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin>] [--window] [--json] | \
                      perf-lab --url <url> [--tabs N] [--renderer <bin>] [--hold] | \
                      webdriver [--host <ip>] [--port <n>]]";
@@ -464,6 +464,8 @@ struct WindowArgs {
     theme: Option<WindowThemeArg>,
     /// Optional native-input journey script file.
     script: Option<PathBuf>,
+    /// Directory that keeps the pages' databases across browser restarts.
+    profile_dir: Option<PathBuf>,
     /// Explicit opt-in required to open `http://`/`https://` URLs when the OS
     /// kernel sandbox is not enforced on this platform (Linux until HOST-05).
     allow_unsandboxed_web: bool,
@@ -512,6 +514,7 @@ fn parse_window_args(
     let mut height: Option<u32> = None;
     let mut theme: Option<WindowThemeArg> = None;
     let mut script: Option<PathBuf> = None;
+    let mut profile_dir: Option<PathBuf> = None;
     let mut allow_unsandboxed_web = false;
     let mut iter = args.into_iter();
     while let Some(raw) = iter.next() {
@@ -547,6 +550,10 @@ fn parse_window_args(
             script = Some(PathBuf::from(take_flag_value("--script", &mut iter)?));
         } else if let Some(value) = text.strip_prefix("--script=") {
             script = Some(PathBuf::from(value));
+        } else if text == "--profile-dir" {
+            profile_dir = Some(PathBuf::from(take_flag_value("--profile-dir", &mut iter)?));
+        } else if let Some(value) = text.strip_prefix("--profile-dir=") {
+            profile_dir = Some(PathBuf::from(value));
         } else if text == ALLOW_UNSANDBOXED_WEB_FLAG {
             allow_unsandboxed_web = true;
         } else if text.starts_with("-psn_") {
@@ -564,6 +571,7 @@ fn parse_window_args(
         height,
         theme,
         script,
+        profile_dir,
         allow_unsandboxed_web,
     })
 }
@@ -675,6 +683,7 @@ fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             height: parsed.height,
             theme,
             script: parsed.script,
+            profile_dir: parsed.profile_dir,
         };
         window_ui::run(&config)
     }
@@ -687,6 +696,7 @@ fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             parsed.height,
             parsed.theme,
             &parsed.script,
+            &parsed.profile_dir,
         );
         Err("native window unsupported here; use replay/headless".to_owned())
     }
@@ -1001,6 +1011,8 @@ mod tests {
         let two = parse_window_args([OsString::from("page.html"), OsString::from("other.html")])?;
         assert_eq!(two.files.len(), 2);
         assert!(parse_window_args([OsString::from("--bogus")]).is_err());
+        let profile = parse_window_args(["--profile-dir", "p"].map(OsString::from))?;
+        assert_eq!(profile.profile_dir, Some("p".into()));
         let empty = parse_window_args([] as [OsString; 0])?;
         assert_eq!(empty.files, Vec::<String>::new());
         assert_eq!(empty.timeout_ms, None);

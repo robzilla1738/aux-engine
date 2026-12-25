@@ -238,7 +238,7 @@ fn is_resolvable_integer_calc(values: &[ComponentValue]) -> bool {
 }
 /// Validates `math-depth: auto-add | add(<integer>) | <integer>`.
 ///
-/// Spec: MathML Core §2.1.1 (`math-depth`). `calc()` and other numeric math
+/// Spec: `MathML` Core §2.1.1 (`math-depth`). `calc()` and other numeric math
 /// functions are valid when they resolve to a number without a percentage.
 fn validate_math_depth(values: &[ComponentValue]) -> bool {
     let trimmed = trim_whitespace_slice(values);

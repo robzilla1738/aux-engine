@@ -951,27 +951,28 @@ impl StyleResolver {
     /// Computes the element's `math-depth` integer from its cascaded value and
     /// its parent's computed depth.
     ///
-    /// Spec: MathML Core §2.1.1 (`math-depth`): `auto-add` adds one when the
+    /// Spec: `MathML` Core §2.1.1 (`math-depth`): `auto-add` adds one when the
     /// element's computed `math-style` is `compact`; `add(<integer>)` adds its
     /// argument; a plain integer is absolute. The computed value is inherited.
+    #[allow(clippy::cast_possible_truncation)]
     fn resolve_math_depth(
         style: &mut ComputedStyle,
         parent_style: Option<&Arc<ComputedStyle>>,
-    ) -> i64 {
+    ) -> i32 {
         use crate::computed::PropertyValue;
         let computed_depth = |s: &ComputedStyle| match s.get("math-depth") {
-            Some(PropertyValue::Number(n)) if n.is_finite() => Some(n.round() as i64),
+            Some(PropertyValue::Number(n)) if n.is_finite() => Some(n.round() as i32),
             _ => None,
         };
         let parent_depth = parent_style.and_then(|p| computed_depth(p)).unwrap_or(0);
         let depth = match style.properties.get("math-depth").cloned() {
-            Some(PropertyValue::Number(n)) if n.is_finite() => n.round() as i64,
+            Some(PropertyValue::Number(n)) if n.is_finite() => n.round() as i32,
             Some(PropertyValue::Keyword(keyword)) if keyword == "auto-add" => {
                 let compact = matches!(
                     style.properties.get("math-style"),
                     Some(PropertyValue::Keyword(style_math)) if style_math == "compact"
                 );
-                parent_depth.saturating_add(i64::from(compact))
+                parent_depth.saturating_add(i32::from(compact))
             }
             Some(PropertyValue::Tokens(tokens)) => match tokens.as_slice() {
                 [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("add") => {
@@ -987,7 +988,7 @@ impl StyleResolver {
         if let Some(math_depth_id) = property_id("math-depth") {
             style
                 .properties
-                .insert_id(math_depth_id, PropertyValue::Number(depth as f64));
+                .insert_id(math_depth_id, PropertyValue::Number(f64::from(depth)));
         }
         depth
     }
@@ -995,6 +996,7 @@ impl StyleResolver {
     /// Spec: CSS Fonts 4 §5 and CSS Values 4 §5.1.2, §6.1.1. Relative and
     /// viewport-percentage font sizes compute once before inheritance. On the
     /// root, rem and rlh refer to initial metrics to avoid a circular dependency.
+    #[allow(clippy::cast_possible_truncation)]
     fn absolutize_font_size(
         &self,
         style: &mut ComputedStyle,
@@ -1005,7 +1007,7 @@ impl StyleResolver {
         let depth = Self::resolve_math_depth(style, parent_style);
         let parent_depth = parent_style
             .and_then(|parent| match parent.get("math-depth") {
-                Some(PropertyValue::Number(n)) if n.is_finite() => Some(n.round() as i64),
+                Some(PropertyValue::Number(n)) if n.is_finite() => Some(n.round() as i32),
                 _ => None,
             })
             .unwrap_or(0);
@@ -1043,7 +1045,7 @@ impl StyleResolver {
             // a `MATH` table use the default factor 0.71 per step.
             Some(PropertyValue::Keyword(keyword)) if keyword == "math" => {
                 let delta = depth.saturating_sub(parent_depth).clamp(-1000, 1000);
-                let factor = 0.71_f64.powi(i32::try_from(delta).unwrap_or(0));
+                let factor = 0.71_f64.powi(delta);
                 let size = parent_px * factor;
                 size.is_finite().then_some(size.max(0.0))
             }

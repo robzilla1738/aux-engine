@@ -2595,6 +2595,7 @@ impl<'a, 'b> Painter<'a, 'b> {
     }
 
     /// Paints successive visual units of one text run as one fragment.
+    #[allow(clippy::too_many_lines)]
     fn paint_text(&mut self, run: usize, slot: &mut usize) {
         let Some(shaped) = shaped_for(&self.runs[run], self.frame.first_line) else {
             *slot += 1;

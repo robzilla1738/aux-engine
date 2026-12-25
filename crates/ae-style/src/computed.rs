@@ -2269,8 +2269,9 @@ fn compute_font_size_adjust(trimmed: &[ComponentValue]) -> Option<PropertyValue>
 /// math function to a whole number. A plain fraction is invalid; a `calc()`
 /// result rounds to the nearest integer, ties toward positive infinity.
 ///
-/// Spec: MathML Core §2.1.1 and CSS Values 4 §10.7.
-pub(crate) fn math_depth_integer_argument(values: &[ComponentValue]) -> Option<i64> {
+/// Spec: `MathML` Core §2.1.1 and CSS Values 4 §10.7.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn math_depth_integer_argument(values: &[ComponentValue]) -> Option<i32> {
     let trimmed = trim_whitespace_slice(values);
     match trimmed {
         [
@@ -2282,10 +2283,10 @@ pub(crate) fn math_depth_integer_argument(values: &[ComponentValue]) -> Option<i
         ] => {
             if value.is_finite()
                 && value.fract() == 0.0
-                && *value >= i64::MIN as f64
-                && *value <= i64::MAX as f64
+                && *value >= f64::from(i32::MIN)
+                && *value <= f64::from(i32::MAX)
             {
-                Some(*value as i64)
+                Some(*value as i32)
             } else {
                 None
             }
@@ -2296,7 +2297,8 @@ pub(crate) fn math_depth_integer_argument(values: &[ComponentValue]) -> Option<i
                 return None;
             }
             let rounded = (number + 0.5).floor();
-            (rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64).then_some(rounded as i64)
+            (rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX))
+                .then_some(rounded as i32)
         }
         _ => None,
     }
@@ -2317,7 +2319,7 @@ fn compute_math_depth_value(trimmed: &[ComponentValue]) -> PropertyValue {
                 int_value: Some(_), ..
             }),
         ] => match math_depth_integer_argument(trimmed) {
-            Some(value) => PropertyValue::Number(value as f64),
+            Some(value) => PropertyValue::Number(f64::from(value)),
             None => PropertyValue::Tokens(trimmed.to_vec()),
         },
         [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("add") => {
@@ -2325,8 +2327,8 @@ fn compute_math_depth_value(trimmed: &[ComponentValue]) -> PropertyValue {
                 Some(integer) => PropertyValue::Tokens(vec![ComponentValue::Function {
                     name: "add".to_owned(),
                     value: vec![ComponentValue::PreservedToken(Token::Number {
-                        value: integer as f64,
-                        int_value: Some(integer),
+                        value: f64::from(integer),
+                        int_value: Some(i64::from(integer)),
                         has_sign: integer < 0,
                     })],
                 }]),
@@ -2334,7 +2336,7 @@ fn compute_math_depth_value(trimmed: &[ComponentValue]) -> PropertyValue {
             }
         }
         _ => match math_depth_integer_argument(trimmed) {
-            Some(integer) => PropertyValue::Number(integer as f64),
+            Some(integer) => PropertyValue::Number(f64::from(integer)),
             None => PropertyValue::Tokens(trimmed.to_vec()),
         },
     }

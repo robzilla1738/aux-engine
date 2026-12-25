@@ -217,12 +217,11 @@ impl LengthUnit {
         }
         match self {
             Self::Em | Self::Ic => value * ctx.font_size,
-            Self::Rem => value * ctx.root_font_size,
+            Self::Rem | Self::Ric => value * ctx.root_font_size,
             Self::Ex | Self::Ch => value * (ctx.font_size * 0.5),
             Self::Cap => value * (ctx.font_size * 0.7),
             Self::Rex | Self::Rch => value * (ctx.root_font_size * 0.5),
             Self::Rcap => value * (ctx.root_font_size * 0.7),
-            Self::Ric => value * ctx.root_font_size,
             Self::Lh => value * ctx.line_height,
             Self::Rlh => value * ctx.root_line_height,
             Self::Vw => value * (ctx.viewport_width / 100.0),

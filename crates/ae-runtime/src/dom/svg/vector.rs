@@ -1907,9 +1907,10 @@ mod tests {
     }
 
     /// Spec: OpenType `SVG ` glyphs — `var(--colorN)` resolves from the
-    /// selected `CPAL` palette, with the var() fallback when absent.
+    /// selected `CPAL` palette, with the `var()` fallback when absent.
     #[test]
-    fn svg_glyph_palette_variables_resolve_cpal_entries() {
+    fn svg_glyph_palette_variables_resolve_cpal_entries() -> Result<(), Box<dyn std::error::Error>>
+    {
         use super::{SvgGlyphRegion, svg_glyph_draws};
         use ae_css::Rgba;
         let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g id="glyph34"><rect x="10" y="10" width="20" height="20" fill="var(--color1)"/><rect x="40" y="10" width="20" height="20" fill="var(--color9, #00ff00)"/></g></svg>"#;
@@ -1927,19 +1928,20 @@ mod tests {
             Rgba::BLACK,
             &[[255, 0, 0, 255], [0, 0, 255, 255]],
         )
-        .expect("draws");
+        .ok_or("missing draws")?;
         let colors: Vec<[u8; 4]> = draws
             .iter()
             .filter_map(|draw| match draw {
                 ae_layout::SvgDraw::Path(path) => {
                     path.fill.as_ref().map(|(paint, _, _)| match paint {
                         ae_layout::SvgPaint::Solid(color) => color.to_u8_rgba(),
-                        _ => [0, 0, 0, 0],
+                        ae_layout::SvgPaint::Linear(_) => [0, 0, 0, 0],
                     })
                 }
                 _ => None,
             })
             .collect();
         assert_eq!(colors, vec![[0, 0, 255, 255], [0, 255, 0, 255]]);
+        Ok(())
     }
 }

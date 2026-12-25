@@ -1078,6 +1078,55 @@ mod tests {
     }
 
     #[test]
+    fn write_header_is_a_noop_for_readonly_rings() -> Result<(), Box<dyn std::error::Error>> {
+        fn header_bytes(ring: &Ring) -> Vec<u8> {
+            let mut bytes = vec![0_u8; HEADER_BYTES];
+            // SAFETY: `ring.base` is a live mapping of at least `HEADER_BYTES`
+            // bytes and `bytes` has exactly `HEADER_BYTES` capacity.
+            unsafe {
+                ptr::copy_nonoverlapping(ring.base, bytes.as_mut_ptr(), HEADER_BYTES);
+            }
+            bytes
+        }
+
+        let meta = FrameMeta {
+            frame: 7,
+            nav: 11,
+            copied: 4,
+            damage: vec![Rect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+            stride: 8,
+            width: 2,
+            height: 1,
+        };
+        let writable = Ring::create("ae-hdr-rw", 8)?;
+        let before_writable = header_bytes(&writable);
+        writable.write_header(&meta);
+        assert_ne!(
+            header_bytes(&writable),
+            before_writable,
+            "writable control ring must update header bytes"
+        );
+        assert_eq!(writable.read_header()?, meta);
+
+        let readonly = Ring::create_readonly("ae-hdr-ro", b"payload")?;
+        let before_readonly = header_bytes(&readonly);
+        let read_before = readonly.read_header()?;
+        readonly.write_header(&meta);
+        assert_eq!(
+            header_bytes(&readonly),
+            before_readonly,
+            "read-only ring write_header changed header bytes"
+        );
+        assert_eq!(readonly.read_header()?, read_before);
+        Ok(())
+    }
+
+    #[test]
     fn readonly_ring_shares_bytes_and_rejects_slot_mut() -> Result<(), Box<dyn std::error::Error>> {
         let payload = b"AEFB-readonly-test";
         let mut ring = Ring::create_readonly("ae-ro", payload)?;

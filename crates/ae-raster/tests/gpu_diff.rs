@@ -505,6 +505,7 @@ fn gpu_decoration_lines_match_their_expansion_and_the_cpu() -> Result<(), Raster
             thickness: 3.0,
             style,
             color,
+            above: false,
         };
         let lines = std::sync::Arc::new(LineSet::new([
             line(2.0, veil),

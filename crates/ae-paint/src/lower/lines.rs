@@ -267,6 +267,7 @@ impl Resolver<'_, '_> {
                 TextDecorationStyle::Wavy => LineStyle::Wavy,
             },
             color: tone(self.pass.color.unwrap_or(decoration.color), self.paint),
+            above: matches!(decoration.line, TextDecorationLine::Overline),
         })
     }
 }

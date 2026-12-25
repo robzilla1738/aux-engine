@@ -20,6 +20,7 @@ fn stroke(style: LineStyle, position: f32, thickness: f32, color: LinearColor) -
         thickness,
         style,
         color,
+        above: false,
     }
 }
 

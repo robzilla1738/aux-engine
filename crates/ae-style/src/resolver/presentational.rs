@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use ae_css::color::parse_color_from_values;
-use ae_css::parser::{RawDeclaration, parse_component_values_str};
+use ae_css::parser::{ComponentValue, RawDeclaration, parse_component_values_str};
+use ae_css::tokenizer::Token;
 use ae_css::values::LengthPercentage;
 
 use crate::computed::{ComputedStyle, PropertyValue};
@@ -43,8 +44,9 @@ const SVG_PRESENTATION_ATTRIBUTES: &[&str] = &[
 /// UA defaults.
 pub(super) fn collect_hints<E: Element>(element: &E) -> Vec<RawDeclaration> {
     let ns = element.namespace();
+    let mut out = Vec::new();
+    collect_language(element, &mut out);
     if ns == SVG_NS {
-        let mut out = Vec::new();
         for &attr in SVG_PRESENTATION_ATTRIBUTES {
             if let Some(raw) = element.attribute(attr) {
                 let trimmed = raw.trim();
@@ -57,15 +59,88 @@ pub(super) fn collect_hints<E: Element>(element: &E) -> Vec<RawDeclaration> {
         return out;
     }
     if ns != HTML_NS {
-        return Vec::new();
+        return out;
     }
     let tag = element.tag_name();
-    let mut out = Vec::new();
     collect_bgcolor(element, &tag, &mut out);
     collect_dimensions(element, &tag, &mut out);
     collect_table_hints(element, &tag, &mut out);
     collect_align(element, &tag, &mut out);
+    if tag == "font" {
+        collect_font(element, &mut out);
+    }
     out
+}
+
+/// Spec: WHATWG HTML §15.3.4 (the `font` element's `color`, `face` and `size`).
+fn collect_font<E: Element>(element: &E, out: &mut Vec<RawDeclaration>) {
+    if let Some(color) = element
+        .attribute("color")
+        .and_then(|raw| parse_legacy_color(&raw))
+    {
+        push(out, "color", &color);
+    }
+    if let Some(face) = element.attribute("face") {
+        // Only a value that parses as a `font-family` list is a hint.
+        let value = parse_component_values_str(&face);
+        if crate::properties::validate_declaration_value("font-family", &value) {
+            out.push(RawDeclaration {
+                name: "font-family".to_owned(),
+                value,
+                important: false,
+            });
+        }
+    }
+    if let Some(size) = element
+        .attribute("size")
+        .and_then(|raw| legacy_font_size(&raw))
+    {
+        push(out, "font-size", size);
+    }
+}
+
+/// Spec: WHATWG HTML §15.3.4, the rules for parsing a legacy font size.
+fn legacy_font_size(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (sign, digits) = match trimmed.as_bytes().first()? {
+        b'+' => (1, &trimmed[1..]),
+        b'-' => (-1, &trimmed[1..]),
+        _ => (0, trimmed),
+    };
+    let digits = digits
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|digits| !digits.is_empty())?;
+    // Any longer run of digits is far past the clamp.
+    let number = digits.parse::<i64>().unwrap_or(i64::MAX).min(100);
+    let size = match sign {
+        0 => number,
+        _ => 3 + sign * number,
+    };
+    Some(match size.clamp(1, 7) {
+        1 => "x-small",
+        2 => "small",
+        3 => "medium",
+        4 => "large",
+        5 => "x-large",
+        6 => "xx-large",
+        _ => "xxx-large",
+    })
+}
+
+/// Records the element's own content language as an inherited internal value, so
+/// shaping can select language-specific glyphs.
+///
+/// Spec: WHATWG HTML §3.2.6.2 (the `lang` attribute governs the subtree) and
+/// CSS Fonts 4 §6.14 (the content language selects the OpenType language system).
+fn collect_language<E: Element>(element: &E, out: &mut Vec<RawDeclaration>) {
+    if let Some(lang) = element.lang() {
+        out.push(RawDeclaration {
+            name: crate::computed::CONTENT_LANGUAGE_PROPERTY.to_owned(),
+            value: vec![ComponentValue::PreservedToken(Token::String(lang))],
+            important: false,
+        });
+    }
 }
 
 /// Whether an `<svg>` element omits both `width` and `height` presentation
@@ -450,6 +525,25 @@ mod tests {
     use crate::computed::PropertyValue;
     use crate::element::TestTree;
     use crate::resolver::StyleResolver;
+
+    #[test]
+    fn legacy_font_sizes_clamp_to_the_seven_keywords() {
+        for (raw, keyword) in [
+            ("1", "x-small"),
+            (" 3px", "medium"),
+            ("7", "xxx-large"),
+            ("0", "x-small"),
+            ("99999999999999999999", "xxx-large"),
+            ("+2", "x-large"),
+            ("-1", "small"),
+            ("-9", "x-small"),
+        ] {
+            assert_eq!(super::legacy_font_size(raw), Some(keyword), "{raw}");
+        }
+        for raw in ["", "  ", "+", "large", "-x"] {
+            assert_eq!(super::legacy_font_size(raw), None, "{raw}");
+        }
+    }
 
     #[test]
     fn html_presentational_hints_apply_below_author_rules_and_center_tables() {

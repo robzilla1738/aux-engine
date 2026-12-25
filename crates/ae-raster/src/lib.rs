@@ -34,8 +34,8 @@ pub use decoration::{
 };
 pub use geometry::{AffineTransform, Point, Rect, Size};
 pub use glyph::{
-    FaceId, GlyphAtlas, GlyphKey, GlyphMask, LcdGlyphMask, OutlineSource, SubpixelOrder,
-    SyntheticStyle, rasterize_outline, rasterize_outline_lcd, rasterize_outline_styled,
+    FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, SyntheticStyle, rasterize_outline,
+    rasterize_outline_styled,
 };
 pub use gpu::HybridRasterizer;
 pub use path::{FillRule, LineSegment, Path, PathBuilder, PathCommand};

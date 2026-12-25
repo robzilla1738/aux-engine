@@ -8,6 +8,8 @@ use ae_css::parser::{BlockKind, ComponentValue, RawDeclaration, parse_component_
 use ae_css::selector::Specificity;
 use ae_css::tokenizer::Token;
 
+use crate::font_variant::{FONT_VARIANT_LONGHANDS, expand_font_variant};
+
 /// Cascade origin of a declaration.
 ///
 /// Spec: CSS Cascade Level 5 §6.4.1.
@@ -111,6 +113,8 @@ pub enum DeferredShorthand {
     ///
     /// Spec: CSS Fonts Level 4 §7.3.
     FontSynthesis,
+    /// `font-variant`, expanded into its seven longhands (CSS Fonts 4 §6.11).
+    FontVariant,
     /// `text-decoration`, expanded into the four text-decoration longhands.
     TextDecoration,
     /// `list-style`, expanded into type, position, and image.
@@ -254,6 +258,7 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
         "background" => Some(DeferredShorthand::Background),
         "font" => Some(DeferredShorthand::Font),
         "font-synthesis" => Some(DeferredShorthand::FontSynthesis),
+        "font-variant" => Some(DeferredShorthand::FontVariant),
         "text-decoration" => Some(DeferredShorthand::TextDecoration),
         "list-style" => Some(DeferredShorthand::ListStyle),
         "transition" => Some(DeferredShorthand::Transition),
@@ -278,8 +283,12 @@ impl DeferredShorthand {
             Self::Pair(names) => names.to_vec(),
             Self::Border(names) => names.to_vec(),
             Self::Background => BACKGROUND_LONGHANDS.to_vec(),
-            Self::Font => FONT_LONGHANDS.to_vec(),
+            Self::Font => FONT_LONGHANDS
+                .into_iter()
+                .chain(FONT_RESETS.into_iter().map(|(name, _)| name))
+                .collect(),
             Self::FontSynthesis => FONT_SYNTHESIS_LONGHANDS.to_vec(),
+            Self::FontVariant => FONT_VARIANT_LONGHANDS.to_vec(),
             Self::TextDecoration => TEXT_DECORATION_LONGHANDS.to_vec(),
             Self::ListStyle => LIST_STYLE_LONGHANDS.to_vec(),
             Self::Transition => TRANSITION_LONGHANDS.to_vec(),
@@ -596,6 +605,7 @@ fn expand_resolved_shorthand(
         DeferredShorthand::Background => expand_background(declaration, out),
         DeferredShorthand::Font => expand_font(declaration, out),
         DeferredShorthand::FontSynthesis => expand_font_synthesis(declaration, out),
+        DeferredShorthand::FontVariant => expand_font_variant(declaration, out),
         DeferredShorthand::TextDecoration => expand_text_decoration(declaration, out),
         DeferredShorthand::ListStyle => expand_list_style(declaration, out),
         DeferredShorthand::Transition => expand_transition(declaration, out),
@@ -2278,16 +2288,32 @@ fn is_ident(values: &[ComponentValue], expected: &str) -> bool {
 ///
 /// Spec: CSS Fonts Level 4 §2.1. System font keywords stay unexpanded: this
 /// engine has no system font metrics, and inventing a size would be a lie.
-const FONT_LONGHANDS: [&str; 9] = [
+const FONT_LONGHANDS: [&str; 7] = [
     "font-style",
-    "font-variant",
+    "font-variant-caps",
     "font-weight",
     "font-stretch",
     "font-size",
     "line-height",
     "font-family",
-    "font-kerning",
-    "font-feature-settings",
+];
+
+/// Longhands the `font` shorthand can only reset, with their initial values.
+///
+/// Spec: CSS Fonts Level 4 §2.7.
+const FONT_RESETS: [(&str, &str); 12] = [
+    ("font-size-adjust", "none"),
+    ("font-kerning", "auto"),
+    ("font-variant-ligatures", "normal"),
+    ("font-variant-alternates", "normal"),
+    ("font-variant-numeric", "normal"),
+    ("font-variant-east-asian", "normal"),
+    ("font-variant-position", "normal"),
+    ("font-variant-emoji", "normal"),
+    ("font-feature-settings", "normal"),
+    ("font-language-override", "normal"),
+    ("font-optical-sizing", "auto"),
+    ("font-variation-settings", "normal"),
 ];
 
 const FONT_SIZE_KEYWORDS: [&str; 10] = [
@@ -2332,8 +2358,8 @@ struct ParsedFont {
     size: Vec<ComponentValue>,
     line_height: Vec<ComponentValue>,
     family: Vec<ComponentValue>,
-    kerning: Vec<ComponentValue>,
-    features: Vec<ComponentValue>,
+    /// The CSS-wide keyword every reset longhand takes instead of its initial.
+    wide: Option<Vec<ComponentValue>>,
 }
 
 /// Expands `font` into its longhands, or drops the declaration when the value is invalid.
@@ -2368,8 +2394,7 @@ fn cascade_wide_font(keyword: &[ComponentValue]) -> ParsedFont {
         size: value.clone(),
         line_height: value.clone(),
         family: value.clone(),
-        kerning: value.clone(),
-        features: value,
+        wide: Some(value),
     }
 }
 
@@ -2432,8 +2457,7 @@ fn parse_font(values: &[ComponentValue]) -> Option<ParsedFont> {
         size,
         line_height,
         family: trim_trailing_whitespace(&values[index..]),
-        kerning: ident_value("auto"),
-        features: ident_value("normal"),
+        wide: None,
     })
 }
 
@@ -2588,8 +2612,6 @@ fn emit_font_longhands(
         &parsed.size,
         &parsed.line_height,
         &parsed.family,
-        &parsed.kerning,
-        &parsed.features,
     ];
     if !FONT_LONGHANDS
         .iter()
@@ -2602,6 +2624,13 @@ fn emit_font_longhands(
         out.push(RawDeclaration {
             name: (*name).to_owned(),
             value: (*value).clone(),
+            important: declaration.important,
+        });
+    }
+    for (name, initial) in FONT_RESETS {
+        out.push(RawDeclaration {
+            name: name.to_owned(),
+            value: parsed.wide.clone().unwrap_or_else(|| ident_value(initial)),
             important: declaration.important,
         });
     }
@@ -3164,7 +3193,7 @@ mod tests {
         let expanded = expand_shorthands(&[decl("font", "italic bold 100px/1 Ahem", false)]);
         assert_eq!(
             expanded.len(),
-            9,
+            FONT_LONGHANDS.len() + FONT_RESETS.len(),
             "the shorthand must not survive as `font`"
         );
         let has_named = |name: &str, ident: &str| {
@@ -3173,7 +3202,9 @@ mod tests {
                 .any(|declaration| declaration.name == name && has_ident(&declaration.value, ident))
         };
         assert!(has_named("font-style", "italic"));
-        assert!(has_named("font-variant", "normal"));
+        assert!(has_named("font-variant-caps", "normal"));
+        assert!(has_named("font-size-adjust", "none"));
+        assert!(has_named("font-variation-settings", "normal"));
         assert!(has_named("font-weight", "bold"));
         assert!(has_named("font-stretch", "normal"));
         assert!(expanded.iter().any(|declaration| {
@@ -3195,6 +3226,9 @@ mod tests {
         assert!(has_named("font-family", "Ahem"));
         assert!(has_named("font-kerning", "auto"));
         assert!(has_named("font-feature-settings", "normal"));
+        assert!(has_named("font-variant-position", "normal"));
+        assert!(has_named("font-language-override", "normal"));
+        assert!(has_named("font-size-adjust", "none"));
 
         assert!(
             expand_shorthands(&[decl("font", "16px", false)]).is_empty(),
@@ -3204,7 +3238,8 @@ mod tests {
         assert_eq!(system.len(), 1);
         assert_eq!(system[0].name, "font");
         let inherited = expand_shorthands(&[decl("font", "inherit", false)]);
-        assert_eq!(inherited.len(), 9);
+        // Spec: CSS Fonts 4 §2.7 — seven longhands written, twelve reset.
+        assert_eq!(inherited.len(), 19);
         assert!(
             inherited
                 .iter()

@@ -165,6 +165,7 @@ pub fn frame_content_sizes(
                 let mut ctx = ValueContext::with_viewport(viewport.0, viewport.1);
                 if let Some(style) = style {
                     ctx.font_size = style.computed_font_size_px(ctx.root_font_size, viewport);
+                    ctx.root_metrics = style.root_metrics().unwrap_or_default();
                 }
                 ctx.percentage_basis = Some(basis);
                 value.resolve(&ctx).unwrap_or(0.0).max(0.0)

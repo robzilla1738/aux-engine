@@ -74,22 +74,23 @@ fn double_underline_paints_two_strokes() -> TestResult {
     let solid_ink = colored_pixels(&solid, [0, 0, 0xcc]);
     let double_ink = colored_pixels(&double, [0, 0, 0xcc]);
     assert!(solid_ink > 10 && double_ink > 10);
-    // Two strokes cover the row with a gap; the ink is spread across two rows.
-    let rows = |image: &ae_codec::Image| -> usize {
+    // Two strokes have a clear row between them; a single line has none.
+    let strokes = |image: &ae_codec::Image| -> usize {
         let width = usize::try_from(image.width()).unwrap_or(1).max(1);
-        let mut set = std::collections::BTreeSet::new();
-        for (index, pixel) in image.rgba().as_chunks::<4>().0.iter().enumerate() {
-            if pixel[2] > 150 && pixel[0] < 80 {
-                set.insert(index / width);
-            }
-        }
-        set.len()
+        let rows: std::collections::BTreeSet<usize> = image
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[2] > 150 && pixel[0] < 80)
+            .map(|(index, _)| index / width)
+            .collect();
+        rows.iter()
+            .filter(|&&row| row == 0 || !rows.contains(&(row - 1)))
+            .count()
     };
-    assert!(
-        rows(&double) > rows(&solid),
-        "double underline spans more rows ({} vs {})",
-        rows(&double),
-        rows(&solid)
-    );
+    assert_eq!(strokes(&solid), 1, "a solid underline is one line");
+    assert_eq!(strokes(&double), 2, "a double underline is two lines");
     Ok(())
 }

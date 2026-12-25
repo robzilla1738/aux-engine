@@ -31,9 +31,7 @@ use crate::flow::{Collapse, EPS};
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
 use crate::token::BreakToken;
 use crate::tree::{ElementNode, Node};
-use crate::used::{
-    ColumnFill, ColumnSpec, Display, Inherited, UsedStyle, is_block_level, resolve, resolve_length,
-};
+use crate::used::{ColumnFill, ColumnSpec, Display, Inherited, UsedStyle, is_block_level, resolve};
 
 const MAX_COLUMNS: u32 = 10_000;
 
@@ -391,7 +389,9 @@ fn column_rule_width(
                     &format!("{value}%"),
                 ));
             }
-            let Some(px) = resolve_length(length, font_size, root_font_size, None) else {
+            let Some(px) =
+                crate::used::resolve_length_for(style, length, font_size, root_font_size, None)
+            else {
                 return Err(LayoutError::unsupported("column-rule-width", "length"));
             };
             px.max(0.0)
@@ -471,9 +471,11 @@ fn column_gap(
     match value {
         PropertyValue::Keyword(keyword) if keyword == "normal" => Ok(font),
         PropertyValue::LengthPercentage(length) => {
-            Ok(resolve_length(length, font, root, Some(available))
-                .unwrap_or(0.0)
-                .max(0.0))
+            Ok(
+                crate::used::resolve_length_for(style, length, font, root, Some(available))
+                    .unwrap_or(0.0)
+                    .max(0.0),
+            )
         }
         PropertyValue::Percentage(percent) => Ok((available * percent / 100.0).max(0.0)),
         other => Err(LayoutError::unsupported("column-gap", &other.serialize())),

@@ -290,6 +290,7 @@ fn color_value_context(style: &ComputedStyle, used: &UsedStyle) -> ValueContext 
     ctx.root_line_height = style
         .root_line_height_px
         .unwrap_or(used.root_font_size * 1.2);
+    ctx.root_metrics = style.root_metrics().unwrap_or_default();
     ctx
 }
 

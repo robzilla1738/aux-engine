@@ -16,11 +16,59 @@ use ae_css::shape::{ShapeBox, ShapeOutside, parse_shape_outside};
 use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token, ValueContext};
 use ae_style::computed::{ComputedStyle, PropertyValue, initial_value};
 use ae_style::is_inherited_property;
-use ae_text::{BaseDirection, CaseTransform, FontQuery, UnicodeBidi};
+use ae_text::{AdjustMetric, BaseDirection, CaseTransform, FontQuery, UnicodeBidi};
 
 use crate::cache::LayoutCache;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, FloatSide};
+
+/// The root element's font metrics in CSS pixels, measured once at the root
+/// and shared by every descendant that resolves `rex`, `rcap`, `rch`, or `ric`.
+///
+/// Spec: CSS Values 4 §6.1.1.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct RootMetrics {
+    pub x_height: Option<f64>,
+    pub cap_height: Option<f64>,
+    pub ch_advance: Option<f64>,
+    pub ic_advance: Option<f64>,
+}
+
+impl RootMetrics {
+    fn measure(fonts: &ae_text::FontSet, query: &FontQuery, size: f64) -> Self {
+        Self {
+            x_height: fonts.font_unit_px(query, size, AdjustMetric::ExHeight),
+            cap_height: fonts.font_unit_px(query, size, AdjustMetric::CapHeight),
+            ch_advance: fonts.font_unit_px(query, size, AdjustMetric::ChWidth),
+            ic_advance: fonts.font_unit_px(query, size, AdjustMetric::IcWidth),
+        }
+    }
+
+    fn from_ratios(metrics: ae_css::values::RootFontMetrics, size: f64) -> Self {
+        let px = |ratio: Option<f64>| {
+            ratio.and_then(|ratio| {
+                let px = ratio * size;
+                (px.is_finite() && px > 0.0).then_some(px)
+            })
+        };
+        Self {
+            x_height: px(metrics.x_height),
+            cap_height: px(metrics.cap_height),
+            ch_advance: px(metrics.ch_advance),
+            ic_advance: px(metrics.ic_advance),
+        }
+    }
+
+    pub(crate) fn bits(self) -> [u64; 4] {
+        let bit = |value: Option<f64>| value.map_or(0, f64::to_bits);
+        [
+            bit(self.x_height),
+            bit(self.cap_height),
+            bit(self.ch_advance),
+            bit(self.ic_advance),
+        ]
+    }
+}
 
 /// Parent font and containing-block direction facts needed by children.
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +78,7 @@ pub(crate) struct Inherited {
     pub root_font_size: f64,
     pub is_root: bool,
     pub direction: BaseDirection,
+    pub root_metrics: Option<RootMetrics>,
 }
 
 impl Inherited {
@@ -40,6 +89,7 @@ impl Inherited {
             root_font_size: 16.0,
             is_root: true,
             direction: BaseDirection::Ltr,
+            root_metrics: None,
         }
     }
 
@@ -50,6 +100,7 @@ impl Inherited {
             root_font_size: 16.0,
             is_root: false,
             direction: BaseDirection::Ltr,
+            root_metrics: None,
         }
     }
 
@@ -64,6 +115,7 @@ impl Inherited {
             },
             is_root: false,
             direction: style.direction,
+            root_metrics: style.root_metrics.or(self.root_metrics),
         }
     }
 }
@@ -350,6 +402,7 @@ pub(crate) struct UsedStyle {
     pub features: BTreeMap<[u8; 4], u32>,
     pub font_size: f64,
     pub root_font_size: f64,
+    pub root_metrics: Option<RootMetrics>,
     pub line_height: Option<f64>,
     pub white_space: WhiteSpace,
     pub word_break: WordBreak,
@@ -395,6 +448,9 @@ pub(crate) struct UsedStyle {
     /// all.
     pub emphasis_skip: Option<(bool, bool, bool, bool)>,
     pub is_vertical: bool,
+    /// Whether lines align on the central baseline: vertical text that is not
+    /// sideways (CSS Writing Modes 3 §4.1).
+    pub central_baseline: bool,
 }
 
 pub(crate) fn resolve_cached(
@@ -495,11 +551,63 @@ fn resolve_font_query(
         size_px: font_size,
         direction: or_fallback_with(direction(style), || inherited.direction)?,
         unicode_bidi: or_fallback_with(unicode_bidi(style), || UnicodeBidi::Normal)?,
-        lang: None,
+        lang: crate::font_tuning::content_language(style),
         variations: font_variations(style),
+        tuning: crate::font_tuning::resolve(style),
     })
 }
 
+/// Measures the root element's font metric ratios for `rex`, `rcap`, `rch`,
+/// and `ric` using the same font query resolution as layout.
+///
+/// Spec: CSS Values and Units 4 §6.1.1. Returns `None` when the root style's
+/// font properties cannot form a query; callers then keep fallback ratios.
+#[must_use]
+pub fn root_font_metrics(
+    style: &ComputedStyle,
+    fonts: &ae_text::FontSet,
+) -> Option<ae_css::values::RootFontMetrics> {
+    let inherited = Inherited::root();
+    let font_size = resolve_font_size(style, &inherited).ok()?;
+    if !(font_size.is_finite() && font_size > 0.0) {
+        return Some(ae_css::values::RootFontMetrics::default());
+    }
+    Some(font_metrics(style, font_size, fonts))
+}
+
+/// Measures font metric ratios of `style`'s first available font at
+/// `font_size` CSS pixels for element-relative units (`ex`, `cap`, `ch`, `ic`).
+///
+/// Spec: CSS Values and Units 4 §6.1.1. Unmeasurable metrics stay `None` so
+/// callers keep the CSS initial fallback ratios.
+#[must_use]
+pub fn font_metrics(
+    style: &ComputedStyle,
+    font_size: f64,
+    fonts: &ae_text::FontSet,
+) -> ae_css::values::RootFontMetrics {
+    if !(font_size.is_finite() && font_size > 0.0) {
+        return ae_css::values::RootFontMetrics::default();
+    }
+    let inherited = Inherited::root();
+    let Ok(query) = resolve_font_query(style, &inherited, font_size) else {
+        return ae_css::values::RootFontMetrics::default();
+    };
+    let ratio = |metric| {
+        fonts
+            .font_unit_px(&query, font_size, metric)
+            .filter(|px| px.is_finite() && *px > 0.0)
+            .map(|px| px / font_size)
+    };
+    ae_css::values::RootFontMetrics {
+        x_height: ratio(AdjustMetric::ExHeight),
+        cap_height: ratio(AdjustMetric::CapHeight),
+        ch_advance: ratio(AdjustMetric::ChWidth),
+        ic_advance: ratio(AdjustMetric::IcWidth),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_with_fonts(
     style: &ComputedStyle,
     inherited: &Inherited,
@@ -515,6 +623,14 @@ pub(crate) fn resolve_with_fonts(
         style.root_font_size_px.unwrap_or(inherited.root_font_size)
     };
     let font = resolve_font_query(style, inherited, font_size)?;
+    let root_metrics = if inherited.is_root {
+        style.root_metrics().map_or_else(
+            || fonts.map(|fonts| RootMetrics::measure(fonts, &font, font_size)),
+            |ratios| Some(RootMetrics::from_ratios(ratios, font_size)),
+        )
+    } else {
+        inherited.root_metrics
+    };
     let zero_len = || LengthPercentage::Length(0.0, LengthUnit::Px);
     let mut used = UsedStyle {
         display: or_fallback_with(display_of(style), || Display::Block)?,
@@ -589,87 +705,101 @@ pub(crate) fn resolve_with_fonts(
         emphasis_skip: (style.get("text-emphasis-style").is_some()
             || style.get("text-emphasis").is_some())
         .then(|| emphasis_skip_of(style)),
-        is_vertical: is_vertical_writing_mode(style),
+        is_vertical: is_vertical_writing_mode(style)
+            || style.custom_properties.contains_key(VERTICAL_CONTEXT),
+        central_baseline: style.custom_properties.get(CENTRAL_BASELINE).is_some(),
         font,
-        features: or_fallback_with(font_features(style), BTreeMap::new)?,
+        features: or_fallback_with(crate::font_tuning::features(style), BTreeMap::new)?,
         font_size,
         root_font_size,
+        root_metrics,
     };
-    if let Some(fonts) = fonts {
-        absolutize_used_ch(&mut used, fonts);
-    }
+    absolutize_used_font_units(&mut used, fonts, root_metrics);
     Ok(used)
 }
 
-fn specified_contains_ch(spec: &Specified) -> bool {
-    matches!(spec, Specified::Length(length) if length.contains_ch())
-}
-
-fn absolutize_spec_ch(spec: &mut Specified, ch_px: f64) {
-    if let Specified::Length(length) = spec
-        && length.contains_ch()
-    {
-        *length = length.absolutize_ch(ch_px);
-    }
-}
-
-/// Resolves `ch` units in `used` against the element's matched font `'0'` glyph
-/// advance (CSS Values 4 §6.1.1). Only queries `fonts` when at least one length
-/// actually contains `ch`.
-fn absolutize_used_ch(used: &mut UsedStyle, fonts: &ae_text::FontSet) {
-    let any_ch = specified_contains_ch(&used.width)
-        || specified_contains_ch(&used.height)
-        || specified_contains_ch(&used.min_width)
-        || specified_contains_ch(&used.max_width)
-        || specified_contains_ch(&used.min_height)
-        || specified_contains_ch(&used.max_height)
-        || specified_contains_ch(&used.margin.top)
-        || specified_contains_ch(&used.margin.right)
-        || specified_contains_ch(&used.margin.bottom)
-        || specified_contains_ch(&used.margin.left)
-        || specified_contains_ch(&used.inset.top)
-        || specified_contains_ch(&used.inset.right)
-        || specified_contains_ch(&used.inset.bottom)
-        || specified_contains_ch(&used.inset.left)
-        || used.padding.top.contains_ch()
-        || used.padding.right.contains_ch()
-        || used.padding.bottom.contains_ch()
-        || used.padding.left.contains_ch()
-        || used.text_indent.contains_ch();
-    if !any_ch {
-        return;
-    }
-    let Some(ch_px) = fonts.ch_advance_px(&used.font, used.font_size) else {
-        return;
+/// Resolves `ex`, `cap`, `ch` and `ic` lengths in `used` against the metrics
+/// of the font in use (CSS Values 4 §6.1.1). Fonts are measured only for the
+/// lengths that hold such a unit; a unit no face can measure keeps its
+/// fallback ratio.
+fn absolutize_used_font_units(
+    used: &mut UsedStyle,
+    fonts: Option<&ae_text::FontSet>,
+    root_metrics: Option<RootMetrics>,
+) {
+    let (query, font_size, root_font_size) = (&used.font, used.font_size, used.root_font_size);
+    let px_per = |unit: LengthUnit| {
+        let metric = match unit {
+            LengthUnit::Ex => AdjustMetric::ExHeight,
+            LengthUnit::Cap => AdjustMetric::CapHeight,
+            LengthUnit::Ch => AdjustMetric::ChWidth,
+            LengthUnit::Ic => AdjustMetric::IcWidth,
+            LengthUnit::Rex => {
+                return Some(
+                    root_metrics
+                        .and_then(|metrics| metrics.x_height)
+                        .unwrap_or(root_font_size * 0.5),
+                );
+            }
+            LengthUnit::Rcap => {
+                return Some(
+                    root_metrics
+                        .and_then(|metrics| metrics.cap_height)
+                        .unwrap_or(root_font_size * 0.7),
+                );
+            }
+            LengthUnit::Rch => {
+                return Some(
+                    root_metrics
+                        .and_then(|metrics| metrics.ch_advance)
+                        .unwrap_or(root_font_size * 0.5),
+                );
+            }
+            LengthUnit::Ric => {
+                return Some(
+                    root_metrics
+                        .and_then(|metrics| metrics.ic_advance)
+                        .unwrap_or(root_font_size),
+                );
+            }
+            _ => return None,
+        };
+        fonts?.font_unit_px(query, font_size, metric)
     };
-    absolutize_spec_ch(&mut used.width, ch_px);
-    absolutize_spec_ch(&mut used.height, ch_px);
-    absolutize_spec_ch(&mut used.min_width, ch_px);
-    absolutize_spec_ch(&mut used.max_width, ch_px);
-    absolutize_spec_ch(&mut used.min_height, ch_px);
-    absolutize_spec_ch(&mut used.max_height, ch_px);
-    absolutize_spec_ch(&mut used.margin.top, ch_px);
-    absolutize_spec_ch(&mut used.margin.right, ch_px);
-    absolutize_spec_ch(&mut used.margin.bottom, ch_px);
-    absolutize_spec_ch(&mut used.margin.left, ch_px);
-    absolutize_spec_ch(&mut used.inset.top, ch_px);
-    absolutize_spec_ch(&mut used.inset.right, ch_px);
-    absolutize_spec_ch(&mut used.inset.bottom, ch_px);
-    absolutize_spec_ch(&mut used.inset.left, ch_px);
-    if used.padding.top.contains_ch() {
-        used.padding.top = used.padding.top.absolutize_ch(ch_px);
+    let resolve = |length: &mut LengthPercentage| {
+        if length.contains_font_metric_unit() {
+            *length = length.absolutize_font_metrics(&px_per);
+        }
+    };
+    for spec in [
+        &mut used.width,
+        &mut used.height,
+        &mut used.min_width,
+        &mut used.max_width,
+        &mut used.min_height,
+        &mut used.max_height,
+        &mut used.margin.top,
+        &mut used.margin.right,
+        &mut used.margin.bottom,
+        &mut used.margin.left,
+        &mut used.inset.top,
+        &mut used.inset.right,
+        &mut used.inset.bottom,
+        &mut used.inset.left,
+    ] {
+        if let Specified::Length(length) = spec {
+            resolve(length);
+        }
     }
-    if used.padding.right.contains_ch() {
-        used.padding.right = used.padding.right.absolutize_ch(ch_px);
-    }
-    if used.padding.bottom.contains_ch() {
-        used.padding.bottom = used.padding.bottom.absolutize_ch(ch_px);
-    }
-    if used.padding.left.contains_ch() {
-        used.padding.left = used.padding.left.absolutize_ch(ch_px);
-    }
-    if used.text_indent.contains_ch() {
-        used.text_indent = used.text_indent.absolutize_ch(ch_px);
+    for length in [
+        &mut used.padding.top,
+        &mut used.padding.right,
+        &mut used.padding.bottom,
+        &mut used.padding.left,
+        &mut used.text_indent,
+        &mut used.shape_margin,
+    ] {
+        resolve(length);
     }
 }
 
@@ -851,6 +981,7 @@ pub(crate) fn value_context_for(
     ctx.line_height = font_size * 1.2;
     ctx.root_line_height = root_font_size * 1.2;
     ctx.percentage_basis = basis;
+    ctx.root_metrics = style.root_metrics().unwrap_or_default();
     ctx
 }
 
@@ -1208,7 +1339,7 @@ fn keyword_or(style: &ComputedStyle, name: &str, fallback: &str) -> Result<Strin
     }
 }
 
-fn one_keyword(
+pub(crate) fn one_keyword(
     style: &ComputedStyle,
     name: &str,
     fallback: &str,
@@ -1756,161 +1887,6 @@ fn definite_column_width(
     }
 }
 
-/// CSS Fonts 4 §6.3, §6.12 and §7.2. Apply kerning first, then let
-/// explicit feature settings override it before measuring or drawing text.
-fn font_features(style: &ComputedStyle) -> Result<BTreeMap<[u8; 4], u32>, LayoutError> {
-    let mut features = BTreeMap::new();
-    // Spec: CSS Fonts 4 §6.6. The high-level caps variant enables these
-    // OpenType features before low-level `font-feature-settings` is applied,
-    // matching the precedence order in §7.2. Small-cap synthesis for a face
-    // that does not define the feature is a separate font-pipeline feature.
-    for tag in font_variant_caps_features(style)? {
-        features.insert(*tag, 1);
-    }
-    apply_font_variant_numeric(style, &mut features);
-    apply_font_variant_ligatures(style, &mut features);
-    match style.get("font-feature-settings") {
-        None => {}
-        Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => {}
-        Some(PropertyValue::Tokens(tokens)) => {
-            for (tag, value) in ae_style::properties::font_feature_settings(tokens)
-                .ok_or_else(|| LayoutError::unsupported("font-feature-settings", "invalid list"))?
-            {
-                features.insert(tag, value);
-            }
-        }
-        Some(value) => {
-            return Err(LayoutError::unsupported(
-                "font-feature-settings",
-                &value.serialize(),
-            ));
-        }
-    }
-    let kerning = one_keyword(style, "font-kerning", "auto", &["auto", "normal", "none"])?;
-    if kerning != "auto" {
-        features
-            .entry(*b"kern")
-            .or_insert(u32::from(kerning == "normal"));
-    }
-    Ok(features)
-}
-
-fn apply_font_variant_numeric(style: &ComputedStyle, features: &mut BTreeMap<[u8; 4], u32>) {
-    let apply_kw =
-        |kw: &str, features: &mut BTreeMap<[u8; 4], u32>| match kw.to_ascii_lowercase().as_str() {
-            "lining-nums" => {
-                features.insert(*b"lnum", 1);
-            }
-            "oldstyle-nums" => {
-                features.insert(*b"onum", 1);
-            }
-            "proportional-nums" => {
-                features.insert(*b"pnum", 1);
-            }
-            "tabular-nums" => {
-                features.insert(*b"tnum", 1);
-            }
-            "diagonal-fractions" => {
-                features.insert(*b"frac", 1);
-            }
-            "stacked-fractions" => {
-                features.insert(*b"afrc", 1);
-            }
-            "ordinal" => {
-                features.insert(*b"ordn", 1);
-            }
-            "slashed-zero" => {
-                features.insert(*b"zero", 1);
-            }
-            _ => {}
-        };
-    match style.get("font-variant-numeric") {
-        Some(PropertyValue::Keyword(kw)) => apply_kw(kw, features),
-        Some(PropertyValue::Tokens(tokens)) => {
-            for tok in tokens {
-                if let ae_css::ComponentValue::PreservedToken(ae_css::Token::Ident(kw)) = tok {
-                    apply_kw(kw, features);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn apply_font_variant_ligatures(style: &ComputedStyle, features: &mut BTreeMap<[u8; 4], u32>) {
-    let apply_kw =
-        |kw: &str, features: &mut BTreeMap<[u8; 4], u32>| match kw.to_ascii_lowercase().as_str() {
-            "none" => {
-                for tag in [*b"liga", *b"clig", *b"dlig", *b"hlig", *b"calt"] {
-                    features.insert(tag, 0);
-                }
-            }
-            "common-ligatures" => {
-                features.insert(*b"liga", 1);
-                features.insert(*b"clig", 1);
-            }
-            "no-common-ligatures" => {
-                features.insert(*b"liga", 0);
-                features.insert(*b"clig", 0);
-            }
-            "discretionary-ligatures" => {
-                features.insert(*b"dlig", 1);
-            }
-            "no-discretionary-ligatures" => {
-                features.insert(*b"dlig", 0);
-            }
-            "historical-ligatures" => {
-                features.insert(*b"hlig", 1);
-            }
-            "no-historical-ligatures" => {
-                features.insert(*b"hlig", 0);
-            }
-            "contextual" => {
-                features.insert(*b"calt", 1);
-            }
-            "no-contextual" => {
-                features.insert(*b"calt", 0);
-            }
-            _ => {}
-        };
-    match style.get("font-variant-ligatures") {
-        Some(PropertyValue::Keyword(kw)) => apply_kw(kw, features),
-        Some(PropertyValue::Tokens(tokens)) => {
-            for tok in tokens {
-                if let ae_css::ComponentValue::PreservedToken(ae_css::Token::Ident(kw)) = tok {
-                    apply_kw(kw, features);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn font_variant_caps_features(style: &ComputedStyle) -> Result<&'static [[u8; 4]], LayoutError> {
-    const SMALL_CAPS: [[u8; 4]; 1] = [*b"smcp"];
-    const ALL_SMALL_CAPS: [[u8; 4]; 2] = [*b"c2sc", *b"smcp"];
-    const PETITE_CAPS: [[u8; 4]; 1] = [*b"pcap"];
-    const ALL_PETITE_CAPS: [[u8; 4]; 2] = [*b"c2pc", *b"pcap"];
-    const UNICASE: [[u8; 4]; 1] = [*b"unic"];
-    const TITLING_CAPS: [[u8; 4]; 1] = [*b"titl"];
-
-    let value = if style.get("font-variant-caps").is_some() {
-        keyword_or(style, "font-variant-caps", "normal")?
-    } else {
-        keyword_or(style, "font-variant", "normal")?
-    };
-    match value.as_str() {
-        "normal" | "none" => Ok(&[]),
-        "small-caps" => Ok(&SMALL_CAPS),
-        "all-small-caps" => Ok(&ALL_SMALL_CAPS),
-        "petite-caps" => Ok(&PETITE_CAPS),
-        "all-petite-caps" => Ok(&ALL_PETITE_CAPS),
-        "unicase" => Ok(&UNICASE),
-        "titling-caps" => Ok(&TITLING_CAPS),
-        other => Err(LayoutError::unsupported("font-variant-caps", other)),
-    }
-}
-
 fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
     let keywords: &[(&str, &[&str])] = &[
         (
@@ -1929,22 +1905,9 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         ("font-variation-settings", &["normal"]),
         (
             "text-transform",
-            &["none", "capitalize", "uppercase", "lowercase"],
+            &["none", "capitalize", "uppercase", "lowercase", "full-width"],
         ),
         ("hanging-punctuation", &["none"]),
-        (
-            "font-variant",
-            &[
-                "normal",
-                "none",
-                "small-caps",
-                "all-small-caps",
-                "petite-caps",
-                "all-petite-caps",
-                "unicase",
-                "titling-caps",
-            ],
-        ),
         (
             "font-variant-caps",
             &[
@@ -2180,10 +2143,12 @@ pub fn font_families(style: &ComputedStyle) -> Vec<String> {
 fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
     let mut families = Vec::new();
     let mut current = String::new();
+    // A quoted name is a family even when it is empty.
+    let mut quoted = false;
     for token in tokens {
         match token {
             ComponentValue::PreservedToken(Token::Comma) => {
-                push_family(&mut families, &mut current);
+                push_family(&mut families, &mut current, std::mem::take(&mut quoted));
             }
             ComponentValue::PreservedToken(Token::String(name))
                 if ae_text::GenericFamily::parse(name).is_some() =>
@@ -2193,6 +2158,7 @@ fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
                 current.push('"');
             }
             ComponentValue::PreservedToken(Token::Ident(ident) | Token::String(ident)) => {
+                quoted |= matches!(token, ComponentValue::PreservedToken(Token::String(_)));
                 if !current.is_empty() {
                     current.push(' ');
                 }
@@ -2201,13 +2167,13 @@ fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
             _ => {}
         }
     }
-    push_family(&mut families, &mut current);
+    push_family(&mut families, &mut current, quoted);
     families
 }
 
-fn push_family(families: &mut Vec<String>, current: &mut String) {
+fn push_family(families: &mut Vec<String>, current: &mut String, quoted: bool) {
     let name = current.trim().to_owned();
-    if !name.is_empty() {
+    if quoted || !name.is_empty() {
         families.push(name);
     }
     current.clear();
@@ -2233,11 +2199,11 @@ fn line_height_of(
     }))
 }
 
-/// Parses the case-changing `text-transform` keywords.
+/// Parses the single-keyword `text-transform` transformations.
 ///
 /// Spec: CSS Text 3 §2.1. `full-width` and `full-size-kana` are additional
-/// transformations, not case mappings, and remain unsupported here rather than
-/// being silently dropped.
+/// transformations, not case mappings; `full-size-kana` and multi-keyword
+/// combinations remain unsupported here rather than being silently dropped.
 fn text_transform_of(style: &ComputedStyle) -> Result<Option<CaseTransform>, LayoutError> {
     let value = keyword_or(style, "text-transform", "none")?;
     match value.as_str() {
@@ -2245,6 +2211,7 @@ fn text_transform_of(style: &ComputedStyle) -> Result<Option<CaseTransform>, Lay
         "capitalize" => Ok(Some(CaseTransform::Capitalize)),
         "uppercase" => Ok(Some(CaseTransform::Uppercase)),
         "lowercase" => Ok(Some(CaseTransform::Lowercase)),
+        "full-width" => Ok(Some(CaseTransform::FullWidth)),
         other => Err(LayoutError::unsupported("text-transform", other)),
     }
 }
@@ -2291,6 +2258,22 @@ fn finite_u16(value: f64, min: u16, max: u16) -> Option<u16> {
     }
     format!("{rounded:.0}").parse().ok()
 }
+
+/// Set on the transposed style of a box in vertical text that is not
+/// `sideways`, whose dominant baseline is central (CSS Writing Modes 3 §4.1).
+pub(crate) const CENTRAL_BASELINE: &str = "--ae-central-baseline";
+
+/// Set on the transposed style of every box inside a vertical writing mode.
+///
+/// The layout formatters consume horizontal styles, so
+/// [`crate::block::vertical`] rewrites `writing-mode` to `horizontal-tb`; this
+/// marker keeps the vertical context visible to shaping and text spacing.
+pub(crate) const VERTICAL_CONTEXT: &str = "--ae-vertical-context";
+
+/// Set on a vertical box whose `text-orientation` is `upright`, so reshaping
+/// selects the `vert` OpenType feature for upright glyphs (CSS Fonts 3 §6.11,
+/// CSS Writing Modes 4 §5.1).
+pub(crate) const VERTICAL_UPRIGHT: &str = "--ae-vertical-upright";
 
 fn is_vertical_writing_mode(style: &ComputedStyle) -> bool {
     matches!(
@@ -2573,7 +2556,7 @@ fn emphasis_skip_of(style: &ComputedStyle) -> (bool, bool, bool, bool) {
 }
 
 #[cfg(test)]
-mod features {
+mod tests {
     use super::*;
     use ae_css::parser::parse_component_values_str;
     use ae_style::computed::compute_value;
@@ -2591,54 +2574,6 @@ mod features {
                 input.split_whitespace().collect::<Vec<_>>()
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn explicit_tags_override_high_level_kerning() -> Result<(), LayoutError> {
-        let mut style = ComputedStyle::default();
-        style
-            .properties
-            .insert("font-kerning", PropertyValue::Keyword("none".into()));
-        assert_eq!(font_features(&style)?[b"kern"], 0);
-        style.properties.insert(
-            "font-feature-settings",
-            compute_value(
-                "font-feature-settings",
-                &parse_component_values_str("'kern' on, 'ss02' 2"),
-            ),
-        );
-        let features = font_features(&style)?;
-        assert_eq!(features[b"kern"], 1);
-        assert_eq!(features[b"ss02"], 2);
-        Ok(())
-    }
-    #[test]
-    fn caps_variants_feed_feature_resolution_in_order() -> Result<(), LayoutError> {
-        let mut style = ComputedStyle::default();
-        style
-            .properties
-            .insert("font-variant", PropertyValue::Keyword("small-caps".into()));
-        assert_eq!(font_features(&style)?[b"smcp"], 1);
-        style.properties.insert(
-            "font-feature-settings",
-            compute_value(
-                "font-feature-settings",
-                &parse_component_values_str("'smcp' off"),
-            ),
-        );
-        assert_eq!(font_features(&style)?[b"smcp"], 0);
-        style.properties.insert(
-            "font-variant-caps",
-            PropertyValue::Keyword("all-small-caps".into()),
-        );
-        style
-            .properties
-            .insert("font-variant", PropertyValue::Keyword("normal".into()));
-        style.properties.remove("font-feature-settings");
-        let features = font_features(&style)?;
-        assert_eq!(features[b"c2sc"], 1);
-        assert_eq!(features[b"smcp"], 1);
         Ok(())
     }
 }

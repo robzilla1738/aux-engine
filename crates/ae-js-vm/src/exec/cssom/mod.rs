@@ -73,6 +73,8 @@ const RULE_COUNTER_STYLE: u32 = 11;
 
 const RULE_SUPPORTS: u32 = 12;
 
+const RULE_FONT_FEATURE_VALUES: u32 = 14;
+
 // Post-legacy rule discriminants (`CSSRule.prototype.type` returns `0` per CSSOM §6.4.1).
 const RULE_NESTED_DECLARATIONS: u32 = 100;
 
@@ -87,6 +89,8 @@ const RULE_SCOPE: u32 = 104;
 const RULE_STARTING_STYLE: u32 = 105;
 
 const RULE_PROPERTY: u32 = 106;
+
+const RULE_FONT_PALETTE_VALUES: u32 = 107;
 
 // Hidden prototype cache keys on `DOM_CACHE_ROOT`.
 const PROTO_RULE_LIST: &str = "cssom.ruleListProto";
@@ -122,6 +126,10 @@ const PROTO_IMPORT_RULE: &str = "cssom.importProto";
 const PROTO_KEYFRAMES_RULE: &str = "cssom.keyframesProto";
 
 const PROTO_COUNTER_STYLE_RULE: &str = "cssom.counterStyleProto";
+
+const PROTO_FONT_FEATURE_VALUES_RULE: &str = "cssom.fontFeatureValuesProto";
+
+const PROTO_FONT_PALETTE_VALUES_RULE: &str = "cssom.fontPaletteValuesProto";
 
 const PROTO_STYLE_RULE: &str = "cssom.styleRuleProto";
 

@@ -42,8 +42,8 @@ use harfrust::{
     ShaperFont, Tag, shape,
 };
 use icu_properties::props::{
-    DefaultIgnorableCodePoint, EnumeratedProperty, GeneralCategory, NamedEnumeratedProperty,
-    Script as IcuScript, VerticalOrientation,
+    DefaultIgnorableCodePoint, Emoji, EmojiPresentation, EnumeratedProperty, GeneralCategory,
+    NamedEnumeratedProperty, Script as IcuScript, VerticalOrientation,
 };
 use icu_properties::{CodePointMapData, CodePointSetData};
 use skrifa::GlyphId;
@@ -52,6 +52,9 @@ use crate::bidi::{BidiParams, resolved_levels};
 use crate::error::TextError;
 use crate::face::{Face, FontQuery, FontSet, Variation};
 use crate::linebreak::{grapheme_clusters, is_mandatory_break, line_break_opportunities};
+use crate::tuning::{
+    FeatureSettings, FontVariantEmoji, RunTuning, SYNTHETIC_SMALL_CAP_SCALE, SyntheticCaps,
+};
 
 const MISSING_GLYPH: u32 = u32::MAX;
 
@@ -106,22 +109,21 @@ impl ShapeFeatures {
         }
     }
 
-    /// `HarfRust` features for the switches that differ from the OpenType
-    /// defaults, so a default request adds no feature records.
-    fn harf(self) -> Vec<Feature> {
-        let switches = [
-            (b"liga", self.ligatures, true),
-            (b"clig", self.contextual_ligatures, true),
-            (b"calt", self.contextual_alternates, true),
-            (b"dlig", self.discretionary_ligatures, false),
-            (b"kern", self.kerning, true),
-            (b"locl", self.localized_forms, true),
-        ];
-        switches
-            .into_iter()
-            .filter(|(_, enabled, default_on)| enabled != default_on)
-            .map(|(tag, enabled, _)| Feature::new(Tag::new(tag), u32::from(enabled), ..))
-            .collect()
+    /// OpenType settings for the switches that differ from the defaults, so a
+    /// default request adds none.
+    fn settings(self) -> FeatureSettings {
+        [
+            (*b"liga", self.ligatures, true),
+            (*b"clig", self.contextual_ligatures, true),
+            (*b"calt", self.contextual_alternates, true),
+            (*b"dlig", self.discretionary_ligatures, false),
+            (*b"kern", self.kerning, true),
+            (*b"locl", self.localized_forms, true),
+        ]
+        .into_iter()
+        .filter(|(_, enabled, default_on)| enabled != default_on)
+        .map(|(tag, enabled, _)| (tag, u32::from(enabled)))
+        .collect()
     }
 }
 
@@ -194,6 +196,10 @@ pub struct Cluster {
     pub glyphs: ClusterGlyphs,
     /// Advance in CSS pixels.
     pub advance: f64,
+    /// Used size of this cluster's glyphs over the requested font size. It
+    /// differs from `1.0` under `font-size-adjust`, `size-adjust`, and
+    /// synthesized small capitals, subscripts, or superscripts.
+    pub size_scale: f64,
     /// Ascender in CSS pixels, positive.
     pub ascent: f64,
     /// Descender in CSS pixels, positive downward distance.
@@ -491,7 +497,7 @@ pub fn shape_text_with(
     fonts: &FontSet,
     features: ShapeFeatures,
 ) -> Result<ShapedText, TextError> {
-    shape_with_features(text, query, fonts, &features.harf())
+    shape_text_with_settings(text, query, fonts, &features.settings())
 }
 
 /// Shape using resolved OpenType tags and values, including numbered alternates.
@@ -503,20 +509,7 @@ pub fn shape_text_with_settings(
     text: &str,
     query: &FontQuery,
     fonts: &FontSet,
-    settings: &std::collections::BTreeMap<[u8; 4], u32>,
-) -> Result<ShapedText, TextError> {
-    let features: Vec<_> = settings
-        .iter()
-        .map(|(tag, value)| Feature::new(Tag::new(tag), *value, ..))
-        .collect();
-    shape_with_features(text, query, fonts, &features)
-}
-
-fn shape_with_features(
-    text: &str,
-    query: &FontQuery,
-    fonts: &FontSet,
-    harf_features: &[Feature],
+    settings: &FeatureSettings,
 ) -> Result<ShapedText, TextError> {
     if fonts.is_empty() {
         return Err(TextError::Shape("font set is empty".to_owned()));
@@ -558,12 +551,14 @@ fn shape_with_features(
     while index < pieces.len() {
         let end = run_end(&pieces, index);
         shape_piece_run(
-            text,
-            query,
-            fonts,
+            &ParagraphRun {
+                text,
+                query,
+                fonts,
+                opportunities: &opportunities,
+                settings,
+            },
             &pieces[index..end],
-            &opportunities,
-            harf_features,
             &mut clusters,
         )?;
         index = end;
@@ -574,6 +569,15 @@ fn shape_with_features(
         size_px: query.size_px,
         clusters,
     })
+}
+
+/// What every run of one paragraph is shaped with.
+struct ParagraphRun<'a> {
+    text: &'a str,
+    query: &'a FontQuery,
+    fonts: &'a FontSet,
+    opportunities: &'a [usize],
+    settings: &'a FeatureSettings,
 }
 
 struct Piece {
@@ -608,6 +612,15 @@ fn face_for_grapheme(
     query: &FontQuery,
     slice: &str,
 ) -> (usize, bool) {
+    // Spec: CSS Fonts 4 §6.13 and §5.3 — the property matches the character as
+    // if a presentation selector followed it, which picks among faces only.
+    if let Some(selector) = presentation_selector(slice, query.tuning.emoji) {
+        let probe = format!("{slice}{selector}");
+        let (face_index, missing) = fonts.face_for_cluster_with_primary(primary, query, &probe);
+        if !missing {
+            return (face_index, false);
+        }
+    }
     if fonts.face_covers(primary, slice) {
         return (primary, false);
     }
@@ -623,6 +636,37 @@ fn face_for_grapheme(
         (face_index, true)
     } else {
         (probe_face, false)
+    }
+}
+
+/// The variation selector `font-variant-emoji` implies after `slice`, when it
+/// is one emoji character without a selector of its own.
+///
+/// Spec: CSS Fonts 4 §6.13.
+fn presentation_selector(slice: &str, emoji: FontVariantEmoji) -> Option<char> {
+    const TEXT: char = '\u{FE0E}';
+    const EMOJI: char = '\u{FE0F}';
+    if emoji == FontVariantEmoji::Normal {
+        return None;
+    }
+    let mut chars = slice.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    if !CodePointSetData::new::<Emoji>().contains(ch) {
+        return None;
+    }
+    match emoji {
+        FontVariantEmoji::Normal => None,
+        FontVariantEmoji::Text => Some(TEXT),
+        FontVariantEmoji::Emoji => Some(EMOJI),
+        FontVariantEmoji::Unicode => Some(
+            if CodePointSetData::new::<EmojiPresentation>().contains(ch) {
+                EMOJI
+            } else {
+                TEXT
+            },
+        ),
     }
 }
 
@@ -654,7 +698,7 @@ fn run_end(pieces: &[Piece], start: usize) -> usize {
         let piece = &pieces[end];
         if piece.face_index != first.face_index
             || piece.level != first.level
-            || piece.script != first.script
+            || shaping_script(piece.script) != shaping_script(first.script)
         {
             break;
         }
@@ -663,21 +707,157 @@ fn run_end(pieces: &[Piece], start: usize) -> usize {
     end
 }
 
+/// The script whose OpenType rules shape `script`. Hiragana and Katakana share
+/// the `kana` script tag, so pairs across the two still kern.
+fn shaping_script(script: Option<Script>) -> Option<Script> {
+    if script == Some(Script::HIRAGANA) {
+        Some(Script::KATAKANA)
+    } else {
+        script
+    }
+}
+
+/// Shapes pieces of one face, level, and script, splitting them where
+/// synthesized small capitals start and end.
 fn shape_piece_run(
-    text: &str,
-    query: &FontQuery,
-    fonts: &FontSet,
+    run: &ParagraphRun<'_>,
     pieces: &[Piece],
-    opportunities: &[usize],
-    features: &[Feature],
     out: &mut Vec<Cluster>,
 ) -> Result<(), TextError> {
     let Some(first) = pieces.first() else {
         return Ok(());
     };
-    let face = fonts.get(first.face_index).ok_or(TextError::InvalidFont)?;
-    let run_text = &text[first.start..pieces.last().map_or(first.end, |piece| piece.end)];
-    let variations = face.resolve_variations(query);
+    let face = run
+        .fonts
+        .get(first.face_index)
+        .ok_or(TextError::InvalidFont)?;
+    let tuning = RunTuning::resolve(run.fonts, face, run.query, first.script, run.settings);
+    let mut rest = pieces;
+    while let Some(piece) = rest.first() {
+        let small = is_synthetic_small_cap(run.text, piece, tuning.caps);
+        let len = rest
+            .iter()
+            .position(|piece| is_synthetic_small_cap(run.text, piece, tuning.caps) != small)
+            .unwrap_or(rest.len());
+        let (segment, tail) = rest.split_at(len);
+        shape_segment(run, face, segment, &tuning, small, out)?;
+        rest = tail;
+    }
+    Ok(())
+}
+
+/// Whether `piece` is drawn as a scaled-down capital.
+///
+/// Spec: CSS Fonts 4 §6.6. Only characters whose case mapping changes them are
+/// scaled, except that `all-small-caps` also scales capitals.
+fn is_synthetic_small_cap(text: &str, piece: &Piece, caps: SyntheticCaps) -> bool {
+    let first = text[piece.start..piece.end].chars().next();
+    let lower = first.is_some_and(|ch| ch.is_lowercase() && !ch.to_uppercase().eq([ch]));
+    let upper = first.is_some_and(char::is_uppercase);
+    match caps {
+        SyntheticCaps::None => false,
+        SyntheticCaps::Lower => lower,
+        SyntheticCaps::Upper => upper,
+        SyntheticCaps::All => lower || upper,
+    }
+}
+
+/// The characters one segment feeds the shaper, with the paragraph byte each
+/// shaper byte came from when they differ from the source text.
+struct ShaperText<'a> {
+    text: std::borrow::Cow<'a, str>,
+    /// `(shaper byte, paragraph byte)` at every piece start, ascending. Empty
+    /// when shaper bytes are paragraph bytes less the segment start.
+    origins: Vec<(usize, usize)>,
+    start: usize,
+}
+
+impl<'a> ShaperText<'a> {
+    fn new(text: &'a str, pieces: &[Piece], uppercase: bool) -> Self {
+        let start = pieces.first().map_or(0, |piece| piece.start);
+        let end = pieces.last().map_or(start, |piece| piece.end);
+        if !uppercase {
+            return Self {
+                text: std::borrow::Cow::Borrowed(&text[start..end]),
+                origins: Vec::new(),
+                start,
+            };
+        }
+        let mut mapped = String::with_capacity(end - start);
+        let mut origins = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            origins.push((mapped.len(), piece.start));
+            mapped.extend(
+                text[piece.start..piece.end]
+                    .chars()
+                    .flat_map(char::to_uppercase),
+            );
+        }
+        Self {
+            text: std::borrow::Cow::Owned(mapped),
+            origins,
+            start,
+        }
+    }
+
+    /// The paragraph byte of the grapheme that produced shaper byte `index`.
+    fn origin(&self, index: usize) -> usize {
+        if self.origins.is_empty() {
+            return index.saturating_add(self.start);
+        }
+        let after = self.origins.partition_point(|(shaper, _)| *shaper <= index);
+        self.origins
+            .get(after.saturating_sub(1))
+            .map_or(self.start, |(_, source)| *source)
+    }
+}
+
+/// Used sizes of one segment, in CSS pixels.
+struct SegmentSize {
+    /// The face's size after `font-size-adjust` or `size-adjust`; the line box
+    /// is measured at this size.
+    face: f64,
+    /// The size glyphs are drawn at, smaller for synthesized capitals or scripts.
+    glyph: f64,
+    /// Upward shift of a synthesized subscript or superscript.
+    shift: f64,
+}
+
+impl SegmentSize {
+    fn new(run: &ParagraphRun<'_>, face_index: usize, tuning: &RunTuning, small: bool) -> Self {
+        let face = run.query.size_px * run.fonts.size_scale(face_index, run.query);
+        let caps = if small {
+            SYNTHETIC_SMALL_CAP_SCALE
+        } else {
+            1.0
+        };
+        let (script, raise) = tuning.script.unwrap_or((1.0, 0.0));
+        Self {
+            face,
+            glyph: face * caps * script,
+            shift: face * raise,
+        }
+    }
+}
+
+fn shape_segment(
+    run: &ParagraphRun<'_>,
+    face: &Face,
+    pieces: &[Piece],
+    tuning: &RunTuning,
+    small: bool,
+    out: &mut Vec<Cluster>,
+) -> Result<(), TextError> {
+    let Some(first) = pieces.first() else {
+        return Ok(());
+    };
+    let text = run.text;
+    let size = SegmentSize::new(run, first.face_index, tuning, small);
+    let sized = FontQuery {
+        size_px: size.glyph,
+        ..run.query.clone()
+    };
+    let variations = face.resolve_variations(&sized);
     let instance = Instance {
         face,
         variations: &variations,
@@ -688,19 +868,29 @@ fn shape_piece_run(
     // hides default ignorables before matching, which turns the ZWJ into a
     // space glyph and prevents the sequence from ligating.
     let preserve_ignorables = pieces.iter().any(|piece| piece.emoji_sequence);
+    let features: Vec<Feature> = tuning
+        .features
+        .iter()
+        .map(|(tag, value)| Feature::new(Tag::new(tag), *value, ..))
+        .collect();
     let glyphs = shape_font_run(
-        run_text,
+        &ShaperText::new(text, pieces, small),
         instance,
-        query,
+        run.query,
         RunStyle {
             level: first.level,
-            script: first.script,
+            script: shaping_script(first.script),
             preserve_ignorables,
         },
-        first.start,
-        features,
+        &size,
+        &features,
     )?;
-    let (ascent, descent, line_gap) = pixel_metrics(instance, query.size_px);
+    let (ascent, descent, line_gap) = face.line_metrics_px(size.face, &variations);
+    let size_scale = if run.query.size_px > 0.0 {
+        size.glyph / run.query.size_px
+    } else {
+        1.0
+    };
     let script = first.script.map(ScriptTag::from_script);
     let mut buckets = distribute_glyphs(glyphs, pieces);
     for (offset, piece) in pieces.iter().enumerate() {
@@ -729,10 +919,11 @@ fn shape_piece_run(
             mark_count: owned.iter().filter(|glyph| glyph.mark).count(),
             glyphs: if newline { ClusterGlyphs::Empty } else { owned },
             advance,
+            size_scale,
             ascent,
             descent,
             line_gap,
-            break_before: !continuation && opportunities.binary_search(&piece.start).is_ok(),
+            break_before: !continuation && run.opportunities.binary_search(&piece.start).is_ok(),
             mandatory_break: newline || is_mandatory_break(text, piece.start),
             is_space: !newline && slice.chars().all(is_space_char) && !slice.is_empty(),
             missing,
@@ -780,21 +971,48 @@ fn mark_ligatures(clusters: &mut [Cluster]) {
     }
 }
 
+/// The language system shaping selects: `font-language-override`, then the
+/// `@font-face` descriptor, then the content language.
+///
+/// Spec: CSS Fonts 4 §6.14 and §7.2 step 2. `HarfRust` spells an explicit
+/// OpenType language tag as the private-use subtag `x-hbot-` plus its hex bytes.
+fn shaping_language(face: &Face, query: &FontQuery) -> Option<Language> {
+    if let Some(tag) = query
+        .tuning
+        .language_override
+        .or_else(|| face.language_override())
+    {
+        let hex = u32::from_be_bytes(tag);
+        return Language::from_str(&format!("x-hbot-{hex:08x}")).ok();
+    }
+    query
+        .lang
+        .as_deref()
+        .and_then(|tag| Language::from_str(tag).ok())
+}
+
+/// Shaper positions per font unit.
+const SHAPER_SUBUNITS: i32 = 64;
+
 fn shape_font_run(
-    text: &str,
+    source: &ShaperText<'_>,
     instance: Instance<'_>,
     query: &FontQuery,
     style: RunStyle,
-    byte_offset: usize,
+    size: &SegmentSize,
     features: &[Feature],
 ) -> Result<Vec<ShapedGlyph>, TextError> {
+    let text = source.text.as_ref();
     if text.is_empty() {
         return Ok(Vec::new());
     }
     let face = instance.face;
     let font = face.instantiate(instance.variations);
     let mut shaper = ShaperFont::new(&font);
-    shaper.set_scale(i32::from(font.units_per_em()));
+    // Variation deltas are fractional. Shaping in subunits keeps them, so two
+    // ways of naming one instance (`avar` version 2 or the axes it drives)
+    // cannot differ by a whole font unit of rounding.
+    shaper.set_scale(i32::from(font.units_per_em()) * SHAPER_SUBUNITS);
     let mut buffer = Buffer::new();
     buffer.push_str(text);
     if style.preserve_ignorables {
@@ -806,11 +1024,7 @@ fn shape_font_run(
         Direction::RightToLeft
     });
     buffer.set_script(style.script);
-    if let Some(lang) = query
-        .lang
-        .as_deref()
-        .and_then(|tag| Language::from_str(tag).ok())
-    {
+    if let Some(lang) = shaping_language(face, query) {
         buffer.set_language(Some(lang));
     }
     buffer.set_cluster_level(ClusterLevel::MonotoneCharacters);
@@ -823,9 +1037,10 @@ fn shape_font_run(
         ShapeOptions::default().features(features),
     )
     .map_err(|err| TextError::Shape(err.to_string()))?;
-    let notdef = f64::from(font.glyph_metrics().h_advance(GlyphId::NOTDEF));
+    let subunits = f64::from(SHAPER_SUBUNITS);
+    let notdef = f64::from(font.glyph_metrics().h_advance(GlyphId::NOTDEF)) * subunits;
     let upem = f64::from(face.units_per_em().max(1));
-    let scale = query.size_px / upem;
+    let scale = size.glyph / (upem * subunits);
     let mut glyphs = Vec::new();
     for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
         let missing = info.glyph_id == MISSING_GLYPH;
@@ -843,27 +1058,18 @@ fn shape_font_run(
         if missing && !mark && !ignorable && units.abs() <= f64::EPSILON {
             units = notdef;
         }
-        let cluster = char_index.saturating_add(byte_offset);
+        let cluster = source.origin(char_index);
         glyphs.push(ShapedGlyph {
             glyph_id: info.glyph_id,
             cluster: u32::try_from(cluster).unwrap_or(u32::MAX),
             advance: units * scale,
             x_offset: f64::from(pos.x_offset) * scale,
-            y_offset: f64::from(pos.y_offset) * scale,
+            y_offset: f64::from(pos.y_offset) * scale + size.shift,
             missing,
             mark,
         });
     }
     Ok(glyphs)
-}
-
-fn pixel_metrics(instance: Instance<'_>, size_px: f64) -> (f64, f64, f64) {
-    let (ascent, descent, gap) = instance.face.instance_line_box(instance.variations);
-    (
-        instance.face.scale_px(ascent, size_px),
-        instance.face.scale_px(descent.abs(), size_px),
-        instance.face.scale_px(gap, size_px),
-    )
 }
 
 fn script_for(slice: &str, previous: Option<Script>) -> Option<Script> {
@@ -1593,18 +1799,17 @@ mod tests {
 
     #[test]
     fn feature_switches_follow_opentype_defaults() {
-        assert_eq!(ShapeFeatures::default().harf().len(), 0);
+        assert!(ShapeFeatures::default().settings().is_empty());
         let tags: Vec<[u8; 4]> = ShapeFeatures {
             ligatures: false,
             discretionary_ligatures: true,
             kerning: false,
             ..ShapeFeatures::default()
         }
-        .harf()
-        .iter()
-        .map(|feature| feature.tag.to_be_bytes())
+        .settings()
+        .into_keys()
         .collect();
-        assert_eq!(tags, vec![*b"liga", *b"dlig", *b"kern"]);
+        assert_eq!(tags, vec![*b"dlig", *b"kern", *b"liga"]);
     }
 
     // ----- emoji grapheme clusters -----
@@ -1953,12 +2158,13 @@ mod tests {
         // at full weight add 200 units each.
         let light = shape_with("A", &weight_query(400, 14.0), &fonts)?;
         assert!(near(light[0].advance, 14.0), "{light:?}");
-        assert!(near(light[0].ascent, 11.2), "{light:?}");
-        assert!(near(light[0].descent, 2.8), "{light:?}");
+        // Line metrics round to whole pixels; advances do not.
+        assert!(near(light[0].ascent, 11.0), "{light:?}");
+        assert!(near(light[0].descent, 3.0), "{light:?}");
         let heavy = shape_with("A", &weight_query(900, 14.0), &fonts)?;
         assert!(near(heavy[0].advance, 16.8), "{heavy:?}");
         assert!(near(heavy[0].ascent, 14.0), "{heavy:?}");
-        assert!(near(heavy[0].descent, 2.8), "{heavy:?}");
+        assert!(near(heavy[0].descent, 3.0), "{heavy:?}");
         assert_eq!(heavy[0].glyphs[0].glyph_id, u32::from(GLYPH_A));
         // A cluster the face does not cover keeps the instance's `.notdef`
         // advance, which the weight axis moves by 100 units in this fixture.
@@ -1989,7 +2195,7 @@ mod tests {
         explicit.variations = vec![("wght".to_owned(), 400.0)];
         let clusters = shape_with("A", &explicit, &fonts)?;
         assert!(near(clusters[0].advance, 14.0), "{clusters:?}");
-        assert!(near(clusters[0].ascent, 11.2), "{clusters:?}");
+        assert!(near(clusters[0].ascent, 11.0), "{clusters:?}");
         Ok(())
     }
 

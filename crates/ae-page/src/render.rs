@@ -104,6 +104,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ae_base::NodeSlot;
 use ae_base::phase_trace::{self, Phase, PhaseTrace};
@@ -126,13 +127,15 @@ use ae_text::TextError;
 pub use crate::load::net_loader::SharedSubresourceCache;
 
 use crate::frames::{LoadedFrame, rasterize_nested_frames, sync_live_frames};
+use crate::glyph_text::{GlyphText, PaletteRules};
 use crate::layout::{
-    Cascade, PageLayout, layout_page_with_frames, layout_with_clamped_scroll, resolve_styles,
+    Cascade, PageLayout, StyleIncrementalCache, StyleResolveCache, layout_page_with_frames,
+    layout_with_clamped_scroll, resolve_styles,
 };
-use crate::load::{OpenedLoader, open_loader, open_loader_with_profile};
+use crate::load::{OpenedLoader, ParsedSheetCache, open_loader, open_loader_with_profile};
 use crate::paint::{
-    CachedFontSet, GlyphText, compute_resource_signature, encode_rgba_png,
-    rasterize_document_image, rasterize_document_image_with_glyph_cache,
+    FontCache, compute_resource_signature, encode_rgba_png, rasterize_document_image,
+    rasterize_document_image_with_glyph_cache,
 };
 use crate::script::{prepare_document_loop, prepare_xhtml_document_loop, run_interaction_probe};
 use crate::settle::{PostLoadReport, has_reftest_wait_class};
@@ -565,6 +568,9 @@ pub struct PreparedLiveScene {
     pub styles: Arc<StyleMap>,
     /// Assembled font set (including any authored `@font-face` faces).
     pub fonts: Arc<FontSet>,
+    /// The document's `@font-palette-values` rules, which
+    /// [`GlyphText`] resolves `font-palette` against.
+    pub palette_rules: PaletteRules,
     /// Un-scrolled document-space fragment tree.
     pub fragment_tree: ae_layout::FragmentTree,
     /// Decoded `<img>`, inline `<svg>`, `<canvas>`, and nested frame bitmaps.
@@ -689,7 +695,7 @@ impl LiveRenderCache {
             ..PageRenderCaches::default()
         };
         self.caches.brokered_fonts = fonts;
-        self.caches.font_set = None;
+        self.caches.fonts.set = None;
         self.glyph_text = None;
         self.last_resource_signature = None;
         self.resource_revision = self.resource_revision.wrapping_add(1);
@@ -731,8 +737,9 @@ impl LiveRenderCache {
         if changed {
             self.caches.cssom_overrides = overrides;
             self.caches.adopted_sheets = adopted;
-            self.caches.font_set = None;
+            self.caches.fonts.set = None;
             self.caches.last_styles = None;
+            self.caches.style_incremental.clear();
             self.last_resource_signature = None;
             self.resource_revision = self.resource_revision.wrapping_add(1);
         }
@@ -746,7 +753,7 @@ impl LiveRenderCache {
         let glyph_bytes = self
             .glyph_text
             .as_ref()
-            .map_or(0, |gt| gt.atlas.len().saturating_mul(256));
+            .map_or(0, |gt| gt.atlas().len().saturating_mul(256));
         image_bytes.saturating_add(glyph_bytes)
     }
 
@@ -763,10 +770,46 @@ impl LiveRenderCache {
         true
     }
 
+    /// How long until a font's block period ends and its text must be painted
+    /// in the fallback font, or `None` when no text is waiting (CSS Fonts 4
+    /// §4.9). The host renders again then.
+    #[must_use]
+    pub fn font_period_ends_in(&self) -> Option<Duration> {
+        self.caches
+            .fonts
+            .timeline
+            .next_change()
+            .map(|end| end.saturating_duration_since(Instant::now()))
+    }
+
+    /// Ends the block periods that are over, so the next render paints their
+    /// text in the fallback font. Returns whether any had ended.
+    pub fn end_font_periods(&mut self) -> bool {
+        if !self.caches.fonts.timeline.expired(Instant::now()) {
+            return false;
+        }
+        self.caches.fonts.timeline.begin_assembly();
+        self.caches.fonts.set = None;
+        self.caches.style_incremental.clear();
+        self.glyph_text = None;
+        self.last_resource_signature = None;
+        self.resource_revision = self.resource_revision.wrapping_add(1);
+        true
+    }
+
     /// Current monotonic resource revision.
     #[must_use]
     pub const fn resource_revision(&self) -> u64 {
         self.resource_revision
+    }
+
+    /// Work counters of the most recent style resolution through this cache.
+    ///
+    /// `full_rebuild` distinguishes a full cascade from an incremental update
+    /// reusing the previous [`ae_render_tree::StyleMap`].
+    #[must_use]
+    pub fn last_incremental_style_stats(&self) -> Option<ae_render_tree::IncrementalStyleStats> {
+        self.caches.style_incremental.last_stats()
     }
 
     /// Invalidates ONLY the cached render state affected by a background
@@ -777,6 +820,17 @@ impl LiveRenderCache {
         invalidation: crate::load::progressive::ResourceInvalidation,
         resolved_urls: &[String],
     ) {
+        // A font that a render did without can arrive under any kind.
+        let now = Instant::now();
+        let mut font_arrived = false;
+        for url in resolved_urls {
+            font_arrived |= self.caches.fonts.timeline.arrived(url, now);
+        }
+        if font_arrived {
+            self.caches.fonts.set = None;
+            self.caches.style_incremental.clear();
+            self.glyph_text = None;
+        }
         match invalidation {
             crate::load::progressive::ResourceInvalidation::ImagesOnly => {
                 for url in resolved_urls {
@@ -784,12 +838,14 @@ impl LiveRenderCache {
                 }
             }
             crate::load::progressive::ResourceInvalidation::FontsAndLayout => {
-                self.caches.font_set = None;
+                self.caches.fonts.set = None;
+                self.caches.style_incremental.clear();
                 self.glyph_text = None;
             }
             crate::load::progressive::ResourceInvalidation::StylesAndLayout => {
-                self.caches.font_set = None;
+                self.caches.fonts.set = None;
                 self.caches.container_boxes.clear();
+                self.caches.style_incremental.clear();
             }
         }
         self.last_resource_signature = None;
@@ -901,7 +957,13 @@ pub fn resolve_live_document_styles_with_cssom(
         sheet_overrides,
         adopted_sheets,
         &empty_containers,
-        &mut cache.caches.cascades,
+        StyleResolveCache {
+            cascades: &mut cache.caches.cascades,
+            parsed_sheets: &mut cache.caches.parsed_sheets,
+            incremental: &mut cache.caches.style_incremental,
+            fonts: &mut cache.caches.fonts,
+            brokered_fonts: cache.brokered_fonts.as_ref(),
+        },
     )?;
     Ok(cascade.styles)
 }
@@ -1043,6 +1105,7 @@ pub fn prepare_live_document_scene(
     );
     let resource_revision = cache.update_resource_revision(resource_sig);
     Ok(PreparedLiveScene {
+        palette_rules: PaletteRules::collect(&cascade.sheets),
         styles: Arc::new(cascade.styles),
         fonts,
         fragment_tree: laid.fragment_tree,
@@ -1153,7 +1216,7 @@ pub fn render_url_with_profile(
 pub(crate) struct PageRenderCaches {
     pub(crate) decoded_images: crate::load::images::ImageLruCache,
     pub(crate) brokered_fonts: Option<Arc<FontSet>>,
-    pub(crate) font_set: Option<CachedFontSet>,
+    pub(crate) fonts: FontCache,
     pub(crate) cssom_overrides: HashMap<NodeSlot, String>,
     pub(crate) adopted_sheets: AdoptedSheetMap,
     /// Last measured `@container` size boxes (CSS Conditional Rules 5 §5),
@@ -1162,6 +1225,10 @@ pub(crate) struct PageRenderCaches {
     pub(crate) container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
     /// Resolvers of the last cascade, which the next one continues from.
     pub(crate) cascades: CascadeCache,
+    /// Parsed author stylesheets reused by identity across collections.
+    pub(crate) parsed_sheets: ParsedSheetCache,
+    /// Previous incremental style map and delta cursor for live mutations.
+    pub(crate) style_incremental: StyleIncrementalCache,
     /// The cascade of the last style read, for a layout that follows it over an
     /// unchanged document.
     pub(crate) last_styles: Option<Cascade>,
@@ -1246,6 +1313,8 @@ impl DocumentView for PageView {
             .caches
             .try_borrow_mut()
             .map_err(|error| DomHostError::Host(error.to_string()))?;
+        let caches = &mut *caches;
+        let brokered_fonts = caches.brokered_fonts.clone();
         resolve_styles(
             document,
             &self.options,
@@ -1253,7 +1322,13 @@ impl DocumentView for PageView {
             sheet_overrides,
             adopted_sheets,
             &HashMap::new(),
-            &mut caches.cascades,
+            StyleResolveCache {
+                cascades: &mut caches.cascades,
+                parsed_sheets: &mut caches.parsed_sheets,
+                incremental: &mut caches.style_incremental,
+                fonts: &mut caches.fonts,
+                brokered_fonts: brokered_fonts.as_ref(),
+            },
         )
         .map(|cascade| {
             let styles = cascade.styles.clone();
@@ -2756,7 +2831,14 @@ document.getElementById('t').style.backgroundColor = 'green';
         let inline_options = options(240.0);
         let page = render_html(html, &inline_options)?;
         let image = decode(&page)?;
-        let bands = image.ink_row_bands(0, 80);
+        // The dot of an `i` or `j` is a band of its own: join it to its line.
+        let mut bands: Vec<(u32, u32)> = Vec::new();
+        for (top, bottom) in image.ink_row_bands(0, 80) {
+            match bands.last_mut() {
+                Some(last) if top.saturating_sub(last.1) <= 2 => last.1 = bottom,
+                _ => bands.push((top, bottom)),
+            }
+        }
         assert!(
             bands.len() >= 3,
             "wrapped lines must occupy distinct ink bands, got {bands:?}"

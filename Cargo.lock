@@ -430,6 +430,7 @@ dependencies = [
  "ae-kernel",
  "ae-layout",
  "ae-net",
+ "ae-page",
  "ae-paint",
  "ae-raster",
  "ae-render-tree",

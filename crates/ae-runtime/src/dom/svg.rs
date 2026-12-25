@@ -21,8 +21,8 @@ use text::Presentation;
 pub use text::text_char_positions;
 use vector::VectorContext;
 pub use vector::{
-    SvgImageRender, SvgIntrinsicSize, rasterizable_svg_draws, rasterizable_svg_image,
-    svg_intrinsic_size, svg_intrinsic_size_for_fragment,
+    SvgGlyphRegion, SvgImageRender, SvgIntrinsicSize, rasterizable_svg_draws,
+    rasterizable_svg_image, svg_glyph_draws, svg_intrinsic_size, svg_intrinsic_size_for_fragment,
 };
 
 use super::SVG_NAMESPACE_URI;

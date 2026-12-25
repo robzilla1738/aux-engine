@@ -1099,15 +1099,34 @@ fn font_face_ctor<'gc>(
             vm.to_string(v)
         }
     };
-    let style = read_opt(vm, "style", "normal")?;
-    let weight = read_opt(vm, "weight", "normal")?;
-    let stretch = read_opt(vm, "stretch", "normal")?;
-    let unicode_range = read_opt(vm, "unicodeRange", "U+0-10FFFF")?;
-    let variant = read_opt(vm, "variant", "normal")?;
-    let feature_settings = read_opt(vm, "featureSettings", "normal")?;
-    let variation_settings = read_opt(vm, "variationSettings", "normal")?;
-    let display = read_opt(vm, "display", "auto")?;
+    let mut attributes = vec![family];
+    for (attribute, _, default) in FONT_FACE_ATTRIBUTES.into_iter().skip(1) {
+        attributes.push(read_opt(vm, attribute, default)?);
+    }
+    new_font_face(vm, &attributes, Some(new_target))
+}
 
+/// The `FontFace` descriptor attributes: attribute name, `@font-face`
+/// descriptor name and initial value (CSS Font Loading 3 §2.1).
+pub(super) const FONT_FACE_ATTRIBUTES: [(&str, &str, &str); 9] = [
+    ("family", "font-family", ""),
+    ("style", "font-style", "normal"),
+    ("weight", "font-weight", "normal"),
+    ("stretch", "font-stretch", "normal"),
+    ("unicodeRange", "unicode-range", "U+0-10FFFF"),
+    ("variant", "font-variant", "normal"),
+    ("featureSettings", "font-feature-settings", "normal"),
+    ("variationSettings", "font-variation-settings", "normal"),
+    ("display", "font-display", "auto"),
+];
+
+/// An unloaded `FontFace` whose attributes are `values`, in
+/// [`FONT_FACE_ATTRIBUTES`] order.
+pub(super) fn new_font_face<'gc>(
+    vm: &mut Interp<'gc>,
+    values: &[String],
+    new_target: Option<Val<'gc>>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     vm.with_native_roots(|vm| {
         let cache = vm.dom_cache_value()?;
         let proto = vm
@@ -1124,22 +1143,20 @@ fn font_face_ctor<'gc>(
             obj.set_target(token.field(promise_cell));
             obj
         })?;
-        let inst = apply_new_target(vm, Val::from_cell(cell), new_target)?;
+        let inst = match new_target {
+            Some(new_target) => apply_new_target(vm, Val::from_cell(cell), new_target)?,
+            None => Val::from_cell(cell),
+        };
         let inst_root = vm.root_native(inst);
-        for (k, v) in [
-            ("family", family.as_str()),
-            ("style", style.as_str()),
-            ("weight", weight.as_str()),
-            ("stretch", stretch.as_str()),
-            ("unicodeRange", unicode_range.as_str()),
-            ("variant", variant.as_str()),
-            ("featureSettings", feature_settings.as_str()),
-            ("variationSettings", variation_settings.as_str()),
-            ("display", display.as_str()),
-            ("status", "unloaded"),
-        ] {
-            let s = vm.new_string(v)?;
-            vm.set_str(inst_root.get(vm), k, s, true)?;
+        let status = "unloaded".to_owned();
+        for (name, value) in FONT_FACE_ATTRIBUTES
+            .iter()
+            .map(|(attribute, _, _)| *attribute)
+            .zip(values)
+            .chain([("status", &status)])
+        {
+            let s = vm.new_string(value)?;
+            vm.set_str(inst_root.get(vm), name, s, true)?;
         }
         vm.set_str(
             inst_root.get(vm),

@@ -1396,3 +1396,80 @@ fn custom_number(style: &ComputedStyle, name: &str) -> Option<f64> {
         _ => None,
     }
 }
+
+#[test]
+fn math_depth_and_font_size_math_scale_by_the_script_level() {
+    let tree = Rc::new(TestTree::new());
+    let html = tree.add("html", None);
+    let compact = tree.add("div", Some(html));
+    let inline = tree.add("span", Some(compact));
+    let sheet = Stylesheet::parse(
+        "html { font-size: 500px } \
+         div { math-style: compact } \
+         div > div { math-style: normal } \
+         span { font-size: math; math-depth: auto-add; math-depth: add(1) }",
+    );
+    // `math-depth: add(1)` comes later, so the computed depth is still 1 on
+    // both spans; only `math-style: compact` changes whether auto-add applies.
+    let mut resolver = StyleResolver::new(&[sheet], media_env());
+    let html_style = resolver.resolve(&tree.element(html));
+    assert_eq!(html_style.font_size_px(), Some(500.0));
+    assert_eq!(
+        html_style
+            .get("math-depth")
+            .map(crate::PropertyValue::serialize)
+            .as_deref(),
+        Some("0")
+    );
+    let compact_style = resolver.resolve(&tree.element(compact));
+    assert_eq!(
+        compact_style
+            .get("math-style")
+            .map(crate::PropertyValue::serialize)
+            .as_deref(),
+        Some("compact")
+    );
+    let inline_style = resolver.resolve(&tree.element(inline));
+    assert_eq!(
+        inline_style
+            .get("math-depth")
+            .map(crate::PropertyValue::serialize)
+            .as_deref(),
+        Some("1")
+    );
+    assert!((inline_style.font_size_px().unwrap_or(0.0) - 355.0).abs() < 0.01);
+
+    // Without the explicit add, auto-add depends on compact math-style.
+    let tree = Rc::new(TestTree::new());
+    let html = tree.add("html", None);
+    let compact = tree.add("div", Some(html));
+    let inline = tree.add("span", Some(compact));
+    let outer = tree.add("div", Some(html));
+    let normal = tree.add("div", Some(outer));
+    let display = tree.add("span", Some(normal));
+    let sheet = Stylesheet::parse(
+        "html { font-size: 500px } \
+         div { math-style: compact } \
+         div > div { math-style: normal } \
+         span { font-size: math; math-depth: auto-add }",
+    );
+    let mut resolver = StyleResolver::new(&[sheet], media_env());
+    let inline_style = resolver.resolve(&tree.element(inline));
+    let display_style = resolver.resolve(&tree.element(display));
+    assert_eq!(
+        display_style
+            .get("math-style")
+            .map(crate::PropertyValue::serialize)
+            .as_deref(),
+        Some("normal")
+    );
+    assert_eq!(
+        display_style
+            .get("math-depth")
+            .map(crate::PropertyValue::serialize)
+            .as_deref(),
+        Some("0")
+    );
+    assert_eq!(display_style.font_size_px(), Some(500.0));
+    assert!((inline_style.font_size_px().unwrap_or(0.0) - 355.0).abs() < 0.01);
+}

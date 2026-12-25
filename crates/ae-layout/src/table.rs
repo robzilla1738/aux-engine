@@ -1991,13 +1991,13 @@ fn spacing(style: &ComputedStyle, font: f64, root: f64) -> Result<(f64, f64), La
     };
     match value {
         PropertyValue::LengthPercentage(length) => {
-            let px = length_px(length, font, root)?;
+            let px = length_px(style, length, font, root)?;
             Ok((px, px))
         }
         PropertyValue::Number(number) if number.is_finite() && *number >= 0.0 => {
             Ok((*number, *number))
         }
-        PropertyValue::Tokens(tokens) => spacing_tokens(tokens, font, root),
+        PropertyValue::Tokens(tokens) => spacing_tokens(style, tokens, font, root),
         other => Err(LayoutError::unsupported(
             "border-spacing",
             &other.serialize(),
@@ -2006,6 +2006,7 @@ fn spacing(style: &ComputedStyle, font: f64, root: f64) -> Result<(f64, f64), La
 }
 
 fn spacing_tokens(
+    style: &ComputedStyle,
     tokens: &[ComponentValue],
     font: f64,
     root: f64,
@@ -2015,7 +2016,7 @@ fn spacing_tokens(
         if matches!(value, ComponentValue::PreservedToken(Token::Whitespace)) {
             continue;
         }
-        lengths.push(token_length(value, font, root)?);
+        lengths.push(token_length(style, value, font, root)?);
     }
     match lengths.as_slice() {
         [axis] => Ok((*axis, *axis)),
@@ -2024,12 +2025,17 @@ fn spacing_tokens(
     }
 }
 
-fn token_length(value: &ComponentValue, font: f64, root: f64) -> Result<f64, LayoutError> {
+fn token_length(
+    style: &ComputedStyle,
+    value: &ComponentValue,
+    font: f64,
+    root: f64,
+) -> Result<f64, LayoutError> {
     match value {
         ComponentValue::PreservedToken(Token::Dimension { value, unit, .. }) => {
             let unit = LengthUnit::from_ident(unit)
                 .ok_or_else(|| LayoutError::unsupported("border-spacing", unit))?;
-            length_px(&LengthPercentage::Length(*value, unit), font, root)
+            length_px(style, &LengthPercentage::Length(*value, unit), font, root)
         }
         ComponentValue::PreservedToken(Token::Number { value, .. })
             if value.abs() <= f64::EPSILON =>
@@ -2040,11 +2046,16 @@ fn token_length(value: &ComponentValue, font: f64, root: f64) -> Result<f64, Lay
     }
 }
 
-fn length_px(length: &LengthPercentage, font: f64, root: f64) -> Result<f64, LayoutError> {
+fn length_px(
+    style: &ComputedStyle,
+    length: &LengthPercentage,
+    font: f64,
+    root: f64,
+) -> Result<f64, LayoutError> {
     if matches!(length, LengthPercentage::Percentage(_)) {
         return Err(LayoutError::unsupported("border-spacing", "%"));
     }
-    Ok(used::resolve_length(length, font, root, None)
+    Ok(used::resolve_length_for(style, length, font, root, None)
         .unwrap_or(0.0)
         .max(0.0))
 }

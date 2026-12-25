@@ -501,15 +501,16 @@ fn layout_text(
             continue;
         }
         for glyph in &cluster.glyphs {
-            glyphs.push(PositionedGlyph {
-                glyph_id: glyph.glyph_id,
-                cluster: glyph.cluster,
-                x: pen + glyph.x_offset,
-                y: -glyph.y_offset,
-                advance: glyph.advance,
-                missing: glyph.missing,
-                face_index: FaceIndex::new(cluster.face_index),
-            });
+            glyphs.push(PositionedGlyph::new(
+                glyph.glyph_id,
+                glyph.cluster,
+                pen + glyph.x_offset,
+                -glyph.y_offset,
+                glyph.advance,
+                glyph.missing,
+                FaceIndex::new(cluster.face_index),
+                cluster.size_scale * scale,
+            ));
         }
         pen += cluster.advance;
         ascent = ascent.max(cluster.ascent);

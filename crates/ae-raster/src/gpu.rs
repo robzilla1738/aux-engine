@@ -2270,6 +2270,11 @@ impl HybridRasterizer {
             GradientKind::Linear { x0, y0, x1, y1 } => (0_u32, x0, y0, x1, y1),
             GradientKind::Radial { cx, cy, rx, ry } => (1, cx, cy, rx, ry),
             GradientKind::Conic { cx, cy, angle_rad } => (2, cx, cy, angle_rad, 0.0),
+            GradientKind::TwoCircle { .. } => {
+                return Err(RasterError::Unsupported(
+                    "GPU backend does not yet support two-circle gradients".into(),
+                ));
+            }
         };
         let space_id = match space {
             GradientSpace::Srgb => 0_u32,
@@ -4355,6 +4360,89 @@ mod tests {
             }],
         )?;
         assert_cpu_gpu_within_one_lsb(&empty, "empty_clip")?;
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.2. GPU command bounds come from
+    /// `text_line_bounds`; a transformed double line must retain both
+    /// separated strokes, including when only the second is visible.
+    #[test]
+    fn gpu_text_line_bounds_keep_both_transformed_double_strokes() -> Result<(), RasterError> {
+        use crate::decoration::{LinePosition, LineStroke, LineStyle};
+
+        let color = LinearColor::new(0.1, 0.4, 0.8, 1.0)?;
+        let transform = crate::AffineTransform {
+            a: 1.2,
+            b: 1.6,
+            c: -1.6,
+            d: 1.2,
+            e: 100.0,
+            f: 100.0,
+        };
+        for above in [false, true] {
+            let stroke = LineStroke {
+                position: LinePosition::At(4.0),
+                thickness: 4.0,
+                style: LineStyle::Double,
+                color,
+                above,
+            };
+            let set = LineSet::new([stroke])?;
+            let span = LineSpan {
+                x0: 2.0,
+                x1: 26.0,
+                origin: 30.0,
+                transform,
+                vertical: false,
+                offset: (0.0, 0.0),
+            };
+            let first = transform.transform_rect_bounds(Rect {
+                x0: 2.0,
+                x1: 26.0,
+                y0: 34.0,
+                y1: 38.0,
+            });
+            let step = if above { -5.0 } else { 5.0 };
+            let second = transform.transform_rect_bounds(Rect {
+                x0: 2.0,
+                x1: 26.0,
+                y0: 34.0 + step,
+                y1: 38.0 + step,
+            });
+            let expected = effective_rect_bounds(
+                Rect {
+                    x0: first.x0.min(second.x0) - 1.0,
+                    y0: first.y0.min(second.y0) - 1.0,
+                    x1: first.x1.max(second.x1) + 1.0,
+                    y1: first.y1.max(second.y1) + 1.0,
+                },
+                None,
+                256,
+                256,
+            )
+            .ok_or_else(|| RasterError::Validation("expected bounds".to_owned()))?;
+            let actual = text_line_bounds(&set, &span, None, 256, 256)
+                .ok_or_else(|| RasterError::Validation("missing double line bounds".to_owned()))?;
+            assert_eq!(
+                (actual.x0, actual.y0, actual.x1, actual.y1),
+                (expected.x0, expected.y0, expected.x1, expected.y1),
+                "double line union bounds (above={above}): first={first:?} second={second:?}"
+            );
+
+            // Culling bounds clipped to a viewport that only reaches the
+            // second stroke must still report covered pixels.
+            let clip = Rect {
+                x0: second.x0 - 0.25,
+                y0: second.y0 - 0.25,
+                x1: second.x0 + 0.25,
+                y1: second.y0 + 0.25,
+            };
+            let clipped = text_line_bounds(&set, &span, Some(clip), 256, 256);
+            assert!(
+                clipped.is_some(),
+                "second double stroke was culled (above={above}; clip={clip:?}, second={second:?})"
+            );
+        }
         Ok(())
     }
 }

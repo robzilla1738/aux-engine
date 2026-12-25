@@ -45,6 +45,7 @@ use crate::tree::{ElementNode, Node};
 use crate::used::{
     BlockEllipsis, Display, Hyphens, Inherited, InitialLetter, OverflowAxes, OverflowWrap, Role,
     TextAlign, TextWrapStyle, UsedStyle, WhiteSpace, WordBreak, margin_px, resolve, resolve_length,
+    resolve_length_for,
 };
 
 pub(crate) struct InlineItem<'a> {
@@ -219,6 +220,9 @@ pub(crate) struct LineLayout {
 
 struct ShapedRun {
     clusters: Vec<Cluster>,
+    /// Content ascent and descent of the run's first available font, which
+    /// alone sizes the inline box under a definite `line-height`.
+    primary_content: (f64, f64),
     letter_spacing: f64,
     word_spacing: f64,
     word_break: WordBreak,
@@ -237,6 +241,8 @@ struct ShapedRun {
     hyphen_glyphs: Vec<ae_text::ShapedGlyph>,
     hyphen_advance: f64,
     hyphen_face_index: usize,
+    /// [`ae_text::Cluster::size_scale`] of the hyphenation string.
+    hyphen_size_scale: f64,
     hyphen_limit_lines: Option<usize>,
 }
 
@@ -501,6 +507,7 @@ pub(crate) fn layout_lines(
     let line_clamp = ctx.block.line_clamp;
     let mut clamped = false;
     loop {
+        let mut line_exclusions: Option<ExclusionSpace> = None;
         if cursor.item >= runs.len() {
             break;
         }
@@ -584,11 +591,22 @@ pub(crate) fn layout_lines(
             if pending.is_empty() {
                 break;
             }
+            let first_pending = pending[0];
+            // A float that comes after all the content of the line does not
+            // shorten that line: the content was laid out before it. Keep the
+            // exclusions as they stood before those floats for this line.
+            let trailing = !has_content_after(&runs, first_pending, fitted.end, first_line);
+            if trailing {
+                line_exclusions = Some(exclusions.clone());
+            }
             for item in pending {
                 placed_floats.insert(item);
                 let index = runs[item].element.unwrap_or(item);
                 let fragment = place_item_float(items, index, ctx, exclusions, local_y)?;
                 floats.push(fragment);
+            }
+            if trailing {
+                break;
             }
             band = line_band(ctx, exclusions, local_y, probe);
             let band_available = (band.width - indent).max(0.0);
@@ -614,7 +632,12 @@ pub(crate) fn layout_lines(
                 break;
             }
             band_height = next_height;
-            band = line_band(ctx, exclusions, local_y, band_height);
+            band = line_band(
+                ctx,
+                line_exclusions.as_ref().unwrap_or(exclusions),
+                local_y,
+                band_height,
+            );
             let band_available = (band.width - indent).max(0.0);
             let available = max_wrap_width.map_or(band_available, |w| {
                 (w - indent).max(0.0).min(band_available)
@@ -1167,7 +1190,7 @@ fn build_shaped_run(
         );
     }
     let has_hyphen = hyphen_break_before.iter().any(|&h| h);
-    let (hyphen_glyphs, hyphen_advance, hyphen_face_index) = if has_hyphen
+    let (hyphen_glyphs, hyphen_advance, hyphen_face_index, hyphen_size_scale) = if has_hyphen
         && !used.hyphenate_character.is_empty()
         && let Ok(hshaped) = shape_cached(
             &used.hyphenate_character,
@@ -1179,17 +1202,21 @@ fn build_shaped_run(
         let mut gs = Vec::new();
         let mut adv = 0.0;
         let mut fi = 0;
+        let mut scale = 1.0;
         for c in &hshaped.clusters {
             fi = c.face_index;
+            scale = c.size_scale;
             adv += c.advance;
             gs.extend_from_slice(&c.glyphs);
         }
-        (gs, adv, fi)
+        (gs, adv, fi, scale)
     } else {
-        (Vec::new(), 0.0, 0)
+        (Vec::new(), 0.0, 0, 1.0)
     };
+    let (primary_ascent, primary_descent, _) = font_line(fonts, &used.font, used.font_size);
     ShapedRun {
         clusters,
+        primary_content: (primary_ascent, primary_descent),
         letter_spacing: used.letter_spacing,
         word_spacing: used.word_spacing,
         word_break: used.word_break,
@@ -1202,6 +1229,7 @@ fn build_shaped_run(
         hyphen_glyphs,
         hyphen_advance,
         hyphen_face_index,
+        hyphen_size_scale,
         hyphen_limit_lines: used.hyphenate_limit_lines,
     }
 }
@@ -1212,25 +1240,27 @@ fn mark_auto_hyphen_points(
     lim: crate::used::HyphenateLimitChars,
     hyphen_break_before: &mut [bool],
 ) {
-    let mut byte_idx = 0;
-    let bytes = prepared.as_bytes();
-    while byte_idx < bytes.len() {
-        if !bytes[byte_idx].is_ascii_alphabetic() {
-            byte_idx += 1;
-            continue;
-        }
-        let start = byte_idx;
-        while byte_idx < bytes.len() && bytes[byte_idx].is_ascii_alphabetic() {
-            byte_idx += 1;
-        }
-        if let Some(word) = prepared.get(start..byte_idx) {
-            for rel in ae_text::auto_hyphenate_points(word, lim.word, lim.before, lim.after) {
+    let ends_word = |c: char| !(c.is_alphabetic() || c == '\u{AD}');
+    let mut start = 0;
+    for part in prepared.split_inclusive(|c: char| !c.is_ascii_alphabetic()) {
+        let letters = part.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        // Spec: CSS Text 3 §5.4 — a word holding a soft hyphen breaks only
+        // there, never at an automatic opportunity.
+        let before = prepared[..start].rsplit(ends_word).next();
+        let after = prepared[start..].split(ends_word).next();
+        let conditional = [before, after]
+            .into_iter()
+            .flatten()
+            .any(|piece| piece.contains('\u{AD}'));
+        if !letters.is_empty() && !conditional {
+            for rel in ae_text::auto_hyphenate_points(letters, lim.word, lim.before, lim.after) {
                 let abs = start + rel;
                 if let Some(ci) = clusters.iter().position(|c| c.start == abs) {
                     hyphen_break_before[ci] = true;
                 }
             }
         }
+        start += part.len();
     }
 }
 
@@ -1270,7 +1300,8 @@ fn vertical_align(style: &ComputedStyle, used: &UsedStyle) -> Result<VerticalAli
             Ok(VerticalAlign::Raise(line_height * percent / 100.0))
         }
         PropertyValue::LengthPercentage(length) => Ok(VerticalAlign::Raise(
-            resolve_length(
+            resolve_length_for(
+                style,
                 length,
                 used.font_size,
                 used.root_font_size,
@@ -1282,7 +1313,8 @@ fn vertical_align(style: &ComputedStyle, used: &UsedStyle) -> Result<VerticalAli
         // arrives as tokens.
         PropertyValue::Tokens(tokens) => match LengthPercentage::parse(tokens) {
             Ok(length) => Ok(VerticalAlign::Raise(
-                resolve_length(
+                resolve_length_for(
+                    style,
                     &length,
                     used.font_size,
                     used.root_font_size,
@@ -1461,6 +1493,7 @@ struct Strut {
     height: f64,
     font_size: f64,
     fixed_line_height: bool,
+    central_baseline: bool,
 }
 
 fn strut(ctx: &LineContext<'_>) -> Strut {
@@ -1477,22 +1510,16 @@ fn strut(ctx: &LineContext<'_>) -> Strut {
         height,
         font_size: ctx.block.font_size,
         fixed_line_height: ctx.block.line_height.is_some(),
+        central_baseline: ctx.block.central_baseline,
     }
 }
 
 /// Font content ascent, descent, and line gap at `size`, in pixels.
 fn font_line(fonts: &FontSet, font: &FontQuery, size: f64) -> (f64, f64, f64) {
-    let index = fonts.match_family(font).unwrap_or(0);
-    let Some(face) = fonts.get(index) else {
+    fonts.first_available_line(font, size).unwrap_or_else(|| {
         let ascent = size * 0.8;
-        return (ascent, size - ascent, 0.0);
-    };
-    let (ascent, descent, gap) = face.line_box();
-    (
-        face.scale_px(ascent, size),
-        face.scale_px(descent.abs(), size),
-        face.scale_px(gap, size),
-    )
+        (ascent, size - ascent, 0.0)
+    })
 }
 
 /// Ascent and descent of an inline strut.
@@ -1514,7 +1541,14 @@ fn line_strut(ascent: f64, descent: f64, gap: f64, line_height: Option<f64>) -> 
 /// baseline. Snapping the upper half down keeps glyph ink aligned to the same
 /// pixel rows as box references without changing the total line height.
 fn split_leading(ascent: f64, descent: f64, height: f64) -> (f64, f64) {
-    let extra = height - (ascent + descent);
+    let mut extra = height - (ascent + descent);
+    // Unit conversions and rounded metrics can differ from the exact sum by a
+    // few ulps. Treat that as no leading: flooring a tiny negative half would
+    // otherwise move the baseline a whole pixel.
+    let tolerance = 64.0 * f64::EPSILON * (height.abs() + ascent.abs() + descent.abs()).max(1.0);
+    if extra.abs() <= tolerance {
+        extra = 0.0;
+    }
     let upper = (extra / 2.0).floor();
     (ascent + upper, descent + (extra - upper))
 }
@@ -1652,8 +1686,10 @@ fn fit_line_with_hyphens(
         end: start,
         content_end: start,
         ink: 0.0,
-        ascent: 0.0,
-        descent: 0.0,
+        // Nothing yet: with negative half-leading a box can end above the
+        // baseline, so zero is not "no box".
+        ascent: f64::NEG_INFINITY,
+        descent: f64::NEG_INFINITY,
         detached_height: 0.0,
         last_break: None,
         pending_trim: None,
@@ -1775,16 +1811,53 @@ fn fit_line_with_hyphens(
     let broke_hyphen = line
         .last_break
         .filter(|b| b.is_hyphen && b.content_end == line.content_end);
+    // Spec: CSS 2.2 §10.8 — the line box runs from the highest inline box top
+    // to the lowest bottom, and the strut is one of those boxes.
+    let ascent = line.ascent.max(strut.ascent);
+    let descent = line.descent.max(strut.descent);
+    // On a central baseline every box is centred on it (CSS Writing Modes 3
+    // §4.1), so the line is as deep as the deepest box, however its ascent and
+    // descent divide the box when drawn sideways.
+    let height = if strut.central_baseline {
+        (line.ascent + line.descent).max(strut.height)
+    } else {
+        ascent + descent
+    };
     Fit {
         end: line.end,
         content_end: line.content_end,
         ink: line.ink,
-        ascent: line.ascent,
-        height: (line.ascent + line.descent).max(line.detached_height),
+        ascent,
+        height: height.max(line.detached_height),
         stuck: false,
         is_hyphen: broke_hyphen.is_some(),
         hyphen_run: broke_hyphen.map_or(0, |b| b.hyphen_run),
     }
+}
+
+/// Whether the line holds paintable content in a run after `item`.
+fn has_content_after(runs: &[Run], item: usize, end: Cursor, first_line: bool) -> bool {
+    let end = end
+        .item
+        .saturating_add(usize::from(end.cluster > 0))
+        .min(runs.len());
+    runs.iter()
+        .take(end)
+        .skip(item.saturating_add(1))
+        .any(|run| {
+            if run.is_float || run.is_break || run.static_mark.is_some() {
+                return false;
+            }
+            if run.atomic.is_some() || run.is_marker {
+                return true;
+            }
+            shaped_for(run, first_line).is_some_and(|shaped| {
+                shaped
+                    .clusters
+                    .iter()
+                    .any(|cluster| !cluster.is_space && !cluster.is_newline)
+            })
+        })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1864,7 +1937,7 @@ fn consume_text(
             } else {
                 run_line_height(run, first_line)
             };
-            let (ascent, descent) = cluster_extent(cluster, lh);
+            let (ascent, descent) = cluster_extent(cluster, shaped.primary_content, lh);
             let align = run_align(run, first_line);
             if align.detached() {
                 line.detached_height = line.detached_height.max(ascent + descent);
@@ -2013,17 +2086,22 @@ fn trim_trailing_collapsible_spaces(line: &mut LineInk) {
 
 /// Line box ascent and descent a text cluster contributes.
 ///
-/// Spec: CSS 2.2 §10.8.1. When the inline box has a used `line-height`, the
-/// font's content area is centered in it and the half-leading extends the
-/// box above and below; `line-height: normal` contributes the font's own
-/// content area plus its line gap.
-fn cluster_extent(cluster: &Cluster, line_height: Option<f64>) -> (f64, f64) {
+/// Spec: CSS 2.2 §10.8.1 and CSS Inline 3 §5. When the inline box has a used
+/// `line-height`, the content area of its first available font is centered in
+/// it, so a glyph drawn from another face does not grow the line;
+/// `line-height: normal` contributes each glyph's own content area plus its
+/// line gap.
+fn cluster_extent(
+    cluster: &Cluster,
+    primary_content: (f64, f64),
+    line_height: Option<f64>,
+) -> (f64, f64) {
     match line_height {
         None => (
             cluster.ascent + cluster.line_gap / 2.0,
             cluster.descent + cluster.line_gap / 2.0,
         ),
-        Some(height) => split_leading(cluster.ascent, cluster.descent, height),
+        Some(height) => split_leading(primary_content.0, primary_content.1, height),
     }
 }
 
@@ -2520,6 +2598,7 @@ impl<'a, 'b> Painter<'a, 'b> {
     }
 
     /// Paints successive visual units of one text run as one fragment.
+    #[allow(clippy::too_many_lines)]
     fn paint_text(&mut self, run: usize, slot: &mut usize) {
         let Some(shaped) = shaped_for(&self.runs[run], self.frame.first_line) else {
             *slot += 1;
@@ -2551,7 +2630,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                 *slot += 1;
                 continue;
             };
-            let (ascent, descent) = cluster_extent(cluster, line_height);
+            let (ascent, descent) = cluster_extent(cluster, shaped.primary_content, line_height);
             let shift = align.shift(ascent, descent, &basis);
             let autospace = shaped.autospace_before.get(index).copied().unwrap_or(0.0);
             if !cluster.is_newline {
@@ -2561,8 +2640,8 @@ impl<'a, 'b> Painter<'a, 'b> {
                 self.pen += autospace;
                 self.first_cluster = false;
                 let cluster_baseline = self.baseline - shift;
-                content_top = content_top.min(cluster_baseline - cluster.ascent);
-                content_bottom = content_bottom.max(cluster_baseline + cluster.descent);
+                content_top = content_top.min(cluster_baseline - shaped.primary_content.0);
+                content_bottom = content_bottom.max(cluster_baseline + shaped.primary_content.1);
             }
             let cluster_start_x = self.pen;
             paint_cluster(
@@ -2590,15 +2669,16 @@ impl<'a, 'b> Painter<'a, 'b> {
         {
             self.hyphen_emitted = true;
             for hg in &shaped.hyphen_glyphs {
-                glyphs.push(PositionedGlyph {
-                    glyph_id: hg.glyph_id,
-                    cluster: hg.cluster,
-                    x: self.pen + hg.x_offset,
-                    y: self.baseline - hg.y_offset,
-                    advance: hg.advance,
-                    missing: hg.missing,
-                    face_index: FaceIndex::new(shaped.hyphen_face_index),
-                });
+                glyphs.push(PositionedGlyph::new(
+                    hg.glyph_id,
+                    hg.cluster,
+                    self.pen + hg.x_offset,
+                    self.baseline - hg.y_offset,
+                    hg.advance,
+                    hg.missing,
+                    FaceIndex::new(shaped.hyphen_face_index),
+                    shaped.hyphen_size_scale,
+                ));
                 self.pen += hg.advance;
             }
         }
@@ -2896,6 +2976,13 @@ pub(crate) fn marker_run(
     Ok(marker)
 }
 
+/// A shaped cross-axis glyph offset on the quarter-pixel grid glyph masks are
+/// positioned on, so offsets that differ only by rounding in a font's
+/// variation arithmetic draw the same pixels.
+fn snap_offset(offset: f64) -> f64 {
+    (offset * 4.0).round() / 4.0
+}
+
 pub(crate) fn paint_cluster(
     cluster: &Cluster,
     pen: &mut f64,
@@ -2914,15 +3001,16 @@ pub(crate) fn paint_cluster(
         *pen += word_spacing;
     }
     for glyph in &cluster.glyphs {
-        glyphs.push(PositionedGlyph {
-            glyph_id: glyph.glyph_id,
-            cluster: glyph.cluster,
-            x: *pen + glyph.x_offset,
-            y: baseline - glyph.y_offset,
-            advance: glyph.advance,
-            missing: glyph.missing,
-            face_index: FaceIndex::new(cluster.face_index),
-        });
+        glyphs.push(PositionedGlyph::new(
+            glyph.glyph_id,
+            glyph.cluster,
+            *pen + glyph.x_offset,
+            baseline - snap_offset(glyph.y_offset),
+            glyph.advance,
+            glyph.missing,
+            FaceIndex::new(cluster.face_index),
+            cluster.size_scale,
+        ));
         *pen += glyph.advance;
     }
 }
@@ -3227,7 +3315,16 @@ fn layout_atomic(
     // Spec: CSS 2.2 §10.8.1. The baseline of an `inline-block` is the baseline
     // of its last line box unless it has no in-flow line box or its `overflow`
     // is not `visible`; then it is the bottom margin edge.
-    let baseline = if used.overflow == OverflowAxes::NotVisible {
+    let baseline = if used.display == Display::InlineTable {
+        // Spec: CSS 2.2 §17.5.3 — an inline-table's baseline is the baseline of
+        // its first row: the first in-flow line box of its first cell, or the
+        // cell bottom when it has none. A columnless table (for example a
+        // floating caption wrapped in an anonymous inline-table) has no row to
+        // supply that baseline, so its own text baseline is used.
+        table_baseline(&laid.fragment).unwrap_or_else(|| {
+            text_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom)
+        })
+    } else if used.overflow == OverflowAxes::NotVisible {
         border_height + margin_bottom
     } else {
         text_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom)
@@ -3449,6 +3546,57 @@ fn note_baseline(fragment: &Fragment, baseline: &mut Option<f64>) {
     for child in &fragment.children {
         note_baseline(child, baseline);
     }
+}
+
+/// Baseline of an inline-table's first row, relative to its border-box top.
+///
+/// Spec: CSS 2.2 §17.5.3 and §10.8.1.
+fn table_baseline(table: &Fragment) -> Option<f64> {
+    fn first_row(fragment: &Fragment) -> Option<&Fragment> {
+        for child in &fragment.children {
+            match child.kind {
+                FragmentKind::TableRow => return Some(child),
+                FragmentKind::TableRowGroup => {
+                    if let Some(row) = first_row(child) {
+                        return Some(row);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    fn cell_baseline(cell: &Fragment) -> Option<f64> {
+        fn first_line(fragment: &Fragment) -> Option<f64> {
+            if fragment.kind == FragmentKind::Line {
+                return Some(fragment.rect.y + fragment.line_ascent);
+            }
+            for child in &fragment.children {
+                if let Some(baseline) = first_line(child) {
+                    return Some(baseline);
+                }
+            }
+            None
+        }
+        first_line(cell).or_else(|| {
+            let row = first_row(cell)?;
+            row.children
+                .iter()
+                .find(|child| child.kind == FragmentKind::TableCell)
+                .and_then(cell_baseline)
+        })
+    }
+    let row = first_row(table)?;
+    let top = table.rect.y;
+    if let Some(cell) = row
+        .children
+        .iter()
+        .find(|child| child.kind == FragmentKind::TableCell)
+    {
+        let baseline = cell_baseline(cell).unwrap_or(cell.rect.y + cell.rect.height);
+        return Some(baseline - top);
+    }
+    Some(row.rect.y + row.rect.height - top)
 }
 
 /// Result of measuring one text run in an inline formatting context.
@@ -3806,7 +3954,29 @@ fn apply_line_ellipsis(line: &mut Fragment, ellipsis: &str, available: f64, ctx:
 
 #[cfg(test)]
 mod tests {
-    use super::{split_leading, visual_order};
+    use super::{mark_auto_hyphen_points, split_leading, visual_order};
+
+    #[test]
+    fn a_soft_hyphen_suppresses_automatic_opportunities_in_its_word() -> Result<(), String> {
+        let face = ae_text::builtin_face().map_err(|err| err.to_string())?;
+        let fonts = ae_text::FontSet::new(vec![face]);
+        let marks = |text: &str| -> Result<usize, String> {
+            let shaped = ae_text::shape_text(text, &ae_text::FontQuery::default(), &fonts)
+                .map_err(|err| err.to_string())?;
+            let mut breaks = vec![false; shaped.clusters.len()];
+            mark_auto_hyphen_points(
+                text,
+                &shaped.clusters,
+                crate::used::HyphenateLimitChars::default(),
+                &mut breaks,
+            );
+            Ok(breaks.into_iter().filter(|marked| *marked).count())
+        };
+        assert!(marks("fragilistic")? > 0);
+        assert_eq!(marks("fragilistic\u{AD}expiali")?, 0);
+        assert_eq!(marks("fragilistic ex\u{AD}piali")?, marks("fragilistic")?);
+        Ok(())
+    }
 
     #[test]
     fn split_leading_keeps_upper_half_on_the_pixel_grid() {
@@ -3816,6 +3986,10 @@ mod tests {
         assert_eq!((ascent, descent), (19.0, 11.0));
         let (ascent, descent) = split_leading(12.0, 3.0, 34.0);
         assert_eq!((ascent, descent), (21.0, 13.0));
+        // A unit conversion such as 1.5875cm can land an ulp below 60px.
+        // That tiny deficit is no leading, not a whole pixel of upward shift.
+        let (ascent, descent) = split_leading(48.0, 12.0, 60.0 - f64::EPSILON * 32.0);
+        assert_eq!((ascent, descent), (48.0, 12.0));
     }
 
     // The line's visual order is exercised end-to-end through atomic inline

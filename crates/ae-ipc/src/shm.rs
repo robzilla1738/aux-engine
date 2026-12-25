@@ -79,6 +79,9 @@ pub struct Ring {
     fd: c_int,
     name: CString,
     writable: bool,
+    /// Private bytes of a read-only ring on targets whose shared memory cannot
+    /// be sealed against writes. `base` points into this buffer while it is set.
+    owned: Option<Box<[u8]>>,
 }
 
 /// An object a peer was given to read. Dropping this releases its pages,
@@ -517,6 +520,7 @@ impl Ring {
             fd,
             name,
             writable: true,
+            owned: None,
         };
         ring.map(slot_bytes)?;
         #[cfg(target_os = "linux")]
@@ -528,8 +532,9 @@ impl Ring {
     /// (`F_SEAL_WRITE`), and mapped read-only in this process.
     ///
     /// Pass [`Self::raw_fd`] over `SCM_RIGHTS` and adopt it with
-    /// [`Self::from_fd_readonly`] so untrusted children never hold a writable
-    /// mapping (e.g. brokered host fonts or oversized HTML documents).
+    /// [`Self::from_fd_readonly`] for read-only consumers (e.g. brokered host
+    /// fonts or oversized HTML documents). On platforms without a write seal,
+    /// the receiver keeps a private copy made before it validates the payload.
     ///
     /// # Errors
     /// Returns [`IpcError::Io`] when creation, sealing, or mapping fails.
@@ -557,6 +562,7 @@ impl Ring {
             fd,
             name,
             writable: true,
+            owned: None,
         };
         ring.map(slot_bytes)?;
         let mut rest = ring.slot_mut()?;
@@ -599,8 +605,15 @@ impl Ring {
 
     /// Adopts an inherited descriptor as a read-only (`PROT_READ`) ring.
     ///
+    /// On Linux an object created by [`Self::create_readonly`] is sealed
+    /// against writes and mapped in place. On other Unix targets, where POSIX
+    /// shared memory has no write seal, the payload is copied once into private
+    /// storage and the descriptor is released before this function returns, so
+    /// later changes through the shared object cannot alter what a receiver
+    /// validates or reads.
+    ///
     /// # Errors
-    /// Returns [`IpcError::Io`] when the mapping fails.
+    /// Returns [`IpcError::Io`] when the mapping or copy fails.
     pub fn from_fd_readonly(fd: std::os::fd::OwnedFd, slot_bytes: usize) -> Result<Self, IpcError> {
         Self::from_fd_mode(fd, slot_bytes, false)
     }
@@ -614,6 +627,41 @@ impl Ring {
         let len = HEADER_BYTES
             .checked_add(slot_bytes)
             .ok_or_else(|| IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput)))?;
+        #[cfg(not(target_os = "linux"))]
+        if !writable {
+            use std::os::fd::AsRawFd as _;
+            let label = fd.as_raw_fd();
+            // Read the shared object once through a read-only mapping and release
+            // the descriptor. POSIX shm has no write seal on these targets, so
+            // keeping the descriptor or mapping would let the payload change.
+            // SAFETY: `label` is a live descriptor for the duration of the block;
+            // `len` is the agreed readable length; `mmap` is checked against
+            // `MAP_FAILED`, the slice covers exactly that readable mapping, and
+            // `munmap` releases that same mapping before the pointer expires.
+            let bytes = unsafe {
+                let base = mmap(ptr::null_mut(), len, PROT_READ, MAP_SHARED, label, 0);
+                if base == MAP_FAILED || base.is_null() {
+                    return Err(IpcError::from(io::Error::last_os_error()));
+                }
+                let copy = std::slice::from_raw_parts(base.cast::<u8>(), len).to_vec();
+                if munmap(base, len) < 0 {
+                    return Err(IpcError::from(io::Error::last_os_error()));
+                }
+                copy
+            };
+            drop(fd);
+            let mut owned = bytes.into_boxed_slice();
+            let base = owned.as_mut_ptr();
+            return Ok(Self {
+                base,
+                len,
+                fd: -1,
+                name: CString::new(format!("/inherited-{label}"))
+                    .unwrap_or_else(|_| CString::new("/inherited").unwrap_or_default()),
+                writable: false,
+                owned: Some(owned),
+            });
+        }
         let raw = fd.into_raw_fd();
         let mut ring = Self {
             base: ptr::null_mut(),
@@ -622,6 +670,7 @@ impl Ring {
             name: CString::new(format!("/inherited-{raw}"))
                 .unwrap_or_else(|_| CString::new("/inherited").unwrap_or_default()),
             writable,
+            owned: None,
         };
         // The kernel already sized the object.
         let prot = if writable {
@@ -659,11 +708,8 @@ impl Ring {
         // size, so the cast is to a valid `u8` span of that length.
         self.base = base.cast::<u8>();
         if self.writable {
-            // SAFETY: the mapping is writable and at least `HEADER_BYTES` long;
-            // the header is written once, before any shared reader exists.
-            unsafe {
-                self.base.write_bytes(0, HEADER_BYTES);
-            }
+            // `write_header` writes a full `HEADER_BYTES` snapshot including
+            // zeroed damage entries, once before any shared reader exists.
             self.write_header(&FrameMeta {
                 frame: 0,
                 nav: 0,
@@ -723,7 +769,12 @@ impl Ring {
     }
 
     /// Writes frame metadata into the shared-memory ring header.
+    ///
+    /// A read-only ring ignores the write.
     pub fn write_header(&self, meta: &FrameMeta) {
+        if !self.writable {
+            return;
+        }
         let mut header = [0_u8; HEADER_BYTES];
         header[0..4].copy_from_slice(&MAGIC.to_le_bytes());
         header[4..8].copy_from_slice(&VERSION.to_le_bytes());
@@ -752,18 +803,24 @@ impl Ring {
         }
     }
 
+    /// Copies the raw shared header bytes into local memory.
+    fn header_snapshot(&self) -> [u8; HEADER_BYTES] {
+        let mut header = [0_u8; HEADER_BYTES];
+        // SAFETY: the mapping is at least `HEADER_BYTES` long, and `header` is
+        // exactly that size. All readers validate the local snapshot so
+        // concurrent mutation by the peer cannot invalidate checks.
+        unsafe {
+            ptr::copy_nonoverlapping(self.base, header.as_mut_ptr(), HEADER_BYTES);
+        }
+        header
+    }
+
     /// Copies the frame header once into local memory and validates every field.
     ///
     /// # Errors
     /// Returns [`IpcError::Wire`] when any field is invalid or inconsistent.
     pub fn read_header(&self) -> Result<FrameMeta, IpcError> {
-        let mut header = [0_u8; HEADER_BYTES];
-        // SAFETY: the mapping is at least `HEADER_BYTES` long, and `header` is
-        // exactly that size. All validation below runs on this local snapshot
-        // so concurrent mutation by the peer cannot invalidate checks.
-        unsafe {
-            ptr::copy_nonoverlapping(self.base, header.as_mut_ptr(), HEADER_BYTES);
-        }
+        let header = self.header_snapshot();
         let invalid = || IpcError::Wire(ae_ipc_schema::WireError::InvalidDomainValue);
         let word = |at: usize| {
             u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
@@ -915,13 +972,15 @@ impl Ring {
         Ok(copied)
     }
     fn release(&mut self, close_fd: bool) {
-        // SAFETY: `base` (when non-null) came from `mmap` with exactly `len`
-        // bytes, and `fd` (when non-negative and `close_fd` is set) is the
-        // live ring descriptor owned by this `Ring`. Each is reset after
-        // release so it is freed at most once.
+        // SAFETY: `base` (when non-null and not backed by `owned`) came from
+        // `mmap` with exactly `len` bytes, and `fd` (when non-negative and
+        // `close_fd` is set) is the live ring descriptor owned by this `Ring`.
+        // Each is reset after release so it is freed at most once.
         unsafe {
             if !self.base.is_null() {
-                munmap(self.base.cast::<c_void>(), self.len);
+                if self.owned.is_none() {
+                    munmap(self.base.cast::<c_void>(), self.len);
+                }
                 self.base = ptr::null_mut();
             }
             if close_fd && self.fd >= 0 {
@@ -929,6 +988,7 @@ impl Ring {
                 self.fd = -1;
             }
         }
+        self.owned = None;
     }
 }
 
@@ -1024,6 +1084,49 @@ mod tests {
     }
 
     #[test]
+    fn write_header_is_a_noop_for_readonly_rings() -> Result<(), Box<dyn std::error::Error>> {
+        fn header_bytes(ring: &Ring) -> Vec<u8> {
+            ring.header_snapshot().to_vec()
+        }
+
+        let meta = FrameMeta {
+            frame: 7,
+            nav: 11,
+            copied: 4,
+            damage: vec![Rect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+            stride: 8,
+            width: 2,
+            height: 1,
+        };
+        let writable = Ring::create("ae-hdr-rw", 8)?;
+        let before_writable = header_bytes(&writable);
+        writable.write_header(&meta);
+        assert_ne!(
+            header_bytes(&writable),
+            before_writable,
+            "writable control ring must update header bytes"
+        );
+        assert_eq!(writable.read_header()?, meta);
+
+        let readonly = Ring::create_readonly("ae-hdr-ro", b"payload")?;
+        let before_readonly = header_bytes(&readonly);
+        let read_before = readonly.read_header()?;
+        readonly.write_header(&meta);
+        assert_eq!(
+            header_bytes(&readonly),
+            before_readonly,
+            "read-only ring write_header changed header bytes"
+        );
+        assert_eq!(readonly.read_header()?, read_before);
+        Ok(())
+    }
+
+    #[test]
     fn readonly_ring_shares_bytes_and_rejects_slot_mut() -> Result<(), Box<dyn std::error::Error>> {
         let payload = b"AEFB-readonly-test";
         let mut ring = Ring::create_readonly("ae-ro", payload)?;
@@ -1040,6 +1143,40 @@ mod tests {
         let mut peer = Ring::from_fd_readonly(owned, payload.len())?;
         peer.check_magic()?;
         assert!(peer.slot_mut().is_err());
+        assert_eq!(&peer.slot()[..payload.len()], payload);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn adopted_readonly_ring_copies_the_payload_before_reading()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = b"private-readonly-snapshot";
+        let mut source = Ring::create("ae-copy", payload.len())?;
+        source.slot_mut()?[..payload.len()].copy_from_slice(payload);
+        let (mut sender, mut receiver) = crate::channel_pair()?;
+        let len = u32::try_from(payload.len())?;
+        sender.send_with_fd(
+            &ae_ipc_schema::KernelToRenderer::AttachFonts { bytes: len },
+            source.raw_fd(),
+        )?;
+        let _ = receiver.recv()?;
+        let owned = receiver.take_fd().ok_or("missing received fd")?;
+        let peer = Ring::from_fd_readonly(owned, payload.len())?;
+        assert_eq!(&peer.slot()[..payload.len()], payload);
+        // Mutating the shared object after adoption must not change the
+        // receiver's validated bytes.
+        source.slot_mut()?[0] ^= 0xff;
+        assert_eq!(&peer.slot()[..payload.len()], payload);
+        peer.write_header(&FrameMeta {
+            frame: 1,
+            nav: 1,
+            copied: 0,
+            damage: Vec::new(),
+            stride: 4,
+            width: 1,
+            height: 1,
+        });
         assert_eq!(&peer.slot()[..payload.len()], payload);
         Ok(())
     }

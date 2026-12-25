@@ -627,6 +627,16 @@ fn sample_multi_gradient(
                 (nx * nx + ny * ny).sqrt()
             }
         }
+        crate::scene::GradientKind::TwoCircle {
+            transform,
+            start,
+            end,
+        } => {
+            let Some(t) = two_circle_offset(transform, start, end, x, y) else {
+                return LinearColor::TRANSPARENT;
+            };
+            t
+        }
         crate::scene::GradientKind::Conic { cx, cy, angle_rad } => {
             let raw = (x - cx).atan2(-(y - cy)) - angle_rad;
             raw.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU
@@ -663,6 +673,44 @@ fn sample_multi_gradient(
         1.0
     };
     interpolate_gradient_colors(s0.color, s1.color, local_t, space)
+}
+
+/// The offset on a two-circle gradient at device pixel `(x, y)`: the largest
+/// `t` whose circle passes through the point and has a non-negative radius, or
+/// `None` where no circle does.
+fn two_circle_offset(
+    transform: crate::geometry::AffineTransform,
+    start: [f32; 3],
+    end: [f32; 3],
+    x: f32,
+    y: f32,
+) -> Option<f32> {
+    let point = transform
+        .inverse()?
+        .transform_point(crate::geometry::Point { x, y });
+    let step = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+    let from = [point.x - start[0], point.y - start[1]];
+    // quadratic * t^2 - 2 * linear * t + constant = 0
+    let quadratic = step[0] * step[0] + step[1] * step[1] - step[2] * step[2];
+    let linear = from[0] * step[0] + from[1] * step[1] + start[2] * step[2];
+    let constant = from[0] * from[0] + from[1] * from[1] - start[2] * start[2];
+    let visible = |t: f32| start[2] + t * step[2] >= 0.0;
+    if quadratic.abs() < 1.0e-6 {
+        if linear.abs() < 1.0e-6 {
+            return None;
+        }
+        return Some(constant / (2.0 * linear)).filter(|&t| visible(t));
+    }
+    let discriminant = linear * linear - quadratic * constant;
+    if discriminant < 0.0 {
+        return None;
+    }
+    let root = discriminant.sqrt();
+    let first = (linear + root) / quadratic;
+    let second = (linear - root) / quadratic;
+    [first.max(second), first.min(second)]
+        .into_iter()
+        .find(|&t| visible(t))
 }
 
 fn interpolate_gradient_colors(

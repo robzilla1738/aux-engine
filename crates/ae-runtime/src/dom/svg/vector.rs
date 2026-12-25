@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
-use ae_css::parser::serialize_component_values;
+use ae_css::parser::{parse_component_values_str, serialize_component_values};
 use ae_css::{Rgba, Stylesheet, parse_declaration_list};
 use ae_dom::DomError;
 use ae_layout::{
@@ -334,7 +334,14 @@ pub fn svg_intrinsic_size(bytes: &[u8]) -> Option<SvgIntrinsicSize> {
     }
     let stylesheets = collect_xml_stylesheets(&doc, root_id);
     let mut arena = SvgArena::new();
-    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena)?;
+    let root_idx = push_xml_subtree(
+        &doc,
+        root_id,
+        root_id,
+        &stylesheets,
+        &mut arena,
+        &ae_style::CustomProperties::new(),
+    )?;
     let attr_pairs: Vec<(&str, &str)> = arena.nodes[root_idx]
         .attrs
         .iter()
@@ -360,6 +367,32 @@ pub fn svg_intrinsic_size(bytes: &[u8]) -> Option<SvgIntrinsicSize> {
         height,
         aspect_ratio,
     })
+}
+
+/// Custom properties `var(--colorN)` for an OpenType `SVG ` glyph's `CPAL`
+/// palette entries.
+///
+/// Spec: OpenType `SVG ` — an SVG glyph document may reference `--color0`,
+/// `--color1`, ... which stand for the selected `CPAL` palette colors.
+fn palette_variables(palette: &[[u8; 4]]) -> ae_style::CustomProperties {
+    palette
+        .iter()
+        .enumerate()
+        .map(|(index, [red, green, blue, alpha])| {
+            let value = if *alpha == 255 {
+                format!("rgb({red}, {green}, {blue})")
+            } else {
+                format!(
+                    "rgba({red}, {green}, {blue}, {:.6})",
+                    f64::from(*alpha) / 255.0
+                )
+            };
+            (
+                format!("--color{index}"),
+                parse_component_values_str(&value),
+            )
+        })
+        .collect()
 }
 
 /// Decodes and converts standalone `.svg` image bytes into target pixel dimensions and [`SvgDraw`]s.
@@ -423,7 +456,14 @@ pub fn rasterizable_svg_image(
 
     let stylesheets = collect_xml_stylesheets(&doc, root_id);
     let mut arena = SvgArena::new();
-    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena)?;
+    let root_idx = push_xml_subtree(
+        &doc,
+        root_id,
+        root_id,
+        &stylesheets,
+        &mut arena,
+        &ae_style::CustomProperties::new(),
+    )?;
     for node in arena.nodes.iter_mut().filter(|node| node.name == "image") {
         let size = node
             .attrs
@@ -781,6 +821,161 @@ fn spatial_crop(
     (rect[2] > 0 && rect[3] > 0).then_some(rect)
 }
 
+/// A rectangle of an OpenType `SVG ` glyph's coordinate system, in font design
+/// units with `y` down from the glyph origin, and the pixels it is drawn into.
+#[derive(Debug, Clone, Copy)]
+pub struct SvgGlyphRegion {
+    /// Left edge.
+    pub x: f64,
+    /// Top edge.
+    pub y: f64,
+    /// Width in font units.
+    pub width: f64,
+    /// Height in font units.
+    pub height: f64,
+    /// Width and height of the raster.
+    pub pixels: (u32, u32),
+}
+
+/// Elements that draw nothing themselves and are drawn through references.
+const SVG_RESOURCE_ELEMENTS: &[&str] = &[
+    "clipPath",
+    "defs",
+    "linearGradient",
+    "marker",
+    "mask",
+    "pattern",
+    "radialGradient",
+    "style",
+    "symbol",
+];
+
+/// The draws of the element `glyph<glyph_id>` of an OpenType `SVG ` document
+/// that fall in `region`, or `None` when the document has no such element.
+///
+/// Spec: OpenType `SVG ` (glyph identifiers, coordinate systems and glyph
+/// metrics): the initial viewport is the em square of `units_per_em` design
+/// units with its origin at the glyph origin, a root `viewBox` maps onto it,
+/// and only the glyph's own element and what it references are drawn.
+#[must_use]
+pub fn svg_glyph_draws(
+    bytes: &[u8],
+    glyph_id: u32,
+    units_per_em: u16,
+    region: SvgGlyphRegion,
+    current_color: Rgba,
+    palette: &[[u8; 4]],
+) -> Option<Vec<SvgDraw>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let doc = XmlParser::parse_document(text).ok()?;
+    let root_id = doc.root_element()?;
+    if doc.element(root_id)?.name.local != "svg" {
+        return None;
+    }
+    let stylesheets = collect_xml_stylesheets(&doc, root_id);
+    let variables = palette_variables(palette);
+    let mut arena = SvgArena::new();
+    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena, &variables)?;
+    keep_only_glyph(&mut arena, root_idx, &format!("glyph{glyph_id}"))?;
+
+    // The root becomes a group that maps its `viewBox` onto the em square,
+    // inside a viewport that shows `region`.
+    let em = f64::from(units_per_em.max(1));
+    let root = &mut arena.nodes[root_idx];
+    let attr = |name: &str| {
+        root.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let to_em = attr("viewBox")
+        .and_then(ViewBox::parse)
+        .filter(|view| view.width > 0.0 && view.height > 0.0)
+        .map(|view| {
+            let (mut sx, mut sy) = (em / view.width, em / view.height);
+            if attr("preserveAspectRatio").is_none_or(|value| value.trim() != "none") {
+                sx = sx.min(sy);
+                sy = sx;
+            }
+            let dx = (em - view.width * sx) / 2.0 - view.min_x * sx;
+            let dy = (em - view.height * sy) / 2.0 - view.min_y * sy;
+            format!("matrix({sx} 0 0 {sy} {dx} {dy})")
+        });
+    "g".clone_into(&mut root.name);
+    root.attrs.retain(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "viewBox" | "width" | "height" | "x" | "y" | "preserveAspectRatio" | "transform"
+        )
+    });
+    root.attrs
+        .extend(to_em.map(|matrix| ("transform".to_owned(), matrix)));
+    let view_box = format!(
+        "{} {} {} {}",
+        region.x, region.y, region.width, region.height
+    );
+    let viewport = arena.push(
+        "svg",
+        vec![
+            ("viewBox".to_owned(), view_box),
+            ("preserveAspectRatio".to_owned(), "none".to_owned()),
+        ],
+    );
+    arena.nodes[viewport].children = vec![root_idx];
+    let (width, height) = region.pixels;
+    Some(arena.collect_draws(
+        viewport,
+        f64::from(width),
+        f64::from(height),
+        current_color,
+        &mut SvgDrawStats::default(),
+    ))
+}
+
+/// Prunes the tree under `root` to the path down to the element with `id`, that
+/// element's subtree, and the resources beside the path.
+fn keep_only_glyph(arena: &mut SvgArena, root: usize, id: &str) -> Option<()> {
+    let has_id = |node: usize| {
+        arena.nodes[node]
+            .attrs
+            .iter()
+            .any(|(key, value)| key == "id" && value == id)
+    };
+    // Depth-first, keeping the path from the root in `path`.
+    let mut path = vec![(root, 0_usize)];
+    while let Some(&(node, next)) = path.last() {
+        if has_id(node) {
+            break;
+        }
+        match arena.nodes[node].children.get(next) {
+            Some(&child) => {
+                path.last_mut()?.1 += 1;
+                path.push((child, 0));
+            }
+            None => {
+                path.pop();
+            }
+        }
+    }
+    if path.is_empty() {
+        return None;
+    }
+    for pair in path.windows(2) {
+        let (parent, on_path) = (pair[0].0, pair[1].0);
+        let children: Vec<usize> = arena.nodes[parent]
+            .children
+            .iter()
+            .copied()
+            .filter(|&child| {
+                child == on_path
+                    || SVG_RESOURCE_ELEMENTS.contains(&arena.nodes[child].name.as_str())
+            })
+            .collect();
+        arena.nodes[parent].children = children;
+    }
+    Some(())
+}
+
 /// Lightweight [`ae_style::Element`] adapter over an [`XmlDocument`] element so
 /// standalone `.svg` `<style>` blocks use the full CSS Selectors 4 matcher.
 ///
@@ -937,6 +1132,7 @@ type SvgDeclPairs = Vec<(String, String)>;
 fn collect_matched_svg_style_decls(
     el: &XmlSvgElement<'_>,
     stylesheets: &[Arc<Stylesheet>],
+    variables: &ae_style::CustomProperties,
 ) -> (SvgDeclPairs, SvgDeclPairs) {
     let mut important = Vec::new();
     let mut normal = Vec::new();
@@ -964,7 +1160,10 @@ fn collect_matched_svg_style_decls(
                 continue;
             };
             for (decl_idx, decl) in rule.declarations.iter().enumerate() {
-                if !validate_declaration_value(&decl.name, &decl.value) {
+                let Ok(value) = ae_style::substitute_var(&decl.value, variables) else {
+                    continue;
+                };
+                if !validate_declaration_value(&decl.name, &value) {
                     continue;
                 }
                 let entry = (
@@ -973,7 +1172,7 @@ fn collect_matched_svg_style_decls(
                     rule.source_order,
                     decl_idx,
                     decl.name.to_ascii_lowercase(),
-                    serialize_component_values(&decl.value),
+                    serialize_component_values(&value),
                 );
                 if decl.important {
                     important.push(entry);
@@ -1000,8 +1199,9 @@ fn push_xml_subtree(
     root_id: usize,
     stylesheets: &[Arc<Stylesheet>],
     arena: &mut SvgArena,
+    variables: &ae_style::CustomProperties,
 ) -> Option<usize> {
-    let root = push_xml_element(doc, node_id, root_id, stylesheets, arena)?;
+    let root = push_xml_element(doc, node_id, root_id, stylesheets, arena, variables)?;
     // Each entry is a copied element and the children it has left, in order.
     let mut open = vec![(root, doc.children(node_id).iter())];
     while let Some((parent, children)) = open.last_mut() {
@@ -1010,7 +1210,7 @@ fn push_xml_subtree(
             open.pop();
             continue;
         };
-        if let Some(index) = push_xml_element(doc, child, root_id, stylesheets, arena) {
+        if let Some(index) = push_xml_element(doc, child, root_id, stylesheets, arena, variables) {
             arena.nodes[parent].children.push(index);
             open.push((index, doc.children(child).iter()));
         }
@@ -1025,6 +1225,7 @@ fn push_xml_element(
     root_id: usize,
     stylesheets: &[Arc<Stylesheet>],
     arena: &mut SvgArena,
+    variables: &ae_style::CustomProperties,
 ) -> Option<usize> {
     let el = doc.element(node_id)?;
     if !arena.admits() {
@@ -1042,12 +1243,15 @@ fn push_xml_element(
         .find(|attr| attr.name.local == "style" && attr.name.namespace.is_none())
     {
         for decl in parse_declaration_list(&style_attr.value).into_iter().rev() {
-            if !validate_declaration_value(&decl.name, &decl.value) {
+            let Ok(value) = ae_style::substitute_var(&decl.value, variables) else {
+                continue;
+            };
+            if !validate_declaration_value(&decl.name, &value) {
                 continue;
             }
             let pair = (
                 decl.name.to_ascii_lowercase(),
-                serialize_component_values(&decl.value),
+                serialize_component_values(&value),
             );
             if decl.important {
                 inline_important.push(pair);
@@ -1064,7 +1268,7 @@ fn push_xml_element(
             id: node_id,
             root_id,
         };
-        collect_matched_svg_style_decls(&xml_el, stylesheets)
+        collect_matched_svg_style_decls(&xml_el, stylesheets, variables)
     };
     let declarations = [
         inline_important,
@@ -1088,7 +1292,16 @@ fn push_xml_element(
         } else {
             attr.name.local.clone()
         };
-        attrs.push((key, attr.value.clone()));
+        let mut value = attr.value.clone();
+        let css_attribute =
+            attr.name.local == "style" || SVG_CSS_PROPERTIES.contains(&attr.name.local.as_str());
+        if css_attribute && value.contains("var(") {
+            let tokens = parse_component_values_str(&value);
+            if let Ok(substituted) = ae_style::substitute_var(&tokens, variables) {
+                value = serialize_component_values(&substituted);
+            }
+        }
+        attrs.push((key, value));
     }
     Some(arena.push(el.name.local.as_str(), attrs))
 }
@@ -1691,5 +1904,44 @@ mod tests {
                 aspect_ratio: Some(2.0),
             })
         );
+    }
+
+    /// Spec: OpenType `SVG ` glyphs — `var(--colorN)` resolves from the
+    /// selected `CPAL` palette, with the `var()` fallback when absent.
+    #[test]
+    fn svg_glyph_palette_variables_resolve_cpal_entries() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use super::{SvgGlyphRegion, svg_glyph_draws};
+        use ae_css::Rgba;
+        let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g id="glyph34"><rect x="10" y="10" width="20" height="20" fill="var(--color1)"/><rect x="40" y="10" width="20" height="20" fill="var(--color9, #00ff00)"/></g></svg>"#;
+        let draws = svg_glyph_draws(
+            bytes,
+            34,
+            100,
+            SvgGlyphRegion {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+                pixels: (100, 100),
+            },
+            Rgba::BLACK,
+            &[[255, 0, 0, 255], [0, 0, 255, 255]],
+        )
+        .ok_or("missing draws")?;
+        let colors: Vec<[u8; 4]> = draws
+            .iter()
+            .filter_map(|draw| match draw {
+                ae_layout::SvgDraw::Path(path) => {
+                    path.fill.as_ref().map(|(paint, _, _)| match paint {
+                        ae_layout::SvgPaint::Solid(color) => color.to_u8_rgba(),
+                        ae_layout::SvgPaint::Linear(_) => [0, 0, 0, 0],
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(colors, vec![[0, 0, 255, 255], [0, 255, 0, 255]]);
+        Ok(())
     }
 }

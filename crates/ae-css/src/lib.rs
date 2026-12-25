@@ -16,6 +16,7 @@ pub mod counter_style;
 pub mod display;
 pub mod filter;
 pub mod font_face;
+pub mod font_feature_values;
 pub mod media;
 pub mod parser;
 pub mod property;
@@ -97,6 +98,7 @@ pub use font_face::{
     FontFaceStretch, FontFaceStyle, FontFaceWeight, FontObliqueRange, UnicodeRange,
     parse_font_face_descriptors, parse_unicode_range, parse_unicode_range_values,
 };
+pub use font_feature_values::{FeatureValueBlock, FontFeatureValuesRule};
 
 pub use media::{
     Kleene, MediaComparison, MediaCondition, MediaEnvironment, MediaFeature, MediaQuery,

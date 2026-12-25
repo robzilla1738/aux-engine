@@ -9,9 +9,10 @@ use std::sync::Arc;
 use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
 use ae_css::stylesheet::Stylesheet;
+use ae_css::values::RootFontMetrics;
 use ae_dom::{Document, DomError, PartAssignments, SlotAssignments};
-use ae_style::StyleResolver;
 use ae_style::resolver::{PartStyle, SlotStyle};
+use ae_style::{ComputedStyle, FontMetricsProvider, StyleResolver};
 
 use super::element::{DomElement, FactCache};
 use super::{KeptStyles, RenderTree, StyleBuilder, StyleMap};
@@ -45,6 +46,14 @@ pub struct ScopedBuildOptions {
     /// samples this same timeline inside the cascade); callers that want a
     /// frozen origin leave the default.
     pub animation_time_ms: f64,
+    /// Measured root font metric ratios for `rex`, `rcap`, `rch`, and `ric`
+    /// resolved during the cascade. `None` keeps the CSS initial fallback ratios.
+    ///
+    /// Spec: CSS Values 4 §6.1.1.
+    pub root_metrics: Option<RootFontMetrics>,
+    /// Measured element font metrics for `ex`/`cap`/`ch`/`ic` in cascade
+    /// `font-size`. `None` keeps the CSS initial fallback ratios.
+    pub font_metrics: Option<Arc<dyn FontMetricsProvider>>,
 }
 
 /// Resolvers one page's cascades hand on to the next.
@@ -60,9 +69,88 @@ pub struct CascadeCache {
     scopes: HashMap<Option<NodeSlot>, StyleResolver>,
     /// What finishing the last cascade kept.
     finished: KeptStyles,
+    /// Whether the last full cascade saw any shadow roots.
+    has_shadow_roots: bool,
+    /// Whether the last full cascade suppressed `:visited`.
+    last_suppress_visited: bool,
+}
+
+fn same_font_metrics(
+    resolver: Option<&Arc<dyn FontMetricsProvider>>,
+    requested: Option<&Arc<dyn FontMetricsProvider>>,
+) -> bool {
+    match (resolver, requested) {
+        (None, None) => true,
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        _ => false,
+    }
 }
 
 impl CascadeCache {
+    pub(crate) const fn has_shadow_roots(&self) -> bool {
+        self.has_shadow_roots
+    }
+
+    pub(crate) const fn last_suppress_visited(&self) -> bool {
+        self.last_suppress_visited
+    }
+
+    pub(crate) fn matches_doc_scope(
+        &self,
+        sheets: &[Arc<Stylesheet>],
+        media: &MediaEnvironment,
+        animation_time_ms: f64,
+        root_metrics: Option<RootFontMetrics>,
+        font_metrics: Option<&Arc<dyn FontMetricsProvider>>,
+    ) -> bool {
+        if !animation_time_ms.is_finite() || animation_time_ms < 0.0 {
+            return false;
+        }
+        self.scopes.get(&None).is_some_and(|resolver| {
+            resolver.built_from(sheets, media)
+                && resolver
+                    .animation_time_ms()
+                    .total_cmp(&animation_time_ms)
+                    .is_eq()
+                && resolver.root_font_metrics() == root_metrics
+                && same_font_metrics(resolver.font_metrics_provider(), font_metrics)
+        })
+    }
+
+    /// Whether the cached document resolver was built from these sheets,
+    /// media, and root font metrics, independent of the animation clock.
+    pub(crate) fn matches_doc_sheets(
+        &self,
+        sheets: &[Arc<Stylesheet>],
+        media: &MediaEnvironment,
+        root_metrics: Option<RootFontMetrics>,
+        font_metrics: Option<&Arc<dyn FontMetricsProvider>>,
+    ) -> bool {
+        self.scopes.get(&None).is_some_and(|resolver| {
+            resolver.built_from(sheets, media)
+                && resolver.root_font_metrics() == root_metrics
+                && same_font_metrics(resolver.font_metrics_provider(), font_metrics)
+        })
+    }
+
+    pub(crate) fn take_matching(
+        &mut self,
+        host: Option<NodeSlot>,
+        sheets: &[Arc<Stylesheet>],
+        media: &MediaEnvironment,
+    ) -> Option<StyleResolver> {
+        let matches = self
+            .scopes
+            .get(&host)
+            .is_some_and(|resolver| resolver.built_from(sheets, media));
+        matches.then(|| self.scopes.remove(&host)).flatten()
+    }
+
+    pub(crate) fn restore(&mut self, host: Option<NodeSlot>, mut resolver: StyleResolver) {
+        resolver.finish_pass();
+        self.scopes.insert(host, resolver);
+    }
+
     /// Takes the resolver kept for `host`, or builds one, for this cascade.
     fn take(
         &mut self,
@@ -70,12 +158,16 @@ impl CascadeCache {
         sheets: &[Arc<Stylesheet>],
         media: &MediaEnvironment,
         animation_time_ms: f64,
+        root_metrics: Option<RootFontMetrics>,
+        font_metrics: Option<Arc<dyn FontMetricsProvider>>,
     ) -> StyleResolver {
         let mut resolver = match self.scopes.remove(&host) {
             Some(kept) if kept.built_from(sheets, media) => kept,
             replaced => StyleResolver::with_reuse(sheets, media.clone(), replaced.as_ref()),
         };
         resolver.set_animation_time_ms(animation_time_ms);
+        resolver.set_root_font_metrics(root_metrics);
+        resolver.set_font_metrics_provider(font_metrics);
         resolver
     }
 
@@ -152,6 +244,8 @@ impl RenderTree {
             suppress_visited,
             container_boxes,
             animation_time_ms,
+            root_metrics,
+            font_metrics,
         } = options;
         let cache = FactCache::with_options(
             SlotAssignments::collect(document, document.root())?,
@@ -161,8 +255,17 @@ impl RenderTree {
         let part_assignments = PartAssignments::collect(document, document.root())?;
         let element = |node| DomElement::new(document, &cache, node);
         let mut builder = StyleBuilder::default();
-        let mut scopes =
-            HashMap::from([(None, reuse.take(None, sheets, media, animation_time_ms))]);
+        let mut scopes = HashMap::from([(
+            None,
+            reuse.take(
+                None,
+                sheets,
+                media,
+                animation_time_ms,
+                root_metrics,
+                font_metrics.clone(),
+            ),
+        )]);
         document.visit_shadow_including_elements(|node, host| {
             let slot = cache.assignments.assigned_slot(node);
             // Keep the current resolver mutable while consulting the
@@ -207,7 +310,14 @@ impl RenderTree {
             }
             let inner = document.shadow_root_for_rendering(node)?.map(|_| {
                 let sheets: &[_] = shadow_sheets.get(&node).map_or(&[], Vec::as_slice);
-                let mut tree = reuse.take(Some(node), sheets, media, animation_time_ms);
+                let mut tree = reuse.take(
+                    Some(node),
+                    sheets,
+                    media,
+                    animation_time_ms,
+                    root_metrics,
+                    font_metrics.clone(),
+                );
                 tree.set_font_scope(format!("__ae_ff_{}_", node.index()));
                 tree.inherit_names_from(&outer);
                 tree
@@ -231,8 +341,60 @@ impl RenderTree {
             }
             Ok(())
         })?;
+        let has_shadow_roots = !shadow_sheets.is_empty() || scopes.len() > 1;
         reuse.keep(scopes);
+        reuse.has_shadow_roots = has_shadow_roots;
+        reuse.last_suppress_visited = suppress_visited;
         builder.map.assignments = cache.assignments.into_assigned_nodes();
         Ok(builder.finish(document, &mut reuse.finished))
+    }
+
+    /// Resolves the document element's own computed style without cascading
+    /// descendants. Used to measure the root font metrics that feed
+    /// `rex`/`rcap`/`rch`/`ric` resolution in the subsequent full cascade.
+    ///
+    /// # Errors
+    /// Returns a DOM error if the tree contains a stale or inconsistent link.
+    pub fn resolve_root_style(
+        document: &Document,
+        sheets: &[Arc<Stylesheet>],
+        media: &MediaEnvironment,
+        options: ScopedBuildOptions,
+        reuse: &mut CascadeCache,
+    ) -> Result<Option<Arc<ComputedStyle>>, DomError> {
+        let mut cursor = document.first_child(document.root())?;
+        let mut root_slot = None;
+        while let Some(node) = cursor {
+            if document.node_type(node)? == 1 {
+                root_slot = Some(node);
+                break;
+            }
+            cursor = document.next_sibling(node)?;
+        }
+        let Some(root_slot) = root_slot else {
+            return Ok(None);
+        };
+        let cache = FactCache::with_options(
+            SlotAssignments::collect(document, document.root())?,
+            options.suppress_visited,
+            options.container_boxes,
+        );
+        let previous = reuse
+            .scopes
+            .get(&None)
+            .filter(|resolver| resolver.built_from(sheets, media));
+        let cold = previous.is_none();
+        let mut resolver = StyleResolver::with_reuse(sheets, media.clone(), previous);
+        resolver.set_animation_time_ms(options.animation_time_ms);
+        resolver.set_font_metrics_provider(options.font_metrics.clone());
+        let element = DomElement::new(document, &cache, root_slot);
+        let styles =
+            resolver.resolve_with_ancestors(&element, None, None, None, &[], &[], &|_| None);
+        if cold {
+            // Let the immediately following full cascade continue from this
+            // resolver's compiled sheet index instead of compiling it twice.
+            reuse.scopes.insert(None, resolver);
+        }
+        Ok(Some(styles.element))
     }
 }

@@ -915,6 +915,7 @@ impl RuntimeDomHost {
             .cssom_sheet_overrides
             .insert((index, slot), css_text.to_owned());
         if index == 0 {
+            shared.sync_deltas();
             shared.record_delta(ae_dom::DomDelta::StyleSheetChanged {
                 owner: slot,
                 old_css_text,
@@ -962,6 +963,7 @@ impl RuntimeDomHost {
                 .map_or(0, |v| v.len())
         };
         if index == 0 {
+            shared.sync_deltas();
             shared.record_delta(ae_dom::DomDelta::AdoptedSheetsChanged {
                 shadow_host: scope,
                 old_count,

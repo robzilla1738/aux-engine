@@ -59,6 +59,7 @@ pub(in crate::builder) fn resolve_box_shadows(computed: &ComputedStyle) -> Vec<B
         line_height: font_size * 1.2,
         root_line_height: root_font_size * 1.2,
         percentage_basis: None,
+        root_metrics: computed.root_metrics().unwrap_or_default(),
         ..ae_css::ValueContext::default()
     };
     let current = computed.current_color();

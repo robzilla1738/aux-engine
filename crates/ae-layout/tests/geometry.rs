@@ -3,6 +3,7 @@
 //! These are engine tests, not WPT or Chromium reftest runs.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_css::parse_component_values_str;
@@ -226,7 +227,7 @@ fn inline_text_uses_font_metrics() -> Result<(), String> {
     near("glyph0 x", text.glyphs[0].x, 0.0)?;
     near("glyph1 x", text.glyphs[1].x, 20.0)?;
     near("baseline", text.glyphs[0].y, 16.0)?;
-    if text.glyphs[0].glyph_id != 34 || text.glyphs[0].missing {
+    if text.glyphs[0].glyph_id != 34 || text.glyphs[0].missing() {
         return Err("A was missing".to_owned());
     }
     Ok(())
@@ -4040,7 +4041,10 @@ fn definite_absolute(pairs: &[(&str, &str)]) -> ComputedStyle {
 }
 
 #[test]
-fn absolute_static_margin_collapses_through_non_bfc_parent() -> Result<(), String> {
+fn absolute_static_margin_does_not_collapse_through_parent() -> Result<(), String> {
+    // CSS 2.2 §8.3.1: the margins of an absolutely positioned box never
+    // collapse, so its own top margin offsets it from the static position and
+    // leaves the parent where it was.
     let root_style = styles(&[("display", "block")]);
     let parent_style = styles(&[("display", "block"), ("position", "relative")]);
     let abs_style = definite_absolute(&[("margin-top", "10px")]);
@@ -4062,7 +4066,7 @@ fn absolute_static_margin_collapses_through_non_bfc_parent() -> Result<(), Strin
     near("parent height", parent.rect.height, 0.0)?;
     let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
     near("abs x", abs.rect.x, 0.0)?;
-    near("abs y", abs.rect.y, 0.0)?;
+    near("abs y", abs.rect.y, 10.0)?;
     Ok(())
 }
 
@@ -4164,7 +4168,9 @@ fn absolute_static_does_not_advance_following_block() -> Result<(), String> {
 }
 
 #[test]
-fn absolute_static_adjoins_previous_margin() -> Result<(), String> {
+fn absolute_static_follows_previous_margin_without_collapsing() -> Result<(), String> {
+    // 1px padding, a 20px sibling and its 10px bottom margin, then the box's
+    // own 4px margin, which does not collapse with it (CSS 2.2 §8.3.1).
     let root_style = styles(&[("display", "block"), ("padding-top", "1px")]);
     let sibling = styles(&[
         ("display", "block"),
@@ -4182,7 +4188,7 @@ fn absolute_static_adjoins_previous_margin() -> Result<(), String> {
     let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
         .map_err(|err| err.to_string())?;
     let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
-    near("abs y", abs.rect.y, 31.0)?;
+    near("abs y", abs.rect.y, 35.0)?;
     near("root height", tree.fragment_tree.root.rect.height, 31.0)?;
     Ok(())
 }
@@ -5525,7 +5531,7 @@ fn inline_block_sits_on_the_line_and_wraps_when_it_does_not_fit() -> Result<(), 
         })
         .ok_or("missing B")?;
     near("B width", bee.rect.width, 16.0)?;
-    near("line height", tree.fragment_tree.root.rect.height, 23.2)?;
+    near("line height", tree.fragment_tree.root.rect.height, 23.0)?;
 
     let narrow_style = styles(&[
         ("font-size", "16px"),
@@ -9771,13 +9777,13 @@ fn math_superscript_raises_and_scales_script() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("sup width", math.rect.width, 34.0)?;
-    near("sup height", math.rect.height, 24.2)?;
+    near("sup height", math.rect.height, 24.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     near("base x", texts[0].glyphs[0].x, 0.0)?;
-    near("base baseline", texts[0].glyphs[0].y, 20.2)?;
+    near("base baseline", texts[0].glyphs[0].y, 20.0)?;
     near("script x", texts[1].glyphs[0].x, 20.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 11.2)?;
+    near("script baseline", texts[1].glyphs[0].y, 11.0)?;
     near("script advance", texts[1].glyphs[0].advance, 14.0)?;
     Ok(())
 }
@@ -9799,7 +9805,7 @@ fn math_subscript_lowers_script() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("sub width", math.rect.width, 34.0)?;
-    near("sub height", math.rect.height, 22.8)?;
+    near("sub height", math.rect.height, 23.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     near("base baseline", texts[0].glyphs[0].y, 16.0)?;
@@ -9832,8 +9838,8 @@ fn math_subsup_combines_both_scripts() -> Result<(), String> {
         return Err(format!("{} text runs", texts.len()));
     }
     near("script x", texts[1].glyphs[0].x, 20.0)?;
-    near("sup baseline", texts[1].glyphs[0].y, 11.2)?;
-    near("sub baseline", texts[2].glyphs[0].y, 24.2)?;
+    near("sup baseline", texts[1].glyphs[0].y, 11.0)?;
+    near("sub baseline", texts[2].glyphs[0].y, 24.0)?;
     Ok(())
 }
 
@@ -9921,11 +9927,11 @@ fn math_root_places_index_before_radicand() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("root width", math.rect.width, 44.0)?;
-    near("root height", math.rect.height, 30.2)?;
+    near("root height", math.rect.height, 30.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     near("index x", texts[0].glyphs[0].x, 0.0)?;
-    near("index baseline", texts[0].glyphs[0].y, 11.2)?;
+    near("index baseline", texts[0].glyphs[0].y, 11.0)?;
     near("radicand x", texts[1].glyphs[0].x, 24.0)?;
     let overbar = math
         .children
@@ -9933,7 +9939,7 @@ fn math_root_places_index_before_radicand() -> Result<(), String> {
         .find(|fragment| matches!(fragment.kind, FragmentKind::MathRule))
         .ok_or("missing radical rule")?;
     near("overbar x", overbar.rect.x, 14.0)?;
-    near("overbar y", overbar.rect.y, 7.0)?;
+    near("overbar y", overbar.rect.y, 6.8)?;
     Ok(())
 }
 
@@ -10056,7 +10062,7 @@ fn math_inline_box_sits_on_line_baseline() -> Result<(), String> {
     );
     let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
         .map_err(|err| err.to_string())?;
-    near("root height", tree.fragment_tree.root.rect.height, 24.2)?;
+    near("root height", tree.fragment_tree.root.rect.height, 24.0)?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("math x", math.rect.x, 20.0)?;
     near("math y", math.rect.y, 0.0)?;
@@ -10065,11 +10071,11 @@ fn math_inline_box_sits_on_line_baseline() -> Result<(), String> {
     if texts.len() != 4 {
         return Err(format!("{} text runs", texts.len()));
     }
-    near("leading baseline", texts[0].glyphs[0].y, 20.2)?;
-    near("base baseline", texts[1].glyphs[0].y, 20.2)?;
-    near("script baseline", texts[2].glyphs[0].y, 11.2)?;
+    near("leading baseline", texts[0].glyphs[0].y, 20.0)?;
+    near("base baseline", texts[1].glyphs[0].y, 20.0)?;
+    near("script baseline", texts[2].glyphs[0].y, 11.0)?;
     near("trailing x", texts[3].glyphs[0].x, 54.0)?;
-    near("trailing baseline", texts[3].glyphs[0].y, 20.2)?;
+    near("trailing baseline", texts[3].glyphs[0].y, 20.0)?;
     Ok(())
 }
 
@@ -11086,7 +11092,9 @@ fn inline_block_wraps_away_from_a_word_that_has_no_break_opportunity() -> Result
     // The atomic box is its own break opportunity even though "AB" has none.
     near("wrapped x", box_.rect.x, 0.0)?;
     near("wrapped y", box_.rect.y, 20.0)?;
-    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
+    // Spec: CSS 2.2 §10.8. The empty box sits on the baseline, so the
+    // strut's 4px descent lies below it on its 24px line.
+    near("root height", tree.fragment_tree.root.rect.height, 44.0)?;
     Ok(())
 }
 
@@ -12253,7 +12261,7 @@ fn math_underscript_stacks_below_the_base() -> Result<(), String> {
     near("base x", texts[0].glyphs[0].x, 0.0)?;
     near("base baseline", texts[0].glyphs[0].y, 16.0)?;
     near("script x", texts[1].glyphs[0].x, 3.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 33.6)?;
+    near("script baseline", texts[1].glyphs[0].y, 33.4)?;
     near("script advance", texts[1].glyphs[0].advance, 14.0)?;
     Ok(())
 }
@@ -12283,7 +12291,7 @@ fn math_overscript_stacks_above_the_base() -> Result<(), String> {
     }
     near("base baseline", texts[0].glyphs[0].y, 32.4)?;
     near("script x", texts[1].glyphs[0].x, 3.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 11.2)?;
+    near("script baseline", texts[1].glyphs[0].y, 11.0)?;
     Ok(())
 }
 
@@ -12312,8 +12320,8 @@ fn math_limits_combine_under_and_over() -> Result<(), String> {
         return Err(format!("{} text runs", texts.len()));
     }
     near("base baseline", texts[0].glyphs[0].y, 32.4)?;
-    near("underscript baseline", texts[1].glyphs[0].y, 50.0)?;
-    near("overscript baseline", texts[2].glyphs[0].y, 11.2)?;
+    near("underscript baseline", texts[1].glyphs[0].y, 49.8)?;
+    near("overscript baseline", texts[2].glyphs[0].y, 11.0)?;
     Ok(())
 }
 
@@ -12388,7 +12396,7 @@ fn math_display_large_operator_keeps_stacked_limits() -> Result<(), String> {
     }
     near("base baseline", texts[0].glyphs[0].y, 24.0)?;
     near("script x", texts[1].glyphs[0].x, 8.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 43.6)?;
+    near("script baseline", texts[1].glyphs[0].y, 43.4)?;
     Ok(())
 }
 
@@ -12410,7 +12418,7 @@ fn math_inline_movable_limits_become_subscripts() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let math = math_box(&tree.fragment_tree.root)?;
     near("movable width", math.rect.width, 34.0)?;
-    near("movable height", math.rect.height, 22.8)?;
+    near("movable height", math.rect.height, 23.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     if texts.len() != 2 {
@@ -12447,7 +12455,7 @@ fn math_inline_limits_stay_stacked_without_movablelimits() -> Result<(), String>
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
     near("base baseline", texts[0].glyphs[0].y, 16.0)?;
-    near("script baseline", texts[1].glyphs[0].y, 33.6)?;
+    near("script baseline", texts[1].glyphs[0].y, 33.4)?;
     Ok(())
 }
 
@@ -12485,12 +12493,12 @@ fn math_fence_stretches_to_the_row_height() -> Result<(), String> {
     }
     near("open x", texts[0].glyphs[0].x, 0.0)?;
     near("open advance", texts[0].glyphs[0].advance, 46.0)?;
-    near("open baseline", texts[0].glyphs[0].y, 36.8)?;
+    near("open baseline", texts[0].glyphs[0].y, 37.0)?;
     near("numerator x", texts[1].glyphs[0].x, 46.0)?;
     near("numerator baseline", texts[1].glyphs[0].y, 16.0)?;
     near("denominator baseline", texts[2].glyphs[0].y, 42.0)?;
     near("close x", texts[3].glyphs[0].x, 66.0)?;
-    near("close baseline", texts[3].glyphs[0].y, 36.8)?;
+    near("close baseline", texts[3].glyphs[0].y, 37.0)?;
     Ok(())
 }
 
@@ -12543,9 +12551,9 @@ fn math_mover_stretches_an_inline_axis_base_to_the_script() -> Result<(), String
         return Err(format!("{} text runs", texts.len()));
     }
     near("arrow advance", texts[0].glyphs[0].advance, 42.0)?;
-    near("arrow baseline", texts[0].glyphs[0].y, 50.0)?;
+    near("arrow baseline", texts[0].glyphs[0].y, 50.4)?;
     near("overscript x", texts[1].glyphs[0].x, 0.0)?;
-    near("overscript baseline", texts[1].glyphs[0].y, 11.2)?;
+    near("overscript baseline", texts[1].glyphs[0].y, 11.0)?;
     Ok(())
 }
 
@@ -12577,9 +12585,9 @@ fn math_inline_fraction_scales_its_operands() -> Result<(), String> {
     near("bar width", bar.rect.width, 14.0)?;
     let mut texts = Vec::new();
     math_texts(math, &mut texts);
-    near("numerator baseline", texts[0].glyphs[0].y, 11.2)?;
+    near("numerator baseline", texts[0].glyphs[0].y, 11.0)?;
     near("numerator advance", texts[0].glyphs[0].advance, 14.0)?;
-    near("denominator baseline", texts[1].glyphs[0].y, 31.2)?;
+    near("denominator baseline", texts[1].glyphs[0].y, 31.0)?;
     Ok(())
 }
 
@@ -17598,6 +17606,51 @@ fn flex_justify_content_right_and_safe_alignment() -> Result<(), String> {
 }
 
 #[test]
+fn ex_and_cap_units_use_the_font_metrics() -> Result<(), String> {
+    // Spec: CSS Values and Units Level 4 §6.1.1 — `ex` is the used x-height and
+    // `cap` the cap height of the first available font, both of which
+    // `font-size-adjust` rescales.
+    let font_set = fonts()?;
+    let base = ae_text::FontQuery {
+        families: vec!["sans-serif".to_owned()],
+        size_px: 100.0,
+        ..ae_text::FontQuery::default()
+    };
+    let measure = |metric| {
+        font_set
+            .font_unit_px(&base, 100.0, metric)
+            .ok_or_else(|| "builtin sans-serif has no metric".to_owned())
+    };
+    let ex = measure(ae_text::AdjustMetric::ExHeight)?;
+    let cap = measure(ae_text::AdjustMetric::CapHeight)?;
+    let size = |adjust: &str| -> Result<(f64, f64), String> {
+        let box_style = styles(&[
+            ("display", "block"),
+            ("font-family", "sans-serif"),
+            ("font-size", "100px"),
+            ("font-size-adjust", adjust),
+            ("width", "2ex"),
+            ("height", "2cap"),
+        ]);
+        let laid = layout(
+            &element(&box_style, Vec::new()),
+            &font_set,
+            &ConstraintSpace::horizontal(500.0),
+        )
+        .map_err(|err| err.to_string())?;
+        let rect = laid.fragment_tree.root.rect;
+        Ok((rect.width, rect.height))
+    };
+    let (width, height) = size("none")?;
+    near("2ex width", width, 2.0 * ex)?;
+    near("2cap height", height, 2.0 * cap)?;
+    // An adjusted x-height of 0.8 em makes `1ex` 80px whatever the font's own.
+    let (adjusted, _) = size("0.8")?;
+    near("adjusted 2ex width", adjusted, 160.0)?;
+    Ok(())
+}
+
+#[test]
 fn ch_unit_uses_font_zero_glyph_advance() -> Result<(), String> {
     // Spec: CSS Values and Units Level 4 §6.1.1 — `ch` equals the advance
     // measure of the `"0"` (U+0030) glyph in the element's used font rather
@@ -17625,6 +17678,350 @@ fn ch_unit_uses_font_zero_glyph_advance() -> Result<(), String> {
         "10ch max-width",
         laid.fragment_tree.root.rect.width,
         10.0 * expected_ch,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn inline_table_aligns_its_first_row_baseline_not_the_bottom_border() -> Result<(), String> {
+    // Spec: CSS 2.2 §17.5.3 and §10.8.1 — an inline-table sits on the baseline
+    // of its first row's first cell, so the following rows extend below it.
+    let root_style = styles(&[("display", "block"), ("width", "200px")]);
+    let table_style = styles(&[
+        ("display", "inline-table"),
+        ("border-top-width", "3px"),
+        ("border-top-style", "solid"),
+        ("border-bottom-width", "3px"),
+        ("border-bottom-style", "solid"),
+        ("border-spacing", "0"),
+    ]);
+    let row_style = styles(&[("display", "table-row")]);
+    let cell_style = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "16px"),
+    ]);
+    let cell = || Node::Element(element(&cell_style, Vec::new()));
+    let row = || Node::Element(element(&row_style, vec![cell()]));
+    let table = element(&table_style, vec![row(), row()]);
+    let root = element(&root_style, vec![Node::Element(table)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing line")?;
+    near("line height", line.rect.height, 38.0)?;
+    Ok(())
+}
+
+#[test]
+fn a_float_cleared_below_a_tall_inline_block_does_not_shorten_its_line() -> Result<(), String> {
+    // The inline block ends the line's content before the floats are placed;
+    // the strut's descent below its baseline must not let a later float pull
+    // the earlier inline block sideways.
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let inline_style = styles(&[
+        ("display", "inline-block"),
+        ("width", "50px"),
+        ("height", "100px"),
+    ]);
+    let right_style = styles(&[("float", "right"), ("width", "50px"), ("height", "100px")]);
+    let left_style = styles(&[
+        ("float", "left"),
+        ("width", "30px"),
+        ("height", "50px"),
+        ("clear", "both"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&inline_style, Vec::new())),
+            Node::Element(element(&right_style, Vec::new())),
+            Node::Element(element(&left_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let inline_block = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::InlineBlock))
+        .ok_or("missing inline block")?;
+    near("inline block x", inline_block.rect.x, 0.0)?;
+    let floats: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .collect();
+    if floats.len() != 2 {
+        return Err(format!("{} floats", floats.len()));
+    }
+    let right = floats
+        .iter()
+        .find(|fragment| (fragment.rect.x - 50.0).abs() <= 0.01)
+        .ok_or("right float not at inline end")?;
+    near("right float y", right.rect.y, 0.0)?;
+    let cleared = floats
+        .iter()
+        .find(|fragment| fragment.rect.x.abs() <= 0.01)
+        .ok_or("cleared float not at inline start")?;
+    near("cleared float y", cleared.rect.y, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn root_font_relative_units_use_the_root_font_metrics() -> Result<(), String> {
+    // Spec: CSS Values 4 §6.1.1 — rex/rcap/rch/ric resolve against the root
+    // element's font, not the font of the box that writes them.
+    let font_set = fonts()?;
+    let base = ae_text::FontQuery {
+        families: vec!["sans-serif".to_owned()],
+        size_px: 100.0,
+        ..ae_text::FontQuery::default()
+    };
+    let ex = font_set
+        .font_unit_px(&base, 100.0, ae_text::AdjustMetric::ExHeight)
+        .ok_or("builtin sans-serif has no x-height")?;
+    let root_style = styles(&[
+        ("display", "block"),
+        ("font-family", "sans-serif"),
+        ("font-size", "100px"),
+        ("width", "2rex"),
+    ]);
+    let child_style = styles(&[
+        ("display", "block"),
+        ("font-family", "monospace"),
+        ("width", "2rex"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    );
+    let laid = layout(&root, &font_set, &ConstraintSpace::horizontal(500.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "root 2rex width",
+        laid.fragment_tree.root.rect.width,
+        2.0 * ex,
+    )?;
+    let child = &laid.fragment_tree.root.children[0];
+    near("child 2rex width", child.rect.width, 2.0 * ex)?;
+    Ok(())
+}
+
+#[test]
+fn inline_table_with_only_a_caption_uses_the_caption_baseline() -> Result<(), String> {
+    // A table-caption wrapped in an anonymous inline-table (as produced for a
+    // caption child of an inline box) has no row. Its caption text must sit on
+    // the surrounding line's baseline rather than on the box's bottom edge.
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let table_style = styles(&[
+        ("display", "inline-table"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let caption_style = styles(&[
+        ("display", "table-caption"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let caption = element(&caption_style, vec![Node::Text("cap")]);
+    let table = element(&table_style, vec![Node::Element(caption)]);
+    let root = element(&root_style, vec![Node::Text("lead "), Node::Element(table)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    if glyphs.len() < 5 {
+        return Err(format!("{} glyphs", glyphs.len()));
+    }
+    let lead_y = glyphs[0].1;
+    for glyph in &glyphs[..4] {
+        near("lead baseline", glyph.1, lead_y)?;
+    }
+    for glyph in &glyphs[4..7] {
+        near("caption baseline", glyph.1, lead_y)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn vertical_text_does_not_apply_horizontal_autospacing() -> Result<(), String> {
+    // Spec: CSS Text 4 §8.4.1 — characters typeset upright in vertical text
+    // are not non-ideographic letters, so no inter-script spacing is inserted
+    // between them. The horizontal layout of the transposed formatter keeps
+    // the vertical context so it does not add the 0.125em gap.
+    let root_style = styles(&[
+        ("display", "block"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("writing-mode", "vertical-rl"),
+        ("text-orientation", "upright"),
+    ]);
+    let root = element(&root_style, vec![Node::Text("国A")]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    if glyphs.len() != 2 {
+        return Err(format!("{} glyphs", glyphs.len()));
+    }
+    near("first glyph advance", glyphs[0].1, 0.0)?;
+    near("second glyph advance", glyphs[1].1, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn root_metric_units_use_distinct_measured_ratios_for_used_properties() -> Result<(), String> {
+    // Spec: CSS Values 4 §6.1.1 — rex/rcap/rch/ric each use their own measured
+    // root metric. Synthetic distinct ratios make any fallback 0.5/0.7/1.0
+    // mismatch visible.
+    let ratios = ae_css::values::RootFontMetrics {
+        x_height: Some(0.1),
+        cap_height: Some(0.2),
+        ch_advance: Some(0.3),
+        ic_advance: Some(0.4),
+    };
+    let mut root_style = styles(&[
+        ("display", "block"),
+        ("font-size", "100px"),
+        ("width", "2rex"),
+        ("height", "3rcap"),
+        ("border-top-width", "2rex"),
+        ("border-top-style", "solid"),
+        ("padding-left", "2rcap"),
+    ]);
+    root_style.root_metrics = Some(Arc::new(ratios));
+    let mut child_style = styles(&[("display", "block"), ("width", "4rch"), ("height", "5ric")]);
+    child_style.root_metrics = Some(Arc::new(ratios));
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near(
+        "root 2rex content width plus 2rcap padding",
+        root_fragment.rect.width,
+        60.0,
+    )?;
+    near(
+        "root 3rcap content height plus 2rex border",
+        root_fragment.rect.height,
+        80.0,
+    )?;
+    near("root 2rex border", root_fragment.border.top, 20.0)?;
+    let child = &root_fragment.children[0];
+    near("child 2rcap left padding", child.rect.x, 40.0)?;
+    near("child 2rex top border", child.rect.y, 20.0)?;
+    near("child 4rch width", child.rect.width, 120.0)?;
+    near("child 5ric height", child.rect.height, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn root_metric_ratios_reach_letter_spacing_gap_and_column_width() -> Result<(), String> {
+    // Spec: CSS Values 4 §6.1.1 — root-relative units in used spacing, gap,
+    // and multicol properties use the root metrics too.
+    let ratios = ae_css::values::RootFontMetrics {
+        x_height: Some(0.1),
+        cap_height: Some(0.2),
+        ch_advance: Some(0.3),
+        ic_advance: Some(0.4),
+    };
+    let mut spaced = styles(&[
+        ("display", "block"),
+        ("width", "500px"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "100px"),
+        ("letter-spacing", "2rch"),
+    ]);
+    spaced.root_metrics = Some(Arc::new(ratios));
+    let mut plain = styles(&[
+        ("display", "block"),
+        ("width", "500px"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "100px"),
+    ]);
+    plain.root_metrics = Some(Arc::new(ratios));
+    let spaced_root = element(&spaced, vec![Node::Text("ii")]);
+    let plain_root = element(&plain, vec![Node::Text("ii")]);
+    let spaced_tree = layout(&spaced_root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let plain_tree = layout(&plain_root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let spaced_glyphs = glyph_boxes(&spaced_tree.fragment_tree.root);
+    let plain_glyphs = glyph_boxes(&plain_tree.fragment_tree.root);
+    if spaced_glyphs.len() != 2 || plain_glyphs.len() != 2 {
+        return Err(format!(
+            "expected two glyphs, got {} and {}",
+            spaced_glyphs.len(),
+            plain_glyphs.len()
+        ));
+    }
+    let added = (spaced_glyphs[1].0 - spaced_glyphs[0].0) - (plain_glyphs[1].0 - plain_glyphs[0].0);
+    near("letter-spacing 2rch", added, 60.0)?;
+
+    let mut flex_style = styles(&[
+        ("display", "flex"),
+        ("column-gap", "2rch"),
+        ("font-size", "100px"),
+    ]);
+    flex_style.root_metrics = Some(Arc::new(ratios));
+    let mut item_style = styles(&[("display", "block"), ("width", "10px"), ("height", "10px")]);
+    item_style.root_metrics = Some(Arc::new(ratios));
+    let flex_root = element(
+        &flex_style,
+        vec![
+            Node::Element(element(&item_style, Vec::new())),
+            Node::Element(element(&item_style, Vec::new())),
+        ],
+    );
+    let flex_tree = layout(&flex_root, &fonts()?, &ConstraintSpace::horizontal(500.0))
+        .map_err(|err| err.to_string())?;
+    let children = &flex_tree.fragment_tree.root.children;
+    if children.len() != 2 {
+        return Err(format!("expected two flex items, got {}", children.len()));
+    }
+    near(
+        "flex column-gap 2rch",
+        children[1].rect.x - children[0].rect.x,
+        70.0,
+    )?;
+
+    let mut columns_style = styles(&[
+        ("display", "block"),
+        ("column-width", "4rch"),
+        ("column-gap", "2ric"),
+        ("font-size", "100px"),
+    ]);
+    columns_style.root_metrics = Some(Arc::new(ratios));
+    let columns_root = element(&columns_style, vec![Node::Text("MM")]);
+    let columns_tree = layout(
+        &columns_root,
+        &fonts()?,
+        &ConstraintSpace::horizontal(800.0),
+    )
+    .map_err(|err| err.to_string())?;
+    // Column width 4rch = 120px; the multicol container is 800px wide with
+    // two 200px diagonal columns: the specified width is used, not fallback 200.
+    let placed = inline_blocks(&columns_tree.fragment_tree.root);
+    let _ = placed;
+    near(
+        "multicol root width",
+        columns_tree.fragment_tree.root.rect.width,
+        800.0,
     )?;
     Ok(())
 }

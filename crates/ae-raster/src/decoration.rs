@@ -37,7 +37,7 @@ const SUMMED_STEPS: u32 = 1 << 16;
 pub enum LineStyle {
     /// One stroke.
     Solid,
-    /// Two strokes a third of the thickness each.
+    /// Two strokes of the used thickness separated by a one-pixel gap.
     Double,
     /// Square dots, one dot to one gap.
     Dotted,
@@ -68,6 +68,9 @@ pub struct LineStroke {
     pub style: LineStyle,
     /// Linear-light straight-alpha color.
     pub color: LinearColor,
+    /// Whether the second stroke of a `double` line sits above the first
+    /// (overlines) rather than below it.
+    pub above: bool,
 }
 
 /// The geometry one or more lines share.
@@ -76,6 +79,7 @@ struct Shape {
     position: LinePosition,
     thickness: f32,
     style: LineStyle,
+    above: bool,
     /// Indices of the entries that draw this shape, in paint order.
     entries: Vec<usize>,
     /// Where in `entries` the last opaque one is: on whole pixels it hides
@@ -365,19 +369,18 @@ impl Frame {
 
     fn strokes(shape: &Shape, local: Rect) -> [Option<Rect>; 2] {
         if shape.style == LineStyle::Double {
-            // Spec: CSS Text Decoration 3 §2.4: two parallel strokes with a
-            // gap, a third of the thickness each.
-            let third = shape.thickness / 3.0;
-            [
-                Some(Rect {
-                    y1: local.y0 + third,
-                    ..local
-                }),
-                Some(Rect {
-                    y0: local.y1 - third,
-                    ..local
-                }),
-            ]
+            // Spec: CSS Text Decoration 4 §2.2: two parallel strokes with a
+            // gap. A third of the thickness each would floor to adjacent device
+            // rows on thin lines, so both use the used thickness, one pixel
+            // clear; an overline's second stroke goes above it.
+            let step = (local.y1 - local.y0).max(1.0) + 1.0;
+            let step = if shape.above { -step } else { step };
+            let second = Rect {
+                y0: local.y0 + step,
+                y1: local.y1 + step,
+                ..local
+            };
+            [Some(local), Some(second)]
         } else {
             [Some(local), None]
         }
@@ -574,6 +577,19 @@ impl Frame {
                     .map(Rect::pixel_snap)
                     .reduce(union)?
             }
+            LineStyle::Double => {
+                // Rotated or skewed strokes are quads rather than device
+                // rectangles; both separated strokes still reach `visible`.
+                if local.x1 <= local.x0 {
+                    return None;
+                }
+                Self::strokes(shape, local)
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part.x1 > part.x0 && part.y1 > part.y0)
+                    .map(|part| self.moved(self.transform.transform_rect_bounds(part)))
+                    .reduce(union)?
+            }
             LineStyle::Dotted | LineStyle::Dashed if !self.quads => {
                 let (device, ..) = self.dash_line(local, 1.0);
                 if device.x1 <= device.x0 {
@@ -584,7 +600,7 @@ impl Frame {
                 bounds.x1 += 1.0;
                 bounds
             }
-            LineStyle::Solid | LineStyle::Double | LineStyle::Dotted | LineStyle::Dashed => {
+            LineStyle::Solid | LineStyle::Dotted | LineStyle::Dashed => {
                 if local.x1 <= local.x0 {
                     return None;
                 }
@@ -639,12 +655,14 @@ impl LineSet {
                 position.to_bits(),
                 stroke.thickness.to_bits(),
                 stroke.style,
+                stroke.above,
             );
             let shape = *known.entry(key).or_insert_with(|| {
                 shapes.push(Shape {
                     position: stroke.position,
                     thickness: stroke.thickness,
                     style: stroke.style,
+                    above: stroke.above,
                     entries: Vec::new(),
                     opaque_from: 0,
                 });

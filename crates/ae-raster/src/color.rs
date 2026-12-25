@@ -678,7 +678,20 @@ pub fn blend_srgb(
     ];
     let sep = |f: fn(f32, f32) -> f32| (f(cb[0], cs[0]), f(cb[1], cs[1]), f(cb[2], cs[2]));
     match mode {
-        BlendMode::Normal => (cs[0], cs[1], cs[2]),
+        // A Porter-Duff operator leaves the source color as it is.
+        BlendMode::Normal
+        | BlendMode::Clear
+        | BlendMode::Copy
+        | BlendMode::Destination
+        | BlendMode::DestinationOver
+        | BlendMode::SourceIn
+        | BlendMode::DestinationIn
+        | BlendMode::SourceOut
+        | BlendMode::DestinationOut
+        | BlendMode::SourceAtop
+        | BlendMode::DestinationAtop
+        | BlendMode::Xor
+        | BlendMode::Lighter => (cs[0], cs[1], cs[2]),
         BlendMode::Multiply => sep(|b, s| b * s),
         BlendMode::Screen => sep(|b, s| b + s - b * s),
         BlendMode::Overlay => sep(|b, s| hard_light_channel(s, b)),

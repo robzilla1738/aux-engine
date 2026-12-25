@@ -860,7 +860,9 @@ impl AnchorContext {
             }
             _ => Direction::Ltr,
         };
-        Self::new(containing_block, writing_mode, direction)
+        let mut context = Self::new(containing_block, writing_mode, direction);
+        context.values.root_metrics = style.root_metrics().unwrap_or_default();
+        context
     }
 
     /// Overrides the positioned box's own writing mode.

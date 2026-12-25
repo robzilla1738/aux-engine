@@ -31,9 +31,11 @@
 // Selectors 4 invalidation directions better than packed bits.
 #![allow(clippy::struct_excessive_bools)]
 
+use std::collections::HashMap;
+
 use ae_css::selector::{
-    Combinator, ComplexSelector, CompoundSelector, PseudoClass, RelativeSelector, SelectorList,
-    SimpleSelector,
+    Combinator, ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, RelativeSelector,
+    SelectorList, SimpleSelector,
 };
 use ae_css::stylesheet::Stylesheet;
 
@@ -432,6 +434,955 @@ fn selector_list_depends_on_descendants(list: &SelectorList) -> bool {
             .iter()
             .any(compound_depends_on_descendants)
     })
+}
+
+/// Maximum recursive nesting depth for chained sibling/ancestor invalidation sets.
+const MAX_INVALIDATION_DEPTH: usize = 4;
+
+/// State pseudo-class category keyed in [`InvalidationMap::states`].
+///
+/// Spec: W3C Selectors Level 4 §7–§13.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StateKey {
+    Hover,
+    Active,
+    Focus,
+    FocusVisible,
+    FocusWithin,
+    Enabled,
+    Disabled,
+    Checked,
+    Unchecked,
+    Indeterminate,
+    ReadOnly,
+    ReadWrite,
+    Required,
+    Optional,
+    Valid,
+    Invalid,
+    InRange,
+    OutOfRange,
+    UserValid,
+    UserInvalid,
+    Link,
+    AnyLink,
+    Visited,
+    LocalLink,
+    Target,
+    TargetWithin,
+    Open,
+    Closed,
+    PopoverOpen,
+    Modal,
+    Fullscreen,
+    PlaceholderShown,
+    Autofill,
+    Default,
+    Playing,
+    Paused,
+    Blank,
+    Dir,
+    Lang,
+    Empty,
+    Defined,
+    HasSlotted,
+    Root,
+    CustomState,
+}
+
+/// Positive single-element filter key used to prune descendant and `:has()` anchor walks.
+///
+/// Every key is ASCII-lowercased so HTML quirks-mode comparisons never produce false negatives.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FilterKey {
+    /// Class token (ASCII-lowercased).
+    Class(String),
+    /// Element ID (ASCII-lowercased).
+    Id(String),
+    /// Attribute local name (ASCII-lowercased).
+    Attr(String),
+    /// Element local tag name (ASCII-lowercased).
+    Tag(String),
+}
+
+impl FilterKey {
+    /// Returns whether `element` satisfies this filter key (ASCII case-insensitive for safety).
+    #[must_use]
+    pub fn matches_element<E: Element>(&self, element: &E) -> bool {
+        match self {
+            Self::Class(wanted) => element.class_attr().is_some_and(|raw| {
+                raw.split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case(wanted))
+            }),
+            Self::Id(wanted) => element.has_id(wanted, true),
+            Self::Attr(wanted) => element.attribute(wanted).is_some(),
+            Self::Tag(wanted) => element.tag_name().eq_ignore_ascii_case(wanted),
+        }
+    }
+}
+
+/// Descendant scope attached to an [`InvalidationSet`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DescendantSet {
+    /// No descendants need restyling (only `invalidate_self` / siblings / `:has()` edges).
+    #[default]
+    None,
+    /// Only descendants matching at least one [`FilterKey`] in the list need restyling.
+    Filtered(Vec<FilterKey>),
+    /// Every descendant in the subtree must be restyled.
+    WholeSubtree,
+}
+
+impl DescendantSet {
+    /// Unions `other` into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        match (&mut *self, other) {
+            (_, Self::None) | (Self::WholeSubtree, _) => {}
+            (_, Self::WholeSubtree) => *self = Self::WholeSubtree,
+            (Self::None, Self::Filtered(keys)) => *self = Self::Filtered(keys.clone()),
+            (Self::Filtered(existing), Self::Filtered(keys)) => {
+                for key in keys {
+                    if !existing.contains(key) {
+                        existing.push(key.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns whether `self` requires inspecting no descendants.
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Returns whether `element` matches this descendant filter.
+    #[must_use]
+    pub fn matches_element<E: Element>(&self, element: &E) -> bool {
+        match self {
+            Self::None => false,
+            Self::WholeSubtree => true,
+            Self::Filtered(keys) => keys.iter().any(|key| key.matches_element(element)),
+        }
+    }
+}
+
+/// Upward traversal scope for a `:has()` invalidation edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpScope {
+    /// Stay on the mutated element (used by single-compound `:has(+ .x)` / `:has(~ .x)`).
+    SelfOnly,
+    /// Visit only the mutated element's direct parent (`:has(> .x)`).
+    Parent,
+    /// Visit all strict ancestors (or self + ancestors when paired with sibling steps).
+    Ancestors,
+}
+
+/// Leftward sibling traversal scope applied after stepping via [`UpScope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrevSiblingScope {
+    /// Do not step to preceding siblings (descendant/child relative selectors).
+    None,
+    /// Step to the immediately preceding element sibling (`:has(+ ...)`).
+    Prev,
+    /// Step to every preceding element sibling (`:has(~ ...)` or inner sibling combinators).
+    AllPrev,
+}
+
+/// Reverse invalidation edge generated from `:has()` (Selectors 4 §4.5) or `:nth-last-child(… of S)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HasInvalidationEdge {
+    /// Upward hop(s) from the mutated element before optional sibling hops.
+    pub up: UpScope,
+    /// Leftward sibling hop(s) reaching the candidate anchor element.
+    pub prev_sibling: PrevSiblingScope,
+    /// Optional positive filter on the anchor element itself (`None` = any element).
+    pub target_filter: Option<Vec<FilterKey>>,
+    /// Invalidation set applied once a matching anchor element is reached.
+    pub then: InvalidationSet,
+}
+
+impl HasInvalidationEdge {
+    /// Returns whether `element` passes [`Self::target_filter`].
+    #[must_use]
+    pub fn matches_anchor<E: Element>(&self, element: &E) -> bool {
+        self.target_filter
+            .as_ref()
+            .is_none_or(|keys| keys.iter().any(|key| key.matches_element(element)))
+    }
+}
+
+/// Selector-derived invalidation instructions triggered when one key mutates on an element.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InvalidationSet {
+    /// Restyle the mutated (or reached target) element itself.
+    pub invalidate_self: bool,
+    /// Descendants of the target element to restyle.
+    pub descendants: DescendantSet,
+    /// Invalidation applied to the next element sibling (`+`).
+    pub sibling_next: Option<Box<InvalidationSet>>,
+    /// Invalidation applied to all following element siblings (`~` / `:nth-child(… of S)`).
+    pub sibling_subsequent: Option<Box<InvalidationSet>>,
+    /// Reverse edges for `:has()` anchors and end-relative `:nth-last-child(… of S)`.
+    pub has_edges: Vec<HasInvalidationEdge>,
+}
+
+impl InvalidationSet {
+    /// Invalidates only the target element itself.
+    pub const SELF: Self = Self {
+        invalidate_self: true,
+        descendants: DescendantSet::None,
+        sibling_next: None,
+        sibling_subsequent: None,
+        has_edges: Vec::new(),
+    };
+
+    /// Returns `true` when this set schedules no work.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.invalidate_self
+            && self.descendants.is_none()
+            && self.sibling_next.is_none()
+            && self.sibling_subsequent.is_none()
+            && self.has_edges.is_empty()
+    }
+
+    /// Unions `other` into `self`, flattening overly deep chains into `WholeSubtree`.
+    pub fn merge(&mut self, other: &Self) {
+        self.merge_at_depth(other, 0);
+    }
+
+    fn merge_at_depth(&mut self, other: &Self, depth: usize) {
+        self.invalidate_self |= other.invalidate_self;
+        if depth >= MAX_INVALIDATION_DEPTH {
+            if !other.descendants.is_none()
+                || other.sibling_next.is_some()
+                || other.sibling_subsequent.is_some()
+                || !other.has_edges.is_empty()
+            {
+                self.descendants = DescendantSet::WholeSubtree;
+            }
+            return;
+        }
+        self.descendants.merge(&other.descendants);
+        if let Some(next) = &other.sibling_next {
+            match &mut self.sibling_next {
+                Some(existing) => existing.merge_at_depth(next, depth + 1),
+                None => self.sibling_next = Some(next.clone()),
+            }
+        }
+        if let Some(sub) = &other.sibling_subsequent {
+            match &mut self.sibling_subsequent {
+                Some(existing) => existing.merge_at_depth(sub, depth + 1),
+                None => self.sibling_subsequent = Some(sub.clone()),
+            }
+        }
+        for edge in &other.has_edges {
+            if let Some(existing) = self.has_edges.iter_mut().find(|cand| {
+                cand.up == edge.up
+                    && cand.prev_sibling == edge.prev_sibling
+                    && cand.target_filter == edge.target_filter
+            }) {
+                existing.then.merge_at_depth(&edge.then, depth + 1);
+            } else {
+                self.has_edges.push(edge.clone());
+            }
+        }
+    }
+
+    /// Returns whether this set only sets `invalidate_self` and/or `descendants`.
+    fn is_self_or_descendants_only(&self) -> bool {
+        self.sibling_next.is_none()
+            && self.sibling_subsequent.is_none()
+            && self.has_edges.is_empty()
+    }
+}
+
+/// Structural pseudo-class and combinator presence flags guiding `ChildInserted`/`ChildRemoved`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StructuralInvalidation {
+    /// Any rule selects `:empty`.
+    pub uses_empty: bool,
+    /// Any rule selects `:first-child`, `:first-of-type`, `:nth-child`, or `:nth-of-type`.
+    pub uses_forward_child_index: bool,
+    /// Any rule selects `:last-child`, `:only-child`, `:last-of-type`, `:only-of-type`, `:nth-last-*`.
+    pub uses_end_relative_child_index: bool,
+    /// Any rule uses `+` or `~` combinators (including inside `:has()` or `@scope`).
+    pub uses_sibling_combinators: bool,
+    /// Any rule uses `:has()`.
+    pub uses_has: bool,
+    /// A `:has()` anchor compound has no positive id/class/attribute/tag
+    /// filter, so structural mutations must invalidate ancestor subtrees
+    /// conservatively instead of following indexed feature sets.
+    pub uses_unfiltered_has_anchor: bool,
+    /// Any rule uses `:has-slotted`.
+    pub uses_has_slotted: bool,
+    /// Any rule uses `:focus-within` or `:target-within`.
+    pub uses_within: bool,
+    /// Any rule uses sibling-relative `:has(+ ...)` / `:has(~ ...)`.
+    pub uses_sibling_has: bool,
+    /// Any rule uses sibling-relative `:has()` whose subject descends below the sibling root.
+    pub uses_sibling_has_descends: bool,
+}
+
+impl StructuralInvalidation {
+    /// Unions `other` into `self`.
+    pub fn union(&mut self, other: &Self) {
+        self.uses_empty |= other.uses_empty;
+        self.uses_forward_child_index |= other.uses_forward_child_index;
+        self.uses_end_relative_child_index |= other.uses_end_relative_child_index;
+        self.uses_sibling_combinators |= other.uses_sibling_combinators;
+        self.uses_has |= other.uses_has;
+        self.uses_unfiltered_has_anchor |= other.uses_unfiltered_has_anchor;
+        self.uses_has_slotted |= other.uses_has_slotted;
+        self.uses_within |= other.uses_within;
+        self.uses_sibling_has |= other.uses_sibling_has;
+        self.uses_sibling_has_descends |= other.uses_sibling_has_descends;
+    }
+}
+
+/// Per-key invalidation sets derived directly from stylesheet selectors.
+///
+/// Spec: W3C Selectors Level 4 §4.5 (`:has`), §6 (attributes), §13 (structural), §14 (siblings);
+/// CSS Cascade Level 6 §3.5 (`@scope`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InvalidationMap {
+    /// Class token (ASCII-lowercased) -> invalidation set.
+    pub classes: HashMap<String, InvalidationSet>,
+    /// Class-prefix selector (`.foo-`, ASCII-lowercased) -> invalidation set.
+    pub class_prefixes: Vec<(String, InvalidationSet)>,
+    /// ID value (ASCII-lowercased) -> invalidation set.
+    pub ids: HashMap<String, InvalidationSet>,
+    /// Attribute local name (ASCII-lowercased) -> invalidation set.
+    pub attributes: HashMap<String, InvalidationSet>,
+    /// Element dynamic/content state -> invalidation set.
+    pub states: HashMap<StateKey, InvalidationSet>,
+    /// Element tag local name (ASCII-lowercased) -> invalidation set (structural mutations).
+    pub tags: HashMap<String, InvalidationSet>,
+    /// Structural mutation presence flags across all indexed rules.
+    pub structural: StructuralInvalidation,
+}
+
+impl InvalidationMap {
+    /// Builds an [`InvalidationMap`] from every style rule (and `@scope` boundary) in `sheet`.
+    #[must_use]
+    pub fn build(sheet: &Stylesheet) -> Self {
+        let mut map = Self::default();
+        for rule in &sheet.style_rules {
+            let scope_then = InvalidationSet {
+                invalidate_self: true,
+                descendants: DescendantSet::WholeSubtree,
+                ..InvalidationSet::default()
+            };
+            for scope in &rule.scopes {
+                if let Some(root) = &scope.root {
+                    map.record_selector_list(root, &scope_then, 0);
+                }
+                if let Some(limit) = &scope.limit {
+                    map.record_selector_list(limit, &scope_then, 0);
+                }
+            }
+            map.record_selector_list(&rule.selectors, &InvalidationSet::SELF, 0);
+        }
+        map
+    }
+
+    /// Unions `other` into `self`.
+    pub fn union(&mut self, other: &Self) {
+        for (k, v) in &other.classes {
+            merge_entry(&mut self.classes, k, v);
+        }
+        for (prefix, set) in &other.class_prefixes {
+            self.insert_class_prefix(prefix, set);
+        }
+        for (k, v) in &other.ids {
+            merge_entry(&mut self.ids, k, v);
+        }
+        for (k, v) in &other.attributes {
+            merge_entry(&mut self.attributes, k, v);
+        }
+        for (&k, v) in &other.states {
+            self.states.entry(k).or_default().merge(v);
+        }
+        for (k, v) in &other.tags {
+            merge_entry(&mut self.tags, k, v);
+        }
+        self.structural.union(&other.structural);
+    }
+
+    /// Looks up invalidation rules for a class token (ASCII case-insensitive).
+    #[must_use]
+    pub fn for_class(&self, class: &str) -> Option<&InvalidationSet> {
+        let lower = class.to_ascii_lowercase();
+        self.classes.get(&lower)
+    }
+
+    /// Calls `visit` for any `.prefix-` class-prefix rule matching `class`.
+    pub fn visit_class_prefixes(&self, class: &str, mut visit: impl FnMut(&InvalidationSet)) {
+        if self.class_prefixes.is_empty() {
+            return;
+        }
+        let lower = class.to_ascii_lowercase();
+        for (prefix, set) in &self.class_prefixes {
+            if lower.starts_with(prefix) {
+                visit(set);
+            }
+        }
+    }
+
+    /// Looks up invalidation rules for an ID value (ASCII case-insensitive).
+    #[must_use]
+    pub fn for_id(&self, id: &str) -> Option<&InvalidationSet> {
+        let lower = id.to_ascii_lowercase();
+        self.ids.get(&lower)
+    }
+
+    /// Looks up invalidation rules for an attribute local name (ASCII case-insensitive).
+    #[must_use]
+    pub fn for_attribute(&self, name: &str) -> Option<&InvalidationSet> {
+        let lower = name.to_ascii_lowercase();
+        self.attributes.get(&lower)
+    }
+
+    /// Looks up invalidation rules for a state pseudo-class category.
+    #[must_use]
+    pub fn for_state(&self, state: StateKey) -> Option<&InvalidationSet> {
+        self.states.get(&state)
+    }
+
+    /// Looks up invalidation rules for an element local tag name (ASCII case-insensitive).
+    #[must_use]
+    pub fn for_tag(&self, tag: &str) -> Option<&InvalidationSet> {
+        let lower = tag.to_ascii_lowercase();
+        self.tags.get(&lower)
+    }
+
+    fn insert_class_prefix(&mut self, prefix: &str, set: &InvalidationSet) {
+        if let Some((_, existing)) = self.class_prefixes.iter_mut().find(|(p, _)| p == prefix) {
+            existing.merge(set);
+        } else {
+            self.class_prefixes.push((prefix.to_owned(), set.clone()));
+        }
+    }
+
+    fn record_selector_list(
+        &mut self,
+        list: &SelectorList,
+        right_base: &InvalidationSet,
+        depth: usize,
+    ) {
+        for selector in &list.selectors {
+            self.record_complex(selector, right_base, depth);
+        }
+    }
+
+    fn record_complex(
+        &mut self,
+        selector: &ComplexSelector,
+        right_base: &InvalidationSet,
+        depth: usize,
+    ) {
+        if selector.compounds.is_empty() {
+            return;
+        }
+        let mut right_set = right_base.clone();
+        for idx in (0..selector.compounds.len()).rev() {
+            let compound = &selector.compounds[idx];
+            self.record_compound(compound, &right_set, depth);
+            if idx == 0 {
+                break;
+            }
+            let combinator = selector.combinators[idx - 1];
+            if matches!(
+                combinator,
+                Combinator::NextSibling | Combinator::SubsequentSibling
+            ) {
+                self.structural.uses_sibling_combinators = true;
+            }
+            let subject_filter = compound_filter(compound);
+            right_set = step_left(combinator, subject_filter, right_set, depth);
+        }
+    }
+
+    fn record_compound(
+        &mut self,
+        compound: &CompoundSelector,
+        right_set: &InvalidationSet,
+        depth: usize,
+    ) {
+        for simple in &compound.simples {
+            self.record_simple(simple, compound, right_set, depth);
+        }
+    }
+
+    fn record_simple(
+        &mut self,
+        simple: &SimpleSelector,
+        compound: &CompoundSelector,
+        right_set: &InvalidationSet,
+        depth: usize,
+    ) {
+        match simple {
+            SimpleSelector::Class(name) => {
+                merge_entry(&mut self.classes, &name.to_ascii_lowercase(), right_set);
+            }
+            SimpleSelector::ClassPrefix(prefix) => {
+                self.insert_class_prefix(&prefix.to_ascii_lowercase(), right_set);
+            }
+            SimpleSelector::Id(id) => {
+                merge_entry(&mut self.ids, &id.to_ascii_lowercase(), right_set);
+            }
+            SimpleSelector::Attribute(attr) => {
+                merge_entry(
+                    &mut self.attributes,
+                    &attr.name.to_ascii_lowercase(),
+                    right_set,
+                );
+            }
+            SimpleSelector::Type { name, .. } => {
+                merge_entry(&mut self.tags, &name.to_ascii_lowercase(), right_set);
+            }
+            SimpleSelector::PseudoClass(pseudo) => {
+                self.record_pseudo(pseudo, compound, right_set, depth);
+            }
+            SimpleSelector::PseudoElement(PseudoElement::Slotted(inner)) => {
+                self.record_compound(inner, right_set, depth + 1);
+            }
+            SimpleSelector::Universal(_)
+            | SimpleSelector::PseudoElement(_)
+            | SimpleSelector::Nesting => {}
+        }
+    }
+
+    fn record_pseudo(
+        &mut self,
+        pseudo: &PseudoClass,
+        compound: &CompoundSelector,
+        right_set: &InvalidationSet,
+        depth: usize,
+    ) {
+        if depth >= MAX_INVALIDATION_DEPTH {
+            return;
+        }
+        if let Some(key) = pseudo_state_key(pseudo) {
+            self.states.entry(key).or_default().merge(right_set);
+        }
+        match pseudo {
+            PseudoClass::Empty => self.structural.uses_empty = true,
+            PseudoClass::FocusWithin | PseudoClass::TargetWithin => {
+                self.structural.uses_within = true;
+            }
+            PseudoClass::FirstChild | PseudoClass::FirstOfType | PseudoClass::NthOfType(_) => {
+                self.structural.uses_forward_child_index = true;
+            }
+            PseudoClass::LastChild
+            | PseudoClass::OnlyChild
+            | PseudoClass::LastOfType
+            | PseudoClass::OnlyOfType
+            | PseudoClass::NthLastOfType(_) => {
+                self.structural.uses_end_relative_child_index = true;
+            }
+            PseudoClass::NthChild(nth) => {
+                self.structural.uses_forward_child_index = true;
+                if let Some(of) = &nth.of {
+                    let mut filter_set = right_set.clone();
+                    let sub = widen_for_sibling_filter(right_set);
+                    filter_set.sibling_subsequent = Some(Box::new(sub));
+                    self.record_selector_list(of, &filter_set, depth + 1);
+                }
+            }
+            PseudoClass::NthLastChild(nth) => {
+                self.structural.uses_end_relative_child_index = true;
+                if let Some(of) = &nth.of {
+                    let mut filter_set = right_set.clone();
+                    filter_set.has_edges.push(HasInvalidationEdge {
+                        up: UpScope::SelfOnly,
+                        prev_sibling: PrevSiblingScope::AllPrev,
+                        target_filter: None,
+                        then: widen_for_sibling_filter(right_set),
+                    });
+                    self.record_selector_list(of, &filter_set, depth + 1);
+                }
+            }
+            PseudoClass::Is(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::Not(list)
+            | PseudoClass::HostSelector(list)
+            | PseudoClass::HostContext(list) => {
+                self.record_selector_list(list, right_set, depth + 1);
+            }
+            PseudoClass::HasSlotted(argument) => {
+                self.structural.uses_has_slotted = true;
+                if let Some(list) = argument {
+                    self.record_selector_list(list, right_set, depth + 1);
+                }
+            }
+            PseudoClass::Has(relatives) => {
+                self.structural.uses_has = true;
+                let target_filter = compound_filter(compound);
+                if target_filter.is_none() {
+                    self.structural.uses_unfiltered_has_anchor = true;
+                }
+                for relative in relatives {
+                    self.record_has_relative(
+                        relative,
+                        target_filter.as_ref(),
+                        right_set,
+                        depth + 1,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_has_relative(
+        &mut self,
+        relative: &RelativeSelector,
+        target_filter: Option<&Vec<FilterKey>>,
+        right_set: &InvalidationSet,
+        depth: usize,
+    ) {
+        let is_sibling_rel = matches!(
+            relative.combinator,
+            Combinator::NextSibling | Combinator::SubsequentSibling
+        );
+        if is_sibling_rel {
+            self.structural.uses_sibling_has = true;
+            if relative_selector_descends(relative) {
+                self.structural.uses_sibling_has_descends = true;
+            }
+        }
+        let has_inner_sibling = relative
+            .selector
+            .combinators
+            .iter()
+            .any(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling));
+        if has_inner_sibling {
+            self.structural.uses_sibling_combinators = true;
+        }
+        let prev_sibling = match relative.combinator {
+            Combinator::NextSibling if has_inner_sibling => PrevSiblingScope::AllPrev,
+            Combinator::NextSibling => PrevSiblingScope::Prev,
+            Combinator::SubsequentSibling => PrevSiblingScope::AllPrev,
+            _ => PrevSiblingScope::None,
+        };
+        let total = relative.selector.compounds.len();
+        for (idx, compound) in relative.selector.compounds.iter().enumerate() {
+            let descends_below_root = idx > 0
+                || relative.combinator == Combinator::Descendant
+                || compound_depends_on_descendants(compound);
+            let up = match relative.combinator {
+                Combinator::Child if idx == 0 => UpScope::Parent,
+                Combinator::NextSibling | Combinator::SubsequentSibling if descends_below_root => {
+                    UpScope::Ancestors
+                }
+                Combinator::NextSibling | Combinator::SubsequentSibling => UpScope::SelfOnly,
+                Combinator::Descendant | Combinator::Child | Combinator::Column => {
+                    UpScope::Ancestors
+                }
+            };
+            let edge = HasInvalidationEdge {
+                up,
+                prev_sibling,
+                target_filter: target_filter.cloned(),
+                then: right_set.clone(),
+            };
+            let mut key_set = InvalidationSet::default();
+            key_set.has_edges.push(edge);
+            // If an element inside `:has()` is nested in a compound selector, mark inner
+            // structural pseudo flags as well.
+            if idx + 1 < total
+                && matches!(
+                    relative.selector.combinators[idx],
+                    Combinator::NextSibling | Combinator::SubsequentSibling
+                )
+            {
+                self.structural.uses_sibling_combinators = true;
+            }
+            self.record_compound(compound, &key_set, depth);
+        }
+    }
+}
+
+/// Maps an ASCII-lowercased attribute name to pseudo-classes whose match it can flip.
+///
+/// Spec: W3C Selectors Level 4 §7–§8, §11–§12; WHATWG HTML §4.10, §4.12.
+#[must_use]
+pub fn attr_pseudo_states(attr_lower: &str) -> &'static [StateKey] {
+    match attr_lower {
+        "href" => &[
+            StateKey::Link,
+            StateKey::AnyLink,
+            StateKey::Visited,
+            StateKey::LocalLink,
+        ],
+        "disabled" => &[StateKey::Disabled, StateKey::Enabled],
+        "checked" => &[
+            StateKey::Checked,
+            StateKey::Unchecked,
+            StateKey::Indeterminate,
+        ],
+        "open" => &[StateKey::Open, StateKey::Closed],
+        "popover" => &[StateKey::PopoverOpen],
+        "required" => &[StateKey::Required, StateKey::Optional],
+        "readonly" | "contenteditable" => &[StateKey::ReadOnly, StateKey::ReadWrite],
+        "selected" => &[StateKey::Default],
+        "dir" => &[StateKey::Dir],
+        "lang" => &[StateKey::Lang],
+        "id" => &[StateKey::Target, StateKey::TargetWithin],
+        "value" | "placeholder" | "min" | "max" | "step" | "pattern" | "type" | "minlength"
+        | "maxlength" => &[
+            StateKey::Valid,
+            StateKey::Invalid,
+            StateKey::InRange,
+            StateKey::OutOfRange,
+            StateKey::PlaceholderShown,
+            StateKey::Blank,
+            StateKey::Required,
+            StateKey::Optional,
+            StateKey::Enabled,
+            StateKey::Disabled,
+            StateKey::ReadOnly,
+            StateKey::ReadWrite,
+            StateKey::Checked,
+            StateKey::Unchecked,
+        ],
+        _ => &[],
+    }
+}
+
+fn merge_entry(map: &mut HashMap<String, InvalidationSet>, key: &str, set: &InvalidationSet) {
+    if set.is_empty() {
+        return;
+    }
+    if let Some(existing) = map.get_mut(key) {
+        existing.merge(set);
+    } else {
+        map.insert(key.to_owned(), set.clone());
+    }
+}
+
+fn widen_for_sibling_filter(right_set: &InvalidationSet) -> InvalidationSet {
+    if right_set.is_self_or_descendants_only() && right_set.descendants.is_none() {
+        InvalidationSet::SELF
+    } else {
+        InvalidationSet {
+            invalidate_self: true,
+            descendants: DescendantSet::WholeSubtree,
+            ..InvalidationSet::default()
+        }
+    }
+}
+
+fn filter_to_descendant_set(filter: Option<Vec<FilterKey>>) -> DescendantSet {
+    match filter {
+        Some(keys) if !keys.is_empty() => DescendantSet::Filtered(keys),
+        _ => DescendantSet::WholeSubtree,
+    }
+}
+
+fn step_left(
+    combinator: Combinator,
+    subject_filter: Option<Vec<FilterKey>>,
+    right_set: InvalidationSet,
+    depth: usize,
+) -> InvalidationSet {
+    if depth >= MAX_INVALIDATION_DEPTH {
+        return InvalidationSet {
+            invalidate_self: false,
+            descendants: DescendantSet::WholeSubtree,
+            ..InvalidationSet::default()
+        };
+    }
+    match combinator {
+        Combinator::Descendant | Combinator::Child => {
+            if !right_set.has_edges.is_empty() {
+                // Inside `:has(+ :is(.b .c))`, mutating `.b` can reach anchors via both
+                // `.b`'s subtree and ancestor-climbed `:has()` edges.
+                let mut edges = right_set.has_edges;
+                for edge in &mut edges {
+                    edge.up = UpScope::Ancestors;
+                }
+                InvalidationSet {
+                    invalidate_self: false,
+                    descendants: DescendantSet::WholeSubtree,
+                    has_edges: edges,
+                    ..InvalidationSet::default()
+                }
+            } else if right_set.is_self_or_descendants_only() {
+                let descendants = if right_set.descendants.is_none() {
+                    filter_to_descendant_set(subject_filter)
+                } else {
+                    right_set.descendants
+                };
+                InvalidationSet {
+                    invalidate_self: false,
+                    descendants,
+                    ..InvalidationSet::default()
+                }
+            } else {
+                InvalidationSet {
+                    invalidate_self: false,
+                    descendants: DescendantSet::WholeSubtree,
+                    ..InvalidationSet::default()
+                }
+            }
+        }
+        Combinator::NextSibling => {
+            if right_set.sibling_next.is_some() || right_set.sibling_subsequent.is_some() {
+                InvalidationSet {
+                    invalidate_self: false,
+                    sibling_subsequent: Some(Box::new(InvalidationSet {
+                        invalidate_self: true,
+                        descendants: DescendantSet::WholeSubtree,
+                        ..InvalidationSet::default()
+                    })),
+                    ..InvalidationSet::default()
+                }
+            } else {
+                InvalidationSet {
+                    invalidate_self: false,
+                    sibling_next: Some(Box::new(right_set)),
+                    ..InvalidationSet::default()
+                }
+            }
+        }
+        Combinator::SubsequentSibling => {
+            if right_set.sibling_next.is_some() || right_set.sibling_subsequent.is_some() {
+                InvalidationSet {
+                    invalidate_self: false,
+                    sibling_subsequent: Some(Box::new(InvalidationSet {
+                        invalidate_self: true,
+                        descendants: DescendantSet::WholeSubtree,
+                        ..InvalidationSet::default()
+                    })),
+                    ..InvalidationSet::default()
+                }
+            } else {
+                InvalidationSet {
+                    invalidate_self: false,
+                    sibling_subsequent: Some(Box::new(right_set)),
+                    ..InvalidationSet::default()
+                }
+            }
+        }
+        Combinator::Column => InvalidationSet {
+            invalidate_self: true,
+            descendants: DescendantSet::WholeSubtree,
+            ..InvalidationSet::default()
+        },
+    }
+}
+
+/// Returns a sound positive filter for elements matching `compound`, preferring the narrowest
+/// key (`#id` > `.class` > `[attr]` > `tag`), or `None` if no sound filter exists.
+fn compound_filter(compound: &CompoundSelector) -> Option<Vec<FilterKey>> {
+    let mut best_id: Option<FilterKey> = None;
+    let mut best_class: Option<FilterKey> = None;
+    let mut best_attr: Option<FilterKey> = None;
+    let mut best_tag: Option<FilterKey> = None;
+    let mut best_or: Option<Vec<FilterKey>> = None;
+
+    for simple in &compound.simples {
+        match simple {
+            SimpleSelector::Id(id) if best_id.is_none() => {
+                best_id = Some(FilterKey::Id(id.to_ascii_lowercase()));
+            }
+            SimpleSelector::Class(name) if best_class.is_none() => {
+                best_class = Some(FilterKey::Class(name.to_ascii_lowercase()));
+            }
+            SimpleSelector::Attribute(attr)
+                if best_attr.is_none() && !attr.name.bytes().any(|b| b.is_ascii_uppercase()) =>
+            {
+                best_attr = Some(FilterKey::Attr(attr.name.clone()));
+            }
+            SimpleSelector::Type { name, .. } if best_tag.is_none() => {
+                best_tag = Some(FilterKey::Tag(name.to_ascii_lowercase()));
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Is(list) | PseudoClass::Where(list))
+                if best_or.is_none() =>
+            {
+                let mut combined = Vec::new();
+                let mut all_filtered = !list.selectors.is_empty();
+                for sel in &list.selectors {
+                    if let Some(subject) = sel.subject()
+                        && let Some(keys) = compound_filter(subject)
+                    {
+                        for key in keys {
+                            if !combined.contains(&key) {
+                                combined.push(key);
+                            }
+                        }
+                    } else {
+                        all_filtered = false;
+                        break;
+                    }
+                }
+                if all_filtered && !combined.is_empty() {
+                    best_or = Some(combined);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    best_id
+        .or(best_class)
+        .or(best_attr)
+        .or(best_tag)
+        .map(|key| vec![key])
+        .or(best_or)
+}
+
+fn pseudo_state_key(pseudo: &PseudoClass) -> Option<StateKey> {
+    match pseudo {
+        PseudoClass::Hover => Some(StateKey::Hover),
+        PseudoClass::Active => Some(StateKey::Active),
+        PseudoClass::Focus => Some(StateKey::Focus),
+        PseudoClass::FocusVisible => Some(StateKey::FocusVisible),
+        PseudoClass::FocusWithin => Some(StateKey::FocusWithin),
+        PseudoClass::Enabled => Some(StateKey::Enabled),
+        PseudoClass::Disabled => Some(StateKey::Disabled),
+        PseudoClass::Checked => Some(StateKey::Checked),
+        PseudoClass::Unchecked => Some(StateKey::Unchecked),
+        PseudoClass::Indeterminate => Some(StateKey::Indeterminate),
+        PseudoClass::ReadOnly => Some(StateKey::ReadOnly),
+        PseudoClass::ReadWrite => Some(StateKey::ReadWrite),
+        PseudoClass::Required => Some(StateKey::Required),
+        PseudoClass::Optional => Some(StateKey::Optional),
+        PseudoClass::Valid => Some(StateKey::Valid),
+        PseudoClass::Invalid => Some(StateKey::Invalid),
+        PseudoClass::InRange => Some(StateKey::InRange),
+        PseudoClass::OutOfRange => Some(StateKey::OutOfRange),
+        PseudoClass::UserValid => Some(StateKey::UserValid),
+        PseudoClass::UserInvalid => Some(StateKey::UserInvalid),
+        PseudoClass::Link => Some(StateKey::Link),
+        PseudoClass::AnyLink => Some(StateKey::AnyLink),
+        PseudoClass::Visited => Some(StateKey::Visited),
+        PseudoClass::LocalLink => Some(StateKey::LocalLink),
+        PseudoClass::Target => Some(StateKey::Target),
+        PseudoClass::TargetWithin => Some(StateKey::TargetWithin),
+        PseudoClass::Open => Some(StateKey::Open),
+        PseudoClass::Closed => Some(StateKey::Closed),
+        PseudoClass::PopoverOpen => Some(StateKey::PopoverOpen),
+        PseudoClass::Modal => Some(StateKey::Modal),
+        PseudoClass::Fullscreen => Some(StateKey::Fullscreen),
+        PseudoClass::PlaceholderShown => Some(StateKey::PlaceholderShown),
+        PseudoClass::Autofill => Some(StateKey::Autofill),
+        PseudoClass::Default => Some(StateKey::Default),
+        PseudoClass::Playing => Some(StateKey::Playing),
+        PseudoClass::Paused => Some(StateKey::Paused),
+        PseudoClass::Blank => Some(StateKey::Blank),
+        PseudoClass::Dir(_) => Some(StateKey::Dir),
+        PseudoClass::Lang(_) => Some(StateKey::Lang),
+        PseudoClass::Empty => Some(StateKey::Empty),
+        PseudoClass::Defined => Some(StateKey::Defined),
+        PseudoClass::HasSlotted(_) => Some(StateKey::HasSlotted),
+        PseudoClass::Root => Some(StateKey::Root),
+        PseudoClass::CustomState(_) => Some(StateKey::CustomState),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -963,5 +1914,76 @@ mod tests {
         let analysis = analyze(".a .b { color: red; }");
         let targets = analysis.attribute_targets(&tree.y);
         assert_eq!(targets, vec![tree.y.clone()]);
+    }
+
+    #[test]
+    fn invalidation_map_keys_classes_ids_attrs_states_siblings_and_has() {
+        let sheet = Stylesheet::parse(
+            ".card.active { color: red; }
+             .theme .label { color: blue; }
+             #hero { font-weight: bold; }
+             [data-flag=\"1\"] { display: block; }
+             a:hover { opacity: 0.5; }
+             .trig + .next { margin: 1px; }
+             .anchor:has(> .flag) { padding: 2px; }
+             .sib-anchor:has(+ .x .y) { border-width: 1px; }
+             .sib-anchor:has(+ :is(.b .c)) { border-top-width: 2px; }
+             li:nth-child(2n of .item) { color: green; }
+             @scope (.gate) to (.limit) { .scoped { color: purple; } }",
+        );
+        let map = InvalidationMap::build(&sheet);
+        assert!(map.for_class("unused").is_none());
+        let active = map.for_class("active");
+        assert!(active.is_some_and(|set| set.invalidate_self && set.descendants.is_none()));
+        let theme = map.for_class("theme");
+        assert!(theme.is_some_and(|set| !set.invalidate_self
+            && matches!(
+                &set.descendants,
+                DescendantSet::Filtered(keys) if keys == &[FilterKey::Class("label".to_owned())]
+            )));
+        assert!(map.for_id("hero").is_some_and(|set| set.invalidate_self));
+        assert!(
+            map.for_attribute("data-flag")
+                .is_some_and(|set| set.invalidate_self)
+        );
+        assert!(
+            map.for_state(StateKey::Hover)
+                .is_some_and(|set| set.invalidate_self)
+        );
+        assert!(map.for_class("trig").is_some_and(|set| {
+            set.sibling_next
+                .as_deref()
+                .is_some_and(|n| n.invalidate_self)
+        }));
+        assert!(map.for_class("flag").is_some_and(|set| {
+            set.has_edges
+                .iter()
+                .any(|e| e.up == UpScope::Parent && e.prev_sibling == PrevSiblingScope::None)
+        }));
+        assert!(map.for_class("y").is_some_and(|set| {
+            set.has_edges
+                .iter()
+                .any(|e| e.up == UpScope::Ancestors && e.prev_sibling == PrevSiblingScope::Prev)
+        }));
+        assert!(map.for_class("b").is_some_and(|set| {
+            set.has_edges
+                .iter()
+                .any(|e| e.up == UpScope::Ancestors && e.prev_sibling == PrevSiblingScope::Prev)
+        }));
+        assert!(
+            map.for_class("item")
+                .is_some_and(|set| set.sibling_subsequent.is_some())
+        );
+        assert!(
+            map.for_class("gate")
+                .is_some_and(|set| set.descendants == DescendantSet::WholeSubtree)
+        );
+        assert!(
+            map.for_class("limit")
+                .is_some_and(|set| set.descendants == DescendantSet::WholeSubtree)
+        );
+        assert!(attr_pseudo_states("href").contains(&StateKey::Link));
+        assert!(attr_pseudo_states("disabled").contains(&StateKey::Disabled));
+        assert_eq!(attr_pseudo_states("data-random"), []);
     }
 }

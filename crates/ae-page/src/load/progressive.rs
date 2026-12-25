@@ -531,7 +531,8 @@ impl ProgressiveNavigation {
                         .get(&job.key)
                         .copied()
                         .unwrap_or(ProgressiveResourceKind::Other);
-                    if record_noncritical_outcome(kind, &job.key, outcome, &cache) {
+                    record_noncritical_outcome(kind, &job.key, outcome, &cache);
+                    if let Some(kind) = settled_kind(kind, outcome) {
                         emit_event(
                             &tx,
                             &cancelled,
@@ -814,14 +815,16 @@ fn run_background_subresource_pool(
                     .unwrap_or(ProgressiveResourceKind::Other);
                 if record_noncritical_outcome(kind, &job.key, outcome, &ctx.shared_cache) {
                     loaded_count += 1;
+                } else {
+                    failed_count += 1;
+                }
+                if let Some(kind) = settled_kind(kind, outcome) {
                     ctx.emit(ProgressiveEvent::ResourceReady(ResourceReadyUpdate {
                         token: ctx.token,
                         kind,
                         resolved_urls: vec![job.key.clone()],
                         invalidation: kind.invalidation(),
                     }));
-                } else {
-                    failed_count += 1;
                 }
                 Vec::new()
             },
@@ -903,6 +906,43 @@ fn record_noncritical_outcome(
             cache.insert_failed(url.to_owned(), failure.clone());
             false
         }
+    }
+}
+
+/// What to announce a settled download as, or `None` when nothing on the page
+/// waits to hear of it.
+///
+/// A resource a render asked for late has no kind yet, so a font is recognized
+/// by its container signature. A failed font, or a failed late request that
+/// may have been one, is announced too: text that is invisible while it
+/// downloads takes the fallback font at once (CSS Fonts 4 §4.9).
+fn settled_kind(
+    kind: ProgressiveResourceKind,
+    outcome: &Result<super::net_loader::ReadyBody, ResourceFailure>,
+) -> Option<ProgressiveResourceKind> {
+    const FONT_SIGNATURES: [&[u8; 4]; 6] = [
+        b"wOF2",
+        b"wOFF",
+        b"\x00\x01\x00\x00",
+        b"OTTO",
+        b"ttcf",
+        b"true",
+    ];
+    match outcome {
+        Ok(ready)
+            if kind == ProgressiveResourceKind::Other
+                && FONT_SIGNATURES
+                    .iter()
+                    .any(|signature| ready.body.starts_with(*signature)) =>
+        {
+            Some(ProgressiveResourceKind::Font)
+        }
+        Ok(_) => Some(kind),
+        Err(_) => matches!(
+            kind,
+            ProgressiveResourceKind::Font | ProgressiveResourceKind::Other
+        )
+        .then_some(kind),
     }
 }
 
@@ -1474,6 +1514,38 @@ fn collect_component_value_urls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec: CSS Fonts 4 §4.9 — a late font must be announced as a font, and a
+    /// failed one must end the wait of the text it styles.
+    #[test]
+    fn a_settled_download_is_announced_as_what_the_page_waits_for() {
+        use super::{ProgressiveResourceKind as Kind, ResourceFailure, settled_kind};
+        use crate::load::net_loader::ReadyBody;
+        use crate::load::page_loader::ResourceFailureReason;
+        let ready = |body: &[u8]| {
+            Ok(ReadyBody {
+                content_type: None,
+                body: body.to_vec().into(),
+                final_url: String::new(),
+            })
+        };
+        let failed = Err(ResourceFailure::new(
+            "u",
+            None,
+            ResourceFailureReason::HttpStatus(404),
+        ));
+        assert_eq!(
+            settled_kind(Kind::Other, &ready(b"wOF2 rest")),
+            Some(Kind::Font)
+        );
+        assert_eq!(
+            settled_kind(Kind::Other, &ready(b"\x89PNG")),
+            Some(Kind::Other)
+        );
+        assert_eq!(settled_kind(Kind::Font, &failed), Some(Kind::Font));
+        assert_eq!(settled_kind(Kind::Other, &failed), Some(Kind::Other));
+        assert_eq!(settled_kind(Kind::Image, &failed), None);
+    }
 
     #[test]
     fn extract_static_module_specifiers_handles_minified_bundles() {

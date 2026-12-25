@@ -28,9 +28,14 @@ use ae_css::values::{LengthPercentage, resolve_math_number_or_percentage};
 use crate::generated_properties::{
     InvalidationClass, PROPERTY_SPECS, PropertyId, lookup_property_spec, property_spec_by_id,
 };
+use crate::properties::{canonical_display, ident_words};
 
 /// Number of `u64` words required to hold one bit per generated [`PropertyId`].
 const PROPERTY_BITSET_WORDS: usize = PROPERTY_SPECS.len().div_ceil(64);
+/// Internal inherited custom property that carries an element's content language
+/// (the `lang` attribute) from the cascade to shaping. It never reaches CSSOM.
+pub const CONTENT_LANGUAGE_PROPERTY: &str = "--ae-content-language";
+
 /// Cap on distinct hash buckets retained by the process-wide weak style-group interner.
 const MAX_INTERNER_BUCKETS: usize = 65_536;
 /// Bitmask with every [`StyleGroupKind`] marked canonical/interned.
@@ -591,6 +596,18 @@ impl PropertyMap {
         }
     }
 
+    /// Returns whether all inherited property groups match (using `O(1)` `Arc::ptr_eq` first).
+    #[inline]
+    #[must_use]
+    pub fn inherited_groups_eq(&self, other: &Self) -> bool {
+        StyleGroupKind::INHERITED.iter().all(|kind| {
+            let idx = kind.index();
+            let lhs = &self.groups[idx];
+            let rhs = &other.groups[idx];
+            Arc::ptr_eq(lhs, rhs) || *lhs == *rhs
+        })
+    }
+
     /// Raw `Arc` target addresses of each group (for sharing/deduplication telemetry).
     #[must_use]
     pub fn group_ptrs(&self) -> [usize; StyleGroupKind::COUNT] {
@@ -664,6 +681,32 @@ impl PropertyIdSet {
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
         property_id(name).is_some_and(|id| self.contains_id(id))
+    }
+
+    /// Returns whether any property id in the set satisfies `predicate`.
+    pub fn any_id(&self, mut predicate: impl FnMut(PropertyId) -> bool) -> bool {
+        match &self.0 {
+            PropertyIdSetRepr::Empty => false,
+            PropertyIdSetRepr::Inline { len, ids } => {
+                ids[..usize::from(*len)].iter().copied().any(&mut predicate)
+            }
+            PropertyIdSetRepr::Bitset(words) => {
+                words.iter().enumerate().any(|(word_index, word)| {
+                    let mut bits = *word;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        let value = word_index * 64 + bit;
+                        if let Ok(raw) = u16::try_from(value)
+                            && predicate(PropertyId(raw))
+                        {
+                            return true;
+                        }
+                        bits &= bits - 1;
+                    }
+                    false
+                })
+            }
+        }
     }
 
     /// Inserts `id`, returning `true` if it was not already present.
@@ -1003,7 +1046,7 @@ pub fn is_inherited_property(name: &str) -> bool {
 /// Spec: CSS Cascade Level 4 §6.2.
 #[must_use]
 pub fn initial_value(name: &str) -> Option<PropertyValue> {
-    if name == "reading-order" {
+    if matches!(name, "reading-order" | "math-depth") {
         return Some(PropertyValue::Number(0.0));
     }
     let keyword = match name {
@@ -1016,8 +1059,9 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "visibility" => "visible",
         "vertical-align" => "baseline",
         "z-index" => "auto",
-        "font-style" | "font-variant" | "font-stretch" => "normal",
+        "font-style" | "font-stretch" => "normal",
         "font-weight" => "normal",
+        "math-style" => "normal",
         "line-height" => "normal",
         "text-align" => "start",
         "text-transform" => "none",
@@ -1209,6 +1253,10 @@ pub struct ComputedStyle {
     /// Properties copied from the parent because nothing was declared are absent.
     /// Styles built outside the cascade (anonymous boxes, tests) leave this empty.
     pub specified: PropertyIdSet,
+    /// Non-inherited longhands whose computed value was taken from the parent
+    /// with the CSS-wide `inherit` keyword. Incremental style updates recascade
+    /// descendants whose style depends on one of these when the parent changes.
+    pub parent_dependent: PropertyIdSet,
     /// The winning `color` declaration was `inherit`, `unset`, or `currentcolor`.
     ///
     /// `color: currentcolor` computes as `inherit` (CSS Color 4 §4.4). A concrete
@@ -1230,6 +1278,14 @@ pub struct ComputedStyle {
     pub root_font_size_px: Option<f64>,
     /// Root line height for resolving `rlh` in descendant font sizes (CSS Values 4 §6.1.1).
     pub root_line_height_px: Option<f64>,
+    /// Shared measured root font metric ratios for `rex`, `rcap`, `rch`, and
+    /// `ric` resolved outside the cascade (used/layout/paint values), or
+    /// `None` when the metrics were not measured (initial fallback ratios
+    /// apply). Stored inline as an `Arc` so every computed style shares one
+    /// allocation and the style struct stays within its size budget.
+    ///
+    /// Spec: CSS Values 4 §6.1.1.
+    pub root_metrics: Option<Arc<ae_css::values::RootFontMetrics>>,
     /// Layout viewport width in CSS pixels from the resolving `MediaEnvironment`
     /// (CSS Values 4 §5.1.2). `None` on detached or synthetic styles.
     pub viewport_width: Option<f64>,
@@ -1257,6 +1313,12 @@ fn absolute_font_size(keyword: &str) -> Option<f64> {
 }
 
 impl ComputedStyle {
+    /// Measured root font metric ratios shared by this style, if any.
+    #[must_use]
+    pub fn root_metrics(&self) -> Option<ae_css::values::RootFontMetrics> {
+        self.root_metrics.as_deref().copied()
+    }
+
     /// Resolves the used `font-size` in CSS pixels.
     ///
     /// Spec: CSS Values 4 §6.1.1 (`rem`, `rlh`) and CSS Fonts 4 §5.2. Root-relative
@@ -1271,9 +1333,15 @@ impl ComputedStyle {
             None => Some(16.0),
             Some(PropertyValue::Keyword(keyword)) => absolute_font_size(keyword),
             Some(PropertyValue::LengthPercentage(LengthPercentage::Length(value, unit))) => {
+                let root = self.root_font_size_px.unwrap_or(16.0);
+                let metrics = self.root_metrics().unwrap_or_default();
                 match unit {
-                    LengthUnit::Rem => Some(value * self.root_font_size_px.unwrap_or(16.0)),
+                    LengthUnit::Rem => Some(value * root),
                     LengthUnit::Rlh => Some(value * self.root_line_height_px.unwrap_or(19.2)),
+                    LengthUnit::Rex => Some(value * root * metrics.x_height.unwrap_or(0.5)),
+                    LengthUnit::Rch => Some(value * root * metrics.ch_advance.unwrap_or(0.5)),
+                    LengthUnit::Rcap => Some(value * root * metrics.cap_height.unwrap_or(0.7)),
+                    LengthUnit::Ric => Some(value * root * metrics.ic_advance.unwrap_or(1.0)),
                     unit => unit.to_px_absolute(*value),
                 }
             }
@@ -2204,6 +2272,9 @@ fn compute_math_numeric_value(name: &str, trimmed: &[ComponentValue]) -> Option<
         // Spec: CSS Values 4 §10.7 & §10.9 — `<number>` math functions (such as
         // Tailwind v4 `line-height: calc(2.5 / 2.25)`, `flex-grow`, `flex-shrink`,
         // `font-weight`) evaluate to a scalar number and clamp to valid range.
+        // Spec: CSS Fonts 5 §2.6 — `[ <metric> ]? [ from-font | <number> ]`,
+        // where the number may be a math function, clamped at zero.
+        "font-size-adjust" => compute_font_size_adjust(trimmed),
         "line-height" | "flex-grow" | "flex-shrink" | "font-weight" => {
             let (value, is_percentage) = resolve_math_number_or_percentage(trimmed)?;
             if !is_percentage {
@@ -2220,12 +2291,127 @@ fn compute_math_numeric_value(name: &str, trimmed: &[ComponentValue]) -> Option<
     }
 }
 
+/// `font-size-adjust` with every math function replaced by its number, or
+/// `None` when the value holds no math function.
+fn compute_font_size_adjust(trimmed: &[ComponentValue]) -> Option<PropertyValue> {
+    let is_math = |value: &ComponentValue| matches!(value, ComponentValue::Function { .. });
+    if !trimmed.iter().any(is_math) {
+        return None;
+    }
+    let tokens = trimmed
+        .iter()
+        .map(|value| {
+            if !is_math(value) {
+                return Some(value.clone());
+            }
+            let (number, false) = resolve_math_number_or_percentage(std::slice::from_ref(value))?
+            else {
+                return None;
+            };
+            Some(ComponentValue::PreservedToken(Token::Number {
+                value: number.max(0.0),
+                int_value: None,
+                has_sign: false,
+            }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(match tokens.as_slice() {
+        [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
+            PropertyValue::Number(*value)
+        }
+        _ => PropertyValue::Tokens(tokens),
+    })
+}
+
+/// Resolves the `<integer>` argument of `math-depth`'s `add()` or a numeric
+/// math function to a whole number. A plain fraction is invalid; a `calc()`
+/// result rounds to the nearest integer, ties toward positive infinity.
+///
+/// Spec: `MathML` Core §2.1.1 and CSS Values 4 §10.7.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn math_depth_integer_argument(values: &[ComponentValue]) -> Option<i32> {
+    let trimmed = trim_whitespace_slice(values);
+    match trimmed {
+        [
+            ComponentValue::PreservedToken(Token::Number {
+                int_value: Some(_),
+                value,
+                ..
+            }),
+        ] => {
+            if value.is_finite()
+                && value.fract() == 0.0
+                && *value >= f64::from(i32::MIN)
+                && *value <= f64::from(i32::MAX)
+            {
+                Some(*value as i32)
+            } else {
+                None
+            }
+        }
+        [ComponentValue::Function { .. }] => {
+            let (number, is_percentage) = resolve_math_number_or_percentage(trimmed)?;
+            if is_percentage || !number.is_finite() {
+                return None;
+            }
+            let rounded = (number + 0.5).floor();
+            (rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX))
+                .then_some(rounded as i32)
+        }
+        _ => None,
+    }
+}
+
+/// Computes `math-depth` to its specified form: `auto-add`, an integer, or
+/// `add(<integer>)` kept as canonical tokens for the resolver to add to the
+/// parent's computed depth.
+fn compute_math_depth_value(trimmed: &[ComponentValue]) -> PropertyValue {
+    match trimmed {
+        [ComponentValue::PreservedToken(Token::Ident(ident))]
+            if ident.eq_ignore_ascii_case("auto-add") =>
+        {
+            PropertyValue::Keyword("auto-add".to_owned())
+        }
+        [
+            ComponentValue::PreservedToken(Token::Number {
+                int_value: Some(_), ..
+            }),
+        ] => match math_depth_integer_argument(trimmed) {
+            Some(value) => PropertyValue::Number(f64::from(value)),
+            None => PropertyValue::Tokens(trimmed.to_vec()),
+        },
+        [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("add") => {
+            match math_depth_integer_argument(value) {
+                Some(integer) => PropertyValue::Tokens(vec![ComponentValue::Function {
+                    name: "add".to_owned(),
+                    value: vec![ComponentValue::PreservedToken(Token::Number {
+                        value: f64::from(integer),
+                        int_value: Some(i64::from(integer)),
+                        has_sign: integer < 0,
+                    })],
+                }]),
+                None => PropertyValue::Tokens(trimmed.to_vec()),
+            }
+        }
+        _ => match math_depth_integer_argument(trimmed) {
+            Some(integer) => PropertyValue::Number(f64::from(integer)),
+            None => PropertyValue::Tokens(trimmed.to_vec()),
+        },
+    }
+}
+
 /// Resolves a single post-substitution token stream into a typed computed value.
 ///
 /// Spec: CSS Cascade Level 4 §5 and individual property grammars.
 #[must_use]
 pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     let trimmed = trim_whitespace_slice(values);
+    // Spec: CSS Display 3 §2 — the two-value syntax computes to one keyword.
+    if name == "display"
+        && let Some(keyword) = ident_words(trimmed).and_then(|words| canonical_display(&words))
+    {
+        return PropertyValue::Keyword(keyword.to_owned());
+    }
     // CSS Animations 1 §3 and CSS Counter Styles 3 §2.1.
     // A name is a custom identifier, preserving case except for predefined styles.
     if matches!(name, "animation" | "animation-name") {
@@ -2235,6 +2421,9 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
         && let [ComponentValue::PreservedToken(Token::Ident(ident))] = trimmed
     {
         return PropertyValue::Keyword(crate::marker_counter::canonical_name(ident));
+    }
+    if name == "math-depth" {
+        return compute_math_depth_value(trimmed);
     }
     if let Some(value) = compute_math_numeric_value(name, trimmed) {
         return value;

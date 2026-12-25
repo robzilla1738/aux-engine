@@ -56,6 +56,7 @@
 //! tree).
 
 mod element;
+mod incremental;
 #[cfg(test)]
 mod oracle;
 mod scoped;
@@ -64,6 +65,7 @@ mod tests;
 mod transitions;
 mod walk;
 
+pub use incremental::IncrementalStyleStats;
 pub use scoped::{CascadeCache, ScopedBuildOptions};
 
 use std::collections::HashMap;

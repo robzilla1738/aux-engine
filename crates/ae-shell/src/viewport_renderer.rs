@@ -30,18 +30,17 @@ use std::time::Instant;
 use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentTree};
+use ae_page::glyph_text::GlyphText;
 use ae_paint::{
-    AnimatedPropertyHandles, ClipNodeId, DecorationCache, DecorationGeometry, DecorationMetrics,
-    DisplayItemKind, DisplayList, DisplayListBuilder, EffectNodeId, FilterEffect, FontFaceId,
-    HitTestRegion, HitTestScene, ImagePaintStore, PaintError, PaintPropertyTrees,
-    ScrollContainerInfo, TextProvider, fragment_slot, lower_display_list_sharing_lines,
+    AnimatedPropertyHandles, ClipNodeId, DecorationCache, DisplayItemKind, DisplayList,
+    DisplayListBuilder, EffectNodeId, FilterEffect, HitTestRegion, HitTestScene, ImagePaintStore,
+    PaintPropertyTrees, ScrollContainerInfo, fragment_slot, lower_display_list_sharing_lines,
     lower_display_list_with_text_scaled, resolve_animated_property_values,
 };
 use ae_raster::{
-    AffineTransform, DisplayCommand, DisplayScene, FaceId, FastCpuRasterizer, FillRule, GlyphAtlas,
-    GlyphKey, GlyphMask, GradientKind, Image, LayerFilter, LinearColor, LinearGradient,
-    OutlineSource, Path, PathCommand, Point, RasterError, Rect, SrgbSpriteSurface,
-    composite_srgb_sprite_over_bg,
+    AffineTransform, DisplayCommand, DisplayScene, FastCpuRasterizer, FillRule, GradientKind,
+    Image, LayerFilter, LinearColor, LinearGradient, Path, PathCommand, Point, Rect,
+    SrgbSpriteSurface, composite_srgb_sprite_over_bg,
 };
 use ae_render_tree::StyleMap;
 use ae_runtime::dom::paint_scene;
@@ -49,7 +48,7 @@ use ae_shell_headless::render::{
     LiveFrame, LiveRenderCache, RenderOptions, prepare_live_document_scene,
 };
 use ae_style::PropertyValue;
-use ae_text::{FontQuery, FontSet, GlyphOutline, OutlineCommand};
+use ae_text::FontSet;
 
 use crate::cpu_trace::{DamageRect, DamageReport, FallbackReason, RenderPath};
 
@@ -143,7 +142,7 @@ pub struct ViewportRenderer {
     live_cache: Option<LiveRenderCache>,
     max_cache_bytes: usize,
     pending_resource_refresh: bool,
-    glyph_text: Option<ShellGlyphText>,
+    glyph_text: Option<GlyphText>,
     last: Option<CachedViewport>,
     last_stats: FrameRenderStats,
     last_damage_report: DamageReport,
@@ -239,6 +238,29 @@ impl ViewportRenderer {
         }
     }
 
+    /// How long until text that is invisible while its webfont downloads must
+    /// be painted in the fallback font, or `None` when none is waiting.
+    ///
+    /// Spec: CSS Fonts 4 §4.9.
+    #[must_use]
+    pub fn font_period_ends_in(&self) -> Option<std::time::Duration> {
+        self.live_cache.as_ref()?.font_period_ends_in()
+    }
+
+    /// Ends the font block periods that are over and returns whether the next
+    /// render therefore differs.
+    pub fn end_font_periods(&mut self) -> bool {
+        let ended = self
+            .live_cache
+            .as_mut()
+            .is_some_and(LiveRenderCache::end_font_periods);
+        if ended {
+            self.pending_resource_refresh = true;
+            self.glyph_text = None;
+        }
+        ended
+    }
+
     /// Drops all retained viewport pixels, subresource/image/font caches, and
     /// glyph atlas entries (e.g. on memory pressure or tab disposal).
     pub fn clear_caches(&mut self) {
@@ -288,7 +310,7 @@ impl ViewportRenderer {
         let glyphs = self
             .glyph_text
             .as_ref()
-            .map_or(0, |gt| gt.atlas.len().saturating_mul(256));
+            .map_or(0, |text| text.atlas().len().saturating_mul(256));
         live.saturating_add(frame).saturating_add(glyphs)
     }
 
@@ -702,9 +724,12 @@ impl ViewportRenderer {
         let reuse_glyphs = self
             .glyph_text
             .as_ref()
-            .is_some_and(|gt| Arc::ptr_eq(&gt.fonts, &prepared.fonts));
+            .is_some_and(|text| text.serves(&prepared.fonts, &prepared.palette_rules));
         if !reuse_glyphs {
-            self.glyph_text = Some(ShellGlyphText::new(Arc::clone(&prepared.fonts)));
+            self.glyph_text = Some(GlyphText::new(
+                Arc::clone(&prepared.fonts),
+                prepared.palette_rules.clone(),
+            ));
         }
 
         let root_width = prepared.fragment_tree.root.rect.width;
@@ -1564,7 +1589,7 @@ fn lower_fragment_tree_to_units(
     root_width: f64,
     root_height: f64,
     scrollable_height: f64,
-    glyph_text: &mut ShellGlyphText,
+    glyph_text: &mut GlyphText,
 ) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>, HitTestScene), String> {
     let (animated_candidates, all_animations_non_layout) =
         collect_animated_candidates(styles, fragment_tree);
@@ -1664,7 +1689,7 @@ fn build_retained_paint_scene(
     css_h: u32,
     dpr: f64,
     background: LinearColor,
-    glyph_text: &mut ShellGlyphText,
+    glyph_text: &mut GlyphText,
 ) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>), String> {
     let chunk_ranges = partition_display_list_chunks(&display_list, &properties)?;
     let mut decoration_cache = DecorationCache::default();
@@ -2003,7 +2028,7 @@ fn lower_item_slice_to_units(
     css_h: u32,
     dpr: f64,
     background: LinearColor,
-    glyph_text: &mut ShellGlyphText,
+    glyph_text: &mut GlyphText,
     decoration_cache: &mut DecorationCache,
 ) -> Result<Vec<SceneUnit>, String> {
     let slice_list = DisplayList {
@@ -2483,7 +2508,7 @@ fn build_sprite_surface_for_chunk(
     cur_local: AffineTransform,
     cur_opacity: f32,
     surface: SurfaceKey,
-    glyph_text: &mut ShellGlyphText,
+    glyph_text: &mut GlyphText,
 ) -> Result<Option<(SrgbSpriteSurface, i32, i32)>, String> {
     let dpr = f64::from_bits(surface.dpr_bits);
     let background = surface.background;
@@ -2611,7 +2636,7 @@ fn rect_contains(outer: PixelRect, inner: PixelRect) -> bool {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn try_composite_single_sprite(
     prev: &mut CachedViewport,
-    glyph_text: &mut ShellGlyphText,
+    glyph_text: &mut GlyphText,
     dirty_chunks: &[usize],
     canvas_changed: bool,
     scene_scroll: (i32, i32),
@@ -2974,7 +2999,7 @@ fn try_composite_single_sprite(
 
 fn flush_stale_unit_chunks(
     retained: &mut RetainedPaintScene,
-    glyph_text: &mut ShellGlyphText,
+    glyph_text: &mut GlyphText,
     surface: SurfaceKey,
     dpr: f64,
     background: LinearColor,
@@ -2997,7 +3022,7 @@ fn flush_stale_unit_chunks(
 
 fn composite_fast_chunks(
     prev: &mut CachedViewport,
-    glyph_text: &mut ShellGlyphText,
+    glyph_text: &mut GlyphText,
     dirty_chunks: &[usize],
     scene_scroll: (i32, i32),
     surface: SurfaceKey,
@@ -3063,7 +3088,7 @@ fn relower_dirty_chunks(
     css_h: u32,
     dpr: f64,
     background: LinearColor,
-    glyph_text: &mut ShellGlyphText,
+    glyph_text: &mut GlyphText,
 ) -> Result<Vec<DirtyChunkDiff>, String> {
     let mut diffs = Vec::with_capacity(dirty_chunks.len());
     for &chunk_idx in dirty_chunks {
@@ -4144,6 +4169,15 @@ fn translate_gradient_kind(kind: GradientKind, dx: f32, dy: f32) -> GradientKind
             cy: cy + dy,
             angle_rad,
         },
+        GradientKind::TwoCircle {
+            transform,
+            start,
+            end,
+        } => GradientKind::TwoCircle {
+            transform: AffineTransform::translation(dx, dy).multiply(transform),
+            start,
+            end,
+        },
     }
 }
 
@@ -4769,186 +4803,6 @@ fn emit_hollow_rounded_border(
 }
 
 // ---------------------------------------------------------------------------
-// Persistent GlyphText provider (reusing GlyphAtlas across frames)
-// ---------------------------------------------------------------------------
-
-struct ShellGlyphText {
-    fonts: Arc<FontSet>,
-    atlas: GlyphAtlas,
-    instance_keys: HashMap<(usize, u16, bool), u32>,
-    instances: Vec<(usize, Vec<(String, f32)>)>,
-}
-
-impl ShellGlyphText {
-    fn new(fonts: Arc<FontSet>) -> Self {
-        Self {
-            fonts,
-            atlas: GlyphAtlas::new(),
-            instance_keys: HashMap::new(),
-            instances: Vec::new(),
-        }
-    }
-
-    fn intern_instance(&mut self, font_index: usize, weight: u16, italic: bool) -> Option<u32> {
-        let key = (font_index, weight, italic);
-        if let Some(&id) = self.instance_keys.get(&key) {
-            return Some(id);
-        }
-        let id = u32::try_from(self.instances.len()).ok()?;
-        let mut coords = Vec::new();
-        if let Some(face) = self.fonts.get(font_index)
-            && face.is_variable()
-        {
-            coords.push(("wght".to_owned(), f32::from(weight)));
-            if italic {
-                coords.push(("ital".to_owned(), 1.0));
-            }
-        }
-        self.instances.push((font_index, coords));
-        self.instance_keys.insert(key, id);
-        Some(id)
-    }
-}
-
-impl TextProvider for ShellGlyphText {
-    fn face_key(&mut self, face: &FontFaceId) -> Option<u32> {
-        let font_index = if let Some(index) = face.face_index
-            && index < self.fonts.len()
-        {
-            index
-        } else {
-            let query = FontQuery {
-                families: face.families.clone(),
-                weight: face.weight,
-                italic: face.italic,
-                oblique_deg: face.oblique_deg.map(f64::from),
-                stretch: f64::from(face.stretch),
-                size_px: f64::from(face.size_px),
-                ..FontQuery::default()
-            };
-            self.fonts.match_family(&query)?
-        };
-        self.intern_instance(font_index, face.weight, face.italic)
-    }
-
-    fn glyph_mask(
-        &mut self,
-        face_key: u32,
-        glyph_id: u32,
-        device_ppem: f32,
-    ) -> Result<Option<Arc<GlyphMask>>, PaintError> {
-        let Ok(key) = GlyphKey::new(FaceId(face_key), device_ppem, glyph_id) else {
-            return Ok(None);
-        };
-        let Self {
-            fonts,
-            atlas,
-            instances,
-            ..
-        } = self;
-        let source = ShellFaceOutlines { fonts, instances };
-        match atlas.mask(&source, key) {
-            Ok(mask) => Ok(mask),
-            Err(RasterError::Unsupported(reason)) => Err(PaintError::Unsupported(reason)),
-            Err(error) => Err(PaintError::Raster(error.to_string())),
-        }
-    }
-
-    fn glyph_outline(
-        &mut self,
-        face_key: u32,
-        glyph_id: u32,
-        size_px: f32,
-    ) -> Result<Option<Path>, PaintError> {
-        let Ok(key) = GlyphKey::new(FaceId(face_key), size_px, glyph_id) else {
-            return Ok(None);
-        };
-        let source = ShellFaceOutlines {
-            fonts: &self.fonts,
-            instances: &self.instances,
-        };
-        source
-            .outline(key)
-            .map_err(|error| PaintError::Validation(error.to_string()))
-    }
-
-    fn decoration_metrics(&mut self, face_key: u32, size_px: f32) -> Option<DecorationMetrics> {
-        let idx = usize::try_from(face_key).ok()?;
-        let font_index = self.instances.get(idx).map_or(idx, |(fi, _)| *fi);
-        let face = self.fonts.get(font_index)?;
-        let metrics = ae_text::DecorationMetrics::for_face(face, f64::from(size_px));
-        Some(DecorationMetrics {
-            underline: DecorationGeometry {
-                offset_px: narrow_f64(metrics.underline.offset_px),
-                thickness_px: narrow_f64(metrics.underline.thickness_px),
-            },
-            overline: DecorationGeometry {
-                offset_px: narrow_f64(metrics.overline.offset_px),
-                thickness_px: narrow_f64(metrics.overline.thickness_px),
-            },
-            line_through: DecorationGeometry {
-                offset_px: narrow_f64(metrics.line_through.offset_px),
-                thickness_px: narrow_f64(metrics.line_through.thickness_px),
-            },
-        })
-    }
-}
-
-struct ShellFaceOutlines<'a> {
-    fonts: &'a FontSet,
-    instances: &'a [(usize, Vec<(String, f32)>)],
-}
-
-impl OutlineSource for ShellFaceOutlines<'_> {
-    fn outline(&self, key: GlyphKey) -> Result<Option<Path>, RasterError> {
-        let idx = usize::try_from(key.face.0)
-            .map_err(|_| RasterError::Validation("face key does not fit usize".into()))?;
-        let (font_index, coords): (usize, &[(String, f32)]) = self
-            .instances
-            .get(idx)
-            .map_or((idx, &[]), |(fi, coords)| (*fi, coords.as_slice()));
-        let Some(face) = self.fonts.get(font_index) else {
-            return Ok(None);
-        };
-        let mut outline = GlyphOutline::default();
-        if !face.write_glyph_outline(key.glyph_id, f64::from(key.ppem()), coords, &mut outline) {
-            return Ok(None);
-        }
-        let mut builder = Path::builder();
-        for command in outline.commands() {
-            match *command {
-                OutlineCommand::MoveTo { x, y } => builder.move_to(px_f64(x)?, px_f64(y)?),
-                OutlineCommand::LineTo { x, y } => builder.line_to(px_f64(x)?, px_f64(y)?),
-                OutlineCommand::QuadTo { cx, cy, x, y } => {
-                    builder.quad_to(px_f64(cx)?, px_f64(cy)?, px_f64(x)?, px_f64(y)?)
-                }
-                OutlineCommand::CubicTo {
-                    c1x,
-                    c1y,
-                    c2x,
-                    c2y,
-                    x,
-                    y,
-                } => builder.cubic_to(
-                    px_f64(c1x)?,
-                    px_f64(c1y)?,
-                    px_f64(c2x)?,
-                    px_f64(c2y)?,
-                    px_f64(x)?,
-                    px_f64(y)?,
-                ),
-                OutlineCommand::Close => {
-                    builder.close();
-                    Ok(())
-                }
-            }
-            .map_err(|err| RasterError::Validation(err.to_string()))?;
-        }
-        Ok(Some(builder.finish()))
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Numeric / geometry helpers
 // ---------------------------------------------------------------------------
 
@@ -5019,26 +4873,10 @@ fn f32_from_i32(v: i32) -> f32 {
     v as f32
 }
 
-#[allow(clippy::cast_possible_truncation)]
-fn narrow_f64(value: f64) -> f32 {
-    value as f32
-}
-
-fn px_f64(value: f64) -> Result<f32, RasterError> {
-    #[allow(clippy::cast_possible_truncation)]
-    let narrowed = value as f32;
-    if narrowed.is_finite() {
-        Ok(narrowed)
-    } else {
-        Err(RasterError::Validation(format!(
-            "glyph outline coordinate {value} is not representable"
-        )))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ae_raster::RasterError;
     use ae_shell_headless::render::render_live_document_view;
 
     fn encode_solid_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -6464,6 +6302,80 @@ mod tests {
             .ok_or("missing animated pill bounds")?;
         assert!((bounds.x0 - 110.0).abs() <= 0.5);
         assert!((bounds.x1 - 150.0).abs() <= 0.5);
+        Ok(())
+    }
+
+    /// A page whose `@font-face` family `Face` is `font`, one of the WPT
+    /// css-fonts files, painted by the shell renderer at 300 by `height`.
+    fn render_with_corpus_font(
+        font: &str,
+        body: &str,
+        height: u32,
+    ) -> Result<Image, Box<dyn std::error::Error>> {
+        let fonts = PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt/css/css-fonts");
+        let mut doc = Document::new()?;
+        doc.set_document_html(&format!(
+            "<!doctype html><style>@font-face {{ font-family: Face; src: url('{font}') }} \
+             body {{ margin: 0; font: 60px/80px Face }} div {{ height: 80px }}</style>{body}"
+        ))?;
+        let mut opts = RenderOptions::new(300.0);
+        opts.viewport_height = f64::from(height);
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = false;
+        opts.document_dir = Some(fonts);
+        Ok(ViewportRenderer::new()
+            .render_document_view(&doc, &opts)?
+            .image)
+    }
+
+    /// The RGB of each pixel in rows `top..top + 80`.
+    fn row_pixels(image: &Image, top: u32) -> impl Iterator<Item = [u8; 4]> + '_ {
+        let (pixels, _) = image.pixels.as_chunks::<4>();
+        let width = image.width as usize;
+        pixels
+            .iter()
+            .skip(top as usize * width)
+            .take(80 * width)
+            .copied()
+    }
+
+    /// Spec: CSS Fonts 4 §8.2 — text that differs only in
+    /// `font-variation-settings` draws different glyphs, not one cached mask.
+    #[test]
+    fn shell_paints_each_variation_instance_with_its_own_glyphs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let image = render_with_corpus_font(
+            "support/fonts/Inter-VF.subset.ttf",
+            "<div style=\"font-variation-settings:'wght' 100\">text</div>\
+             <div style=\"font-variation-settings:'wght' 900\">text</div>",
+            160,
+        )?;
+        let ink = |top| row_pixels(&image, top).filter(|p| p[0] < 128).count();
+        let (thin, black) = (ink(0), ink(80));
+        assert!(thin > 0, "no text");
+        assert!(black > thin * 2, "thin {thin} against black {black}");
+        Ok(())
+    }
+
+    /// Spec: OpenType `COLR` and CSS Fonts 4 §9 — the shell draws a color
+    /// glyph in its palette's colors, and `font-palette` selects the palette.
+    #[test]
+    fn shell_paints_color_glyphs_from_the_selected_palette()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let image = render_with_corpus_font(
+            "resources/COLR-palettes-test-font.ttf",
+            "<div>A</div><div style='font-palette: dark'>A</div>",
+            160,
+        )?;
+        let colored = |top| {
+            row_pixels(&image, top)
+                .filter(|p| p[0].abs_diff(p[1]) > 64 || p[1].abs_diff(p[2]) > 64)
+                .collect::<Vec<_>>()
+        };
+        let (normal, dark) = (colored(0), colored(80));
+        assert!(!normal.is_empty(), "the color glyph is monochrome");
+        assert!(!dark.is_empty(), "the dark palette draws no color");
+        assert_ne!(normal, dark, "both rows use one palette");
         Ok(())
     }
 }

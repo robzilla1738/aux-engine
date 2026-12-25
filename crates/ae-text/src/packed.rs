@@ -21,6 +21,7 @@ struct Head {
     first: usize,
     level: u8,
     face_index: usize,
+    size_scale: f64,
     ascent: f64,
     descent: f64,
     line_gap: f64,
@@ -33,6 +34,7 @@ impl Head {
             first,
             level: cluster.level,
             face_index: cluster.face_index,
+            size_scale: cluster.size_scale,
             ascent: cluster.ascent,
             descent: cluster.descent,
             line_gap: cluster.line_gap,
@@ -43,6 +45,7 @@ impl Head {
     fn covers(&self, cluster: &Cluster) -> bool {
         self.level == cluster.level
             && self.face_index == cluster.face_index
+            && self.size_scale.to_bits() == cluster.size_scale.to_bits()
             && self.ascent.to_bits() == cluster.ascent.to_bits()
             && self.descent.to_bits() == cluster.descent.to_bits()
             && self.line_gap.to_bits() == cluster.line_gap.to_bits()
@@ -184,6 +187,7 @@ impl PackedShape {
             level: head.level,
             face_index: head.face_index,
             advance: glyph.as_ref().map_or(0.0, |glyph| glyph.advance),
+            size_scale: head.size_scale,
             mark_count: usize::from(glyph.as_ref().is_some_and(|glyph| glyph.mark)),
             glyphs: glyph.map_or(ClusterGlyphs::Empty, ClusterGlyphs::One),
             ascent: head.ascent,
@@ -257,6 +261,7 @@ impl Columns {
             face_index: _,
             glyphs,
             advance,
+            size_scale: _,
             ascent: _,
             descent: _,
             line_gap: _,

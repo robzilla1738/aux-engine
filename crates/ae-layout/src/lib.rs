@@ -23,6 +23,7 @@ mod error;
 mod exclusion;
 mod flex;
 mod flow;
+mod font_tuning;
 mod fragment;
 mod grid;
 mod inline;
@@ -85,5 +86,6 @@ pub use tree::{
     layout_tolerant_reusing, layout_with_break, layout_with_shape_images,
 };
 pub use used::{
-    font_families, font_style_slant, font_variations, optical_sizing, synthesis_style_oblique_only,
+    font_families, font_metrics, font_style_slant, font_variations, optical_sizing,
+    root_font_metrics, synthesis_style_oblique_only,
 };

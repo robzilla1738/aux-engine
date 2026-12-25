@@ -155,6 +155,8 @@ impl Document {
             hovered_element: None,
             cookies: Vec::new(),
             deltas: None,
+            delta_history: Vec::new(),
+            delta_history_base: 0,
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
         };

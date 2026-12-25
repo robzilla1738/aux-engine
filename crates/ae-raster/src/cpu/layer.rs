@@ -469,12 +469,20 @@ pub(super) fn compute_layer_bounds(
                     }
                     _ => (0, 0, 0, 0),
                 };
-                let effective = if *opacity <= 0.0 {
+                let mut effective = if *opacity <= 0.0 {
                     None
                 } else {
                     top.drawn
                         .map(|b| b.expand_sides(left, top_pad, right, bottom, width, height))
                 };
+                // An operator that erases the backdrop outside its source
+                // composites over everything the backdrop has drawn.
+                if let DisplayCommand::EndBlendLayer { blend_mode, .. } = command
+                    && blend_mode.erases_uncovered_backdrop()
+                    && let Some(parent) = stack.last()
+                {
+                    union_bounds(&mut effective, parent.drawn);
+                }
                 result[top.begin_idx] = effective;
                 if let Some(parent) = stack.last_mut() {
                     union_bounds(&mut parent.drawn, effective);
@@ -665,17 +673,13 @@ pub(super) fn composite_top_layer(
         let dst_row = &mut parent.pixels[dst_start..dst_start + region_w];
         for (&src, dst) in src_row.iter().zip(dst_row.iter_mut()) {
             let filtered = if no_filter {
-                if src.a <= 0.0 {
-                    continue;
-                }
                 src
             } else {
-                let f = apply_layer_filter(src, per_pixel_filter);
-                if f.a <= 0.0 {
-                    continue;
-                }
-                f
+                apply_layer_filter(src, per_pixel_filter)
             };
+            if filtered.a <= 0.0 && !blend_mode.erases_uncovered_backdrop() {
+                continue;
+            }
             let scaled = PremulLinearColor {
                 r: filtered.r * opacity,
                 g: filtered.g * opacity,
@@ -684,12 +688,49 @@ pub(super) fn composite_top_layer(
             };
             *dst = if blend_mode == BlendMode::Normal {
                 blender.blend(scaled, *dst)
+            } else if let Some(factors) = blend_mode.porter_duff(scaled.a, dst.a) {
+                composite_porter_duff(scaled, *dst, factors)
             } else {
                 composite_blend_srgb(scaled, *dst, blend_mode)
             };
         }
     }
     Ok(())
+}
+
+/// Adds `src` and `dst` in the fractions a Porter-Duff operator keeps of each,
+/// on premultiplied gamma-encoded sRGB as source-over composites here.
+///
+/// Spec: Compositing and Blending Level 1 §9.1.
+fn composite_porter_duff(
+    src: PremulLinearColor,
+    dst: PremulLinearColor,
+    (source_part, backdrop_part): (f32, f32),
+) -> PremulLinearColor {
+    let sa = src.a.clamp(0.0, 1.0);
+    let da = dst.a.clamp(0.0, 1.0);
+    let out_a = (sa * source_part + da * backdrop_part).min(1.0);
+    if out_a <= 0.0 {
+        return transparent();
+    }
+    let premultiplied = |channel: f32, alpha: f32| {
+        if alpha <= 0.0 {
+            0.0
+        } else {
+            srgb_encode(channel / alpha).clamp(0.0, 1.0) * alpha
+        }
+    };
+    let mix = |source: f32, backdrop: f32| {
+        let sum =
+            premultiplied(source, sa) * source_part + premultiplied(backdrop, da) * backdrop_part;
+        srgb_decode((sum / out_a).clamp(0.0, 1.0)) * out_a
+    };
+    PremulLinearColor {
+        r: mix(src.r, dst.r),
+        g: mix(src.g, dst.g),
+        b: mix(src.b, dst.b),
+        a: out_a,
+    }
 }
 
 /// Composites `src` over `dst` in gamma-encoded sRGB using CSS Compositing and

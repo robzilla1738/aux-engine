@@ -16,7 +16,6 @@ use crate::exclusion::Clear;
 use crate::exclusion::ExclusionSpace;
 use crate::flow::AbsContaining;
 use crate::flow::AbsStatic;
-use crate::flow::Collapse;
 use crate::flow::EPS;
 use crate::flow::content_width_spec;
 use crate::flow::shift_fragment;
@@ -39,12 +38,11 @@ use crate::used::blockify;
 use crate::used::establishes_bfc;
 use crate::used::is_atomic_inline;
 use crate::used::is_block_level;
-use crate::used::margin_px;
 use crate::used::padding_px;
-use crate::used::resolve;
 use crate::used::resolve_cached;
 use crate::used::resolve_length;
 use crate::used::resolve_specified;
+use crate::used::resolve_with_fonts;
 use ae_base::NodeSlot;
 use ae_css::ComponentValue;
 use ae_css::Token;
@@ -706,7 +704,7 @@ pub(super) fn note_ifc_static_absolutes(
         }
         if used.position.is_out_of_flow() && static_block(&used) {
             let end = items.partition_point(|item| item.origin < index);
-            record_static_after(index, &used, element, &items[..end], env, exclusions, state)?;
+            record_static_after(index, element, &items[..end], env, exclusions, state)?;
         }
     }
     let horizontal = !matches!(
@@ -766,14 +764,14 @@ fn note_nested_inline_static_absolutes(
                 let content_left = env.style.border.left + env.metrics.padding.left;
                 let end = items.partition_point(|item| item.origin < path[0]);
                 let y = if end == 0 {
-                    Some(static_top(&used, env.ctx, env.style, env.metrics, state))
+                    Some(static_top(env.ctx, env.style, env.metrics, state))
                 } else {
                     let probe =
                         flow_after_preceding(root_parent, &items[..end], env, exclusions, state)?;
                     if probe.break_token.is_some() || !probe.floats.is_empty() {
                         Some(state.cursor)
                     } else {
-                        Some(static_top(&used, env.ctx, env.style, env.metrics, &probe))
+                        Some(static_top(env.ctx, env.style, env.metrics, &probe))
                     }
                 };
                 state.static_anchors.insert(
@@ -833,11 +831,15 @@ pub(super) fn note_grouped_static(
     let Node::Element(element) = node else {
         return Ok(());
     };
-    let used = resolve(element.style, &env.ctx.inherited.child(env.style))?;
+    let used = resolve_cached(
+        element.style,
+        &env.ctx.inherited.child(env.style),
+        Some(env.ctx.cache.as_ref()),
+    )?;
     if !used.position.is_out_of_flow() || !static_block(&used) {
         return Ok(());
     }
-    record_static_after(index, &used, parent, run, env, exclusions, state)
+    record_static_after(index, parent, run, env, exclusions, state)
 }
 
 /// Whether the unpositioned box would have been inline-level. Its static
@@ -885,7 +887,6 @@ fn run_contains_float(run: &[InlineItem<'_>]) -> bool {
 
 fn record_static_after(
     index: usize,
-    used: &UsedStyle,
     parent: &ElementNode<'_>,
     preceding: &[InlineItem<'_>],
     env: &BoxEnv<'_>,
@@ -893,14 +894,14 @@ fn record_static_after(
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
     if preceding.is_empty() {
-        push_static_anchor(index, used, env.ctx, env.style, env.metrics, state);
+        push_static_anchor(index, env.ctx, env.style, env.metrics, state);
         return Ok(());
     }
     let probe = flow_after_preceding(parent, preceding, env, exclusions, state)?;
     if probe.break_token.is_some() || !probe.floats.is_empty() {
         return Ok(());
     }
-    let (path, anchor) = static_anchor(index, used, env.ctx, env.style, env.metrics, &probe);
+    let (path, anchor) = static_anchor(index, env.ctx, env.style, env.metrics, &probe);
     state.static_anchors.insert(path, anchor);
     Ok(())
 }
@@ -928,19 +929,17 @@ fn flow_after_preceding(
 
 fn push_static_anchor(
     index: usize,
-    used: &UsedStyle,
     ctx: &BlockContext<'_>,
     style: &UsedStyle,
     metrics: &BoxMetrics,
     state: &mut FlowState,
 ) {
-    let (path, anchor) = static_anchor(index, used, ctx, style, metrics, state);
+    let (path, anchor) = static_anchor(index, ctx, style, metrics, state);
     state.static_anchors.insert(path, anchor);
 }
 
 fn static_anchor(
     index: usize,
-    used: &UsedStyle,
     ctx: &BlockContext<'_>,
     style: &UsedStyle,
     metrics: &BoxMetrics,
@@ -956,7 +955,7 @@ fn static_anchor(
             } else {
                 content_left + metrics.solved.content
             },
-            y: Some(static_top(used, ctx, style, metrics, flow)),
+            y: Some(static_top(ctx, style, metrics, flow)),
             ltr,
             inline_align: 0.0,
             block_align: 0.0,
@@ -966,11 +965,12 @@ fn static_anchor(
 
 /// Hypothetical top margin edge, relative to this box’s border edge.
 ///
-/// Spec: CSS 2.2 §10.6.4. Same adjoining rules as [`flow_border_y`], including
-/// collapse through a parent with no border-top, padding-top, or min-height.
-/// Nothing is written back onto `state`, so the margin is not exported.
+/// Spec: CSS 2.2 §10.6.4. The margins before the box separate it from the
+/// preceding content as they would separate a following block. Its own top
+/// margin is added to this position and never collapses with them (CSS 2.2
+/// §8.3.1: margins of absolutely positioned boxes do not collapse). At the
+/// start of a parent the top margin collapses through, the edge is the cursor.
 fn static_top(
-    used: &UsedStyle,
     ctx: &BlockContext<'_>,
     style: &UsedStyle,
     metrics: &BoxMetrics,
@@ -978,21 +978,11 @@ fn static_top(
 ) -> f64 {
     let can_top =
         !establishes_bfc(style, ctx.role) && style.border.top <= EPS && metrics.padding.top <= EPS;
-    let margin_top = margin_px(
-        &used.margin.top,
-        used.font_size,
-        used.root_font_size,
-        metrics.solved.content,
-    )
-    .unwrap_or(0.0);
-    let collapsed = Collapse::from_margin(margin_top);
-    let tentative = state.cursor + state.pending.adjoin(collapsed).size();
-    let border_y = if !state.placed_in_flow && can_top {
+    if !state.placed_in_flow && can_top {
         state.cursor
     } else {
-        tentative
-    };
-    border_y - margin_top
+        state.cursor + state.pending.size()
+    }
 }
 
 pub(super) fn layout_positioned_root(
@@ -1063,7 +1053,7 @@ fn layout_absolute(
     ctx: &BlockContext<'_>,
     static_pos: Option<AbsStatic>,
 ) -> Result<LaidBox, LayoutError> {
-    let used = resolve(element.style, inherited)?;
+    let used = resolve_cached(element.style, inherited, Some(ctx.cache.as_ref()))?;
     let intrinsic = absolute_inline_content(
         element,
         &used,
@@ -1245,7 +1235,7 @@ fn block_content_height(
                 }
             }
             Node::Element(nested) => {
-                let nested_used = resolve(nested.style, &child_inherited)?;
+                let nested_used = resolve_with_fonts(nested.style, &child_inherited, Some(fonts))?;
                 if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
                     continue;
                 }
@@ -1361,7 +1351,7 @@ fn inline_line_height(
                 }
             }
             Node::Element(nested) => {
-                let nested_used = resolve(nested.style, &child_inherited)?;
+                let nested_used = resolve_with_fonts(nested.style, &child_inherited, Some(fonts))?;
                 if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
                     continue;
                 }
@@ -1396,15 +1386,11 @@ fn line_box_height(used: &UsedStyle, fonts: &FontSet) -> f64 {
     if let Some(height) = used.line_height {
         return height.max(0.0);
     }
-    let index = fonts.match_family(&used.font).unwrap_or(0);
-    let Some(face) = fonts.get(index) else {
-        return used.font_size;
-    };
-    let (ascent, descent, gap) = face.line_box();
-    let ascent = face.scale_px(ascent, used.font_size);
-    let descent = face.scale_px(descent.abs(), used.font_size);
-    let gap = face.scale_px(gap, used.font_size);
-    (ascent + descent + gap).max(0.0)
+    fonts
+        .first_available_line(&used.font, used.font_size)
+        .map_or(used.font_size, |(ascent, descent, gap)| {
+            (ascent + descent + gap).max(0.0)
+        })
 }
 
 /// A specified length outcome with no percentage basis, for the intrinsic.

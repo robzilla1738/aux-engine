@@ -9,42 +9,180 @@ use ae_css::Stylesheet;
 use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError};
 use ae_layout::{ConstraintSpace, Fragment, PhysicalRect};
-use ae_render_tree::{CascadeCache, RenderTree, ScopedBuildOptions, StyleMap};
+use ae_render_tree::{
+    CascadeCache, IncrementalStyleStats, RenderTree, ScopedBuildOptions, StyleMap,
+};
 use ae_runtime::dom::AdoptedSheetMap;
 use ae_runtime::dom::layout_tree::LayoutArena;
 use ae_runtime::dom::stylesheets::{
-    NoLoader, collect_stylesheets, collect_stylesheets_with_overrides,
+    LinkRequest, NoLoader, StylesheetLoader, collect_stylesheets_with_overrides,
 };
-use ae_style::PropertyValue;
+use ae_style::{ComputedStyle, FontMetricsProvider, PropertyValue};
 use ae_text::FontSet;
 
 use crate::frames::{LoadedFrame, insert_connected_frame_intrinsics};
+use crate::load::ParsedSheetCache;
 use crate::load::page_loader::PageLoader;
 use crate::load::{PageImages, load_page_images, prefetch_sheets};
-use crate::paint::{DocumentCharset, assemble_fonts};
+use crate::paint::{DocumentCharset, FontCache, assemble_fonts};
 use crate::render::{PageRenderCaches, RenderError, RenderOptions};
 use crate::script::HTML_NAMESPACE;
 
-fn collect_page_sheets(
-    document: &Document,
-    loader: Option<&mut dyn PageLoader>,
-    cssom_overrides: &HashMap<NodeSlot, String>,
-) -> Result<ae_runtime::dom::stylesheets::CollectedStyles, RenderError> {
-    let Some(loader) = loader else {
-        return if cssom_overrides.is_empty() {
-            collect_stylesheets(document, &mut NoLoader)
-        } else {
-            collect_stylesheets_with_overrides(document, &mut NoLoader, cssom_overrides)
+enum SheetLoaderSource<'a, 'b> {
+    Page(&'a mut (dyn PageLoader + 'b)),
+    None(NoLoader),
+}
+
+/// Stylesheet loader that reuses [`ParsedSheetCache`] across collections while
+/// delegating URL/import resolution to the opened page loader.
+struct CachedSheetLoader<'a, 'b> {
+    source: SheetLoaderSource<'a, 'b>,
+    cache: &'a mut ParsedSheetCache,
+}
+
+impl StylesheetLoader for CachedSheetLoader<'_, '_> {
+    fn load(&mut self, request: &LinkRequest) -> Option<String> {
+        match &mut self.source {
+            SheetLoaderSource::Page(loader) => loader.load(request),
+            SheetLoaderSource::None(loader) => loader.load(request),
         }
-        .map_err(RenderError::Styles);
+    }
+
+    fn resolve_import(&self, parent: Option<&str>, href: &str) -> Option<String> {
+        match &self.source {
+            SheetLoaderSource::Page(loader) => loader.resolve_import(parent, href),
+            SheetLoaderSource::None(loader) => loader.resolve_import(parent, href),
+        }
+    }
+
+    fn sheet_base_url(&self, href: &str) -> Option<String> {
+        match &self.source {
+            SheetLoaderSource::Page(loader) => loader.sheet_base_url(href),
+            SheetLoaderSource::None(loader) => loader.sheet_base_url(href),
+        }
+    }
+
+    fn resolve_sheet_url(&self, sheet_url: &str, href: &str) -> Option<String> {
+        match &self.source {
+            SheetLoaderSource::Page(loader) => loader.resolve_sheet_url(sheet_url, href),
+            SheetLoaderSource::None(loader) => loader.resolve_sheet_url(sheet_url, href),
+        }
+    }
+
+    fn cached_parsed_stylesheet(
+        &self,
+        base_url: Option<&str>,
+        text: &str,
+    ) -> Option<Arc<Stylesheet>> {
+        self.cache.get(base_url, text)
+    }
+
+    fn store_parsed_stylesheet(
+        &mut self,
+        base_url: Option<&str>,
+        text: &str,
+        sheet: &Arc<Stylesheet>,
+    ) {
+        self.cache.insert(base_url, text, sheet);
+    }
+}
+
+fn collect_page_sheets<'a, 'b>(
+    document: &Document,
+    mut loader: Option<&'a mut (dyn PageLoader + 'b)>,
+    cssom_overrides: &HashMap<NodeSlot, String>,
+    sheet_cache: &mut ParsedSheetCache,
+) -> Result<ae_runtime::dom::stylesheets::CollectedStyles, RenderError> {
+    if let Some(page_loader) = loader.as_deref() {
+        prefetch_sheets(document, page_loader).map_err(RenderError::Html)?;
+    }
+    let mut collected = {
+        let source = match loader.as_deref_mut() {
+            Some(page_loader) => SheetLoaderSource::Page(page_loader),
+            None => SheetLoaderSource::None(NoLoader),
+        };
+        let mut cached = CachedSheetLoader {
+            source,
+            cache: sheet_cache,
+        };
+        collect_stylesheets_with_overrides(document, &mut cached, cssom_overrides)
+            .map_err(RenderError::Styles)?
     };
-    prefetch_sheets(document, loader).map_err(RenderError::Html)?;
-    let mut collected = loader
-        .collect_sheets_with_overrides(document, cssom_overrides)
-        .map_err(RenderError::Styles)?;
-    let loader: &dyn PageLoader = loader;
-    collected.apply_color_profiles(&|href| loader.read_bytes(href));
+    if let Some(page_loader) = loader.as_deref() {
+        collected.apply_color_profiles(&|href| page_loader.read_bytes(href));
+    }
     Ok(collected)
+}
+
+/// Per-page coordinator for incremental style reuse.
+#[derive(Debug, Default)]
+pub(crate) struct StyleIncrementalCache {
+    previous: Option<PreviousStyles>,
+    last_stats: Option<IncrementalStyleStats>,
+    font_metric_fonts: Option<Arc<FontSet>>,
+    font_metric_provider: Option<Arc<dyn FontMetricsProvider>>,
+}
+
+#[derive(Debug)]
+struct PreviousStyles {
+    styles: StyleMap,
+    cursor: u64,
+}
+
+impl StyleIncrementalCache {
+    pub(crate) fn last_stats(&self) -> Option<IncrementalStyleStats> {
+        self.last_stats
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.previous = None;
+        self.last_stats = None;
+        self.font_metric_fonts = None;
+        self.font_metric_provider = None;
+    }
+
+    fn font_metrics_provider(&mut self, fonts: &Arc<FontSet>) -> Arc<dyn FontMetricsProvider> {
+        let same = self
+            .font_metric_fonts
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, fonts));
+        if !same {
+            self.font_metric_fonts = Some(Arc::clone(fonts));
+            self.font_metric_provider = Some(Arc::new(PageFontMetrics {
+                fonts: Arc::clone(fonts),
+            }));
+        }
+        if let Some(provider) = &self.font_metric_provider {
+            Arc::clone(provider)
+        } else {
+            let provider: Arc<dyn FontMetricsProvider> = Arc::new(PageFontMetrics {
+                fonts: Arc::clone(fonts),
+            });
+            self.font_metric_fonts = Some(Arc::clone(fonts));
+            self.font_metric_provider = Some(Arc::clone(&provider));
+            provider
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PageFontMetrics {
+    fonts: Arc<FontSet>,
+}
+
+impl FontMetricsProvider for PageFontMetrics {
+    fn metrics(&self, style: &ComputedStyle, font_size: f64) -> ae_css::values::RootFontMetrics {
+        ae_layout::font_metrics(style, font_size, &self.fonts)
+    }
+}
+
+/// Borrowed caches `resolve_styles` reads and updates for one cascade.
+pub(crate) struct StyleResolveCache<'a> {
+    pub(crate) cascades: &'a mut CascadeCache,
+    pub(crate) parsed_sheets: &'a mut ParsedSheetCache,
+    pub(crate) incremental: &'a mut StyleIncrementalCache,
+    pub(crate) fonts: &'a mut FontCache,
+    pub(crate) brokered_fonts: Option<&'a Arc<FontSet>>,
 }
 
 /// Lays out `document`, clamping the requested scroll offset to the document's
@@ -229,22 +367,39 @@ pub(crate) struct Cascade {
     pub(crate) sheet_count: usize,
     pub(crate) inert_stylesheets: usize,
     pub(crate) inline_styles: usize,
+    pub(crate) fonts: Arc<FontSet>,
+    pub(crate) font_faces_installed: usize,
+    pub(crate) font_faces_skipped: usize,
+    pub(crate) root_metrics: Option<ae_css::values::RootFontMetrics>,
+    pub(crate) font_metrics: Option<Arc<dyn FontMetricsProvider>>,
 }
 
-pub(crate) fn resolve_styles(
+pub(crate) fn resolve_styles<'a, 'b>(
     document: &Document,
     base: &RenderOptions,
-    loader: Option<&mut dyn PageLoader>,
+    mut loader: Option<&'a mut (dyn PageLoader + 'b)>,
     cssom_overrides: &HashMap<NodeSlot, String>,
     adopted_sheets: &AdoptedSheetMap,
     seeded_container_boxes: &HashMap<NodeSlot, ae_style::ContainerBox>,
-    reuse: &mut CascadeCache,
+    cache: StyleResolveCache<'_>,
 ) -> Result<Cascade, RenderError> {
+    let StyleResolveCache {
+        cascades,
+        parsed_sheets,
+        incremental,
+        fonts,
+        brokered_fonts,
+    } = cache;
     let _style_span = phase_trace::span(Phase::Style);
     // External stylesheets resolve against the file roots or the document URL
     // when the host supplied one; otherwise every `<link>` stays inert.
     // ICC color profiles (`@color-profile`) resolve the same way.
-    let collected = collect_page_sheets(document, loader, cssom_overrides)?;
+    let collected = collect_page_sheets(
+        document,
+        loader.as_deref_mut(),
+        cssom_overrides,
+        parsed_sheets,
+    )?;
     let media = media_environment(base);
     let mut sheets = collected.sheets_matching(&media);
     if let Some(adopted) = adopted_sheets.get(&None) {
@@ -268,14 +423,42 @@ pub(crate) fn resolve_styles(
     // animations reuse it instead of adding a second timeline that could drift;
     // the offline snapshot then paints the state a browser shows after its
     // frames instead of freezing every animation at the first keyframe.
-    let options = ScopedBuildOptions {
+    let charset = DocumentCharset::collect(document, &sheets, &shadow_sheets);
+    let (fonts, font_faces_installed, font_faces_skipped) = assemble_fonts(
+        base.system_fonts,
+        brokered_fonts,
+        &sheets,
+        &media,
+        &charset,
+        loader.as_deref(),
+        fonts,
+    )?;
+    let font_metrics = incremental.font_metrics_provider(&fonts);
+    let mut options = ScopedBuildOptions {
         container_boxes: seeded_container_boxes.clone(),
         animation_time_ms: document.transition_time_ms(),
+        font_metrics: Some(Arc::clone(&font_metrics)),
         ..ScopedBuildOptions::default()
     };
-    let mut styles =
-        RenderTree::build_scoped_reusing(document, &sheets, &shadow_sheets, &media, options, reuse)
+    // Root-relative units resolve against the root element's first available
+    // font metrics (CSS Values 4 §6.1.1). Resolve the root's own computed style
+    // first, measure those metrics from the assembled fonts, then cascade with
+    // both root and element font metrics available.
+    let root_style =
+        RenderTree::resolve_root_style(document, &sheets, &media, options.clone(), cascades)
             .map_err(RenderError::Styles)?;
+    let root_metrics = root_style.and_then(|style| ae_layout::root_font_metrics(&style, &fonts));
+    options.root_metrics = root_metrics;
+    let (mut styles, _stats) = resolve_tree_styles(
+        document,
+        &sheets,
+        &shadow_sheets,
+        &media,
+        options,
+        cascades,
+        incremental,
+    )
+    .map_err(RenderError::Styles)?;
     apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
 
     Ok(Cascade {
@@ -286,7 +469,74 @@ pub(crate) fn resolve_styles(
         sheet_count,
         inert_stylesheets: collected.inert().len(),
         inline_styles: collected.inline().len(),
+        fonts,
+        font_faces_installed,
+        font_faces_skipped,
+        root_metrics,
+        font_metrics: Some(font_metrics),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_tree_styles(
+    document: &Document,
+    sheets: &[Arc<Stylesheet>],
+    shadow_sheets: &HashMap<NodeSlot, Vec<Arc<Stylesheet>>>,
+    media: &MediaEnvironment,
+    options: ScopedBuildOptions,
+    reuse: &mut CascadeCache,
+    incremental: &mut StyleIncrementalCache,
+) -> Result<(StyleMap, IncrementalStyleStats), DomError> {
+    let cursor = document.delta_cursor();
+    let eligible = options.container_boxes.is_empty() && shadow_sheets.is_empty();
+    let previous = if eligible {
+        incremental.previous.take()
+    } else {
+        None
+    };
+    let full_build = |options: ScopedBuildOptions, reuse: &mut CascadeCache| {
+        RenderTree::build_scoped_reusing(document, sheets, shadow_sheets, media, options, reuse)
+            .map(|styles| {
+                let stats = IncrementalStyleStats {
+                    restyled: styles.len(),
+                    reused: 0,
+                    removed: 0,
+                    full_rebuild: true,
+                };
+                (styles, stats)
+            })
+    };
+    let (styles, stats) = if let (Some(previous), Some(cursor)) = (previous, cursor) {
+        if let Some(deltas) = document.deltas_since(previous.cursor) {
+            let mut map = previous.styles;
+            let stats = RenderTree::update_scoped_from_deltas(
+                document,
+                deltas,
+                &mut map,
+                sheets,
+                shadow_sheets,
+                media,
+                options,
+                reuse,
+            )?;
+            let _ = cursor;
+            (map, stats)
+        } else {
+            full_build(options, reuse)?
+        }
+    } else {
+        full_build(options, reuse)?
+    };
+    incremental.last_stats = Some(stats);
+    incremental.previous = if eligible {
+        cursor.map(|cursor| PreviousStyles {
+            styles: styles.clone(),
+            cursor,
+        })
+    } else {
+        None
+    };
+    Ok((styles, stats))
 }
 
 fn has_container_queries(
@@ -456,19 +706,19 @@ pub(crate) fn layout_page_with_frames(
             &caches.cssom_overrides,
             &caches.adopted_sheets,
             &seeded_snapshot,
-            &mut caches.cascades,
+            StyleResolveCache {
+                cascades: &mut caches.cascades,
+                parsed_sheets: &mut caches.parsed_sheets,
+                incremental: &mut caches.style_incremental,
+                fonts: &mut caches.fonts,
+                brokered_fonts: caches.brokered_fonts.as_ref(),
+            },
         )?,
     };
     let page_loader = loader.as_deref();
-    let charset = DocumentCharset::collect(document, &cascade.sheets, &cascade.shadow_sheets);
-    let (fonts, font_faces_installed, font_faces_skipped) = assemble_fonts(
-        base.system_fonts,
-        caches.brokered_fonts.as_ref(),
-        &cascade.sheets,
-        &charset,
-        page_loader,
-        Some(&mut caches.font_set),
-    )?;
+    let fonts = Arc::clone(&cascade.fonts);
+    let font_faces_installed = cascade.font_faces_installed;
+    let font_faces_skipped = cascade.font_faces_skipped;
     let mut image_store = load_page_images(
         document,
         &cascade.styles,
@@ -540,6 +790,8 @@ fn re_layout_for_container_queries(
     let options = ScopedBuildOptions {
         container_boxes,
         animation_time_ms: document.transition_time_ms(),
+        root_metrics: cascade.root_metrics,
+        font_metrics: cascade.font_metrics.clone(),
         ..ScopedBuildOptions::default()
     };
     let mut styles = RenderTree::build_scoped_reusing(
@@ -553,6 +805,7 @@ fn re_layout_for_container_queries(
     .map_err(RenderError::Styles)?;
     apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
     cascade.styles = styles;
+    caches.style_incremental.clear();
     let second_arena = LayoutArena::build_with_resources_tolerant(
         document,
         &cascade.styles,

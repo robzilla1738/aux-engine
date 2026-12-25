@@ -1195,15 +1195,12 @@ fn stamp_rel_ends(
 }
 
 fn inline_font_box(fonts: &FontSet, used: &UsedStyle) -> (f64, f64) {
-    let index = fonts.match_family(&used.font).unwrap_or(0);
-    let Some(face) = fonts.get(index) else {
-        return (used.font_size * 0.8, used.font_size * 0.2);
-    };
-    let (ascent, descent, _) = face.line_box();
-    (
-        face.scale_px(ascent, used.font_size),
-        face.scale_px(descent.abs(), used.font_size),
-    )
+    fonts
+        .first_available_line(&used.font, used.font_size)
+        .map_or(
+            (used.font_size * 0.8, used.font_size * 0.2),
+            |(ascent, descent, _)| (ascent, descent),
+        )
 }
 
 fn union_fragment_rects(acc: &mut Option<PhysicalRect>, frags: &[Fragment]) {

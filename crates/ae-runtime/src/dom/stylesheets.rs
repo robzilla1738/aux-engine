@@ -1266,7 +1266,7 @@ fn sheet_has_url(sheet: &Stylesheet) -> bool {
                 NamedDefinition::Animation(k) => {
                     k.keyframes.iter().any(|b| decls_have_url(&b.declarations))
                 }
-                NamedDefinition::Counter(_) => false,
+                NamedDefinition::Counter(_) | NamedDefinition::FeatureValues(_) => false,
             })
         || rules_have_url(&sheet.rules)
 }
@@ -1329,6 +1329,7 @@ fn rewrite_rule_urls(
             .as_mut()
             .is_some_and(|b| rewrite_values_urls(b, sheet_url, loader)),
         CssRule::FontPaletteValues(_)
+        | CssRule::FontFeatureValues(_)
         | CssRule::Import(_)
         | CssRule::Namespace(_)
         | CssRule::LayerStatement(_)

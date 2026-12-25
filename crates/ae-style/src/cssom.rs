@@ -78,7 +78,13 @@ pub const CSSOM_COMPUTED_PROPERTIES: &[&str] = &[
     "font-size",
     "font-stretch",
     "font-style",
-    "font-variant",
+    "font-variant-alternates",
+    "font-variant-caps",
+    "font-variant-east-asian",
+    "font-variant-emoji",
+    "font-variant-ligatures",
+    "font-variant-numeric",
+    "font-variant-position",
     "font-weight",
     "grid-auto-columns",
     "grid-auto-flow",
@@ -203,12 +209,18 @@ fn format_px(px: f64) -> String {
     format!("{}px", format_number(px))
 }
 
-fn value_context(font_px: f64, root_px: f64, viewport: (f64, f64)) -> ValueContext {
+fn value_context(
+    font_px: f64,
+    root_px: f64,
+    viewport: (f64, f64),
+    root_metrics: ae_css::values::RootFontMetrics,
+) -> ValueContext {
     let mut ctx = ValueContext::with_viewport(viewport.0, viewport.1);
     ctx.font_size = font_px;
     ctx.root_font_size = root_px;
     ctx.line_height = font_px * 1.2;
     ctx.root_line_height = root_px * 1.2;
+    ctx.root_metrics = root_metrics;
     ctx
 }
 
@@ -217,8 +229,9 @@ fn serialize_length_percentage(
     font_px: f64,
     root_px: f64,
     viewport: (f64, f64),
+    root_metrics: ae_css::values::RootFontMetrics,
 ) -> String {
-    let ctx = value_context(font_px, root_px, viewport);
+    let ctx = value_context(font_px, root_px, viewport, root_metrics);
     match lp {
         LengthPercentage::Length(v, unit) => format_px(unit.resolve_px(*v, &ctx)),
         LengthPercentage::Percentage(p) => format!("{}%", format_number(*p)),
@@ -298,6 +311,15 @@ fn cssom_fallback_initial(name: &str) -> Option<&'static str> {
         "color-scheme"
         | "container-type"
         | "font-feature-settings"
+        | "font-language-override"
+        | "font-variant-alternates"
+        | "font-variant-caps"
+        | "font-variant-east-asian"
+        | "font-variant-emoji"
+        | "font-variant-ligatures"
+        | "font-variant-numeric"
+        | "font-variant-position"
+        | "font-variation-settings"
         | "overflow-wrap"
         | "word-break" => "normal",
         "column-count"
@@ -341,7 +363,12 @@ impl ComputedStyle {
     /// Element's computed `font-size` in CSS pixels (defaults to `16px` for `medium`).
     #[must_use]
     pub fn computed_font_size_px(&self, root_font_px: f64, viewport: (f64, f64)) -> f64 {
-        let ctx = value_context(16.0, root_font_px, viewport);
+        let ctx = value_context(
+            16.0,
+            root_font_px,
+            viewport,
+            self.root_metrics().unwrap_or_default(),
+        );
         match self.properties.get("font-size") {
             Some(PropertyValue::LengthPercentage(LengthPercentage::Length(v, unit))) => {
                 unit.resolve_px(*v, &ctx)
@@ -407,6 +434,11 @@ impl ComputedStyle {
 
         // Common 4-side & 2-axis shorthands (CSSOM §6.7.2).
         match name {
+            "font-variant" => {
+                let values = crate::font_variant::FONT_VARIANT_LONGHANDS
+                    .map(|name| self.cssom_property_value(name, root_font_px, viewport));
+                return crate::font_variant::serialize_font_variant(&values);
+            }
             "margin" => {
                 return box_four([
                     self.cssom_property_value("margin-top", root_font_px, viewport),
@@ -514,7 +546,12 @@ impl ComputedStyle {
         // colors) and `light-dark()` / `currentcolor` serialize per CSS Color 4 §15.
         if is_color_property(name) {
             let font_px = self.computed_font_size_px(root_font_px, viewport);
-            let ctx = value_context(font_px, root_font_px, viewport);
+            let ctx = value_context(
+                font_px,
+                root_font_px,
+                viewport,
+                self.root_metrics().unwrap_or_default(),
+            );
             let current = self.current_color();
             let current_tokens = (name != "color")
                 .then(|| self.cssom_color_tokens.get("color").map(Vec::as_slice))
@@ -583,12 +620,27 @@ impl ComputedStyle {
             };
         }
 
+        let root_metrics = self.root_metrics().unwrap_or_default();
         if let Some(val) = self.properties.get(name) {
-            return Self::serialize_non_color_value(name, val, font_px, root_font_px, viewport);
+            return Self::serialize_non_color_value(
+                name,
+                val,
+                font_px,
+                root_font_px,
+                viewport,
+                root_metrics,
+            );
         }
 
         if let Some(init) = initial_value(name) {
-            return Self::serialize_non_color_value(name, &init, font_px, root_font_px, viewport);
+            return Self::serialize_non_color_value(
+                name,
+                &init,
+                font_px,
+                root_font_px,
+                viewport,
+                root_metrics,
+            );
         }
 
         cssom_fallback_initial(name).unwrap_or("").to_owned()
@@ -600,6 +652,7 @@ impl ComputedStyle {
         font_px: f64,
         root_font_px: f64,
         viewport: (f64, f64),
+        root_metrics: ae_css::values::RootFontMetrics,
     ) -> String {
         match value {
             PropertyValue::Keyword(kw) => {
@@ -628,7 +681,7 @@ impl ComputedStyle {
             PropertyValue::Number(n) => format_number(*n),
             PropertyValue::Percentage(p) => format!("{}%", format_number(*p)),
             PropertyValue::LengthPercentage(lp) => {
-                serialize_length_percentage(lp, font_px, root_font_px, viewport)
+                serialize_length_percentage(lp, font_px, root_font_px, viewport, root_metrics)
             }
             PropertyValue::Tokens(tokens) => {
                 if name == "font-family" {
@@ -649,7 +702,7 @@ impl ComputedStyle {
                     return filtered.join(", ");
                 }
                 if name == "transform" {
-                    let ctx = value_context(font_px, root_font_px, viewport);
+                    let ctx = value_context(font_px, root_font_px, viewport, root_metrics);
                     if let Some(serialized) = serialize_cssom_transform(tokens, &ctx) {
                         return serialized;
                     }
@@ -687,7 +740,12 @@ impl ComputedStyle {
         }
         if is_color_property(name) {
             let font_px = self.computed_font_size_px(root_font_px, viewport);
-            let ctx = value_context(font_px, root_font_px, viewport);
+            let ctx = value_context(
+                font_px,
+                root_font_px,
+                viewport,
+                self.root_metrics().unwrap_or_default(),
+            );
             let current = self.current_color();
             let current_tokens = (name != "color")
                 .then(|| self.cssom_color_tokens.get("color").map(Vec::as_slice))

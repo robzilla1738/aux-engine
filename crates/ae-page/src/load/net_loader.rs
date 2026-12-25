@@ -1724,19 +1724,17 @@ impl PageLoader for NetLoader {
         true
     }
 
+    fn is_pending(&self, href: &str) -> bool {
+        self.non_blocking
+            && resolve_reference(&self.base, href)
+                .is_ok_and(|key| !key.starts_with("data:") && self.cached(&key).is_none())
+    }
+
     fn collect_sheets(
         &mut self,
         document: &ae_dom::Document,
     ) -> Result<ae_runtime::dom::stylesheets::CollectedStyles, ae_dom::DomError> {
         ae_runtime::dom::stylesheets::collect_stylesheets(document, self)
-    }
-
-    fn collect_sheets_with_overrides(
-        &mut self,
-        document: &ae_dom::Document,
-        overrides: &std::collections::HashMap<ae_base::NodeSlot, String>,
-    ) -> Result<ae_runtime::dom::stylesheets::CollectedStyles, ae_dom::DomError> {
-        ae_runtime::dom::stylesheets::collect_stylesheets_with_overrides(document, self, overrides)
     }
 }
 

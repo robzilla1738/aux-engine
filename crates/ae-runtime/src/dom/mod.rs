@@ -47,6 +47,7 @@
 //! into intrinsic sizes, and `<img>` resolves its used content-box size from the
 //! resource state, the dimension attributes, and the cascaded sizes.
 
+pub mod font_faces;
 mod hit_test;
 pub mod layout_tree;
 pub mod paint_scene;
@@ -414,6 +415,7 @@ impl SharedDocuments {
         // stale once the new document body is installed.
         self.pending_scripts.clear();
         self.pending_stylesheet_links.clear();
+        self.sync_deltas();
         self.pending_deltas.clear();
         self.record_delta(ae_dom::DomDelta::DocumentReplaced);
     }
@@ -474,6 +476,7 @@ impl SharedDocuments {
             .nested
             .insert((0, host_slot), (source.to_owned(), child_idx))
             .map(|(prev, _)| prev);
+        self.sync_deltas();
         self.record_delta(ae_dom::DomDelta::NestedDocumentChanged {
             host: Some(host_slot),
             old_source,

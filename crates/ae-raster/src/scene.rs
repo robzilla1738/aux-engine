@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::RasterError;
 use crate::color::{ColorSpace, LinearColor};
 use crate::decoration::{LineSet, LineSpan};
-use crate::geometry::Rect;
+use crate::geometry::{AffineTransform, Rect};
 use crate::glyph::GlyphMask;
 use crate::path::{FillRule, Path};
 
@@ -211,6 +211,18 @@ pub enum GradientKind {
         rx: f32,
         /// Vertical radius.
         ry: f32,
+    },
+    /// Gradient whose color line runs between two circles, the one with the
+    /// largest parameter that still has a non-negative radius winning.
+    ///
+    /// Spec: HTML `createRadialGradient()`; OpenType `COLR` `PaintRadialGradient`.
+    TwoCircle {
+        /// Maps the space of the circles to device pixels.
+        transform: AffineTransform,
+        /// Center `x`, center `y` and radius at offset 0.
+        start: [f32; 3],
+        /// Center `x`, center `y` and radius at offset 1.
+        end: [f32; 3],
     },
     /// Conic gradient centered at `(cx, cy)` starting at `angle_rad` clockwise from 12 o'clock.
     Conic {
@@ -453,9 +465,72 @@ pub enum BlendMode {
     Color,
     /// Source luminosity with backdrop hue and saturation.
     Luminosity,
+    /// Porter-Duff `clear`: neither source nor backdrop remains.
+    Clear,
+    /// Porter-Duff `copy`: the source replaces the backdrop.
+    Copy,
+    /// Porter-Duff `destination`: the backdrop alone.
+    Destination,
+    /// Porter-Duff `destination-over`: the source behind the backdrop.
+    DestinationOver,
+    /// Porter-Duff `source-in`: the source where the backdrop is.
+    SourceIn,
+    /// Porter-Duff `destination-in`: the backdrop where the source is.
+    DestinationIn,
+    /// Porter-Duff `source-out`: the source where the backdrop is not.
+    SourceOut,
+    /// Porter-Duff `destination-out`: the backdrop where the source is not.
+    DestinationOut,
+    /// Porter-Duff `source-atop`: the source over the backdrop, inside it.
+    SourceAtop,
+    /// Porter-Duff `destination-atop`: the backdrop over the source, inside it.
+    DestinationAtop,
+    /// Porter-Duff `xor`: each where the other is not.
+    Xor,
+    /// Porter-Duff `lighter`: the sum of the two.
+    Lighter,
 }
 
 impl BlendMode {
+    /// The fractions of the source and of the backdrop that a Porter-Duff
+    /// operator keeps at a pixel with these alphas, or `None` for a blend mode.
+    ///
+    /// Spec: Compositing and Blending Level 1 §9.1.
+    #[must_use]
+    pub fn porter_duff(self, source_alpha: f32, backdrop_alpha: f32) -> Option<(f32, f32)> {
+        let (sa, da) = (source_alpha, backdrop_alpha);
+        Some(match self {
+            Self::Clear => (0.0, 0.0),
+            Self::Copy => (1.0, 0.0),
+            Self::Destination => (0.0, 1.0),
+            Self::DestinationOver => (1.0 - da, 1.0),
+            Self::SourceIn => (da, 0.0),
+            Self::DestinationIn => (0.0, sa),
+            Self::SourceOut => (1.0 - da, 0.0),
+            Self::DestinationOut => (0.0, 1.0 - sa),
+            Self::SourceAtop => (da, 1.0 - sa),
+            Self::DestinationAtop => (1.0 - da, sa),
+            Self::Xor => (1.0 - da, 1.0 - sa),
+            Self::Lighter => (1.0, 1.0),
+            _ => return None,
+        })
+    }
+
+    /// Whether the operator changes the backdrop where the source is empty, so
+    /// the whole backdrop takes part and not only the source's area.
+    #[must_use]
+    pub const fn erases_uncovered_backdrop(self) -> bool {
+        matches!(
+            self,
+            Self::Clear
+                | Self::Copy
+                | Self::SourceIn
+                | Self::DestinationIn
+                | Self::SourceOut
+                | Self::DestinationAtop
+        )
+    }
+
     /// Parses a CSS `<blend-mode>` keyword (case-insensitive ASCII).
     #[must_use]
     pub fn from_css(keyword: &str) -> Option<Self> {
@@ -837,6 +912,22 @@ fn validate_gradient_kind(kind: GradientKind) -> Result<(), RasterError> {
             if ![cx, cy, rx, ry].iter().all(|v| v.is_finite()) || rx < 0.0 || ry < 0.0 {
                 return Err(RasterError::Validation(
                     "radial gradient geometry must be finite and non-negative".into(),
+                ));
+            }
+        }
+        GradientKind::TwoCircle {
+            transform: t,
+            start,
+            end,
+        } => {
+            let finite = [t.a, t.b, t.c, t.d, t.e, t.f]
+                .iter()
+                .chain(&start)
+                .chain(&end)
+                .all(|v| v.is_finite());
+            if !finite || start[2] < 0.0 || end[2] < 0.0 {
+                return Err(RasterError::Validation(
+                    "two-circle gradient geometry must be finite with non-negative radii".into(),
                 ));
             }
         }

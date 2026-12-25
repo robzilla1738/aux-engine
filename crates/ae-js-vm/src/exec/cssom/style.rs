@@ -160,6 +160,12 @@ impl<'gc> Interp<'gc> {
             RULE_IMPORT => Ok(format!("@import {header};")),
             RULE_KEYFRAMES => Ok(format!("@keyframes {header} {{ {decl_text} }}")),
             RULE_COUNTER_STYLE => Ok(format!("@counter-style {header} {{ {decl_text} }}")),
+            RULE_FONT_FEATURE_VALUES => {
+                Ok(format!("@font-feature-values {header} {{ {decl_text} }}"))
+            }
+            RULE_FONT_PALETTE_VALUES => {
+                Ok(format!("@font-palette-values {header} {{ {decl_text} }}"))
+            }
             _ => Ok(header),
         }
     }
@@ -620,6 +626,64 @@ impl<'gc> Interp<'gc> {
                 Ok(list)
             }
         }
+    }
+
+    /// Appends the `@font-face` rule objects that apply in `sheet` to the
+    /// array `out`, in cascade order. Rules inside a `@media` or `@supports`
+    /// block that does not match are not connected.
+    pub(crate) fn sheet_font_face_rules(
+        &mut self,
+        sheet: Val<'gc>,
+        out: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let sheet_cell = self.require_sheet_cell(sheet)?;
+        let list_cell = self.sheet_rule_list_cell(sheet_cell)?;
+        self.append_font_face_rules(list_cell, out)
+    }
+
+    fn append_font_face_rules(
+        &mut self,
+        list_cell: Gc<'gc, JsCell>,
+        out: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        for index in 0..self.css_rule_list_len(list_cell)? {
+            let Some(rule) = self.css_rule_list_index(list_cell, index)? else {
+                continue;
+            };
+            let Some(rule_cell) = rule.cell else {
+                continue;
+            };
+            let (kind, header) = {
+                let view = self.scope.get(rule_cell).map_err(fail_gc)?;
+                (view.primitive_id(), view.name().to_owned())
+            };
+            let applies = match kind {
+                RULE_FONT_FACE => {
+                    let len = self.get_str(out, "length")?;
+                    let len = self.to_index(len)?;
+                    self.create_data_str(out, &len.to_string(), rule)?;
+                    continue;
+                }
+                RULE_MEDIA => {
+                    self.dom_host_call_raw(|host| Ok(host.media_query_matches(&header)))?
+                        .1
+                }
+                RULE_SUPPORTS => {
+                    self.dom_host_call_raw(|host| Ok(host.css_supports_condition(&header)))?
+                }
+                RULE_LAYER_BLOCK => true,
+                _ => false,
+            };
+            if applies
+                && let Some(children) = self
+                    .scope
+                    .read_field(rule_cell, |c| c.target())
+                    .map_err(fail_gc)?
+            {
+                self.append_font_face_rules(children, out)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn sheet_css_rules(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1220,7 +1284,11 @@ impl<'gc> Interp<'gc> {
     pub(super) fn rule_type_getter(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_cell(this)?;
         let kind = self.scope.get(cell).map_err(fail_gc)?.primitive_id();
-        let legacy_type = if kind <= RULE_SUPPORTS { kind } else { 0 };
+        let legacy_type = if kind <= RULE_SUPPORTS || kind == RULE_FONT_FEATURE_VALUES {
+            kind
+        } else {
+            0
+        };
         Ok(Val::number(f64::from(legacy_type)))
     }
 

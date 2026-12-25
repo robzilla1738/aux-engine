@@ -152,8 +152,11 @@ pub struct FontFaceId {
     pub oblique_deg: Option<f32>,
     /// Computed `font-stretch` percentage. `100` is `normal`.
     pub stretch: f32,
-    /// Used font size in CSS pixels.
+    /// Computed `font-size` in CSS pixels. Decorations and shadows follow it.
     pub size_px: f32,
+    /// Size the run's glyphs were shaped at over [`Self::size_px`]
+    /// ([`ae_layout::PositionedGlyph::size_scale`]).
+    pub glyph_scale: f32,
     /// Exact [`ae_text::FontSet`] face index resolved during shaping, if any.
     pub face_index: Option<usize>,
     /// Explicit CSS `font-variation-settings` axes (CSS Fonts 4 §8.2).
@@ -164,6 +167,14 @@ pub struct FontFaceId {
     pub palette: FontPaletteMode,
     /// Synthesis and matching switches from the `font-synthesis-*` longhands.
     pub synthesis: FontSynthesisFlags,
+}
+
+impl FontFaceId {
+    /// Pixels per em the run's glyphs are drawn at, before device scaling.
+    #[must_use]
+    pub fn glyph_size_px(&self) -> f32 {
+        self.size_px * self.glyph_scale
+    }
 }
 
 /// The `font-synthesis-*` switches a run carries into face matching and
@@ -494,14 +505,17 @@ pub(super) fn emit_text(
         return;
     };
     let mut glyphs = Vec::with_capacity(fragment.glyphs.len());
-    let mut face_indices = Vec::with_capacity(fragment.glyphs.len());
+    let mut instances = Vec::with_capacity(fragment.glyphs.len());
     for glyph in &fragment.glyphs {
         let Some(shaped) = shaped_glyph(glyph) else {
             diagnostics.invalid_geometry += 1;
             return;
         };
         glyphs.push(shaped);
-        face_indices.push(glyph.face_index.map(ae_layout::FaceIndex::get));
+        instances.push((
+            glyph.face_index.map(ae_layout::FaceIndex::get),
+            glyph.size_scale(),
+        ));
     }
     if glyphs.is_empty() {
         // Layout never builds an empty text fragment; a caller-constructed one
@@ -581,7 +595,7 @@ pub(super) fn emit_text(
         fill_color,
         baseline,
         &glyphs,
-        &face_indices,
+        &instances,
         orientation,
         &decorations,
         propagated.as_ref(),
@@ -780,7 +794,7 @@ fn push_face_runs(
     color: LinearColor,
     baseline: f32,
     glyphs: &[ShapedGlyph],
-    face_indices: &[Option<usize>],
+    instances: &[(Option<usize>, f32)],
     orientation: LineOrientation,
     decorations: &[TextDecoration],
     propagated: Option<&PropagatedDecorations>,
@@ -791,13 +805,13 @@ fn push_face_runs(
 ) {
     let mut start = 0_usize;
     while start < glyphs.len() {
-        let current_face = face_indices[start];
+        let current = instances[start];
         let mut end = start + 1;
-        while end < glyphs.len() && face_indices[end] == current_face {
+        while end < glyphs.len() && instances[end] == current {
             end += 1;
         }
         let mut run_face = face.clone();
-        run_face.face_index = current_face;
+        (run_face.face_index, run_face.glyph_scale) = current;
         let run_decorations = if start == 0 {
             decorations.to_vec()
         } else {
@@ -857,6 +871,7 @@ fn resolve_text_shadows(
         line_height: em_px * 1.2,
         root_line_height: root_font_size * 1.2,
         percentage_basis: None,
+        root_metrics: style.root_metrics().unwrap_or_default(),
         ..ae_css::ValueContext::default()
     };
     let current = style.current_color();
@@ -1148,6 +1163,7 @@ fn face_id(style: &ComputedStyle) -> Result<FontFaceId, Unresolved> {
         oblique_deg: oblique_deg.and_then(narrow),
         stretch,
         size_px,
+        glyph_scale: 1.0,
         face_index: None,
         variations: ae_layout::font_variations(style),
         optical_sizing: ae_layout::optical_sizing(style),
@@ -1591,7 +1607,7 @@ fn shaped_glyph(glyph: &PositionedGlyph) -> Option<ShapedGlyph> {
         x: finite(narrow(glyph.x)?)?,
         y: finite(narrow(glyph.y)?)?,
         advance: finite(narrow(glyph.advance)?)?,
-        missing: glyph.missing,
+        missing: glyph.missing(),
     })
 }
 
@@ -1875,7 +1891,11 @@ mod tests {
             assert_eq!(shaped.x, source.x as f32, "x is copied, never re-shaped");
             assert_eq!(shaped.y, source.y as f32, "y is copied, never re-shaped");
             assert_eq!(shaped.advance, source.advance as f32, "advance is copied");
-            assert_eq!(shaped.missing, source.missing, "missing flag is preserved");
+            assert_eq!(
+                shaped.missing,
+                source.missing(),
+                "missing flag is preserved"
+            );
         }
         assert_eq!(
             run.bounds,
@@ -2582,6 +2602,7 @@ mod tests {
             oblique_deg: None,
             stretch: 100.0,
             size_px: 16.0,
+            glyph_scale: 1.0,
             face_index: None,
             variations: Vec::new(),
             optical_sizing: true,
@@ -2615,7 +2636,7 @@ mod tests {
             LinearColor::BLACK,
             12.0,
             &glyphs,
-            &[Some(0), Some(7)],
+            &[(Some(0), 1.0), (Some(7), 1.0)],
             LineOrientation::Horizontal,
             &[],
             None,

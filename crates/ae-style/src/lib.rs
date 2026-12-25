@@ -13,6 +13,7 @@ pub mod container;
 pub mod cssom;
 pub mod dark_mode;
 pub mod element;
+mod font_variant;
 pub mod generated_properties;
 pub mod invalidation;
 pub mod logical;
@@ -51,7 +52,11 @@ pub use generated_properties::{
     AnimationKind, GeneratedGrammar, InvalidationClass, PROPERTY_SPECS, PropertyId, PropertySpec,
     lookup_property_by_camel_case, lookup_property_spec, property_spec_by_id,
 };
-pub use invalidation::{InvalidationAnalysis, InvalidationKind, analyze_stylesheet};
+pub use invalidation::{
+    DescendantSet, FilterKey, HasInvalidationEdge, InvalidationAnalysis, InvalidationKind,
+    InvalidationMap, InvalidationSet, PrevSiblingScope, StateKey, StructuralInvalidation, UpScope,
+    analyze_stylesheet, attr_pseudo_states,
+};
 pub use logical::{
     Flow, LogicalAxis, LogicalBoxStyle, LogicalEdge, LogicalLonghand, PhysicalLonghand, SizeBound,
     physical_longhands,
@@ -62,7 +67,8 @@ pub use marker_animation::{
 };
 pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};
 pub use resolver::{
-    StyleResolver, SupportsEvaluator, supports_condition_text, supports_declaration_text,
+    FontMetricsProvider, StyleResolver, SupportsEvaluator, supports_condition_text,
+    supports_declaration_text,
 };
 pub use rule_tree::{RuleNode, RuleTree};
 pub use scroll_timeline::{

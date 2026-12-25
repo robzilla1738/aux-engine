@@ -13,7 +13,6 @@
 //! only non-emptiness and cascade-wide keywords; they are never misreported as fully
 //! validated — see [`GrammarCoverage`].
 
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use ae_css::color::parse_color_from_values;
@@ -74,6 +73,91 @@ fn is_single_ident_in(values: &[ComponentValue], keywords: &[&str]) -> bool {
     )
 }
 
+/// The identifiers of a value made only of identifiers, in lower case.
+pub(crate) fn ident_words(values: &[ComponentValue]) -> Option<Vec<String>> {
+    values
+        .iter()
+        .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+        .map(|value| match value {
+            ComponentValue::PreservedToken(Token::Ident(ident)) => Some(ident.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `words` is one of `alone`, or takes each word from a group of its
+/// own (CSS Values 4 §2.1, the `||` combinator).
+fn is_combination(words: &[String], alone: &[&str], groups: &[&[&str]]) -> bool {
+    if let [word] = words
+        && alone.contains(&word.as_str())
+    {
+        return true;
+    }
+    let mut taken = vec![false; groups.len()];
+    !words.is_empty()
+        && words.iter().all(|word| {
+            let free = (0..groups.len())
+                .find(|&index| !taken[index] && groups[index].contains(&word.as_str()));
+            free.map(|index| taken[index] = true).is_some()
+        })
+}
+
+/// The one keyword that a `display` value computes to, or `None` when the
+/// value is not one this engine lays out.
+///
+/// Spec: CSS Display 3 §2 — the two-value `<display-outside> ||
+/// <display-inside>` syntax and `list-item` compute to the short forms where
+/// one exists (§2.8, "legacy precomposed" and canonical short forms).
+pub(crate) fn canonical_display(words: &[String]) -> Option<&'static str> {
+    if let [word] = words {
+        if word == "flow" {
+            return Some("block");
+        }
+        return DISPLAY_KEYWORDS
+            .iter()
+            .find(|keyword| *keyword == word)
+            .copied();
+    }
+    let (mut inline, mut inside, mut list_item) = (None, None, false);
+    for word in words {
+        let fresh = match word.as_str() {
+            "block" | "inline" => inline.replace(word == "inline").is_none(),
+            "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" | "math" => {
+                inside.replace(word.as_str()).is_none()
+            }
+            "list-item" => !std::mem::replace(&mut list_item, true),
+            _ => false,
+        };
+        if !fresh {
+            return None;
+        }
+    }
+    let inline = inline.unwrap_or(inside == Some("ruby"));
+    if list_item {
+        return match (inline, inside.unwrap_or("flow")) {
+            (false, "flow") => Some("list-item"),
+            (false, "flow-root") => Some("flow-root list-item"),
+            _ => None,
+        };
+    }
+    Some(match (inline, inside.unwrap_or("flow")) {
+        (false, "flow") => "block",
+        (true, "flow") => "inline",
+        (false, "flow-root") => "flow-root",
+        (true, "flow-root") => "inline-block",
+        (false, "table") => "table",
+        (true, "table") => "inline-table",
+        (false, "flex") => "flex",
+        (true, "flex") => "inline-flex",
+        (false, "grid") => "grid",
+        (true, "grid") => "inline-grid",
+        (true, "ruby") => "ruby",
+        (false, "math") => "block math",
+        (true, "math") => "inline math",
+        _ => return None,
+    })
+}
+
 fn is_length_percentage(values: &[ComponentValue]) -> bool {
     LengthPercentage::parse(trim_whitespace_slice(values)).is_ok()
 }
@@ -89,39 +173,7 @@ fn is_non_negative_length_percentage(values: &[ComponentValue]) -> bool {
     }
 }
 
-/// Spec: CSS Fonts 4 §6.12 and §7.2. Tags are exactly four printable
-/// ASCII bytes, case-sensitive. The last setting for each feature wins.
-#[must_use]
-pub fn font_feature_settings(values: &[ComponentValue]) -> Option<BTreeMap<[u8; 4], u32>> {
-    use ComponentValue::PreservedToken as T;
-    let mut features = BTreeMap::new();
-    if is_single_ident_in(values, &["normal"]) {
-        return Some(features);
-    }
-    for entry in values.split(|value| matches!(value, T(Token::Comma))) {
-        let [T(Token::String(name)), rest @ ..] = trim_whitespace_slice(entry) else {
-            return None;
-        };
-        let tag: [u8; 4] = name.as_bytes().try_into().ok()?;
-        if !tag.iter().all(|byte| (0x20..=0x7e).contains(byte)) {
-            return None;
-        }
-        let value = match trim_whitespace_slice(rest) {
-            [] => 1,
-            [T(Token::Ident(value))] if value.eq_ignore_ascii_case("on") => 1,
-            [T(Token::Ident(value))] if value.eq_ignore_ascii_case("off") => 0,
-            [
-                T(Token::Number {
-                    int_value: Some(number),
-                    ..
-                }),
-            ] if *number >= 0 => u32::try_from(*number).unwrap_or(u32::MAX),
-            _ => return None,
-        };
-        features.insert(tag, value);
-    }
-    Some(features)
-}
+pub use ae_css::font_face::font_feature_settings;
 
 fn is_resolvable_number_calc(values: &[ComponentValue]) -> bool {
     resolve_math_number_or_percentage(trim_whitespace_slice(values))
@@ -183,6 +235,30 @@ fn is_resolvable_integer_calc(values: &[ComponentValue]) -> bool {
             ) && CalcExpr::parse_function(name, value)
                 .is_ok_and(|expr| expr.resolve_number().is_some())
     )
+}
+/// Validates `math-depth: auto-add | add(<integer>) | <integer>`.
+///
+/// Spec: `MathML` Core §2.1.1 (`math-depth`). `calc()` and other numeric math
+/// functions are valid when they resolve to a number without a percentage.
+fn validate_math_depth(values: &[ComponentValue]) -> bool {
+    let trimmed = trim_whitespace_slice(values);
+    match trimmed {
+        [ComponentValue::PreservedToken(Token::Ident(ident))] => {
+            ident.eq_ignore_ascii_case("auto-add")
+        }
+        [
+            ComponentValue::PreservedToken(Token::Number {
+                int_value: Some(_), ..
+            }),
+        ] => true,
+        [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("add") => {
+            crate::computed::math_depth_integer_argument(value).is_some()
+        }
+        [ComponentValue::Function { .. }] => {
+            crate::computed::math_depth_integer_argument(trimmed).is_some()
+        }
+        _ => false,
+    }
 }
 
 /// Spec: SVG 2 §§13.2, 14.2. Keep resource URLs for tree-scoped resolution.
@@ -259,6 +335,16 @@ enum Grammar {
     /// `<length>{1,2}` (`border-spacing`: one axis or horizontal + vertical).
     BorderSpacing,
     Keywords(&'static [&'static str]),
+    /// Keywords joined by `||`: one or more, at most one from each group, in
+    /// any order; or one of `alone` by itself.
+    Combination {
+        alone: &'static [&'static str],
+        groups: &'static [&'static [&'static str]],
+    },
+    /// The `display` grammar (CSS Display 3 §2).
+    Display,
+    /// One of the keywords, or a `<length-percentage>`.
+    KeywordOrLengthPercentage(&'static [&'static str]),
     /// `normal | italic | oblique <angle [-90deg,90deg]>?` (CSS Fonts 4 §2.4).
     FontStyle,
     /// `<font-stretch-keyword> | <percentage [0,inf]>` (CSS Fonts 4 §2.3).
@@ -318,6 +404,7 @@ const FONT_SIZE_KEYWORDS: &[&str] = &[
     "xxx-large",
     "smaller",
     "larger",
+    "math",
 ];
 
 /// Looks up the grammar for a standard property. `None` means the property is unknown to
@@ -440,7 +527,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             (Time, full)
         }
         // Keywords
-        "display" => (Keywords(DISPLAY_KEYWORDS), full),
+        "display" => (Grammar::Display, full),
         "position" => (
             Keywords(&["static", "relative", "absolute", "fixed", "sticky"]),
             full,
@@ -488,7 +575,6 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         "font-style" => (FontStyle, full),
         // Spec: CSS Fonts 4 §2.3 — keywords or `<percentage [0,inf]>`.
         "font-stretch" | "font-width" => (FontStretch, full),
-        "font-variant" => (Keywords(&["normal", "small-caps", "none"]), full),
         "font-variant-caps" => (
             Keywords(&[
                 "normal",
@@ -503,8 +589,11 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         ),
         "font-kerning" => (Keywords(&["auto", "normal", "none"]), full),
         "font-synthesis" => (
-            Keywords(&["none", "weight", "style", "small-caps"]),
-            structural,
+            Grammar::Combination {
+                alone: &["none"],
+                groups: &[&["weight"], &["style"], &["small-caps"], &["position"]],
+            },
+            full,
         ),
         "text-align" => (
             Keywords(&["left", "right", "center", "justify", "start", "end"]),
@@ -514,12 +603,24 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             Keywords(&["left", "right", "center", "justify", "start", "end", "auto"]),
             full,
         ),
+        // Spec: CSS Text 3 §2.1 — `none | [capitalize | uppercase | lowercase ] ||
+        // full-width || full-size-kana | math-auto`.
         "text-transform" => (
-            Keywords(&["none", "capitalize", "uppercase", "lowercase"]),
+            Grammar::Combination {
+                alone: &["none", "math-auto"],
+                groups: &[
+                    &["capitalize", "uppercase", "lowercase"],
+                    &["full-width"],
+                    &["full-size-kana"],
+                ],
+            },
             full,
         ),
         "text-decoration-line" => (
-            Keywords(&["none", "underline", "overline", "line-through", "blink"]),
+            Grammar::Combination {
+                alone: &["none"],
+                groups: &[&["underline"], &["overline"], &["line-through"], &["blink"]],
+            },
             full,
         ),
         "text-decoration-style" => (
@@ -532,7 +633,13 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             Keywords(&["auto", "none", "inter-word", "inter-character"]),
             full,
         ),
-        "text-overflow" => (Keywords(&["clip", "ellipsis"]), full),
+        "text-overflow" => (
+            Grammar::Combination {
+                alone: &[],
+                groups: &[&["clip", "ellipsis"], &["clip", "ellipsis"]],
+            },
+            full,
+        ),
         "text-rendering" => (
             Keywords(&[
                 "auto",
@@ -587,7 +694,13 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         ),
         "text-orientation" => (Keywords(&["mixed", "upright", "sideways"]), full),
         "text-wrap" => (
-            Keywords(&["wrap", "nowrap", "balance", "pretty", "stable"]),
+            Grammar::Combination {
+                alone: &[],
+                groups: &[
+                    &["wrap", "nowrap"],
+                    &["auto", "balance", "pretty", "stable"],
+                ],
+            },
             full,
         ),
         "text-wrap-mode" => (Keywords(&["wrap", "nowrap"]), full),
@@ -602,7 +715,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         ),
         "table-layout" => (Keywords(&["auto", "fixed"]), full),
         "vertical-align" => (
-            Keywords(&[
+            Grammar::KeywordOrLengthPercentage(&[
                 "baseline",
                 "sub",
                 "super",
@@ -701,7 +814,10 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         "contain" => (Structural, full),
         "container" => (Structural, full),
         "container-type" => (
-            Keywords(&["normal", "size", "inline-size", "scroll-state"]),
+            Grammar::Combination {
+                alone: &["normal"],
+                groups: &[&["size", "inline-size"], &["scroll-state"]],
+            },
             full,
         ),
         "container-name" => (Structural, full),
@@ -939,6 +1055,7 @@ pub fn property_has_effect(name: &str) -> bool {
 /// These values have a richer syntax than their generic grammar category.
 fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
     Some(match name {
+        "math-depth" => validate_math_depth(trimmed),
         "list-style-image" => ae_css::property::list_style_image(trimmed, false).is_some(),
         "background-image" if ae_css::property::contains_light_dark_function(trimmed) => {
             ae_css::property::resolve_image_light_dark_list(trimmed, false, true).is_some()
@@ -957,6 +1074,25 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
                 || is_single_ident_in(trimmed, &["normal"])
         }
         "isolation" => is_single_ident_in(trimmed, &["auto", "isolate"]),
+        // Spec: CSS Fonts 4 §6.6 and §6.4 — exactly one keyword each.
+        "font-variant-caps" => is_single_ident_in(
+            trimmed,
+            &[
+                "normal",
+                "small-caps",
+                "all-small-caps",
+                "petite-caps",
+                "all-petite-caps",
+                "unicase",
+                "titling-caps",
+            ],
+        ),
+        "font-kerning" => is_single_ident_in(trimmed, &["auto", "normal", "none"]),
+        // Spec: CSS Fonts 4 §6.14 — `normal | <string>`.
+        "font-language-override" => {
+            is_single_ident_in(trimmed, &["normal"])
+                || matches!(trimmed, [ComponentValue::PreservedToken(Token::String(_))])
+        }
         "display" => validate_display(trimmed),
         "filter" | "-webkit-filter" | "backdrop-filter" | "-webkit-backdrop-filter" => {
             ae_css::filter::parse_filter_value_list(trimmed).is_some()
@@ -1200,26 +1336,12 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
         // SVG 2 §§13.2, 14.2 and Filter Effects 1 §9.13.
         Grammar::Color if matches!(lname.as_str(), "fill" | "stroke") => is_svg_fill(trimmed),
         Grammar::Color => is_color(trimmed),
-        Grammar::Keywords(keywords) => {
-            // Multi-keyword grammars (display-outside/inside pairs etc.) validate as: every
-            // whitespace-separated ident must be in the keyword set, at least one present.
-            let mut idents = Vec::new();
-            for value in trimmed {
-                match value {
-                    ComponentValue::PreservedToken(Token::Ident(ident)) => {
-                        idents.push(ident.clone());
-                    }
-                    ComponentValue::PreservedToken(Token::Whitespace) => {}
-                    _ => return false,
-                }
-            }
-            !idents.is_empty()
-                && idents
-                    .iter()
-                    .any(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
-                && idents
-                    .iter()
-                    .all(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
+        Grammar::Keywords(keywords) => is_single_ident_in(trimmed, keywords),
+        Grammar::Combination { alone, groups } => {
+            ident_words(trimmed).is_some_and(|words| is_combination(&words, alone, groups))
+        }
+        Grammar::Display => {
+            ident_words(trimmed).is_some_and(|words| canonical_display(&words).is_some())
         }
         Grammar::FontStyle => validate_font_style(trimmed),
         Grammar::FontStretch => match trimmed {
@@ -1368,6 +1490,9 @@ fn numeric_grammar(grammar: Grammar, trimmed: &[ComponentValue]) -> Option<bool>
         Grammar::FontSize => {
             is_single_ident_in(trimmed, FONT_SIZE_KEYWORDS)
                 || is_non_negative_length_percentage(trimmed)
+        }
+        Grammar::KeywordOrLengthPercentage(keywords) => {
+            is_single_ident_in(trimmed, keywords) || is_length_percentage(trimmed)
         }
         Grammar::LineHeight => {
             is_single_ident_in(trimmed, &["normal"])
@@ -1713,16 +1838,26 @@ const EFFECTFUL_PROPERTIES: &[&str] = &[
     "font-family",
     "font-feature-settings",
     "font-kerning",
+    "font-language-override",
+    "font-optical-sizing",
+    "font-palette",
     "font-size",
+    "font-size-adjust",
     "font-stretch",
     "font-style",
     "font-synthesis",
+    "font-synthesis-position",
+    "font-synthesis-small-caps",
     "font-synthesis-style",
     "font-synthesis-weight",
     "font-variant",
+    "font-variant-alternates",
     "font-variant-caps",
+    "font-variant-east-asian",
+    "font-variant-emoji",
     "font-variant-ligatures",
     "font-variant-numeric",
+    "font-variant-position",
     "font-variation-settings",
     "font-weight",
     "gap",
@@ -1925,6 +2060,75 @@ mod tests {
 
     fn valid(name: &str, value: &str) -> bool {
         validate_declaration_value(name, &parse_component_values_str(value))
+    }
+
+    /// Spec: CSS 2.2 §10.8.1 — `vertical-align` takes a keyword, a length or
+    /// a percentage, negative ones lowering the box.
+    #[test]
+    fn vertical_align_accepts_lengths_and_percentages() {
+        for value in [
+            "middle",
+            "text-top",
+            "10px",
+            "-10px",
+            "0",
+            "-50%",
+            "calc(1em - 2px)",
+        ] {
+            assert!(valid("vertical-align", value), "{value}");
+        }
+        for value in ["10", "auto", "middle top", "10px 10px"] {
+            assert!(!valid("vertical-align", value), "{value}");
+        }
+    }
+
+    /// A keyword property takes one keyword unless its grammar combines them,
+    /// and then only the combinations it names (CSS Values 4 §2.1).
+    #[test]
+    fn keyword_properties_take_only_the_combinations_their_grammar_names() {
+        for (name, value) in [
+            ("position", "absolute relative"),
+            ("float", "left left"),
+            ("float", "left right"),
+            ("visibility", "visible hidden"),
+            ("overflow-x", "hidden auto"),
+            ("white-space", "nowrap pre"),
+            ("box-sizing", "border-box content-box"),
+            ("text-align", "left center"),
+            ("font-synthesis", "none weight"),
+            ("font-synthesis", "style style"),
+            ("text-decoration-line", "underline underline"),
+            ("text-decoration-line", "none underline"),
+            ("text-wrap", "wrap nowrap"),
+            ("container-type", "size inline-size"),
+            ("container-type", "normal size"),
+            ("display", "block none"),
+            ("display", "inline block"),
+            ("display", "flex grid"),
+            ("display", "block inline"),
+            ("display", "flex list-item"),
+        ] {
+            assert!(!valid(name, value), "{name}: {value}");
+        }
+        for (name, value) in [
+            ("position", "absolute"),
+            ("font-synthesis", "none"),
+            ("font-synthesis", "style position weight small-caps"),
+            ("text-decoration-line", "overline underline line-through"),
+            ("text-wrap", "balance nowrap"),
+            ("text-wrap", "pretty"),
+            ("container-type", "scroll-state inline-size"),
+            ("text-overflow", "clip ellipsis"),
+            ("text-overflow", "ellipsis ellipsis"),
+            ("display", "inline flex"),
+            ("display", "flow-root inline"),
+            ("display", "block flow"),
+            ("display", "flow-root list-item"),
+            ("display", "list-item block flow"),
+            ("display", "block math"),
+        ] {
+            assert!(valid(name, value), "{name}: {value}");
+        }
     }
 
     #[test]
@@ -2295,7 +2499,7 @@ mod features {
             "preserve-3d"
         ));
         assert!(!crate::supports_declaration_text("accent-color", "red"));
-        assert!(!crate::supports_declaration_text(
+        assert!(crate::supports_declaration_text(
             "font-optical-sizing",
             "none"
         ));
@@ -2344,6 +2548,7 @@ mod features {
                 "'bad' 700",
             ),
             ("font-optical-sizing", "none", "auto none"),
+            ("font-language-override", "'DEU'", "DEU"),
             ("font-palette", "dark", "bright"),
             ("font-size-adjust", "ex-height 0.5", "0.5 ex-height"),
             (

@@ -434,6 +434,7 @@ fn style_value_context(style: &ComputedStyle, percentage_basis: Option<f64>) -> 
     ctx.line_height = font_size * 1.2;
     ctx.root_line_height = root_font_size * 1.2;
     ctx.percentage_basis = percentage_basis;
+    ctx.root_metrics = style.root_metrics().unwrap_or_default();
     ctx
 }
 

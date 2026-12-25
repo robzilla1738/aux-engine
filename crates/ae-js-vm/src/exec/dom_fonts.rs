@@ -2,9 +2,11 @@
 //! Font selection is synchronous in the rendering host, but the initial
 //! promise stays pending until its layout and resource loads have finished.
 
+use ae_css::parser::{serialize_component_values, trim_whitespace_slice};
 use ae_gc::Gc;
 
 use super::exec_run::fail_gc;
+use super::web_platform::{FONT_FACE_ATTRIBUTES, new_font_face};
 use super::{CallMode, Fail, Interp, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT_TARGET};
 
@@ -33,10 +35,106 @@ impl<'gc> Interp<'gc> {
         Ok(fresh)
     }
 
+    fn array_length(&mut self, array: Val<'gc>) -> Result<usize, Fail<'gc>> {
+        let length = self.get_str(array, "length")?;
+        Ok(usize::try_from(self.to_index(length)?).unwrap_or(0))
+    }
+
+    /// The set's members: a fresh array of the document's CSS-connected faces
+    /// in cascade order, followed by the faces script added.
+    ///
+    /// Spec: CSS Font Loading 3 §4.2.
+    fn font_set_members(&mut self, set: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let set_root = vm.root_native(set);
+            let members = vm.new_array()?;
+            let members_root = vm.root_native(members);
+            vm.append_connected_faces(set_root.get(vm), members_root.get(vm))?;
+            let added = vm.font_set_items(set_root.get(vm))?;
+            let added_root = vm.root_native(added);
+            for index in 0..vm.array_length(added_root.get(vm))? {
+                let face = vm.get_str(added_root.get(vm), &index.to_string())?;
+                let len = vm.array_length(members_root.get(vm))?;
+                vm.create_data_str(members_root.get(vm), &len.to_string(), face)?;
+            }
+            Ok(members_root.get(vm))
+        })
+    }
+
+    /// Appends one `FontFace` per usable `@font-face` rule of the set's
+    /// document. The face is kept on its rule object, so it keeps its identity
+    /// for as long as the rule exists.
+    fn append_connected_faces(&mut self, set: Val<'gc>, out: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if self.dom_host.is_none() {
+            return Ok(());
+        }
+        let id = self.get_str(set, "\0document")?;
+        let id = self.to_string(id)?;
+        let document = id
+            .parse::<u64>()
+            .map_err(|_| host("FontFaceSet lost its document"))?;
+        let owners = self.dom_host_call(|host| host.style_sheet_owners(document))?;
+        let rules = self.new_array()?;
+        let rules_root = self.root_native(rules);
+        for owner in owners {
+            let sheet = self.dom_sheet_wrap(owner)?;
+            let sheet_root = self.root_native(sheet);
+            let disabled = self.dom_sheet_disabled(sheet_root.get(self))?;
+            if self.as_bool(disabled) != Some(true) {
+                self.sheet_font_face_rules(sheet_root.get(self), rules_root.get(self))?;
+            }
+        }
+        for index in 0..self.array_length(rules_root.get(self))? {
+            let rule = self.get_str(rules_root.get(self), &index.to_string())?;
+            let rule_root = self.root_native(rule);
+            let mut face = self.get_str(rule_root.get(self), "\0fontFace")?;
+            if self.is_undefined(face) {
+                let Some(values) = self.font_face_rule_values(rule_root.get(self))? else {
+                    continue;
+                };
+                face = new_font_face(self, &values, None)?;
+                self.set_str(rule_root.get(self), "\0fontFace", face, true)?;
+            }
+            let len = self.array_length(out)?;
+            self.create_data_str(out, &len.to_string(), face)?;
+        }
+        Ok(())
+    }
+
+    /// The `FontFace` attribute values of one `@font-face` rule, or `None` when
+    /// it names no family or no source and so defines no face.
+    fn font_face_rule_values(&mut self, rule: Val<'gc>) -> Result<Option<Vec<String>>, Fail<'gc>> {
+        let Some(cell) = rule.cell else {
+            return Ok(None);
+        };
+        let text = self.scope.get(cell).map_err(fail_gc)?.text().to_owned();
+        let declarations = ae_css::parser::parse_declaration_list(&text);
+        let declared = |name: &str| {
+            declarations
+                .iter()
+                .rev()
+                .find(|declaration| declaration.name.eq_ignore_ascii_case(name))
+                .map(|declaration| {
+                    serialize_component_values(trim_whitespace_slice(&declaration.value))
+                })
+        };
+        let Some(family) = declared("font-family") else {
+            return Ok(None);
+        };
+        if declared("src").is_none() {
+            return Ok(None);
+        }
+        let mut values = vec![family.trim_matches(['"', '\'']).to_owned()];
+        for (_, descriptor, default) in FONT_FACE_ATTRIBUTES.into_iter().skip(1) {
+            values.push(declared(descriptor).unwrap_or_else(|| default.to_owned()));
+        }
+        Ok(Some(values))
+    }
+
     /// `get FontFaceSet.prototype.size` (CSS Font Loading 3 §3.1).
     pub(crate) fn font_set_size(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         self.require_font_face_set(this)?;
-        let items = self.font_set_items(this)?;
+        let items = self.font_set_members(this)?;
         let len = self.length_of_array_like(items)?;
         Ok(Val::number(len))
     }
@@ -54,7 +152,7 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.require_font_face_set(this)?;
-        let items = self.font_set_items(this)?;
+        let items = self.font_set_members(this)?;
         let len_val = self.get_str(items, "length")?;
         let len = usize::try_from(self.to_index(len_val)?).unwrap_or(0);
         for i in 0..len {
@@ -76,6 +174,18 @@ impl<'gc> Interp<'gc> {
         self.with_native_roots(|vm| {
             let this_root = vm.root_native(this);
             let face_root = vm.root_native(face);
+            let connected = vm.new_array()?;
+            let connected_root = vm.root_native(connected);
+            vm.append_connected_faces(this_root.get(vm), connected_root.get(vm))?;
+            for index in 0..vm.array_length(connected_root.get(vm))? {
+                let entry = vm.get_str(connected_root.get(vm), &index.to_string())?;
+                if vm.same_value_zero(entry, face_root.get(vm))? {
+                    return Err(vm.dom_exception(
+                        "InvalidModificationError",
+                        "The FontFace is already connected to a CSS rule",
+                    ));
+                }
+            }
             let already = vm.font_set_has(this_root.get(vm), face_root.get(vm))?;
             if vm.as_bool(already) != Some(true) {
                 let items = vm.font_set_items(this_root.get(vm))?;
@@ -145,7 +255,7 @@ impl<'gc> Interp<'gc> {
             let this_root = vm.root_native(this);
             let cb_root = vm.root_native(callback);
             let ta_root = vm.root_native(this_arg);
-            let items = vm.font_set_items(this_root.get(vm))?;
+            let items = vm.font_set_members(this_root.get(vm))?;
             let items_root = vm.root_native(items);
             let len_val = vm.get_str(items_root.get(vm), "length")?;
             let len = usize::try_from(vm.to_index(len_val)?).unwrap_or(0);
@@ -169,7 +279,7 @@ impl<'gc> Interp<'gc> {
         method: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.require_font_face_set(this)?;
-        let items = self.font_set_items(this)?;
+        let items = self.font_set_members(this)?;
         let iter_fn = self.get_str(items, method)?;
         self.call_value(iter_fn, items, &[], CallMode::Call)
     }
@@ -214,6 +324,8 @@ impl<'gc> Interp<'gc> {
             object
         })?;
         let value = Val::from_cell(set);
+        let document_id = self.new_string(&id)?;
+        self.set_str(value, "\0document", document_id, true)?;
         self.set_str(sets, &id, value, true)?;
         self.set_str(cache, &key, value, true)?;
         if document == active {

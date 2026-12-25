@@ -19,6 +19,10 @@ use skrifa::{Font, GlyphId, Tag};
 use crate::bidi::{BaseDirection, UnicodeBidi};
 use crate::builtin::{builtin_mono_font, builtin_sans_font};
 use crate::error::TextError;
+use crate::matching::{StyleDistance, same_width_and_slope, style_distance};
+use crate::tuning::{
+    AdjustMetric, FeatureSettings, FontFeatureValues, FontTuning, MetricOverrides,
+};
 
 /// Largest glyph size this accessor draws, in pixels per em. It matches the
 /// `ae-raster` atlas bound so an outline and its cached mask use one size.
@@ -526,8 +530,11 @@ impl GenericFamily {
                     || names.contains("rounded")
                     || names.contains("new york")
                     || names.contains("newyork");
+                // The engine's own sans face stands in for the platform UI
+                // face where the host supplies none.
                 !is_other_ui
                     && (names.starts_with('.')
+                        || names == "aux sans"
                         || names.contains("system")
                         || names.contains("sfpro")
                         || names.contains("sf pro"))
@@ -581,6 +588,8 @@ pub struct FontQuery {
     /// exactly when `font-synthesis-style` is `oblique-only`, which blocks
     /// the italic-to-oblique fallback in matching (CSS Fonts 4 §5.2, §7.3).
     pub italic_oblique_fallback: bool,
+    /// Size adjustment and `font-variant-*` values resolved per matched face.
+    pub tuning: FontTuning,
 }
 
 impl Default for FontQuery {
@@ -598,6 +607,7 @@ impl Default for FontQuery {
             oblique_deg: None,
             optical_sizing: true,
             italic_oblique_fallback: true,
+            tuning: FontTuning::default(),
         }
     }
 }
@@ -617,8 +627,9 @@ impl FontQuery {
     /// `slnt` and `ital` are not set here: a [`FontQuery`] records italic as a
     /// face choice, while CSS maps `font-style` to one of the two axes depending
     /// on whether the selected face is italic or oblique (§7.2 step 2), which
-    /// only the style layer can decide. `font-size-adjust` is not modelled, so
-    /// the used size is the size `opsz` follows.
+    /// only the style layer can decide. Shaping passes the used
+    /// size after `font-size-adjust` and `size-adjust`, which is what `opsz`
+    /// follows (CSS Fonts 4 §8.1).
     #[must_use]
     pub fn resolved_variations(&self) -> Vec<Variation> {
         let mut axes = self.resolved_variations_base();
@@ -654,6 +665,9 @@ pub struct Face {
     /// its clamped `[min, max]` range (CSS Fonts 4 §5.2).
     weight_range: (u16, u16),
     stretch: f64,
+    /// Inclusive `font-stretch` range `[min, max]` in percent the face covers:
+    /// its `wdth` axis, the `@font-face` descriptor, or its one static width.
+    stretch_range: (f64, f64),
     italic: bool,
     upem: u16,
     ascent: f64,
@@ -680,6 +694,26 @@ pub struct Face {
     descriptor_variations: Vec<Variation>,
     /// The style-relevant `fvar` axes the face declares.
     axes: FaceAxes,
+    /// What an `@font-face` rule declares about shaping and metrics.
+    author: AuthorDescriptors,
+    /// Whether this is an invisible fallback face: it measures like the face it
+    /// was copied from, covers every character, and draws no ink.
+    blank: bool,
+}
+
+/// `@font-face` descriptors that change how a face shapes and measures.
+#[derive(Debug, Clone, Default)]
+struct AuthorDescriptors {
+    /// Metric overrides and `size-adjust` (CSS Fonts 5 §2).
+    overrides: MetricOverrides,
+    /// `font-feature-settings` (CSS Fonts 4 §4.7).
+    features: FeatureSettings,
+    /// `font-language-override` (CSS Fonts 4 §4.7).
+    language_override: Option<[u8; 4]>,
+    /// Whether an `@font-face` rule defined the face, rather than the platform.
+    authored: bool,
+    /// Whether a `font-weight` descriptor fixed [`Face::weight_range`].
+    weight_declared: bool,
 }
 
 /// The style-relevant `fvar` axes one face declares (CSS Fonts 4 §7.2).
@@ -762,8 +796,9 @@ impl Face {
         let font = Font::new(blob, index).ok_or(TextError::InvalidFont)?;
         let attrs = font.default_attributes();
         let (ascent, descent, line_gap) = line_metrics(&font);
+        // An `@font-face` rule may name its family with the empty string
+        // (CSS Fonts 4 §4.2), so any given name replaces the font's own.
         let family = family_override
-            .filter(|name| !name.is_empty())
             .or_else(|| font_name(&font, NameId::TYPOGRAPHIC_FAMILY_NAME))
             .or_else(|| font_name(&font, NameId::FAMILY_NAME))
             .unwrap_or_default();
@@ -778,6 +813,15 @@ impl Face {
                 .map_or((weight, weight), |axis| {
                     let lo = css_weight(axis.min_value());
                     let hi = css_weight(axis.max_value());
+                    (lo.min(hi), lo.max(hi))
+                });
+        let stretch = f64::from(attrs.width.percentage());
+        let stretch_range =
+            font.axes()
+                .get_by_tag(Tag::new(b"wdth"))
+                .map_or((stretch, stretch), |axis| {
+                    let lo = f64::from(axis.min_value());
+                    let hi = f64::from(axis.max_value());
                     (lo.min(hi), lo.max(hi))
                 });
         let axes = FaceAxes {
@@ -796,7 +840,8 @@ impl Face {
             generics,
             weight,
             weight_range,
-            stretch: f64::from(attrs.width.percentage()),
+            stretch,
+            stretch_range,
             italic: matches!(attrs.style, Style::Italic | Style::Oblique(_)),
             upem,
             ascent,
@@ -810,6 +855,8 @@ impl Face {
             style_descriptor: FaceStyleDescriptor::Auto,
             descriptor_variations: Vec::new(),
             axes,
+            author: AuthorDescriptors::default(),
+            blank: false,
         })
     }
 
@@ -855,6 +902,106 @@ impl Face {
         self
     }
 
+    /// Marks the face as defined by an `@font-face` rule. Such a family hides a
+    /// platform family of the same name, and its later rules take precedence
+    /// over earlier ones with the same style (CSS Fonts 4 §4.2, §5.2).
+    #[must_use]
+    pub fn with_author_origin(mut self) -> Self {
+        self.author.authored = true;
+        self
+    }
+
+    /// Sets the `@font-face` `font-weight` descriptor range (CSS Fonts 4 §4.4),
+    /// which also bounds the `wght` axis.
+    #[must_use]
+    pub fn with_weight_range(mut self, from: u16, to: u16) -> Self {
+        self.weight_range = (from.min(to), from.max(to));
+        self.author.weight_declared = true;
+        self
+    }
+
+    /// Sets the `@font-face` `font-stretch` descriptor range in percent
+    /// (CSS Fonts 4 §4.4), which also bounds the `wdth` axis.
+    #[must_use]
+    pub fn with_stretch_range(mut self, from: f64, to: f64) -> Self {
+        self.stretch_range = (from.min(to), from.max(to));
+        self
+    }
+
+    /// Sets the metric override descriptors (CSS Fonts 5 §2).
+    #[must_use]
+    pub fn with_metric_overrides(mut self, overrides: MetricOverrides) -> Self {
+        self.author.overrides = overrides;
+        self
+    }
+
+    /// Sets the `@font-face` `font-feature-settings` descriptor.
+    #[must_use]
+    pub fn with_feature_descriptor(mut self, features: FeatureSettings) -> Self {
+        self.author.features = features;
+        self
+    }
+
+    /// Sets the `@font-face` `font-language-override` descriptor.
+    #[must_use]
+    pub fn with_language_override(mut self, tag: [u8; 4]) -> Self {
+        self.author.language_override = Some(tag);
+        self
+    }
+
+    /// The `size-adjust` descriptor as a factor, `1.0` when absent.
+    #[must_use]
+    pub fn size_adjust(&self) -> f64 {
+        self.author.overrides.size_adjust.unwrap_or(1.0)
+    }
+
+    pub(crate) fn feature_descriptor(&self) -> &FeatureSettings {
+        &self.author.features
+    }
+
+    pub(crate) fn language_override(&self) -> Option<[u8; 4]> {
+        self.author.language_override
+    }
+
+    pub(crate) fn style_descriptor(&self) -> FaceStyleDescriptor {
+        self.style_descriptor
+    }
+
+    /// Inclusive `font-stretch` range in percent (CSS Fonts 4 §5.2).
+    pub(crate) fn stretch_range(&self) -> (f64, f64) {
+        self.stretch_range
+    }
+
+    /// Oblique angles the `slnt` axis covers, in CSS degrees (clockwise).
+    pub(crate) fn slant_axis_angles(&self) -> Option<(f64, f64)> {
+        self.axes.slnt_range.map(|(lo, hi)| (-hi, -lo))
+    }
+
+    /// Ascent, descent (positive down), and line gap in CSS pixels at the used
+    /// size `size_px`, with `MVAR` and the `@font-face` overrides applied.
+    ///
+    /// These are the used metrics of the face: line layout, decorations, and
+    /// glyph placement all read them here. Ascent and descent are each rounded
+    /// to a whole CSS pixel, as browsers do, so that a baseline lies on the
+    /// pixel grid. The line gap is used as stated, and advances are not read
+    /// here and stay fractional.
+    ///
+    /// Spec: CSS 2.2 §10.8.1 leaves the source of a font's ascent and descent
+    /// to the UA; CSS Fonts 5 §2.1 makes an override a percentage of the used
+    /// font size, which `size-adjust` has already scaled.
+    #[must_use]
+    pub fn line_metrics_px(&self, size_px: f64, variations: &[Variation]) -> (f64, f64, f64) {
+        let (ascent, descent, gap) = self.instance_line_box(variations);
+        let pick = |override_ratio: Option<f64>, units: f64| {
+            override_ratio.map_or_else(|| self.scale_px(units, size_px), |ratio| ratio * size_px)
+        };
+        (
+            pick(self.author.overrides.ascent, ascent).round(),
+            pick(self.author.overrides.descent, descent.abs()).round(),
+            pick(self.author.overrides.line_gap, gap),
+        )
+    }
+
     /// Whether the face can render a slanted (`italic` or `oblique`) request
     /// without synthesis: a slanted default instance, an `ital` or `slnt`
     /// axis, or an `@font-face` descriptor that declares it slanted.
@@ -875,10 +1022,12 @@ impl Face {
         }
     }
 
-    /// Whether the face has a variable `wght` axis (CSS Fonts 4 §5.2).
+    /// Whether the face renders every weight request with its own `wght` axis.
+    /// A `font-weight` descriptor bounds the axis, so requests beyond it still
+    /// need synthesis (CSS Fonts 4 §4.4, §7.3).
     #[must_use]
-    pub fn has_weight_axis(&self) -> bool {
-        self.axes.wght
+    pub fn has_free_weight_axis(&self) -> bool {
+        self.axes.wght && !self.author.weight_declared
     }
 
     /// Whether the face renders a true italic design (an `ital` axis, an
@@ -935,6 +1084,21 @@ impl Face {
     #[must_use]
     pub fn resolve_variations(&self, query: &FontQuery) -> Vec<Variation> {
         let mut axes = query.resolved_variations_base();
+        // Spec: CSS Fonts 4 §7.2 — the values the properties imply are clamped
+        // to the ranges the `@font-face` descriptors declare.
+        for (tag, value) in &mut axes {
+            match tag.as_str() {
+                AXIS_WEIGHT => {
+                    let (lo, hi) = self.weight_range;
+                    *value = value.clamp(f32::from(lo), f32::from(hi));
+                }
+                AXIS_WIDTH => {
+                    let (lo, hi) = self.stretch_range;
+                    *value = value.clamp(axis_number(lo), axis_number(hi));
+                }
+                _ => {}
+            }
+        }
         self.push_slant_axes(query, &mut axes);
         axes.extend(self.descriptor_variations.iter().cloned());
         axes.extend(query.variations.iter().cloned());
@@ -1041,8 +1205,27 @@ impl Face {
     #[must_use]
     pub fn with_unicode_ranges(mut self, ranges: Vec<(u32, u32)>) -> Self {
         self.unicode_ranges = ranges;
-        self.ascii_mask = ascii_coverage_mask(&self.font, &self.unicode_ranges);
+        self.ascii_mask = if self.blank {
+            ascii_range_mask(&self.unicode_ranges)
+        } else {
+            ascii_coverage_mask(&self.font, &self.unicode_ranges)
+        };
         self
+    }
+
+    /// The invisible fallback face that stands in for `family` while its
+    /// download is in the block period: this face's metrics, no ink, and every
+    /// character, so private-use icon code points stay invisible too.
+    ///
+    /// Spec: CSS Fonts 4 §4.9 (an "invisible fallback font face").
+    #[must_use]
+    pub fn invisible_fallback(&self, family: &str) -> Self {
+        let mut face = self.clone();
+        family.clone_into(&mut face.family);
+        face.generics = Vec::new();
+        face.blank = true;
+        face.ascii_mask = ascii_range_mask(&face.unicode_ranges);
+        face
     }
 
     /// Configured `@font-face` `unicode-range` intervals (empty = full codespace).
@@ -1147,7 +1330,20 @@ impl Face {
         {
             return false;
         }
-        font_covers(&self.font, text)
+        self.blank || font_covers(&self.font, text)
+    }
+
+    /// The box enclosing every glyph of the default instance (`head`), in font
+    /// units with `y` up: `(x_min, y_min, x_max, y_max)`.
+    #[must_use]
+    pub fn bounds(&self) -> (f64, f64, f64, f64) {
+        let bounds = &self.font.metrics().bounds;
+        (
+            bounds.x_min.to_f64(),
+            bounds.y_min.to_f64(),
+            bounds.x_max.to_f64(),
+            bounds.y_max.to_f64(),
+        )
     }
 
     /// Advance of glyph 0 in font units, used when a missing-glyph sentinel has no width.
@@ -1221,6 +1417,9 @@ impl Face {
             || size_px > f64::from(MAX_OUTLINE_PPEM)
         {
             return false;
+        }
+        if self.blank {
+            return true;
         }
         let ppem = narrow_ppem(size_px);
         let font = self.instantiate(variations);
@@ -1310,6 +1509,19 @@ impl GlyphOutline {
     #[must_use]
     pub fn commands(&self) -> &[OutlineCommand] {
         &self.commands
+    }
+
+    /// Smallest `y` any on-curve or control point reaches, or `None` without ink.
+    pub(crate) fn top(&self) -> Option<f64> {
+        self.commands
+            .iter()
+            .filter_map(|command| match *command {
+                OutlineCommand::MoveTo { y, .. } | OutlineCommand::LineTo { y, .. } => Some(y),
+                OutlineCommand::QuadTo { cy, y, .. } => Some(cy.min(y)),
+                OutlineCommand::CubicTo { c1y, c2y, y, .. } => Some(c1y.min(c2y).min(y)),
+                OutlineCommand::Close => None,
+            })
+            .reduce(f64::min)
     }
 
     /// Whether the glyph has no ink (a space, or a face without an outline).
@@ -1404,6 +1616,7 @@ pub struct FontSet {
     faces: Vec<Face>,
     by_family: std::collections::HashMap<String, Vec<usize>>,
     by_generic: [Vec<usize>; GenericFamily::ALL.len()],
+    feature_values: FontFeatureValues,
 }
 
 impl FontSet {
@@ -1435,6 +1648,7 @@ impl FontSet {
             faces: Vec::with_capacity(faces.len()),
             by_family: std::collections::HashMap::new(),
             by_generic: std::array::from_fn(|_| Vec::new()),
+            feature_values: FontFeatureValues::default(),
         };
         for face in faces {
             set.push(face);
@@ -1452,10 +1666,23 @@ impl FontSet {
             .entry(face.family.to_ascii_lowercase())
             .or_default()
             .push(index);
-        for generic in &face.generics {
-            self.by_generic[generic.index()].push(index);
+        // Generic families are the user agent's choice of installed faces, so
+        // an `@font-face` name never makes a face generic (CSS Fonts 4 §2.1.5).
+        if !face.author.authored {
+            for generic in &face.generics {
+                self.by_generic[generic.index()].push(index);
+            }
         }
         self.faces.push(face);
+    }
+
+    /// Installs the document's `@font-feature-values` definitions.
+    pub fn set_feature_values(&mut self, values: FontFeatureValues) {
+        self.feature_values = values;
+    }
+
+    pub(crate) fn feature_values(&self) -> &FontFeatureValues {
+        &self.feature_values
     }
 
     #[must_use]
@@ -1521,6 +1748,47 @@ impl FontSet {
         Some(self.face_for_cluster_with_primary(primary, query, grapheme))
     }
 
+    /// The first available font: the first listed family's best face whose
+    /// `unicode-range` includes U+0020, whether or not it has that glyph.
+    ///
+    /// Spec: CSS Fonts 4 §5.2 ("first available font"). It supplies the strut
+    /// and every font-relative length.
+    #[must_use]
+    pub fn first_available(&self, query: &FontQuery) -> Option<usize> {
+        let has_space = |index: &usize| {
+            let ranges = &self.faces[*index].unicode_ranges;
+            ranges.is_empty() || in_unicode_ranges(0x20, ranges)
+        };
+        for family in &query.families {
+            let (candidates, generic) = self.family_candidates(family);
+            let eligible = candidates.into_iter().filter(has_space);
+            if let Some(index) = best_match_iter(&self.faces, eligible, query, generic) {
+                return Some(index);
+            }
+        }
+        self.match_family(&FontQuery {
+            families: Vec::new(),
+            ..query.clone()
+        })
+    }
+
+    /// Ascent, descent, and line gap of the first available font in CSS pixels
+    /// at the computed size `font_size`.
+    ///
+    /// Spec: CSS 2.2 §10.8.1 — the strut has the font and line height of the
+    /// element, and CSS Fonts 4 §5.2 selects which font that is.
+    #[must_use]
+    pub fn first_available_line(
+        &self,
+        query: &FontQuery,
+        font_size: f64,
+    ) -> Option<(f64, f64, f64)> {
+        let index = self.first_available(query)?;
+        let face = self.faces.get(index)?;
+        let size = font_size * self.size_scale(index, query);
+        Some(face.line_metrics_px(size, &face.resolve_variations(query)))
+    }
+
     /// Used advance measure of the `'0'` (U+0030) glyph in CSS pixels at
     /// `font_size` for the first matched face covering `'0'`, or `None` when
     /// unavailable (caller falls back to `0.5em`).
@@ -1528,22 +1796,38 @@ impl FontSet {
     /// Spec: W3C CSS Values and Units Module Level 4 §6.1.1 (`ch` unit).
     #[must_use]
     pub fn ch_advance_px(&self, query: &FontQuery, font_size: f64) -> Option<f64> {
+        self.font_unit_px(query, font_size, AdjustMetric::ChWidth)
+    }
+
+    /// The size in CSS pixels of the font-relative unit that `metric`
+    /// describes, measured on the font in use at `font_size`, or `None` when
+    /// no face can measure it.
+    ///
+    /// Spec: CSS Values 4 §6.1.1. `ex` and `cap` come from the first available
+    /// font; `ch` and `ic` from the font that renders their reference glyph.
+    #[must_use]
+    pub fn font_unit_px(
+        &self,
+        query: &FontQuery,
+        font_size: f64,
+        metric: AdjustMetric,
+    ) -> Option<f64> {
         if !(font_size.is_finite() && font_size > 0.0) {
             return None;
         }
-        let (index, missing) = self.face_for_cluster(query, "0")?;
-        if missing {
-            return None;
-        }
+        let measured = |reference: &str| {
+            self.face_for_cluster(query, reference)
+                .filter(|(_, missing)| !missing)
+                .map(|(index, _)| index)
+        };
+        let index = match metric {
+            AdjustMetric::ChWidth => measured("0")?,
+            AdjustMetric::IcWidth | AdjustMetric::IcHeight => measured("\u{6C34}")?,
+            AdjustMetric::ExHeight | AdjustMetric::CapHeight => self.first_available(query)?,
+        };
         let face = self.faces.get(index)?;
-        let variations = face.resolve_variations(query);
-        let font = face.instantiate(&variations);
-        let gid = font.charmap().map_unicode(u32::from('0'))?;
-        let upem = f64::from(face.units_per_em());
-        if upem <= 0.0 {
-            return None;
-        }
-        let px = f64::from(font.glyph_metrics().h_advance(gid)) * (font_size / upem);
+        let aspect = face.aspect_value(metric, &face.resolve_variations(query))?;
+        let px = aspect * font_size * self.size_scale(index, query);
         (px.is_finite() && px > 0.0).then_some(px)
     }
 
@@ -1574,54 +1858,57 @@ impl FontSet {
     }
 
     fn best_in_family(&self, family: &str, query: &FontQuery) -> Option<usize> {
+        let (candidates, generic) = self.family_candidates(family);
+        best_match_iter(&self.faces, candidates.into_iter(), query, generic)
+    }
+
+    /// Faces a `font-family` entry names: a real family first, otherwise a
+    /// generic keyword's faces. `@font-face` rules hide a platform family of the
+    /// same name (CSS Fonts 4 §4.2).
+    fn family_candidates(&self, family: &str) -> (Vec<usize>, Option<GenericFamily>) {
         let family = family.trim();
         let literal = family_name(family).to_ascii_lowercase();
-        if let Some(matches) = self.by_family.get(&literal)
-            && !matches.is_empty()
+        if let Some(named) = self.by_family.get(&literal)
+            && !named.is_empty()
         {
-            return best_match(&self.faces, matches, query, None);
+            let authored: Vec<usize> = named
+                .iter()
+                .copied()
+                .filter(|&index| self.faces[index].author.authored)
+                .collect();
+            return if authored.is_empty() {
+                (named.clone(), None)
+            } else {
+                (authored, None)
+            };
         }
-        let generic = GenericFamily::parse(family)?;
-        best_match(
-            &self.faces,
-            &self.by_generic[generic.index()],
-            query,
-            Some(generic),
-        )
+        GenericFamily::parse(family).map_or((Vec::new(), None), |generic| {
+            (self.by_generic[generic.index()].clone(), Some(generic))
+        })
     }
 
     /// Best covering face from the first listed family that has one.
+    ///
+    /// Only faces with the width and slope the family's best match has take
+    /// part: a character missing from that composite face is looked up in the
+    /// next family rather than drawn from a differently styled face
+    /// (CSS Fonts 4 §5.3 step 2).
     fn best_listed_covering(
         &self,
         families: &[String],
         query: &FontQuery,
         grapheme: &str,
     ) -> Option<usize> {
-        for family in families {
-            let trimmed = family.trim();
-            let literal = family_name(trimmed).to_ascii_lowercase();
-            let named = self.by_family.get(&literal).map_or(&[][..], Vec::as_slice);
-            if !named.is_empty() {
-                let covering = named
-                    .iter()
-                    .copied()
-                    .filter(|&index| self.faces[index].covers(grapheme));
-                if let Some(index) = best_match_iter(&self.faces, covering, query, None) {
-                    return Some(index);
-                }
-            }
-            if let Some(generic) = GenericFamily::parse(trimmed) {
-                let candidates = self.by_generic[generic.index()]
-                    .iter()
-                    .copied()
-                    .filter(|&index| self.faces[index].covers(grapheme));
-                if let Some(index) = best_match_iter(&self.faces, candidates, query, Some(generic))
-                {
-                    return Some(index);
-                }
-            }
-        }
-        None
+        families.iter().find_map(|family| {
+            let (candidates, generic) = self.family_candidates(family);
+            let best = best_match_iter(&self.faces, candidates.iter().copied(), query, generic)?;
+            let covering = candidates.into_iter().filter(|&index| {
+                let face = &self.faces[index];
+                (generic.is_some() || same_width_and_slope(face, &self.faces[best], query))
+                    && face.covers(grapheme)
+            });
+            best_match_iter(&self.faces, covering, query, generic)
+        })
     }
 
     /// Best covering face that no listed family names.
@@ -1632,8 +1919,12 @@ impl FontSet {
         grapheme: &str,
     ) -> Option<usize> {
         let candidates = self.faces.iter().enumerate().filter_map(|(index, face)| {
-            (!families.iter().any(|family| family_matches(face, family)) && face.covers(grapheme))
-                .then_some(index)
+            // Spec: CSS Fonts 4 §5.3 step 4 — installed font fallback never
+            // reaches a face only an `@font-face` rule names.
+            (!face.author.authored
+                && !families.iter().any(|family| family_matches(face, family))
+                && face.covers(grapheme))
+            .then_some(index)
         });
         best_match_iter(&self.faces, candidates, query, None)
     }
@@ -1726,111 +2017,30 @@ fn best_match(
     best_match_iter(faces, indexes.iter().copied(), query, generic)
 }
 
-#[derive(Clone, Copy)]
-struct MatchCandidate {
-    index: usize,
-    rank: (u8, u8, (u8, u16)),
-    stretch: f64,
-}
-
 fn best_match_iter(
     faces: &[Face],
     indexes: impl Iterator<Item = usize>,
     query: &FontQuery,
     generic: Option<GenericFamily>,
 ) -> Option<usize> {
-    let want_italic = query.italic;
-    let mut best: Option<MatchCandidate> = None;
+    let mut best: Option<(usize, (u8, StyleDistance))> = None;
     for index in indexes {
         let face = &faces[index];
-        let default_rank = generic_default_rank(&face.family, generic);
-        // Spec: CSS Fonts 4 §5.2 — slope distance, lower is better. An
-        // `italic` request prefers true italic faces, then oblique faces as
-        // fallback — unless `font-synthesis-style: oblique-only` blocks that
-        // fallback, which demotes oblique faces below upright ones (last
-        // resort). An `oblique` request takes any slant-capable face, and an
-        // upright request any face that can reach `0deg`.
-        let italic_mismatch = if query.italic && query.oblique_deg.is_none() {
-            if face.italic_capable() {
-                0
-            } else if face.supports_slant() {
-                if query.italic_oblique_fallback { 1 } else { 3 }
-            } else {
-                2
-            }
-        } else if want_italic {
-            if face.supports_slant() { 0 } else { 2 }
-        } else {
-            u8::from(!face.supports_upright()) * 2
-        };
-        // Spec: CSS Fonts 4 §5.2 — variable fonts whose `wght` axis spans the
-        // requested weight match at distance 0; outside the range, clamp to the
-        // nearest endpoint.
-        let effective_weight = query.weight.clamp(face.weight_range.0, face.weight_range.1);
         let rank = (
-            default_rank,
-            italic_mismatch,
-            weight_rank(query.weight, effective_weight),
+            generic_default_rank(&face.family, generic),
+            style_distance(face, query),
         );
-        let replace = match best {
-            None => true,
-            Some(prev) => {
-                rank < prev.rank
-                    || (rank == prev.rank
-                        && stretch_prefer(query.stretch, face.stretch, prev.stretch))
-                    || (rank == prev.rank
-                        && (face.stretch - prev.stretch).abs() <= 0.01
-                        && index < prev.index)
-            }
-        };
+        // Spec: CSS Fonts 4 §5.2 — of `@font-face` rules with the same family
+        // and style, the one defined last is checked first. Platform faces keep
+        // their discovery order.
+        let replace = best.is_none_or(|(_, previous)| {
+            rank < previous || (rank == previous && face.author.authored)
+        });
         if replace {
-            best = Some(MatchCandidate {
-                index,
-                rank,
-                stretch: face.stretch,
-            });
+            best = Some((index, rank));
         }
     }
-    best.map(|candidate| candidate.index)
-}
-
-/// Spec: CSS Fonts 4 §5.2 (`font-weight` matching). Lower rank wins.
-///
-/// For `400..=500`, check `target..=500` ascending, then `< target` descending,
-/// then `> 500` ascending. For `< 400`, check `<= target` descending, then
-/// `> target` ascending. For `> 500`, check `>= target` ascending, then
-/// `< target` descending.
-pub(crate) fn weight_rank(target: u16, candidate: u16) -> (u8, u16) {
-    let gap = target.abs_diff(candidate);
-    if (400..=500).contains(&target) {
-        if candidate >= target && candidate <= 500 {
-            (0, gap)
-        } else if candidate < target {
-            (1, gap)
-        } else {
-            (2, gap)
-        }
-    } else if target < 400 {
-        if candidate <= target {
-            (0, gap)
-        } else {
-            (1, gap)
-        }
-    } else if candidate >= target {
-        (0, gap)
-    } else {
-        (1, gap)
-    }
-}
-
-/// Equidistant stretch prefers the face at or above the target (CSS Fonts 4 §5.2).
-fn stretch_prefer(target: f64, candidate: f64, current: f64) -> bool {
-    let cand = (candidate - target).abs();
-    let curr = (current - target).abs();
-    if cand + 0.01 < curr {
-        return true;
-    }
-    (cand - curr).abs() <= 0.01 && candidate >= target && current < target
+    best.map(|(index, _)| index)
 }
 
 fn line_metrics(font: &Font) -> (f64, f64, f64) {
@@ -1859,6 +2069,13 @@ fn in_unicode_ranges(code: u32, ranges: &[(u32, u32)]) -> bool {
     ranges
         .iter()
         .any(|&(start, end)| code >= start && code <= end)
+}
+
+/// Every ASCII code point inside `unicode_ranges`, all of them when empty.
+fn ascii_range_mask(unicode_ranges: &[(u32, u32)]) -> u128 {
+    (0u32..128)
+        .filter(|&code| unicode_ranges.is_empty() || in_unicode_ranges(code, unicode_ranges))
+        .fold(0, |mask, code| mask | (1u128 << code))
 }
 
 fn ascii_coverage_mask(font: &Font, unicode_ranges: &[(u32, u32)]) -> u128 {
@@ -2087,8 +2304,10 @@ where
 mod tests {
     use super::{
         Face, FontQuery, FontSet, GenericFamily, GlyphOutline, OutlineCommand, best_match,
-        family_matches, parse_variation_settings, stretch_prefer, weight_rank,
+        family_matches, parse_variation_settings,
     };
+
+    use crate::matching::weight_rank;
 
     const ASCII_END: u16 = 0x7E;
 
@@ -2111,6 +2330,7 @@ mod tests {
         face.weight = weight;
         face.weight_range = (weight, weight);
         face.stretch = stretch;
+        face.stretch_range = (stretch, stretch);
         face.italic = italic;
         Ok(face)
     }
@@ -2218,12 +2438,22 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_authored_family_name_is_kept() -> Result<(), String> {
+        let unnamed = face("", 400, 100.0, false, ASCII_END)?;
+        assert_eq!(unnamed.family(), "");
+        Ok(())
+    }
+
+    #[test]
     fn faces_classify_their_family_on_parse() -> Result<(), String> {
         let serif = face("Aux Serif", 400, 100.0, false, ASCII_END)?;
         assert!(serif.generics().contains(&GenericFamily::Serif));
         assert!(!serif.generics().contains(&GenericFamily::Monospace));
         let mono = face("Aux Mono", 400, 100.0, false, ASCII_END)?;
         assert!(mono.generics().contains(&GenericFamily::Monospace));
+        assert!(!mono.generics().contains(&GenericFamily::SystemUi));
+        let sans = face("Aux Sans", 400, 100.0, false, ASCII_END)?;
+        assert!(sans.generics().contains(&GenericFamily::SystemUi));
         Ok(())
     }
 
@@ -2371,9 +2601,6 @@ mod tests {
         assert_eq!(best_match(&faces, &indexes, &target, None), Some(1));
         target.stretch = 100.0;
         assert_eq!(best_match(&faces, &indexes, &target, None), Some(0));
-        // Equidistant stretch prefers the face at or above the target.
-        assert!(stretch_prefer(100.0, 110.0, 90.0));
-        assert!(!stretch_prefer(100.0, 90.0, 110.0));
         Ok(())
     }
 

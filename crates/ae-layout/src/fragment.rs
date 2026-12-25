@@ -47,10 +47,60 @@ pub struct PositionedGlyph {
     pub y: f64,
     /// Horizontal advance in CSS pixels.
     pub advance: f64,
-    /// The cluster was kept even though the font does not cover it.
-    pub missing: bool,
     /// The face that shaped this glyph (`None` if synthetic).
     pub face_index: Option<FaceIndex>,
+    /// The cluster was kept even though the font does not cover it, packed
+    /// into the sign bit of the glyph's size scale so a glyph stays 40 bytes.
+    size_and_missing: u32,
+}
+
+impl PositionedGlyph {
+    /// Builds a positioned glyph, packing its missing flag and size scale
+    /// into one word.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        glyph_id: u32,
+        cluster: u32,
+        x: f64,
+        y: f64,
+        advance: f64,
+        missing: bool,
+        face_index: Option<FaceIndex>,
+        size_scale: f64,
+    ) -> Self {
+        #[allow(clippy::cast_possible_truncation)]
+        let scale = size_scale as f32;
+        let bits = if scale.is_finite() && scale > 0.0 {
+            scale.to_bits() & 0x7fff_ffff
+        } else {
+            1.0_f32.to_bits()
+        };
+        let size_and_missing = bits | if missing { 0x8000_0000 } else { 0 };
+        Self {
+            glyph_id,
+            cluster,
+            x,
+            y,
+            advance,
+            face_index,
+            size_and_missing,
+        }
+    }
+
+    /// The cluster was kept even though the font does not cover it.
+    #[must_use]
+    pub const fn missing(&self) -> bool {
+        self.size_and_missing & 0x8000_0000 != 0
+    }
+
+    /// Size the glyph was shaped at over the element's computed `font-size`:
+    /// `1.0` unless `font-size-adjust`, `size-adjust`, or a synthesized small
+    /// capital, subscript, or superscript changed it.
+    #[must_use]
+    pub fn size_scale(&self) -> f32 {
+        f32::from_bits(self.size_and_missing & 0x7fff_ffff)
+    }
 }
 
 /// An index into the [`ae_text::FontSet`], in four bytes: a page holds one for

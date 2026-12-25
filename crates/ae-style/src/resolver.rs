@@ -188,6 +188,8 @@ struct CompiledSheet {
     rule_uses_scope: Vec<bool>,
     /// What a mutation can invalidate through this sheet's selectors.
     invalidation: crate::invalidation::InvalidationAnalysis,
+    /// Selector-derived per-key invalidation sets for incremental restyle.
+    invalidation_map: Arc<crate::invalidation::InvalidationMap>,
     /// `PSEUDO_*` bits this sheet selects.
     pseudo_flags: u8,
 }
@@ -410,6 +412,7 @@ fn compile_sheet(sheet: Arc<Stylesheet>) -> CompiledSheet {
         .collect();
     CompiledSheet {
         invalidation: crate::invalidation::analyze_stylesheet(&sheet),
+        invalidation_map: Arc::new(crate::invalidation::InvalidationMap::build(&sheet)),
         pseudo_flags,
         sheet,
         index,
@@ -433,6 +436,18 @@ struct AncestorStyles<'a, E> {
     lookup: &'a dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
 }
 
+/// Source of measured element font metric ratios used by the cascade to
+/// resolve element-relative units (`ex`, `cap`, `ch`, `ic`) in `font-size`
+/// without coupling `ae-style` to a font library.
+pub trait FontMetricsProvider: std::fmt::Debug {
+    /// Measures `style`'s font metric ratios at `font_size` CSS pixels.
+    fn metrics(
+        &self,
+        style: &crate::computed::ComputedStyle,
+        font_size: f64,
+    ) -> ae_css::values::RootFontMetrics;
+}
+
 /// Combined resolver state for a document.
 #[derive(Debug)]
 pub struct StyleResolver {
@@ -445,6 +460,9 @@ pub struct StyleResolver {
     rule_tree: RuleTree,
     sharing_cache: HashMap<ShareKey, Vec<SharedStyle>>,
     invalidation: crate::invalidation::InvalidationAnalysis,
+    invalidation_map: crate::invalidation::InvalidationMap,
+    /// Number of element style resolutions executed on this resolver.
+    restyle_count: u64,
     /// Registered custom properties from `@property` rules across all sheets.
     property_registry: HashMap<String, RegisteredProperty>,
     /// Bitmask of tree/typographic pseudo-elements present in registered sheets.
@@ -466,6 +484,11 @@ pub struct StyleResolver {
     animation_time_ms: f64,
     /// Ordinal of the current cascade over the document, counted from 1.
     pass: u64,
+    /// Measured root font metric ratios supplied by the embedding cascade
+    /// caller for root-relative units (`rex`, `rcap`, `rch`, `ric`).
+    root_metrics: Option<Arc<ae_css::values::RootFontMetrics>>,
+    /// Measured element font metrics supplied by the embedding cascade.
+    font_metrics: Option<Arc<dyn FontMetricsProvider>>,
 }
 
 /// Cascades a shared style outlives its last use by. `getComputedStyle` and
@@ -572,6 +595,32 @@ pub struct RegisteredProperty {
     pub initial_value: Option<Vec<ComponentValue>>,
 }
 
+/// Active `@font-feature-values` rules of author `sheets`, lowest precedence
+/// first: by cascade layer, then source order.
+///
+/// Spec: CSS Fonts 4 §6.9; CSS Cascade 5 §6.4.
+#[must_use]
+pub fn feature_value_rules(
+    sheets: &[Arc<Stylesheet>],
+    media: &MediaEnvironment,
+) -> Vec<Arc<ae_css::FontFeatureValuesRule>> {
+    let defines = |sheet: &Arc<Stylesheet>| {
+        sheet.scoped_definitions.iter().any(|scoped| {
+            matches!(
+                scoped.definition,
+                ae_css::stylesheet::NamedDefinition::FeatureValues(_)
+            )
+        })
+    };
+    if !sheets.iter().any(defines) {
+        return Vec::new();
+    }
+    StyleResolver::new(sheets, media.clone())
+        .markers
+        .feature_values()
+        .to_vec()
+}
+
 impl StyleResolver {
     /// Creates a resolver with the UA sheet plus author sheets in document order.
     #[must_use]
@@ -613,6 +662,10 @@ impl StyleResolver {
             crate::invalidation::InvalidationAnalysis::default(),
             crate::invalidation::InvalidationAnalysis::union,
         );
+        let mut invalidation_map = crate::invalidation::InvalidationMap::default();
+        for entry in &indices {
+            invalidation_map.union(&entry.invalidation_map);
+        }
         let pseudo_flags = indices
             .iter()
             .fold(0_u8, |flags, entry| flags | entry.pseudo_flags);
@@ -633,12 +686,16 @@ impl StyleResolver {
             rule_tree: RuleTree::new(),
             sharing_cache: HashMap::new(),
             invalidation,
+            invalidation_map,
+            restyle_count: 0,
             property_registry: HashMap::new(),
             pseudo_flags,
             pseudo_keys,
             pseudo_chains,
             animation_time_ms: 0.0,
             pass: 1,
+            root_metrics: None,
+            font_metrics: None,
         };
         resolver.rebuild_conditional_state();
         resolver
@@ -663,6 +720,46 @@ impl StyleResolver {
         }
         self.animation_time_ms = ms;
         self.retain_shared(|record| !record.samples_clock());
+    }
+
+    /// Sets measured root font metric ratios for root-relative units.
+    ///
+    /// Changing the metrics drops shared styles computed with the previous
+    /// metrics, because equal selectors can now produce different values.
+    pub fn set_root_font_metrics(&mut self, metrics: Option<ae_css::values::RootFontMetrics>) {
+        if self.root_metrics.as_deref().copied() == metrics {
+            return;
+        }
+        self.root_metrics = metrics.map(Arc::new);
+        self.sharing_cache.clear();
+    }
+
+    /// Measured root font metric ratios currently supplied to this resolver.
+    #[must_use]
+    pub fn root_font_metrics(&self) -> Option<ae_css::values::RootFontMetrics> {
+        self.root_metrics.as_deref().copied()
+    }
+
+    /// Sets the element font metric provider used for `ex`/`cap`/`ch`/`ic`
+    /// in `font-size`. Changing the provider drops shared styles computed with
+    /// the old metrics.
+    pub fn set_font_metrics_provider(&mut self, provider: Option<Arc<dyn FontMetricsProvider>>) {
+        let unchanged = match (&self.font_metrics, &provider) {
+            (None, None) => true,
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        self.font_metrics = provider;
+        self.sharing_cache.clear();
+    }
+
+    /// Element font metric provider currently supplied to this resolver.
+    #[must_use]
+    pub fn font_metrics_provider(&self) -> Option<&Arc<dyn FontMetricsProvider>> {
+        self.font_metrics.as_ref()
     }
 
     /// Whether a resolver built from `author_sheets` and `media` would resolve
@@ -722,6 +819,7 @@ impl StyleResolver {
         let compiled = Arc::new(compile_sheet(sheet));
         self.pseudo_flags |= compiled.pseudo_flags;
         self.invalidation = self.invalidation.union(compiled.invalidation);
+        self.invalidation_map.union(&compiled.invalidation_map);
         self.indices
             .push(SheetIndex::new(compiled, CascadeOrigin::User, sheet_ord));
         self.rebuild_conditional_state();
@@ -788,6 +886,23 @@ impl StyleResolver {
     #[must_use]
     pub fn invalidation_analysis(&self) -> crate::invalidation::InvalidationAnalysis {
         self.invalidation
+    }
+
+    /// Selector-derived per-key invalidation sets across all registered sheets.
+    #[must_use]
+    pub fn invalidation_map(&self) -> &crate::invalidation::InvalidationMap {
+        &self.invalidation_map
+    }
+
+    /// Total number of element cascades executed via [`Self::resolve_with_ancestors`].
+    #[must_use]
+    pub fn restyle_count(&self) -> u64 {
+        self.restyle_count
+    }
+
+    /// Resets [`Self::restyle_count`] to zero before an incremental pass.
+    pub fn reset_restyle_count(&mut self) {
+        self.restyle_count = 0;
     }
 
     /// Invalidation directions for a mutation of `element`.
@@ -862,6 +977,7 @@ impl StyleResolver {
         parts: &[PartStyle<'_, E>],
         lookup: &dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
     ) -> ElementStyles {
+        self.restyle_count = self.restyle_count.saturating_add(1);
         let element_bloom = StyleBloom::from_bits(element.ancestor_bloom_bits());
         let style = self.resolve_at_with_bloom(
             element,

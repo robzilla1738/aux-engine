@@ -137,6 +137,7 @@ impl<'a> Viewport<'a> {
         if let Some(style) = style {
             values.root_font_size = style.root_font_size_px.unwrap_or(values.root_font_size);
             values.font_size = style.font_size_px().unwrap_or(values.font_size);
+            values.root_metrics = style.root_metrics().unwrap_or_default();
         }
         let used: Option<Vec<String>> = list
             .iter()

@@ -56,7 +56,9 @@ use ae_text::{FontSet, shape_text_with_settings};
 
 use crate::block::{BoxEnv, FlowState};
 use crate::error::LayoutError;
-use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate};
+use crate::fragment::{
+    FaceIndex, Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate,
+};
 use crate::tree::{ElementNode, Node};
 use crate::used::{Display, Inherited, SpecifiedPx, resolve, resolve_specified};
 
@@ -499,16 +501,16 @@ fn layout_text(
             continue;
         }
         for glyph in &cluster.glyphs {
-            glyphs.push(PositionedGlyph {
-                glyph_id: glyph.glyph_id,
-                cluster: glyph.cluster,
-                x: pen + glyph.x_offset,
-                y: -glyph.y_offset,
-                advance: glyph.advance,
-                missing: glyph.missing,
-                face_index: Some(cluster.face_index),
-                size_scale: cluster.size_scale * scale,
-            });
+            glyphs.push(PositionedGlyph::new(
+                glyph.glyph_id,
+                glyph.cluster,
+                pen + glyph.x_offset,
+                -glyph.y_offset,
+                glyph.advance,
+                glyph.missing,
+                FaceIndex::new(cluster.face_index),
+                cluster.size_scale * scale,
+            ));
         }
         pen += cluster.advance;
         ascent = ascent.max(cluster.ascent);

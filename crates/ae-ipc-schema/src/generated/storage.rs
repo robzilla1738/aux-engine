@@ -43,16 +43,21 @@ pub const MAX_NAME_BYTES: usize = 1024;
 pub const MAX_KEY_BYTES: usize = 16384;
 
 /// Maximum bytes in an inline value chunk; larger payloads stream over `BlobPipeHandle`.
-pub const MAX_INLINE_VALUE_BYTES: usize = 65536;
+/// A message longer than a transport frame is split by the transport.
+pub const MAX_INLINE_VALUE_BYTES: usize = 16_777_216;
 
 /// Maximum operations in one atomic write-set commit.
 pub const MAX_WRITE_OPS: usize = 256;
 
 /// Maximum entries returned in one scan batch.
-pub const MAX_SCAN_BATCH: usize = 256;
+pub const MAX_SCAN_BATCH: usize = 524_288;
 
 /// Maximum UTF-8 bytes in an error detail message.
 pub const MAX_ERROR_BYTES: usize = 1024;
+
+/// Maximum bytes of an encoded IndexedDB batch in one message, under the
+/// transport's bound on a whole message.
+pub const MAX_IDB_BATCH_BYTES: usize = 133_169_152;
 
 /// Non-zero storage request identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -575,6 +580,16 @@ pub enum ClientToStorage {
         /// Additional credit bytes or entries.
         amount: u64,
     },
+    /// Runs an encoded batch of IndexedDB commands and is answered with the
+    /// events then waiting for the page.
+    Idb {
+        /// Request id.
+        req_id: StorageReqId,
+        /// Page number chosen by the kernel side of the channel.
+        page: u64,
+        /// Encoded commands; empty to collect waiting events.
+        batch: Vec<u8>,
+    },
 }
 
 /// Endpoint receiver trait for [`ClientToStorage`] messages.
@@ -641,6 +656,13 @@ pub trait ClientToStorageHandler {
     fn on_persist(&mut self, req_id: StorageReqId) -> Result<(), Self::Error>;
     /// Handles [`ClientToStorage::Credit`].
     fn on_credit(&mut self, req_id: StorageReqId, amount: u64) -> Result<(), Self::Error>;
+    /// Handles [`ClientToStorage::Idb`].
+    fn on_idb(
+        &mut self,
+        req_id: StorageReqId,
+        page: u64,
+        batch: Vec<u8>,
+    ) -> Result<(), Self::Error>;
 }
 
 /// Encodes a [`ClientToStorage`] message into caller-provided buffers.
@@ -760,6 +782,16 @@ pub fn encode_client_to_storage_into(
             req_id.encode(&mut w);
             w.write_u64(amount);
         }
+        ClientToStorage::Idb {
+            req_id,
+            page,
+            batch,
+        } => {
+            w.write_header(INTERFACE_ID, INTERFACE_VERSION, 10);
+            req_id.encode(&mut w);
+            w.write_u64(page);
+            w.write_bytes(&batch, MAX_IDB_BATCH_BYTES)?;
+        }
     }
     Ok(())
 }
@@ -843,6 +875,11 @@ pub fn decode_client_to_storage(
             req_id: StorageReqId::decode(&mut r)?,
             amount: r.read_u64()?,
         },
+        10 => ClientToStorage::Idb {
+            req_id: StorageReqId::decode(&mut r)?,
+            page: r.read_u64()?,
+            batch: r.read_bytes(MAX_IDB_BATCH_BYTES)?.to_vec(),
+        },
         other => return Err(WireError::UnknownTag(other)),
     };
     r.finish()?;
@@ -902,6 +939,11 @@ pub fn dispatch_client_to_storage<H: ClientToStorageHandler>(
         ClientToStorage::GetQuota { req_id } => receiver.on_get_quota(req_id),
         ClientToStorage::Persist { req_id } => receiver.on_persist(req_id),
         ClientToStorage::Credit { req_id, amount } => receiver.on_credit(req_id, amount),
+        ClientToStorage::Idb {
+            req_id,
+            page,
+            batch,
+        } => receiver.on_idb(req_id, page, batch),
     }
 }
 
@@ -1009,6 +1051,16 @@ pub fn trace_client_to_storage(bytes: &[u8], handles: &[RawHandle]) -> Result<St
             req_id.trace(),
             format!("{}", amount)
         ),
+        ClientToStorage::Idb {
+            req_id,
+            page,
+            batch,
+        } => format!(
+            "Idb {{ req_id={}, page={}, batch={} }}",
+            req_id.trace(),
+            format!("{}", page),
+            trace_bytes(batch)
+        ),
     };
     Ok(format!("Storage.v1 ClientToStorage::{body}"))
 }
@@ -1070,6 +1122,15 @@ pub enum StorageToClient {
         /// Redaction-safe error detail.
         detail: String,
     },
+    /// Carries an encoded batch of IndexedDB events.
+    IdbEvents {
+        /// Request id.
+        req_id: StorageReqId,
+        /// Encoded events.
+        events: Vec<u8>,
+        /// `true` when events were left for the next message.
+        more: bool,
+    },
 }
 
 /// Endpoint receiver trait for [`StorageToClient`] messages.
@@ -1109,6 +1170,13 @@ pub trait StorageToClientHandler {
         req_id: StorageReqId,
         code: StorageErrorCode,
         detail: String,
+    ) -> Result<(), Self::Error>;
+    /// Handles [`StorageToClient::IdbEvents`].
+    fn on_idb_events(
+        &mut self,
+        req_id: StorageReqId,
+        events: Vec<u8>,
+        more: bool,
     ) -> Result<(), Self::Error>;
 }
 
@@ -1186,6 +1254,16 @@ pub fn encode_storage_to_client_into(
             code.encode(&mut w)?;
             w.write_str(&detail, MAX_ERROR_BYTES)?;
         }
+        StorageToClient::IdbEvents {
+            req_id,
+            events,
+            more,
+        } => {
+            w.write_header(INTERFACE_ID, INTERFACE_VERSION, 7);
+            req_id.encode(&mut w);
+            w.write_bytes(&events, MAX_IDB_BATCH_BYTES)?;
+            w.write_bool(more);
+        }
     }
     Ok(())
 }
@@ -1247,6 +1325,11 @@ pub fn decode_storage_to_client(
             code: StorageErrorCode::decode(&mut r)?,
             detail: r.read_str(MAX_ERROR_BYTES)?.to_owned(),
         },
+        7 => StorageToClient::IdbEvents {
+            req_id: StorageReqId::decode(&mut r)?,
+            events: r.read_bytes(MAX_IDB_BATCH_BYTES)?.to_vec(),
+            more: r.read_bool()?,
+        },
         other => return Err(WireError::UnknownTag(other)),
     };
     r.finish()?;
@@ -1285,6 +1368,11 @@ pub fn dispatch_storage_to_client<H: StorageToClientHandler>(
             code,
             detail,
         } => receiver.on_failed(req_id, code, detail),
+        StorageToClient::IdbEvents {
+            req_id,
+            events,
+            more,
+        } => receiver.on_idb_events(req_id, events, more),
     }
 }
 
@@ -1355,6 +1443,16 @@ pub fn trace_storage_to_client(bytes: &[u8], handles: &[RawHandle]) -> Result<St
             req_id.trace(),
             code.trace(),
             trace_str(detail)
+        ),
+        StorageToClient::IdbEvents {
+            req_id,
+            events,
+            more,
+        } => format!(
+            "IdbEvents {{ req_id={}, events={}, more={} }}",
+            req_id.trace(),
+            trace_bytes(events),
+            format!("{}", more)
         ),
     };
     Ok(format!("Storage.v1 StorageToClient::{body}"))
@@ -1431,6 +1529,11 @@ mod generated_tests {
             ClientToStorage::Credit {
                 req_id: StorageReqId::new(1).ok_or(WireError::InvalidDomainValue)?,
                 amount: 4,
+            },
+            ClientToStorage::Idb {
+                req_id: StorageReqId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                page: 4,
+                batch: vec![1_u8, 2_u8],
             },
         ])
     }
@@ -1553,6 +1656,11 @@ mod generated_tests {
                 req_id: StorageReqId::new(1).ok_or(WireError::InvalidDomainValue)?,
                 code: StorageErrorCode::NotFound,
                 detail: "sample".to_owned(),
+            },
+            StorageToClient::IdbEvents {
+                req_id: StorageReqId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                events: vec![1_u8, 2_u8],
+                more: true,
             },
         ])
     }

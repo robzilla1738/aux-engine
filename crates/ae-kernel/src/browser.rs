@@ -8,8 +8,9 @@
 //! renderer pool sized by memory pressure so new tabs never block on a
 //! synchronous process spawn when a site process or pre-warmed spare exists.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::any::{Any, TypeId};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,9 +20,12 @@ use ae_ipc_schema::{
     KernelToRenderer, NavId, PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, RendererToKernel, TaskId,
     ViewId,
 };
+use ae_storage::IdbLimits;
 use ae_url::Url;
 
 use crate::assign::{AgentClusterKey, IsolationMode};
+use crate::bulk::{MAX_QUEUED_ANSWER_BYTES, queued_charge};
+use crate::idb_broker::DatabaseBroker;
 use crate::inbound::InboundFrame;
 use crate::partition::PartitionRegistry;
 use crate::{KernelError, PoolBackend, RendererHandle, RendererPool};
@@ -215,17 +219,27 @@ impl KernelServices {
 #[derive(Debug)]
 pub(crate) struct SharedRenderer {
     handle: RendererHandle,
-    inbox: HashMap<ViewId, VecDeque<RendererToKernel>>,
+    /// Messages read for a tab other than the reader, each with its charge.
+    inbox: HashMap<ViewId, VecDeque<(RendererToKernel, usize)>>,
+    /// Bytes charged for `inbox`.
+    queued_bytes: usize,
+    /// Bytes `inbox` may hold before the renderer is terminated.
+    queued_budget: usize,
+    /// Views that exist; nothing is kept for any other.
+    views: HashSet<ViewId>,
     request_views: HashMap<u64, ViewId>,
     task_views: HashMap<TaskId, ViewId>,
     ref_count: usize,
 }
 
 impl SharedRenderer {
-    fn new(handle: RendererHandle) -> Self {
+    pub(crate) fn new(handle: RendererHandle) -> Self {
         Self {
             handle,
             inbox: HashMap::new(),
+            queued_bytes: 0,
+            queued_budget: MAX_QUEUED_ANSWER_BYTES,
+            views: HashSet::new(),
             request_views: HashMap::new(),
             task_views: HashMap::new(),
             ref_count: 0,
@@ -236,9 +250,32 @@ impl SharedRenderer {
         self.handle.os_process_id()
     }
 
+    /// Bytes charged for messages waiting to be read.
+    #[cfg(test)]
+    pub(crate) const fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    /// Messages waiting to be read.
+    #[cfg(test)]
+    pub(crate) fn queued_messages(&self) -> usize {
+        self.inbox.values().map(VecDeque::len).sum()
+    }
+
+    /// Sets how many bytes `inbox` may hold.
+    #[cfg(test)]
+    pub(crate) fn set_queued_budget(&mut self, bytes: usize) {
+        self.queued_budget = bytes;
+    }
+
     pub(crate) fn send(&mut self, msg: &KernelToRenderer) -> Result<(), KernelError> {
         self.record_route(msg);
         self.handle.send(msg)
+    }
+
+    /// See [`RendererHandle::bind_document`].
+    pub(crate) fn bind_document(&self, view: ViewId, url: &str, top_url: &str) {
+        self.handle.bind_document(view, url, top_url);
     }
 
     /// Delivers a host-brokered `AEFB` font bundle over read-only sealed SHM (`R03`).
@@ -261,6 +298,7 @@ impl SharedRenderer {
         scroll_y: i32,
         first_frame: u64,
     ) -> Result<(), KernelError> {
+        self.views.insert(view);
         self.request_views.insert(request, view);
         self.task_views.insert(task, view);
         self.handle.send_load_document(
@@ -277,41 +315,51 @@ impl SharedRenderer {
     }
 
     fn record_route(&mut self, msg: &KernelToRenderer) {
-        match msg {
-            KernelToRenderer::LoadDocument {
-                view,
-                task,
-                request,
-                ..
-            }
-            | KernelToRenderer::Tick {
-                view,
-                task,
-                request,
-                ..
-            }
-            | KernelToRenderer::Eval {
-                view,
-                task,
-                request,
-                ..
-            } => {
-                self.request_views.insert(*request, *view);
-                self.task_views.insert(*task, *view);
-            }
-            KernelToRenderer::Scroll { view, request, .. }
-            | KernelToRenderer::HitTest { view, request, .. }
-            | KernelToRenderer::Focusables { view, request, .. }
-            | KernelToRenderer::VisibleText { view, request, .. }
-            | KernelToRenderer::Accessibility { view, request, .. }
-            | KernelToRenderer::Dom { view, request, .. }
-            | KernelToRenderer::Pointer { view, request, .. }
-            | KernelToRenderer::Key { view, request, .. }
-            | KernelToRenderer::Ime { view, request, .. } => {
-                self.request_views.insert(*request, *view);
-            }
-            _ => {}
+        if let Some(view) = msg.view() {
+            self.views.insert(view);
         }
+        if let Some((request, view)) = msg.request_route() {
+            self.request_views.insert(request, view);
+            if let Some(task) = msg.task() {
+                self.task_views.insert(task, view);
+            }
+        }
+    }
+
+    /// Takes the oldest message already queued for `view`.
+    fn pop_queued(&mut self, view: ViewId) -> Option<RendererToKernel> {
+        let (msg, charge) = self.inbox.get_mut(&view)?.pop_front()?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(charge);
+        Some(msg)
+    }
+
+    /// Queues a message for another tab, within this renderer's budget. A
+    /// message for a view that does not exist is dropped.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::ProtocolViolation`] after terminating a renderer
+    /// whose unread messages exceed the budget.
+    fn queue_for(
+        &mut self,
+        view: ViewId,
+        msg: RendererToKernel,
+        wire_bytes: usize,
+    ) -> Result<(), KernelError> {
+        if !self.views.contains(&view) {
+            return Ok(());
+        }
+        let charge = queued_charge(&msg, wire_bytes);
+        self.queued_bytes = self.queued_bytes.saturating_add(charge);
+        if self.queued_bytes > self.queued_budget {
+            self.handle.kill_and_reap();
+            self.inbox.clear();
+            self.queued_bytes = 0;
+            return Err(KernelError::ProtocolViolation(
+                "renderer queued too many unread answers",
+            ));
+        }
+        self.inbox.entry(view).or_default().push_back((msg, charge));
+        Ok(())
     }
 
     fn route_reply(&mut self, msg: &RendererToKernel) -> Option<ViewId> {
@@ -341,25 +389,14 @@ impl SharedRenderer {
     }
 
     fn cleanup_terminal(&mut self, msg: &RendererToKernel) {
-        use RendererToKernel as M;
-        match msg {
-            M::Cancelled { task, request } => {
-                self.request_views.remove(request);
-                self.task_views.remove(task);
-            }
-            M::DocLoaded { request, .. }
-            | M::TickDone { request, .. }
-            | M::EvalDone { request, .. }
-            | M::HitTestDone { request, .. }
-            | M::FocusablesDone { request, .. }
-            | M::VisibleTextDone { request, .. }
-            | M::AccessibilityDone { request, .. }
-            | M::InputDone { request, .. }
-            | M::DomDone { request, .. }
-            | M::Error { request, .. } => {
-                self.request_views.remove(request);
-            }
-            _ => {}
+        if let Some(request) = msg.answered_request() {
+            self.request_views.remove(&request);
+        }
+        if let RendererToKernel::Cancelled { task, .. }
+        | RendererToKernel::TickDone { task, .. }
+        | RendererToKernel::EvalDone { task, .. } = msg
+        {
+            self.task_views.remove(task);
         }
     }
 
@@ -367,18 +404,18 @@ impl SharedRenderer {
         &mut self,
         view: ViewId,
     ) -> Result<Option<RendererToKernel>, KernelError> {
-        if let Some(msg) = self.inbox.get_mut(&view).and_then(VecDeque::pop_front) {
+        if let Some(msg) = self.pop_queued(view) {
             return Ok(Some(msg));
         }
         loop {
-            let Some(msg) = self.handle.try_take()? else {
+            let Some((msg, wire_bytes)) = self.handle.try_take_sized()? else {
                 return Ok(None);
             };
             let owner = self.route_reply(&msg);
             self.cleanup_terminal(&msg);
             match owner {
                 Some(target) if target != view => {
-                    self.inbox.entry(target).or_default().push_back(msg);
+                    self.queue_for(target, msg, wire_bytes)?;
                 }
                 _ => return Ok(Some(msg)),
             }
@@ -390,7 +427,7 @@ impl SharedRenderer {
         view: ViewId,
         deadline: Duration,
     ) -> Result<Option<RendererToKernel>, KernelError> {
-        if let Some(msg) = self.inbox.get_mut(&view).and_then(VecDeque::pop_front) {
+        if let Some(msg) = self.pop_queued(view) {
             return Ok(Some(msg));
         }
         let started = Instant::now();
@@ -399,14 +436,14 @@ impl SharedRenderer {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let Some(msg) = self.handle.take_within(remaining)? else {
+            let Some((msg, wire_bytes)) = self.handle.take_within(remaining)? else {
                 return Ok(None);
             };
             let owner = self.route_reply(&msg);
             self.cleanup_terminal(&msg);
             match owner {
                 Some(target) if target != view => {
-                    self.inbox.entry(target).or_default().push_back(msg);
+                    self.queue_for(target, msg, wire_bytes)?;
                 }
                 _ => return Ok(Some(msg)),
             }
@@ -456,10 +493,22 @@ impl SharedRenderer {
     }
 
     pub(crate) fn destroy_view(&mut self, view: ViewId) -> Result<(), KernelError> {
+        self.forget_view(view);
+        self.handle.destroy_view(view)
+    }
+
+    /// Destroys a view for good, with its frame ring.
+    pub(crate) fn close_view(&mut self, view: ViewId) -> Result<(), KernelError> {
+        self.forget_view(view);
+        self.handle.close_view(view)
+    }
+
+    fn forget_view(&mut self, view: ViewId) {
+        while self.pop_queued(view).is_some() {}
         self.inbox.remove(&view);
+        self.views.remove(&view);
         self.request_views.retain(|_, v| *v != view);
         self.task_views.retain(|_, v| *v != view);
-        self.handle.destroy_view(view)
     }
 
     pub(crate) fn cancel(&mut self, task: TaskId) -> Result<(), KernelError> {
@@ -715,6 +764,17 @@ pub struct BrowserKernel {
     handles: HashMap<ProcessId, Arc<Mutex<SharedRenderer>>>,
     services: KernelServices,
     spare_pool: AsyncSparePool,
+    /// The profile's `IndexedDB` server, shared by every renderer.
+    databases: Arc<DatabaseBroker>,
+    /// What the embedder keeps once per storage partition, by type.
+    partition_services: HashMap<(StoragePartitionId, TypeId), Arc<dyn Any + Send + Sync>>,
+}
+
+impl Drop for BrowserKernel {
+    fn drop(&mut self) {
+        // The profile is free for the next browser as soon as this one is gone.
+        self.databases.close();
+    }
 }
 
 impl BrowserKernel {
@@ -742,7 +802,55 @@ impl BrowserKernel {
             handles: HashMap::new(),
             services: KernelServices::new(spare_policy),
             spare_pool: AsyncSparePool::start(backend, target),
+            databases: DatabaseBroker::in_memory(),
+            partition_services: HashMap::new(),
         }
+    }
+
+    /// Bounds what one renderer's pages can make the database server hold, for
+    /// the databases this process keeps in memory. A profile's storage process
+    /// applies the defaults.
+    pub fn limit_databases(&mut self, limits: IdbLimits) {
+        self.databases.limit(limits);
+    }
+
+    /// Keeps the databases of every renderer assigned from now on under
+    /// `profile_dir`, in a sandboxed storage process. Call it before the first
+    /// tab opens.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the storage process cannot start.
+    pub fn use_profile(
+        &mut self,
+        storage_binary: &Path,
+        profile_dir: &Path,
+        total_quota: u64,
+        bottle_quota: u64,
+    ) -> Result<(), KernelError> {
+        self.databases =
+            DatabaseBroker::persistent(storage_binary, profile_dir, total_quota, bottle_quota)?;
+        Ok(())
+    }
+
+    /// The embedder's `T` for `partition`, made by `create` the first time it is
+    /// asked for and kept as long as this kernel. Every tab of the partition
+    /// shares it, as the tabs of a profile share a network stack.
+    ///
+    /// # Errors
+    /// Returns what `create` returns.
+    pub fn partition_service<T: Any + Send + Sync, E>(
+        &mut self,
+        partition: StoragePartitionId,
+        create: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E> {
+        let key = (partition, TypeId::of::<T>());
+        let kept = self.partition_services.get(&key).cloned();
+        if let Some(service) = kept.and_then(|service| service.downcast::<T>().ok()) {
+            return Ok(service);
+        }
+        let service = Arc::new(create()?);
+        self.partition_services.insert(key, service.clone());
+        Ok(service)
     }
 
     /// Applies a new spare-pool sizing policy and trims excess idle spares off-thread.
@@ -840,7 +948,7 @@ impl BrowserKernel {
             self.spare_pool.spawn_sync()?
         };
         let token = self.spare_pool.mint_capability_token();
-        handle.assign_site(partition, site, token)?;
+        handle.assign_site_with_databases(partition, site, token, &self.databases)?;
         let pid = handle.process_id();
         let shared = Arc::new(Mutex::new(SharedRenderer::new(handle)));
         self.handles.insert(pid, Arc::clone(&shared));
@@ -932,7 +1040,7 @@ impl BrowserKernel {
             self.spare_pool.spawn_sync()?
         };
         let token = self.spare_pool.mint_capability_token();
-        handle.assign_site(partition, site, token)?;
+        handle.assign_site_with_databases(partition, site, token, &self.databases)?;
         let new_pid = handle.process_id();
         if new_pid == crashed_pid {
             let _ = handle.shutdown();
@@ -1010,7 +1118,7 @@ impl BrowserKernel {
             && let Ok(mut guard) = shared.lock()
         {
             if let Some(view) = entry.view {
-                let _ = guard.destroy_view(view);
+                let _ = guard.close_view(view);
             }
             guard.ref_count = guard.ref_count.saturating_sub(1);
             guard.ref_count == 0

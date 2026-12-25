@@ -599,14 +599,14 @@ impl PropertyMap {
     /// Raw `Arc` target addresses of each group (for sharing/deduplication telemetry).
     #[must_use]
     pub fn group_ptrs(&self) -> [usize; StyleGroupKind::COUNT] {
-        std::array::from_fn(|idx| Arc::as_ptr(&self.groups[idx]) as usize)
+        std::array::from_fn(|idx| Arc::as_ptr(&self.groups[idx]).addr())
     }
 
     #[cfg(test)]
     fn accumulate_unique_heap_bytes(&self, seen_groups: &mut HashSet<usize>) -> usize {
         let mut bytes = 0_usize;
         for group in &self.groups {
-            let ptr = Arc::as_ptr(group) as usize;
+            let ptr = Arc::as_ptr(group).addr();
             if seen_groups.insert(ptr) {
                 bytes += std::mem::size_of::<StyleGroup>() + group.heap_bytes();
             }
@@ -726,7 +726,7 @@ impl PropertyIdSet {
         match &self.0 {
             PropertyIdSetRepr::Empty | PropertyIdSetRepr::Inline { .. } => 0,
             PropertyIdSetRepr::Bitset(words) => {
-                let ptr = Arc::as_ptr(words) as usize;
+                let ptr = Arc::as_ptr(words).addr();
                 if seen_sets.insert(ptr) {
                     std::mem::size_of::<[u64; PROPERTY_BITSET_WORDS]>()
                 } else {
@@ -840,7 +840,7 @@ impl CssomColorTokens {
         let Some(arc) = &self.entries else {
             return 0;
         };
-        let ptr = Arc::as_ptr(arc) as usize;
+        let ptr = Arc::as_ptr(arc).addr();
         if seen_tokens.insert(ptr) {
             std::mem::size_of::<Vec<(PropertyId, Vec<ComponentValue>)>>()
                 + arc.capacity() * std::mem::size_of::<(PropertyId, Vec<ComponentValue>)>()
@@ -893,27 +893,18 @@ impl PropertyValue {
     pub fn serialize(&self) -> String {
         match self {
             Self::Keyword(k) => k.clone(),
-            Self::Color(c) => {
-                let [red, green, blue, alpha] = c.to_u8_rgba();
-                if alpha == 255 {
-                    format!("rgb({red}, {green}, {blue})")
-                } else {
-                    format!("rgba({red}, {green}, {blue}, {alpha})")
-                }
-            }
+            // Spec: CSS Color 4 §16.1.1 — a byte alpha uses the shortest
+            // two- or three-digit fraction that maps back to the same byte.
+            Self::Color(c) => ae_css::color::serialize_cssom_rgba(*c),
             Self::DynamicColor(color) => {
                 if matches!(color, ae_css::color::CssColor::CurrentColor) {
                     return "currentcolor".to_owned();
                 }
                 // Debugging serialization resolves against opaque black; layout
                 // and paint always see the Pass-4-resolved `Color` instead.
-                let resolved = color.resolve(Rgba::from_u8(0, 0, 0, 255), false);
-                let [red, green, blue, alpha] = resolved.to_u8_rgba();
-                if alpha == 255 {
-                    format!("rgb({red}, {green}, {blue})")
-                } else {
-                    format!("rgba({red}, {green}, {blue}, {alpha})")
-                }
+                ae_css::color::serialize_cssom_rgba(
+                    color.resolve(Rgba::from_u8(0, 0, 0, 255), false),
+                )
             }
             Self::Number(n) => format!("{n}"),
             Self::Percentage(p) => format!("{p}%"),
@@ -1091,6 +1082,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "content" => "normal",
         "cursor" => "auto",
         "isolation" => "auto",
+        "image-orientation" => "from-image",
         "top" | "right" | "bottom" | "left" => "auto",
         "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
         | "inline-size" | "block-size" | "min-inline-size" | "min-block-size"
@@ -2588,6 +2580,23 @@ mod tests {
     use ae_css::parser::parse_component_values_str;
 
     #[test]
+    fn byte_alpha_serializes_as_the_shortest_fraction_that_round_trips() {
+        // Spec: CSS Color 4 §16.1.1.
+        for (alpha, text) in [
+            (0, "rgba(1, 2, 3, 0)"),
+            (1, "rgba(1, 2, 3, 0.004)"),
+            (51, "rgba(1, 2, 3, 0.2)"),
+            (127, "rgba(1, 2, 3, 0.498)"),
+            (128, "rgba(1, 2, 3, 0.5)"),
+            (254, "rgba(1, 2, 3, 0.996)"),
+            (255, "rgb(1, 2, 3)"),
+        ] {
+            let color = PropertyValue::Color(Rgba::from_u8(1, 2, 3, alpha));
+            assert_eq!(color.serialize(), text);
+        }
+    }
+
+    #[test]
     fn var_substitution_is_recursive_with_fallback() {
         let mut props = HashMap::new();
         props.insert("--a".to_owned(), parse_component_values_str("var(--b)"));
@@ -3105,7 +3114,7 @@ mod tests {
         let mut seen_tokens = HashSet::new();
         let mut bytes = 0_usize;
         for arc in list {
-            if !seen_arcs.insert(Arc::as_ptr(arc) as usize) {
+            if !seen_arcs.insert(Arc::as_ptr(arc).addr()) {
                 continue;
             }
             bytes += std::mem::size_of::<ComputedStyle>();

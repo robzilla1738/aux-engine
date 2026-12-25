@@ -46,6 +46,26 @@ class ReftestRatchet(unittest.TestCase):
         self.rows[0]["actual_scripts_executed"] = 0
         self.assertEqual(regressions(self.baseline, self.current), ["one.html: decreased actual_scripts_executed"])
 
+    def test_a_reference_that_must_differ_is_judged_the_other_way_round(self):
+        def row(pixels, delta, status):
+            current = receipt()
+            row = current["tests"][0]
+            del row["max_channel_delta"]
+            row.update(comparison_kind="mismatch", differing_pixels=pixels, status=status,
+                       mismatch_differing_pixels=pixels, mismatch_max_channel_delta=delta)
+            row["artifact_hashes"]["expected"] = ("b" if pixels else "a") * 64
+            return current
+
+        skipped = receipt()
+        skipped["tests"][0] = {"name": "one.html", "status": "skip", "threshold": 0, "pixel_budget": 0}
+        skipped["executed"] = 1
+        self.assertEqual(regressions(skipped, row(40, 128, "pass")), [])
+        self.assertEqual(regressions(row(40, 128, "pass"), row(90, 200, "pass")), [])
+        self.assertEqual(regressions(row(40, 128, "pass"), row(0, 0, "fail")), ["one.html: pass -> fail"])
+        for wrong in (row(40, 128, "fail"), row(0, 0, "pass")):
+            with self.assertRaisesRegex(bundle.BundleError, "status contradicts comparison"):
+                regressions(skipped, wrong)
+
     def test_shared_omission_is_a_regression_even_with_matching_pngs(self):
         self.rows[0].update(actual_non_background_pixels=0, expected_non_background_pixels=0)
         self.rows[0]["artifact_hashes"] = {"actual": "b" * 64, "expected": "b" * 64}

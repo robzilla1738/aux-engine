@@ -29,13 +29,13 @@ use std::time::Instant;
 
 use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
-use ae_layout::{Fragment, FragmentKind, FragmentTree};
+use ae_layout::{Fragment, FragmentTree};
 use ae_page::glyph_text::GlyphText;
 use ae_paint::{
-    AnimatedPropertyHandles, ClipNodeId, DisplayItemKind, DisplayList, DisplayListBuilder,
-    EffectNodeId, FilterEffect, HitTestRegion, HitTestScene, ImagePaintStore, PaintPropertyTrees,
-    ScrollContainerInfo, fragment_slot, lower_display_list_with_text_scaled,
-    resolve_animated_property_values,
+    AnimatedPropertyHandles, ClipNodeId, DecorationCache, DisplayItemKind, DisplayList,
+    DisplayListBuilder, EffectNodeId, FilterEffect, HitTestRegion, HitTestScene, ImagePaintStore,
+    PaintPropertyTrees, ScrollContainerInfo, fragment_slot, lower_display_list_sharing_lines,
+    lower_display_list_with_text_scaled, resolve_animated_property_values,
 };
 use ae_raster::{
     AffineTransform, DisplayCommand, DisplayScene, FastCpuRasterizer, FillRule, GradientKind,
@@ -43,7 +43,7 @@ use ae_raster::{
     SrgbSpriteSurface, composite_srgb_sprite_over_bg,
 };
 use ae_render_tree::StyleMap;
-use ae_runtime::dom::layout_tree::viewport_overflow_source;
+use ae_runtime::dom::paint_scene;
 use ae_shell_headless::render::{
     LiveFrame, LiveRenderCache, RenderOptions, prepare_live_document_scene,
 };
@@ -52,7 +52,6 @@ use ae_text::FontSet;
 
 use crate::cpu_trace::{DamageRect, DamageReport, FallbackReason, RenderPath};
 
-const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 const TEXT_NODE: u16 = 3;
 const AXIS_EPS: f32 = 1e-3;
 const FULL_REPAINT_AREA_RATIO: f64 = 0.65;
@@ -533,7 +532,7 @@ impl ViewportRenderer {
         let surface = SurfaceKey::new(css_w, css_h, dev_w, dev_h, dpr, options);
         let requested_scroll = document.scroll_offset();
         let (dom_fp, canvas_fp) = document_fingerprints(document).map_err(|err| err.to_string())?;
-        let anim_bits = document.transition_time_ms().to_bits();
+        let anim_bits = animation_time_bits(document);
         let nav_key = NavigationKey::from_options(options);
         let subresource_cache_len = options.subresource_cache.as_ref().map_or(
             0,
@@ -666,6 +665,7 @@ impl ViewportRenderer {
             dom_fingerprint: dom_fp,
             canvas_fingerprint: canvas_fp,
             anim_time_bits: anim_bits,
+            smil_time_ms: built.smil_time_ms,
             has_stale_offscreen_animations: false,
             retained_paint: built.retained_paint,
             hit_test_scene: built.hit_test_scene,
@@ -747,14 +747,19 @@ impl ViewportRenderer {
         // overlays. On fractional DPR with fixed/sticky, bake scroll to avoid
         // sub-pixel rounding drift.
         let scroll_mode = if has_fixed_or_sticky && !integer_dpr {
-            let (sx, sy) = (f64::from(scroll.0), f64::from(scroll.1));
-            prepared.fragment_tree.translate(-sx, -sy);
-            restore_fixed_fragments(&mut prepared.fragment_tree.root, &prepared.styles, sx, sy);
+            paint_scene::scroll_into_viewport(
+                &mut prepared.fragment_tree,
+                &prepared.styles,
+                scroll,
+            );
             ScrollMode::Baked
         } else {
             if has_fixed_or_sticky && scroll != (0, 0) {
-                let (sx, sy) = (f64::from(scroll.0), f64::from(scroll.1));
-                restore_fixed_fragments(&mut prepared.fragment_tree.root, &prepared.styles, sx, sy);
+                paint_scene::anchor_fixed(
+                    &mut prepared.fragment_tree.root,
+                    &prepared.styles,
+                    scroll,
+                );
             }
             ScrollMode::DocumentSpace
         };
@@ -783,6 +788,7 @@ impl ViewportRenderer {
             root_height,
             content_height,
             has_active_animations: prepared.has_active_animations,
+            smil_time_ms: prepared.smil_time_ms,
             has_fixed_or_sticky,
             scroll_mode,
             resource_revision: prepared.resource_revision,
@@ -963,6 +969,13 @@ impl ViewportRenderer {
         let mut skipped_offscreen = prev.has_stale_offscreen_animations;
 
         if anim_changed {
+            // SMIL transforms, geometry, and text are baked into the scene by
+            // the full cascade/layout/paint build; the retained CSS compositor
+            // fast path cannot resample them, so rebuild when the timeline
+            // crossed an active interval or a begin/end instant since sampling.
+            if smil_scene_outdated(document, prev.smil_time_ms)? {
+                return Ok(false);
+            }
             let Some((still_active, offscreen_skipped)) = apply_fast_animation_tick(
                 retained,
                 document.transition_time_ms(),
@@ -1283,6 +1296,8 @@ struct RetainedPaintScene {
     canvas_nodes: HashMap<NodeSlot, RetainedCanvasNode>,
     sprite_cache: Option<CachedCompositorSprite>,
     stale_unit_chunks: Vec<usize>,
+    /// Decoration lines the chunks share, however often one is lowered again.
+    decoration_cache: DecorationCache,
 }
 
 struct CachedViewport {
@@ -1301,6 +1316,8 @@ struct CachedViewport {
     dom_fingerprint: u64,
     canvas_fingerprint: u64,
     anim_time_bits: u64,
+    /// SMIL timeline instant at which this scene sampled SVG animations.
+    smil_time_ms: f64,
     retained_paint: Option<RetainedPaintScene>,
     hit_test_scene: HitTestScene,
     /// `None` while `retained_paint.chunks` has newer in-place updates; re-flattened lazily.
@@ -1374,6 +1391,7 @@ struct BuiltDocumentScene {
     root_height: f64,
     content_height: f64,
     has_active_animations: bool,
+    smil_time_ms: f64,
     has_fixed_or_sticky: bool,
     scroll_mode: ScrollMode,
     resource_revision: u64,
@@ -1480,8 +1498,25 @@ impl PixelRect {
 /// only the changed canvas tile without hashing megabytes of RGBA or running
 /// DOM cascade/layout, while any DOM/shadow/attribute/text/form/selection/
 /// focus/hover/stylesheet-disabled mutation invalidates cleanly.
+fn smil_scene_outdated(document: &Document, scene_smil_time_ms: f64) -> Result<bool, String> {
+    ae_runtime::dom::svg::smil_sample_changed_since(
+        document,
+        scene_smil_time_ms,
+        document.smil_time_ms(),
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn animation_time_bits(document: &Document) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    document.transition_time_ms().to_bits().hash(&mut hasher);
+    document.smil_time_ms().to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
 fn document_fingerprints(document: &Document) -> Result<(u64, u64), DomError> {
     let mut dom_hasher = std::collections::hash_map::DefaultHasher::new();
+    document.smil_revision().hash(&mut dom_hasher);
     document.focused_element().hash(&mut dom_hasher);
     document.hovered_element().hash(&mut dom_hasher);
     if let Some(range) = document.selection().range() {
@@ -1572,43 +1607,36 @@ fn lower_fragment_tree_to_units(
     let has_canvases = !image_store.canvas.is_empty();
     let retain_chunks = !animated_candidates.is_empty() || has_canvases;
 
-    let paint_styles = build_paint_styles(fragment_tree, styles, document);
+    let (paint_styles, _keying, decorators) =
+        paint_scene::paint_styles(fragment_tree, styles, document);
+    let mut paint_styles = paint_styles;
+    paint_scene::apply_svg_root_transforms(
+        &mut paint_styles,
+        &image_store.svg_root_transforms,
+        fragment_tree,
+    );
     let mut builder = DisplayListBuilder::with_images(fragment_tree, &paint_styles, image_store);
+    builder.set_text_decorators(decorators);
     if !force_nodes.is_empty() {
         builder.set_force_property_nodes(force_nodes);
     }
-    if !document.element_scroll_offsets().is_empty() {
-        let offsets = document
-            .element_scroll_offsets()
-            .iter()
-            .map(|(&slot, &(x, y))| (slot, Point { x, y }))
-            .collect();
-        builder.set_element_scroll_offsets(offsets);
-    }
-    if let Some(root) = fragment_tree.root.node
-        && let Some(style) = styles.style(root)
-    {
-        let body = first_html_body(document, root)
-            .map_err(|err| err.to_string())?
-            .and_then(|slot| Some((slot, styles.style(slot)?.as_ref())));
-        let (bg_w, bg_h) = if baked_scroll {
-            (css_w, css_h)
-        } else {
-            (
-                canvas_edge(root_width.max(options.viewport_width))?,
-                canvas_edge(
-                    scrollable_height
-                        .max(root_height)
-                        .max(options.viewport_height),
-                )?,
-            )
-        };
-        builder.set_canvas_background((root, style), body, bg_w, bg_h);
-    }
-    builder.set_selected_fragments(
-        selected_text_slots(&fragment_tree.root, document).map_err(|err| err.to_string())?,
-    );
-    builder.set_tree_order(document_tree_order(document, styles).map_err(|err| err.to_string())?);
+    let (bg_w, bg_h) = if baked_scroll {
+        (css_w, css_h)
+    } else {
+        (
+            canvas_edge(root_width.max(options.viewport_width))?,
+            canvas_edge(
+                scrollable_height
+                    .max(root_height)
+                    .max(options.viewport_height),
+            )?,
+        )
+    };
+    paint_scene::set_canvas_background(&mut builder, document, styles, fragment_tree, bg_w, bg_h)
+        .and_then(|()| {
+            paint_scene::configure_builder(&mut builder, document, styles, fragment_tree)
+        })
+        .map_err(|err| err.to_string())?;
     let display_list = builder.build();
     let hit_test_scene = builder.hit_test_scene();
 
@@ -1663,7 +1691,8 @@ fn build_retained_paint_scene(
     background: LinearColor,
     glyph_text: &mut GlyphText,
 ) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>), String> {
-    let chunk_ranges = partition_display_list_chunks(&display_list, &properties);
+    let chunk_ranges = partition_display_list_chunks(&display_list, &properties)?;
+    let mut decoration_cache = DecorationCache::default();
     let mut chunks = Vec::with_capacity(chunk_ranges.len());
     let mut item_to_chunk = vec![0usize; display_list.items.len()];
     for (chunk_idx, (item_start, item_end)) in chunk_ranges.into_iter().enumerate() {
@@ -1678,6 +1707,7 @@ fn build_retained_paint_scene(
             dpr,
             background,
             glyph_text,
+            &mut decoration_cache,
         )?;
         chunks.push(LoweredChunk {
             item_start,
@@ -1734,6 +1764,7 @@ fn build_retained_paint_scene(
         canvas_nodes,
         sprite_cache: None,
         stale_unit_chunks: Vec::new(),
+        decoration_cache,
     };
     Ok((doc_units, Some(retained)))
 }
@@ -1926,13 +1957,16 @@ fn topmost_clip(trees: &PaintPropertyTrees, mut id: ClipNodeId) -> ClipNodeId {
 /// such that every non-root `EffectNodeId` and every `ClipNodeId` stays
 /// strictly inside a single chunk. Lowering each chunk independently produces
 /// bit-identical commands to lowering the full display list.
+/// Splits the display list into ranges that lower independently: a layer, a
+/// clip group and a 3D rendering context each stay within one range, the last
+/// because its planes are sorted against each other (CSS Transforms 2 §4.1).
 fn partition_display_list_chunks(
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
-) -> Vec<(usize, usize)> {
+) -> Result<Vec<(usize, usize)>, String> {
     let n = display_list.items.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut effect_spans: HashMap<EffectNodeId, (usize, usize)> = HashMap::new();
     let mut clip_spans: HashMap<ClipNodeId, (usize, usize)> = HashMap::new();
@@ -1952,8 +1986,17 @@ fn partition_display_list_chunks(
         }
     }
     let mut max_end = vec![0usize; n];
-    for (i, slot) in max_end.iter_mut().enumerate() {
-        *slot = i;
+    let mut previous_context = None;
+    for (i, item) in display_list.items.iter().enumerate() {
+        max_end[i] = i;
+        let context = trees
+            .transforms
+            .preserve_3d_context_root(item.transform)
+            .map_err(|err| err.to_string())?;
+        if context.is_some() && context == previous_context {
+            max_end[i - 1] = i;
+        }
+        previous_context = context;
     }
     for (start, end) in effect_spans.into_values().chain(clip_spans.into_values()) {
         if end > max_end[start] {
@@ -1974,9 +2017,10 @@ fn partition_display_list_chunks(
         ranges.push((start, end + 1));
         start = end + 1;
     }
-    ranges
+    Ok(ranges)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_item_slice_to_units(
     items: &[ae_paint::DisplayItem],
     properties: &PaintPropertyTrees,
@@ -1985,11 +2029,12 @@ fn lower_item_slice_to_units(
     dpr: f64,
     background: LinearColor,
     glyph_text: &mut GlyphText,
+    decoration_cache: &mut DecorationCache,
 ) -> Result<Vec<SceneUnit>, String> {
     let slice_list = DisplayList {
         items: items.to_vec(),
     };
-    let lowered = lower_display_list_with_text_scaled(
+    let lowered = lower_display_list_sharing_lines(
         css_w,
         css_h,
         dpr,
@@ -1997,6 +2042,7 @@ fn lower_item_slice_to_units(
         &slice_list,
         properties,
         glyph_text,
+        decoration_cache,
     )
     .map_err(|err| err.to_string())?;
     let mut optimized_cmds = Vec::with_capacity(lowered.commands.len());
@@ -2044,6 +2090,13 @@ fn retarget_animated_transform(
 ) -> Result<Option<bool>, String> {
     match new_local {
         ae_paint::AnimatedLocalTransform::Flat(new_local) => {
+            // A `Flat` tick has no context flags: a node that carried one
+            // changes which planes are sorted together.
+            if transforms.is_preserve_3d(handle.transform)
+                || transforms.is_backface_hidden(handle.transform)
+            {
+                return Ok(None);
+            }
             // A node that was 3D last tick must drop its 3D matrix too.
             let prev_3d = transforms
                 .local_3d(handle.transform)
@@ -2293,7 +2346,13 @@ fn validate_sprite_chunk_items(
         return Ok(false);
     }
     for item in items {
-        if matches!(item.kind, DisplayItemKind::BackdropFilter { .. }) {
+        if matches!(item.kind, DisplayItemKind::BackdropFilter { .. })
+            || retained
+                .properties
+                .transforms
+                .has_3d(item.transform)
+                .map_err(|err| err.to_string())?
+        {
             return Ok(false);
         }
         if !retained
@@ -2482,6 +2541,7 @@ fn build_sprite_surface_for_chunk(
         dpr,
         background,
         glyph_text,
+        &mut retained.decoration_cache,
     );
 
     // Always restore the current frame's transform & opacity before checking errors.
@@ -2632,7 +2692,14 @@ fn try_composite_single_sprite(
         .transforms
         .to_root(handle.transform)
         .map_err(|err| err.to_string())?;
-    if !is_pure_translation(cur_local) || !is_pure_translation(cur_world) {
+    if !is_pure_translation(cur_local)
+        || !is_pure_translation(cur_world)
+        || retained
+            .properties
+            .transforms
+            .has_3d(handle.transform)
+            .map_err(|err| err.to_string())?
+    {
         return Ok(None);
     }
     let cur_eff = retained
@@ -3036,6 +3103,7 @@ fn relower_dirty_chunks(
             dpr,
             background,
             glyph_text,
+            &mut retained.decoration_cache,
         )?;
         let old_units = std::mem::replace(&mut chunk.units, replacement);
         diffs.push(DirtyChunkDiff {
@@ -3955,7 +4023,16 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
                 DisplayCommand::EndAlphaMask => {
                     depth = depth.saturating_sub(1);
                 }
-                other => {
+                other @ (DisplayCommand::SolidRect { .. }
+                | DisplayCommand::TextLines { .. }
+                | DisplayCommand::LinearGradientRect { .. }
+                | DisplayCommand::FillPath { .. }
+                | DisplayCommand::FillGradient { .. }
+                | DisplayCommand::BackdropFilter { .. }
+                | DisplayCommand::GlyphRun { .. }
+                | DisplayCommand::Image { .. }
+                | DisplayCommand::RepeatedImage { .. }
+                | DisplayCommand::ProjectedImage { .. }) => {
                     if matches!(other, DisplayCommand::BackdropFilter { .. }) {
                         has_backdrop_filter = true;
                         backdrop_pad_px = backdrop_pad_px.max(command_blur_pad(other));
@@ -4013,17 +4090,34 @@ fn command_blur_pad(cmd: &DisplayCommand) -> u32 {
         DisplayCommand::EndLayer { filter, .. } | DisplayCommand::EndBlendLayer { filter, .. } => {
             filter_blur_pad(*filter)
         }
-        _ => 0,
+        DisplayCommand::SolidRect { .. }
+        | DisplayCommand::TextLines { .. }
+        | DisplayCommand::LinearGradientRect { .. }
+        | DisplayCommand::FillPath { .. }
+        | DisplayCommand::FillGradient { .. }
+        | DisplayCommand::GlyphRun { .. }
+        | DisplayCommand::Image { .. }
+        | DisplayCommand::RepeatedImage { .. }
+        | DisplayCommand::ProjectedImage { .. }
+        | DisplayCommand::BeginLayer
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::EndClipLayer { .. }
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => 0,
     }
 }
 
 fn command_bounds(cmd: &DisplayCommand) -> Option<Rect> {
     match cmd {
+        DisplayCommand::TextLines { lines, span, clip } => lines
+            .bounds(span)
+            .and_then(|r| intersect_opt_rect(r, *clip)),
         DisplayCommand::SolidRect { rect, clip, .. }
         | DisplayCommand::LinearGradientRect { rect, clip, .. }
         | DisplayCommand::BackdropFilter { rect, clip, .. }
         | DisplayCommand::Image { rect, clip, .. }
-        | DisplayCommand::RepeatedImage { rect, clip, .. } => intersect_opt_rect(*rect, *clip),
+        | DisplayCommand::RepeatedImage { rect, clip, .. }
+        | DisplayCommand::ProjectedImage { rect, clip, .. } => intersect_opt_rect(*rect, *clip),
         DisplayCommand::FillPath { path, clip, .. }
         | DisplayCommand::FillGradient { path, clip, .. }
         | DisplayCommand::EndClipLayer { path, clip, .. } => path
@@ -4096,6 +4190,9 @@ fn shift_rect_by(r: Rect, dx: f32, dy: f32) -> Rect {
     }
 }
 
+/// Moves one command by a device-pixel offset. The match names every command,
+/// so a new one cannot keep its document coordinates by omission.
+#[allow(clippy::too_many_lines)]
 fn translate_command(cmd: &DisplayCommand, dx: f32, dy: f32) -> DisplayCommand {
     if dx == 0.0 && dy == 0.0 {
         return cmd.clone();
@@ -4151,18 +4248,11 @@ fn translate_command(cmd: &DisplayCommand, dx: f32, dy: f32) -> DisplayCommand {
             space: *space,
             clip: shift_clip(*clip),
         },
-        _ => translate_layer_or_media_command(cmd, dx, dy, shift),
-    }
-}
-
-fn translate_layer_or_media_command(
-    cmd: &DisplayCommand,
-    dx: f32,
-    dy: f32,
-    shift: AffineTransform,
-) -> DisplayCommand {
-    let shift_clip = |clip: Option<Rect>| clip.map(|r| shift_rect_by(r, dx, dy));
-    match cmd {
+        DisplayCommand::TextLines { lines, span, clip } => DisplayCommand::TextLines {
+            lines: Arc::clone(lines),
+            span: span.translated(dx, dy),
+            clip: shift_clip(*clip),
+        },
         DisplayCommand::BackdropFilter {
             rect,
             mask,
@@ -4201,6 +4291,19 @@ fn translate_layer_or_media_command(
             opacity: *opacity,
             clip: shift_clip(*clip),
         },
+        DisplayCommand::ProjectedImage {
+            rect,
+            image,
+            projection,
+            opacity,
+            clip,
+        } => DisplayCommand::ProjectedImage {
+            rect: shift_rect_by(*rect, dx, dy),
+            image: Arc::clone(image),
+            projection: projection.translated(dx, dy),
+            opacity: *opacity,
+            clip: shift_clip(*clip),
+        },
         DisplayCommand::RepeatedImage {
             rect,
             tile,
@@ -4223,7 +4326,12 @@ fn translate_layer_or_media_command(
             fill_rule: *fill_rule,
             clip: shift_clip(*clip),
         },
-        _ => cmd.clone(),
+        DisplayCommand::BeginLayer
+        | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::EndBlendLayer { .. }
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => cmd.clone(),
     }
 }
 
@@ -4695,214 +4803,6 @@ fn emit_hollow_rounded_border(
 }
 
 // ---------------------------------------------------------------------------
-// Document fragment / paint-table helpers (matching ae-shell-headless)
-// ---------------------------------------------------------------------------
-
-/// Spec: CSS Position 3 §3.5.
-fn restore_fixed_fragments(fragment: &mut Fragment, styles: &StyleMap, dx: f64, dy: f64) {
-    let fixed = fragment
-        .node
-        .and_then(|node| styles.style(node))
-        .is_some_and(|style| {
-            matches!(
-                style.get("position"),
-                Some(PropertyValue::Keyword(kw)) if kw == "fixed"
-            )
-        });
-    if fixed {
-        shift_fragment(fragment, dx, dy);
-        return;
-    }
-    for child in &mut fragment.children {
-        restore_fixed_fragments(child, styles, dx, dy);
-    }
-}
-
-fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
-    fragment.rect.x += dx;
-    fragment.rect.y += dy;
-    for glyph in &mut fragment.glyphs {
-        glyph.x += dx;
-        glyph.y += dy;
-    }
-    for child in &mut fragment.children {
-        shift_fragment(child, dx, dy);
-    }
-}
-
-/// Spec: CSS Backgrounds 3 §2.11.2.
-fn first_html_body(document: &Document, root: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
-    if document.element_namespace_uri(root)? != Some(HTML_NAMESPACE)
-        || document.element_local_name(root)? != "html"
-    {
-        return Ok(None);
-    }
-    let mut child = document.first_child(root)?;
-    while let Some(node) = child {
-        if document.node_type(node)? == 1
-            && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE)
-            && document.element_local_name(node)? == "body"
-        {
-            return Ok(Some(node));
-        }
-        child = document.next_sibling(node)?;
-    }
-    Ok(None)
-}
-
-/// Spec: CSS 2.2 Appendix E.
-fn document_tree_order(
-    document: &Document,
-    styles: &StyleMap,
-) -> Result<HashMap<NodeSlot, u32>, DomError> {
-    let mut order = HashMap::new();
-    let mut pending = vec![document.root()];
-    while let Some(node) = pending.pop() {
-        order.insert(
-            node,
-            u32::try_from(order.len()).map_err(|_| DomError::Capacity)?,
-        );
-        if document.node_type(node)? == 1
-            && let Some(shadow) = document.shadow_root_for_rendering(node)?
-        {
-            pending.push(shadow);
-            continue;
-        }
-        let assigned = styles.assigned_nodes(node);
-        if !assigned.is_empty() {
-            pending.extend(assigned.iter().rev());
-            continue;
-        }
-        let mut child = document.last_child(node)?;
-        while let Some(slot) = child {
-            pending.push(slot);
-            child = document.previous_sibling(slot)?;
-        }
-    }
-    Ok(order)
-}
-
-fn selected_text_slots(
-    root: &Fragment,
-    document: &Document,
-) -> Result<HashSet<NodeSlot>, DomError> {
-    let mut selected = HashSet::new();
-    if document.selection().range().is_none() {
-        return Ok(selected);
-    }
-    collect_selected_text(root, document, &mut 0, &mut selected)?;
-    Ok(selected)
-}
-
-fn collect_selected_text(
-    fragment: &Fragment,
-    document: &Document,
-    index: &mut u32,
-    selected: &mut HashSet<NodeSlot>,
-) -> Result<(), DomError> {
-    let slot = fragment_slot(*index);
-    *index = index.saturating_add(1);
-    if matches!(fragment.kind, FragmentKind::Text)
-        && let Some(node) = fragment.node
-        && text_run_is_selected(document, node)?
-    {
-        selected.insert(slot);
-    }
-    for child in &fragment.children {
-        collect_selected_text(child, document, index, selected)?;
-    }
-    Ok(())
-}
-
-fn text_run_is_selected(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
-    let mut current = Some(node);
-    while let Some(slot) = current {
-        match document.selection_contains_node(slot) {
-            Ok(true) => return Ok(true),
-            Ok(false) | Err(DomError::WrongDocument) => {}
-            Err(err) => return Err(err),
-        }
-        current = document.parent(slot)?;
-    }
-    let mut child = document.first_child(node)?;
-    let mut saw_text = false;
-    while let Some(slot) = child {
-        if document.node_type(slot)? == TEXT_NODE && !document.character_data(slot)?.is_empty() {
-            saw_text = true;
-            if !matches!(document.selection_contains_node(slot), Ok(true)) {
-                return Ok(false);
-            }
-        }
-        child = document.next_sibling(slot)?;
-    }
-    Ok(saw_text)
-}
-
-fn build_paint_styles(
-    tree: &FragmentTree,
-    cascade: &StyleMap,
-    document: &Document,
-) -> ae_paint::StyleMap {
-    let mut styles = ae_paint::StyleMap::new();
-    let mut index = 0u32;
-    let propagated_overflow = viewport_overflow_source(document, cascade);
-    key_fragment(
-        &tree.root,
-        None,
-        cascade,
-        propagated_overflow,
-        &mut styles,
-        &mut index,
-    );
-    styles
-}
-
-fn key_fragment(
-    fragment: &Fragment,
-    parent: Option<NodeSlot>,
-    cascade: &StyleMap,
-    propagated_overflow: Option<NodeSlot>,
-    out: &mut ae_paint::StyleMap,
-    index: &mut u32,
-) {
-    let generated = fragment
-        .node
-        .zip(fragment.box_pseudo)
-        .and_then(|(node, pseudo)| cascade.pseudo_style(node, pseudo));
-    let slot = fragment_slot(*index);
-    *index = index.saturating_add(1);
-
-    let governing = if let Some(style) = generated {
-        out.insert(slot, Arc::clone(style));
-        fragment.node
-    } else if let Some(node) = fragment.node {
-        if let Some(style) = cascade.style(node) {
-            let paint_style = if propagated_overflow == Some(node) {
-                let mut cleared = (**style).clone();
-                cleared.properties.remove("overflow-x");
-                cleared.properties.remove("overflow-y");
-                Arc::new(cleared)
-            } else {
-                Arc::clone(style)
-            };
-            out.insert(slot, paint_style);
-        }
-        Some(node)
-    } else {
-        if matches!(fragment.kind, FragmentKind::Text)
-            && let Some(style) = parent.and_then(|node| cascade.style(node))
-        {
-            out.insert(slot, Arc::clone(style));
-        }
-        parent
-    };
-
-    for child in &fragment.children {
-        key_fragment(child, governing, cascade, propagated_overflow, out, index);
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Numeric / geometry helpers
 // ---------------------------------------------------------------------------
 
@@ -5283,6 +5183,89 @@ mod tests {
             "typing into input must only repaint a small dirty region, painted {} px",
             renderer.last_stats().dirty_pixels
         );
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1: the viewport path propagates an
+    /// ancestor's underline like the reference render, which `ae-page` checks.
+    #[test]
+    fn propagated_underline_matches_reference_pixels() -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = Document::new()?;
+        doc.set_document_html(
+            "<!doctype html><body><u><span style=\"background: red\">MMMM</span></u></body>",
+        )?;
+        let mut opts = RenderOptions::new(120.0);
+        opts.viewport_height = 60.0;
+        opts.system_fonts = false;
+        let frame = ViewportRenderer::new().render_document_view(&doc, &opts)?;
+        let want = render_live_document_view(&doc, &opts)?;
+        for y in 0..want.image.height {
+            for x in 0..want.image.width {
+                assert_eq!(
+                    frame.image.pixel(x, y),
+                    want.image.pixel(x, y),
+                    "({x}, {y})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2 and §5.1. A line a child repeats over its
+    /// parent's keeps its place through a scroll and through a repaint of
+    /// something else, matching a fresh render pixel for pixel.
+    #[test]
+    fn repeated_underline_survives_scroll_and_repaint() -> Result<(), Box<dyn std::error::Error>> {
+        const WRAPPERS: [(&str, &str, &str); 2] = [
+            ("nested", "<u><u>", "</u></u>"),
+            (
+                "link",
+                "<a href=#><span style=\"text-decoration: underline\">",
+                "</span></a>",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (flow, block) in [
+            ("horizontal", "margin: 0 0 0 30px"),
+            (
+                "vertical",
+                "writing-mode: vertical-rl; height: 90px; margin: 0 0 0 30px",
+            ),
+        ] {
+            for line in ["solid", "double", "dotted", "dashed", "wavy"] {
+                for (wrapper, open, close) in WRAPPERS {
+                    let mut doc = Document::new()?;
+                    doc.set_document_html(&format!(
+                        "<!doctype html><style>a, u, span {{ text-decoration-style: {line} }}</style>\
+                         <body style=\"margin: 0; font: 20px/30px sans-serif\">\
+                         <div style=\"height: 60px\"></div>\
+                         <p style=\"{block}\">{open}MMMM MMMM{close}</p>\
+                         <div id=t style=\"height: 30px; width: 60px; margin-left: 40px; \
+                         background: red\"></div><div style=\"height: 1000px\">tail</div>"
+                    ))?;
+                    let mut opts = RenderOptions::new(300.0);
+                    opts.viewport_height = 120.0;
+                    opts.system_fonts = false;
+                    let mut renderer = ViewportRenderer::new();
+                    for (step, scroll) in [0, 0, 40, 55, 0].into_iter().enumerate() {
+                        opts.scroll = Some((0, scroll));
+                        doc.set_scroll_offset(0, scroll);
+                        if step == 1 {
+                            let other = doc.get_element_by_id("t")?.ok_or("missing #t")?;
+                            doc.set_attribute(other, "style", "background: blue")?;
+                        }
+                        let got = renderer.render_document_view(&doc, &opts)?;
+                        let want = render_live_document_view(&doc, &opts)?;
+                        if got.image != want.image {
+                            failures.push(format!(
+                                "{flow} {line} {wrapper}: step {step}, scroll {scroll}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
         Ok(())
     }
 

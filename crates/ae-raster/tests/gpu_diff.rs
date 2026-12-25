@@ -10,8 +10,9 @@ use std::sync::Arc;
 use ae_gpu::{Extent3d, PixelFormat, TextureUsage};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use ae_raster::{
-    ColorSpace, CpuRasterizer, DisplayCommand, DisplayScene, FillRule, GlyphMask, GlyphPlacement,
-    GradientKind, GradientSpace, GradientStop, HybridRasterizer, Image, LayerFilter, LinearColor,
+    AffineTransform, ColorSpace, CpuRasterizer, DisplayCommand, DisplayScene, FillRule, GlyphMask,
+    GlyphPlacement, GradientKind, GradientSpace, GradientStop, HybridRasterizer, Image,
+    LayerFilter, LineGeometry, LinePosition, LineSet, LineSpan, LineStroke, LineStyle, LinearColor,
     LinearGradient, Path, RasterError, Rect,
 };
 
@@ -437,5 +438,104 @@ fn gpu_plain_strips_render_pass_matches_compute_strips_and_cpu() -> Result<(), R
     }
     let gpu_rp = Image::new(scene.width, scene.height, pixels)?;
     assert_within_one_lsb(&cpu, &gpu_rp, "render_pass_strips");
+    Ok(())
+}
+
+/// The rectangles and paths one decoration line command stands for, one command
+/// each.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn expanded(
+    scene: &DisplayScene,
+    lines: &LineSet,
+    span: &LineSpan,
+) -> Result<DisplayScene, RasterError> {
+    let mut commands = Vec::new();
+    lines.draw(span, None, scene.bounds(), |geometry, paints| {
+        for paint in paints {
+            for _ in 0..paint.count {
+                match geometry {
+                    LineGeometry::Rects(rects) => {
+                        commands.extend(rects.iter().map(|&rect| DisplayCommand::SolidRect {
+                            rect,
+                            color: paint.color,
+                            clip: None,
+                        }));
+                    }
+                    LineGeometry::Paths(paths) => {
+                        commands.extend(paths.iter().map(|path| DisplayCommand::FillPath {
+                            path: path.clone(),
+                            fill_rule: FillRule::NonZero,
+                            color: paint.color,
+                            clip: None,
+                        }));
+                    }
+                }
+            }
+        }
+        Ok::<(), RasterError>(())
+    })?;
+    DisplayScene::new(scene.width, scene.height, scene.background, commands)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn gpu_decoration_lines_match_their_expansion_and_the_cpu() -> Result<(), RasterError> {
+    let gpu = HybridRasterizer::new()?;
+    let cpu = CpuRasterizer::new();
+    let opaque = LinearColor::new(0.8, 0.1, 0.1, 1.0)?;
+    let veil = LinearColor::new(0.1, 0.3, 0.9, 0.4)?;
+    let upright = AffineTransform::IDENTITY;
+    let turned = AffineTransform {
+        a: 0.96,
+        b: 0.28,
+        c: -0.28,
+        d: 0.96,
+        e: 6.0,
+        f: -12.0,
+    };
+    for style in [
+        LineStyle::Solid,
+        LineStyle::Double,
+        LineStyle::Dotted,
+        LineStyle::Dashed,
+        LineStyle::Wavy,
+    ] {
+        let line = |position, color| LineStroke {
+            position: LinePosition::At(position),
+            thickness: 3.0,
+            style,
+            color,
+        };
+        let lines = std::sync::Arc::new(LineSet::new([
+            line(2.0, veil),
+            line(2.0, opaque),
+            line(2.0, veil),
+            line(2.0, veil),
+            line(-12.0, opaque),
+        ])?);
+        for (transform, vertical) in [(upright, false), (turned, false), (upright, true)] {
+            let span = LineSpan {
+                x0: 3.5,
+                x1: 90.25,
+                origin: 40.0,
+                transform,
+                vertical,
+                offset: (0.0, 0.0),
+            };
+            let command = DisplayCommand::TextLines {
+                lines: std::sync::Arc::clone(&lines),
+                span,
+                clip: None,
+            };
+            let scene = DisplayScene::new(96, 96, LinearColor::WHITE, vec![command])?;
+            let apart = expanded(&scene, &lines, &span)?;
+            let label = format!("{style:?} {transform:?} vertical {vertical}");
+            let cpu_image = cpu.rasterize(&scene)?;
+            assert_eq!(cpu_image, cpu.rasterize(&apart)?, "{label}: CPU");
+            let gpu_image = gpu.rasterize(&scene)?;
+            assert_eq!(gpu_image, gpu.rasterize(&apart)?, "{label}: GPU");
+            assert_eq!(cpu_image, gpu_image, "{label}: CPU against GPU");
+        }
+    }
     Ok(())
 }

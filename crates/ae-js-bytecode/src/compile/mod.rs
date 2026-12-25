@@ -195,6 +195,9 @@ fn compile_script_parts(
     } else {
         ScopeKind::Script
     };
+    // The first walks below cannot report an error, so a tree too tall for
+    // what is left of this stack is refused before they start.
+    compiler.check_stack()?;
     compiler.compile_scope(&script.body, kind)?;
     let dst = compiler.reg()?;
     compiler.emit(Op::LoadCompletion { dst });
@@ -329,6 +332,9 @@ struct Compiler {
     /// element compiles to (ECMA-262 §15.7.1 — private names are lexically
     /// scoped to the class body).
     private_scopes: Vec<Vec<(String, String)>>,
+    /// The bindings each private name has in `private_scopes`, innermost
+    /// last, so a reference is one lookup however many names are in scope.
+    private_index: HashMap<String, Vec<String>>,
     /// The flattened chain [`push_func`](Compiler::push_func) captures,
     /// outermost first — rebuilt only when `private_scopes` changes (class
     /// body entry and exit), and shared by every function defined under the
@@ -546,13 +552,24 @@ impl Compiler {
     /// Enters a class body's private-name scope and rebuilds the shared
     /// flattened chain once, so the per-function capture stays O(1).
     fn push_private_scope(&mut self, scope: Vec<(String, String)>) {
+        // Within one scope the first entry for a name wins, so it goes last.
+        for (name, binding) in scope.iter().rev() {
+            self.private_index
+                .entry(name.clone())
+                .or_default()
+                .push(binding.clone());
+        }
         self.private_scopes.push(scope);
         self.rebuild_private_chain();
     }
 
     /// Leaves the innermost class body's private-name scope.
     fn pop_private_scope(&mut self) {
-        self.private_scopes.pop();
+        for (name, _) in self.private_scopes.pop().into_iter().flatten() {
+            if let Some(bindings) = self.private_index.get_mut(&name) {
+                bindings.pop();
+            }
+        }
         self.rebuild_private_chain();
     }
 
@@ -567,12 +584,7 @@ impl Compiler {
     }
 
     fn resolve_private(&self, name: &str) -> Option<String> {
-        for scope in self.private_scopes.iter().rev() {
-            if let Some((_, key)) = scope.iter().find(|(n, _)| n == name) {
-                return Some(key.clone());
-            }
-        }
-        None
+        self.private_index.get(name)?.last().cloned()
     }
 
     /// Binding that holds the runtime Private Name for `name`. The key itself

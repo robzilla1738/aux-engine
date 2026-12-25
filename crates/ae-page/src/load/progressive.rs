@@ -1525,7 +1525,7 @@ mod tests {
         let ready = |body: &[u8]| {
             Ok(ReadyBody {
                 content_type: None,
-                body: body.to_vec(),
+                body: body.to_vec().into(),
                 final_url: String::new(),
             })
         };

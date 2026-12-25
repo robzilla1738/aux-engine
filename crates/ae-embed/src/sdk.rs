@@ -905,7 +905,7 @@ impl WebView {
 mod tests {
     use super::{
         AllowAllDelegate, Engine, EngineConfig, HostSurface, NavigationDecision, PartitionSpec,
-        ViewDelegate,
+        ViewDelegate, WebView,
     };
 
     #[test]
@@ -1237,6 +1237,123 @@ mod tests {
         Ok(())
     }
 
+    /// Runs both tabs' event loops until `expression` in `tab` is truthy.
+    fn run_tabs_until(
+        tabs: &mut [&mut WebView],
+        tab: usize,
+        expression: &str,
+    ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(20) {
+            let now = i64::try_from(started.elapsed().as_millis()).map_err(|e| e.to_string())?;
+            for view in tabs.iter_mut() {
+                view.tick(now + 1_000_000).map_err(|e| e.to_string())?;
+            }
+            let done = tabs[tab]
+                .evaluate(&format!("Boolean({expression})"))
+                .map_err(|e| e.to_string())?;
+            if done == "true" {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let log = tabs[tab]
+            .evaluate("String(window.log)")
+            .map_err(|e| e.to_string())?;
+        Err(format!("timed out waiting for {expression}; log: {log}"))
+    }
+
+    #[test]
+    fn indexed_db_spans_tabs_upgrades_and_survives_restart() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "ae-embed-sto-03-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let surface = HostSurface::Headless {
+            width: 64,
+            height: 48,
+        };
+        let doc = "<!doctype html><html><body>ok</body></html>";
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition = engine
+            .open_partition(PartitionSpec::persistent_at("profile", &dir))
+            .map_err(|e| e.to_string())?;
+        let mut tab1 = partition
+            .create_view(surface.clone(), Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        let mut tab2 = partition
+            .create_view(surface.clone(), Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        for tab in [&mut tab1, &mut tab2] {
+            tab.navigate_html("https://app.example/db", doc)
+                .map_err(|e| e.to_string())?;
+        }
+
+        tab1.evaluate(
+            "window.log = []; var r = indexedDB.open('app', 1); \
+             r.onupgradeneeded = () => r.result.createObjectStore('s'); \
+             r.onsuccess = () => { window.db = r.result; \
+               db.onversionchange = e => { log.push('versionchange ' + e.newVersion); db.close(); }; \
+               var t = db.transaction('s', 'readwrite', {durability: 'strict'}); \
+               t.objectStore('s').put('kept', 'k'); t.oncomplete = () => log.push('complete'); };",
+        )
+        .map_err(|e| e.to_string())?;
+        run_tabs_until(
+            &mut [&mut tab1, &mut tab2],
+            0,
+            "window.log.includes('complete')",
+        )?;
+
+        // The second tab sees the first one's commit, and its upgrade waits
+        // for the first tab to close.
+        tab2.evaluate(
+            "window.log = []; var r = indexedDB.open('app', 2); \
+             r.onblocked = () => log.push('blocked'); \
+             r.onupgradeneeded = () => log.push('upgrade'); \
+             r.onsuccess = () => { var g = r.result.transaction('s').objectStore('s').get('k'); \
+               g.onsuccess = () => log.push('read ' + g.result); };",
+        )
+        .map_err(|e| e.to_string())?;
+        run_tabs_until(
+            &mut [&mut tab1, &mut tab2],
+            1,
+            "window.log.includes('read kept')",
+        )?;
+        let log = tab1.evaluate("log.join()").map_err(|e| e.to_string())?;
+        assert_eq!(log, "complete,versionchange 2");
+        assert_eq!(
+            tab2.evaluate("log.join()").map_err(|e| e.to_string())?,
+            "upgrade,read kept"
+        );
+
+        drop(tab1);
+        drop(tab2);
+        drop(partition);
+        let mut reopened = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition = reopened
+            .open_partition(PartitionSpec::persistent_at("profile", &dir))
+            .map_err(|e| e.to_string())?;
+        let mut tab = partition
+            .create_view(surface, Box::new(AllowAllDelegate))
+            .map_err(|e| e.to_string())?;
+        tab.navigate_html("https://app.example/later", doc)
+            .map_err(|e| e.to_string())?;
+        tab.evaluate(
+            "window.log = []; var r = indexedDB.open('app'); \
+             r.onsuccess = () => { var g = r.result.transaction('s').objectStore('s').get('k'); \
+               g.onsuccess = () => log.push(r.result.version + ' ' + g.result); };",
+        )
+        .map_err(|e| e.to_string())?;
+        run_tabs_until(&mut [&mut tab], 0, "window.log.length")?;
+        let got = tab.evaluate("log.join()").map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, "2 kept");
+        Ok(())
+    }
+
     #[test]
     fn local_storage_survives_navigation_tab_close_restart_and_broadcasts() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!(
@@ -1324,6 +1441,55 @@ mod tests {
             .map_err(|e| e.to_string())?;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, "light");
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_local_storage_holds_large_values_and_many_keys() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "ae-embed-large-values-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition = engine
+            .open_partition(PartitionSpec::persistent_at("profile", &dir))
+            .map_err(|e| e.to_string())?;
+        let mut tab = partition
+            .create_view(
+                HostSurface::Headless {
+                    width: 64,
+                    height: 48,
+                },
+                Box::new(AllowAllDelegate),
+            )
+            .map_err(|e| e.to_string())?;
+        tab.navigate_html("https://app.example/large", "<!doctype html><p>ok</p>")
+            .map_err(|e| e.to_string())?;
+        // Many small entries first, while the store is still small.
+        let many = tab.evaluate(
+            "for (var i = 0; i < 300; i++) { localStorage.setItem('k' + i, 'n' + i); } \
+             localStorage.length + ':' + localStorage.getItem('k299') + ':' + \
+             (localStorage.key(299) !== null)",
+        );
+        // Longer than one message between the engine and its storage process.
+        let large = tab.evaluate(
+            "localStorage.setItem('large', 'v'.repeat(1 << 20)); \
+             var read = localStorage.getItem('large'); \
+             read.length + ':' + (read === 'v'.repeat(1 << 20))",
+        );
+        let over = tab.evaluate(
+            "try { localStorage.setItem('over', 'v'.repeat(10 << 20)); 'stored' } \
+             catch (e) { e.name }",
+        );
+        drop(tab);
+        drop(partition);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(over.map_err(|e| e.to_string())?, "QuotaExceededError");
+        assert_eq!(large.map_err(|e| e.to_string())?, "1048576:true");
+        assert_eq!(many.map_err(|e| e.to_string())?, "300:n299:true");
         Ok(())
     }
 

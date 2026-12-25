@@ -1,0 +1,72 @@
+{
+  "aa": null,
+  "argv": [
+    "target/release/perf_lab",
+    "--out",
+    "/tmp/evidence/perf-lab-report.json",
+    "--shell-bin",
+    "target/release/ae-shell",
+    "--renderer-bin",
+    "target/release/ae-renderer"
+  ],
+  "binarySha256": "fc10cdfeaeb2f974f1fe78af60f296daed738c4e0f20426fe816a156b66a0827",
+  "buildProfile": "release",
+  "corpus": {
+    "digest": null,
+    "name": "perf-lab-local",
+    "patchDigest": null,
+    "revision": null
+  },
+  "counts": {
+    "crash": 0,
+    "error": 0,
+    "executed": 6,
+    "fail": 2,
+    "manual": 0,
+    "pass": 4,
+    "skip": 0,
+    "timeout": 0,
+    "total": 7,
+    "unrun": 1
+  },
+  "design": {
+    "launches": 1,
+    "order": "fixed",
+    "runs": 7,
+    "seed": null
+  },
+  "dirty": false,
+  "endedAt": "2026-12-23T04:36:10Z",
+  "engineSha": "71a2630e27bcdad080eb60685509535c30d8dfc7",
+  "estimate": null,
+  "gate": "perf-lab/local",
+  "host": {
+    "cpu": "AMD EPYC 9355P 32-Core Processor",
+    "governor": null,
+    "gpu": null,
+    "kernel": "7.0.0-44-generic",
+    "os": "linux",
+    "ramBytes": 16763166720,
+    "virtualized": true
+  },
+  "processModel": "multi-process",
+  "rawSamples": {
+    "path": "perf-lab-report.json",
+    "sha256": "e891d8cbcd8876ba3a87119eb6c1d9152f4992aad8f28cc069a2d815c00e26ab"
+  },
+  "reference": null,
+  "runId": "2026-12-23T04:31:28Z-71a2630e",
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "rustflags": null,
+  "schema": "aux-engine/receipt/2",
+  "selection": {
+    "expression": "memory lab workarounds: tabs are spread 12 to a storage partition: one renderer holds at most 16 live views; page content is built by script after load: large document markup cannot be loaded",
+    "inventoryCount": 7,
+    "kind": "full"
+  },
+  "startedAt": "2026-12-23T04:31:28Z",
+  "timeoutMs": null,
+  "tolerance": null,
+  "toolSha": "71a2630e27bcdad080eb60685509535c30d8dfc7",
+  "treeHash": "5839190649083684be1f110d9d9e74aebe6806c5"
+}

@@ -89,6 +89,8 @@ pub(crate) struct WindowLaunchConfig {
     pub(crate) height: Option<u32>,
     pub(crate) theme: Option<ThemeMode>,
     pub(crate) script: Option<PathBuf>,
+    /// Keeps the pages' databases across restarts; absent means this run only.
+    pub(crate) profile_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -5244,9 +5246,24 @@ fn base_dir_for_url(url: &str) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn new_kernel(launcher: &ProcessLauncher) -> Arc<Mutex<BrowserKernel>> {
+fn new_kernel(
+    launcher: &ProcessLauncher,
+    profile_dir: Option<&Path>,
+) -> Result<Arc<Mutex<BrowserKernel>>, String> {
     let ProcessLauncher::SandboxedRenderer(bin) = launcher;
-    Arc::new(Mutex::new(BrowserKernel::new(bin.clone())))
+    let mut kernel = BrowserKernel::new(bin.clone());
+    if let Some(profile_dir) = profile_dir {
+        let storage = ae_embed::storage_process_binary().map_err(|error| error.to_string())?;
+        kernel
+            .use_profile(
+                &storage,
+                profile_dir,
+                ae_runtime::DEFAULT_STORAGE_QUOTA,
+                ae_runtime::WEB_STORAGE_BOTTLE_QUOTA,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(Arc::new(Mutex::new(kernel)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5258,11 +5275,12 @@ fn open_window_session(
     backing_scale: f64,
     theme: ThemeMode,
     theme_locked: bool,
+    profile_dir: Option<&Path>,
 ) -> Result<Rc<RefCell<Session>>, String> {
     let page_height = height
         .saturating_sub(ae_shell::window_chrome::CHROME_HEIGHT_PX)
         .max(1);
-    let kernel = new_kernel(&launcher);
+    let kernel = new_kernel(&launcher, profile_dir)?;
     let tabs = open_initial_tabs(targets, &launcher, &kernel, width, page_height, theme)?;
     Ok(Rc::new(RefCell::new(build_session(
         tabs,
@@ -6702,6 +6720,7 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
         backing_scale,
         theme,
         theme_locked,
+        config.profile_dir.as_deref(),
     )?;
     session.borrow_mut().present(&mut window)?;
 
@@ -9109,7 +9128,7 @@ pub(crate) fn run_live_replay(
         .saturating_sub(ae_shell::window_chrome::CHROME_HEIGHT_PX)
         .max(1);
     let launcher_label = launcher.label();
-    let kernel = new_kernel(&launcher);
+    let kernel = new_kernel(&launcher, None)?;
     let browser = new_browser(
         &launcher,
         &kernel,

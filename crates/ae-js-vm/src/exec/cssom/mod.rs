@@ -293,9 +293,23 @@ const N_SVG_GET_START_POS_OF_CHAR: u32 = N_CSSOM_BASE + 65;
 
 const N_SET_POINTER_POSITION: u32 = N_CSSOM_BASE + 66;
 
+const N_SVG_SET_CURRENT_TIME: u32 = N_CSSOM_BASE + 70;
+
+const N_SVG_GET_CURRENT_TIME: u32 = N_CSSOM_BASE + 71;
+
+const N_SVG_PAUSE_ANIMATIONS: u32 = N_CSSOM_BASE + 72;
+
+const N_SVG_UNPAUSE_ANIMATIONS: u32 = N_CSSOM_BASE + 73;
+
+const N_SVG_ANIMATIONS_PAUSED: u32 = N_CSSOM_BASE + 74;
+
+const N_SVG_BEGIN_ELEMENT: u32 = N_CSSOM_BASE + 75;
+
+const N_SVG_END_ELEMENT: u32 = N_CSSOM_BASE + 76;
+
 const N_DOM_LINK_LOAD_TASK: u32 = N_CSSOM_BASE + 69;
 
-const N_CSSOM_END: u32 = N_DOM_LINK_LOAD_TASK;
+const N_CSSOM_END: u32 = N_SVG_END_ELEMENT;
 
 /// Bundles prototype handles passed from `native::install_dom`.
 pub(crate) struct CssomInstall<'gc> {

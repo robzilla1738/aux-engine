@@ -182,55 +182,6 @@ fn collect_animation_doc_bounds(
     }
 }
 
-/// Re-anchors `position: fixed` fragments after the viewport-scroll translate.
-///
-/// Spec: CSS Position 3 §3.5. Layout places a fixed box against the viewport in
-/// root border-box coordinates; the scroll translate moves the whole tree, so
-/// each fixed subtree shifts back by the same offset. Descendants of a fixed
-/// box move with it and are not visited.
-pub(crate) fn restore_fixed_fragments(
-    root: &mut Fragment,
-    styles: &ae_render_tree::StyleMap,
-    dx: f64,
-    dy: f64,
-) {
-    let mut stack = vec![root];
-    while let Some(fragment) = stack.pop() {
-        let fixed = fragment
-            .node
-            .and_then(|node| styles.style(node))
-            .is_some_and(|style| {
-                matches!(
-                    style.get("position"),
-                    Some(PropertyValue::Keyword(keyword)) if keyword == "fixed"
-                )
-            });
-        if fixed {
-            shift_fragment(fragment, dx, dy);
-            continue;
-        }
-        for child in fragment.children.iter_mut().rev() {
-            stack.push(child);
-        }
-    }
-}
-
-/// Shifts one fragment subtree by `(dx, dy)` in CSS pixels.
-fn shift_fragment(root: &mut Fragment, dx: f64, dy: f64) {
-    let mut stack = vec![root];
-    while let Some(fragment) = stack.pop() {
-        fragment.rect.x += dx;
-        fragment.rect.y += dy;
-        for glyph in &mut fragment.glyphs {
-            glyph.x += dx;
-            glyph.y += dy;
-        }
-        for child in fragment.children.iter_mut().rev() {
-            stack.push(child);
-        }
-    }
-}
-
 pub(crate) fn canvas_size(
     root: PhysicalRect,
     scrollable_height: f64,
@@ -616,30 +567,6 @@ fn re_layout_for_container_queries(
         .map_err(RenderError::Layout)
 }
 
-/// Spec: CSS Backgrounds 3 §2.11.2. Only the first direct body in the
-/// HTML namespace may supply the background of an HTML document.
-pub(crate) fn first_html_body(
-    document: &Document,
-    root: NodeSlot,
-) -> Result<Option<NodeSlot>, DomError> {
-    const HTML: &str = "http://www.w3.org/1999/xhtml";
-    if document.element_namespace_uri(root)? != Some(HTML)
-        || document.element_local_name(root)? != "html"
-    {
-        return Ok(None);
-    }
-    let mut child = document.first_child(root)?;
-    while let Some(node) = child {
-        if document.node_type(node)? == 1
-            && document.element_namespace_uri(node)? == Some(HTML)
-            && document.element_local_name(node)? == "body"
-        {
-            return Ok(Some(node));
-        }
-        child = document.next_sibling(node)?;
-    }
-    Ok(None)
-}
 /// Media features for the viewport this render uses.
 pub(crate) fn media_environment(options: &RenderOptions) -> MediaEnvironment {
     MediaEnvironment {

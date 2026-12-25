@@ -1061,7 +1061,14 @@ impl Program {
                 3 => constants.push(Constant::BigInt(read_str(bytes, &mut i)?)),
                 4 => {
                     let len = read_u32(bytes, &mut i)?;
-                    let mut units = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+                    let len = usize::try_from(len).map_err(|_| DecodeError {
+                        message: "constant length overflows".to_owned(),
+                    })?;
+                    // A hostile image can name billions of UTF-16 units in four
+                    // bytes; preallocate only for units the remaining input could
+                    // actually supply.
+                    let capacity = len.min(bytes.len().saturating_sub(i) / 2);
+                    let mut units = Vec::with_capacity(capacity);
                     for _ in 0..len {
                         let lo = read_u8(bytes, &mut i)?;
                         let hi = read_u8(bytes, &mut i)?;

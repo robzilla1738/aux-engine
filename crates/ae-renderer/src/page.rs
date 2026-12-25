@@ -22,9 +22,9 @@ use ae_embed::Embed;
 use ae_ipc_schema::{
     A11yNode, ActivationResult, ActivationTarget, DamageRect, DocumentState, DomOp, DomResult,
     EditableOp, ErrorCode, FocusAction, FocusStop, FrameSeq, GeometryQuery, GeometryReport,
-    ImeKind, KeyKind, MAX_A11Y_NODES, MAX_A11Y_TEXT_BYTES, MAX_EXPR_BYTES, MAX_FIND_MATCHES,
-    MAX_FOCUS_STOPS, MAX_FORM_BODY_BYTES, MAX_STRING_BYTES, NavId, PendingNavigation, PixelFormat,
-    PointerKind, SelectionOp, SelectionReport, ViewId,
+    ImeKind, KeyKind, MAX_A11Y_NODES, MAX_A11Y_TEXT_BYTES, MAX_FIND_MATCHES, MAX_FOCUS_STOPS,
+    MAX_STRING_BYTES, MAX_URL_BYTES, NavId, PendingNavigation, PixelFormat, PointerKind,
+    SelectionOp, SelectionReport, TextSource, ViewId,
 };
 use ae_js_vm::DomHostError;
 use ae_page::render::{
@@ -33,7 +33,7 @@ use ae_page::render::{
 };
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
-use ae_runtime::dom::{AdoptedSheetMap, node_handle, node_slot};
+use ae_runtime::dom::{AdoptedSheetMap, StyleElement, node_handle, node_slot};
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
 ///
@@ -86,6 +86,25 @@ impl DocumentView for LiveView {
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, ae_layout::Fragment), DomHostError> {
         self.layout_with_cssom(document, &HashMap::new(), &AdoptedSheetMap::new())
+    }
+
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, ae_layout::Fragment), DomHostError> {
+        self.cache
+            .borrow_mut()
+            .layout_nested_document(
+                document,
+                &self.options,
+                viewport,
+                sheet_overrides,
+                adopted_sheets,
+            )
+            .map_err(host_error)
     }
 
     fn layout_with_cssom(
@@ -210,6 +229,7 @@ impl Page {
         scroll: (i32, i32),
         first_frame: u64,
         brokered_fonts: Option<Arc<ae_text::FontSet>>,
+        storage: Option<ae_runtime::WebStorageRuntime>,
         on_interrupt_handle: impl FnOnce(Arc<AtomicBool>),
     ) -> Result<(Self, LoadReport), PageError> {
         let started = Instant::now();
@@ -225,6 +245,9 @@ impl Page {
         options.document_dir.clone_from(&document_dir);
 
         let mut embed = Embed::empty().map_err(|err| PageError::new(err.to_string()))?;
+        if let Some(storage) = storage {
+            embed.set_storage_runtime(storage);
+        }
         embed
             .load_html(html)
             .map_err(|err| PageError::new(err.to_string()))?;
@@ -603,8 +626,8 @@ impl Page {
             0
         };
         Ok(Some(HitDescriptor {
-            tag: json_field(&json, "tag"),
-            dom_id: json_field(&json, "id"),
+            tag: truncate_wire(&json_field(&json, "tag"), MAX_STRING_BYTES),
+            dom_id: truncate_wire(&json_field(&json, "id"), MAX_STRING_BYTES),
             handle,
             href: json_field(&json, "href"),
             x: json_number(&json, "x"),
@@ -620,53 +643,84 @@ impl Page {
     /// here; the list is document order, which is what the parent's tree needs.
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when the document cannot be read or laid out.
     pub(crate) fn focusables(&mut self) -> Result<Vec<FocusStop>, PageError> {
-        let listed = self.evaluate(
-            "(function(){var out=[];var pos=[];var nodes=document.querySelectorAll(\
-             'a[href],button,input,select,textarea,[tabindex]');\
-             var all=document.querySelectorAll('*');\
-             for(var i=0;i<nodes.length;i++){var n=nodes[i];\
-             if(n.disabled||n.hidden)continue;var ti=parseInt(n.getAttribute('tabindex'),10);\
-             if(ti<0)continue;var r=n.getBoundingClientRect();\
-             if(r.width<=0&&r.height<=0)continue;\
-             var d=n.tagName.toLowerCase()+'#'+(n.id||'');\
-             var idx=-1;for(var ii=0;ii<all.length;ii++){if(all[ii]===n){idx=ii;break;}}\
-             if(ti>0){pos.push([ti,i,d,idx]);}else{out.push([d,idx]);}}\
-             pos.sort(function(a,b){return a[0]-b[0]||a[1]-b[1];});\
-             var lines=pos.map(function(x){return x[2]+'\\t'+x[3];}).concat(\
-             out.map(function(x){return x[0]+'\\t'+x[1];}));\
-             return lines.join('\\n');})()",
-        )?;
-        let mut stops = Vec::new();
+        let options = render_options(self.width, self.height, self.scale_milli);
+        let (overrides, adopted) = self.embed.cssom_state();
         let doc = self
             .embed
             .document()
             .ok_or_else(|| PageError::new("page has no live document"))?;
-        for line in listed.lines().filter(|line| !line.is_empty()) {
-            if stops.len() >= MAX_FOCUS_STOPS {
-                break;
+        let fragment = {
+            let mut cache = self.render_cache.borrow_mut();
+            cache.set_cssom_state(overrides.clone(), adopted.clone());
+            let (_styles, fragment) =
+                layout_live_document_with_cssom(&doc, &options, &overrides, &adopted, &mut cache)
+                    .map_err(|err| PageError::new(err.to_string()))?;
+            fragment
+        };
+        // One layout pass answers the visibility test for every candidate;
+        // calling back into the script engine's `getBoundingClientRect` for
+        // each control would lay the page out once per control.
+        let boxes =
+            BoxIndex::new(&fragment, &doc).map_err(|err| PageError::new(err.to_string()))?;
+        let candidates = focus_candidates(&doc).map_err(|err| PageError::new(err.to_string()))?;
+        let mut positive: Vec<(i64, FocusStop)> = Vec::new();
+        let mut sequential: Vec<FocusStop> = Vec::new();
+        for slot in candidates {
+            let tag = doc
+                .element_local_name(slot)
+                .map_err(|err| PageError::new(err.to_string()))?
+                .to_ascii_lowercase();
+            if StyleElement::new(&doc, slot).is_actually_disabled() {
+                continue;
             }
-            let mut fields = line.split('\t');
-            let description = fields.next().unwrap_or("");
-            let idx = fields
-                .next()
-                .and_then(|raw| raw.parse::<i64>().ok())
-                .unwrap_or(-1);
-            let handle = if idx >= 0 {
-                element_slot_at_index(&doc, usize::try_from(idx).unwrap_or(usize::MAX))
-                    .map_err(|err| PageError::new(err.to_string()))?
-                    .map_or(0, node_handle)
-            } else {
-                0
+            if doc
+                .attribute(slot, "hidden")
+                .map_err(|err| PageError::new(err.to_string()))?
+                .is_some()
+            {
+                continue;
+            }
+            let tab = parse_tab_index(
+                doc.attribute(slot, "tabindex")
+                    .map_err(|err| PageError::new(err.to_string()))?,
+            );
+            if tab.is_some_and(|value| value < 0) {
+                continue;
+            }
+            let Some((_, _, width, height)) = boxes
+                .bounds(&doc, slot)
+                .map_err(|err| PageError::new(err.to_string()))?
+            else {
+                continue;
             };
-            let local =
-                u32::try_from(stops.len()).map_err(|_| PageError::new("focus stop overflow"))?;
-            stops.push(FocusStop {
-                id: local.saturating_add(1),
-                handle,
-                label: description.to_owned(),
-            });
+            if width <= 0.0 && height <= 0.0 {
+                continue;
+            }
+            let id = doc
+                .attribute(slot, "id")
+                .map_err(|err| PageError::new(err.to_string()))?
+                .unwrap_or("");
+            let label = truncate_wire(&format!("{tag}#{id}"), MAX_STRING_BYTES);
+            let stop = FocusStop {
+                id: 0,
+                handle: node_handle(slot),
+                label,
+            };
+            match tab {
+                Some(value) if value > 0 => positive.push((value, stop)),
+                _ => sequential.push(stop),
+            }
+        }
+        // A stable sort keeps document order among equal positive tabindexes.
+        positive.sort_by_key(|(tab, _)| *tab);
+        let ordered = positive.into_iter().map(|(_, stop)| stop).chain(sequential);
+        let mut stops = Vec::new();
+        for (index, mut stop) in ordered.take(MAX_FOCUS_STOPS).enumerate() {
+            let local = u32::try_from(index).map_err(|_| PageError::new("focus stop overflow"))?;
+            stop.id = local.saturating_add(1);
+            stops.push(stop);
         }
         Ok(stops)
     }
@@ -892,6 +946,8 @@ impl Page {
             layout_live_document_with_cssom(&document, &options, &overrides, &adopted, &mut cache)
                 .map_err(|err| PageError::new(err.to_string()))?;
         drop(cache);
+        let boxes =
+            BoxIndex::new(&fragment, &document).map_err(|err| PageError::new(err.to_string()))?;
         let focused_slot = document.focused_element();
         let mut out = Vec::new();
         let mut stack: Vec<_> = roots.iter().rev().collect();
@@ -901,14 +957,15 @@ impl Page {
             }
             let slot = slots.get(&node.id).copied();
             let bounds = match slot {
-                Some(target) => slot_bounds(&fragment, &document, target)
+                Some(target) => boxes
+                    .bounds(&document, target)
                     .map_err(|err| PageError::new(err.to_string()))?
                     .unwrap_or((0.0, 0.0, 0.0, 0.0)),
                 None => (0.0, 0.0, 0.0, 0.0),
             };
             let dom_id = slot
                 .and_then(|target| document.attribute(target, "id").ok().flatten())
-                .map(|id| truncate_wire(id, MAX_A11Y_TEXT_BYTES))
+                .map(|id| truncate_wire(id, MAX_STRING_BYTES))
                 .unwrap_or_default();
             out.push(A11yNode {
                 id: node.id,
@@ -953,8 +1010,7 @@ impl Page {
                     focused_is_password: false,
                     focused_is_text_entry: false,
                     focused_is_editable: false,
-                    focused_value: String::new(),
-                    selected_text: String::new(),
+                    has_selected_text: false,
                     selected_fragments: 0,
                     hovered_handle: None,
                     active_transitions: false,
@@ -988,19 +1044,10 @@ impl Page {
                             state.focused_is_text_entry =
                                 is_text_entry_control(document, slot).unwrap_or(false);
                             state.focused_is_editable = document.is_editable(slot).unwrap_or(false);
-                            let value = if matches!(tag.as_str(), "input" | "textarea" | "select") {
-                                document.control_value(slot).unwrap_or_else(|_| {
-                                    document.text_content(slot).unwrap_or_default()
-                                })
-                            } else {
-                                document.text_content(slot).unwrap_or_default()
-                            };
-                            state.focused_value = truncate_wire(&value, MAX_EXPR_BYTES);
                         }
-                        state.selected_text = truncate_wire(
-                            &document.extract_selection().unwrap_or_default(),
-                            MAX_EXPR_BYTES,
-                        );
+                        state.has_selected_text = document
+                            .extract_selection()
+                            .is_ok_and(|text| !text.is_empty());
                         state.hovered_handle = document.hovered_element().map(node_handle);
                         state.active_transitions = document.has_active_transitions();
                         state.pending_animation_events =
@@ -1108,7 +1155,8 @@ impl Page {
                 )
                 .map_err(|err| PageError::new(err.to_string()))?;
                 drop(cache);
-                let bounds = slot_bounds(&fragment, &document, slot)
+                let bounds = BoxIndex::new(&fragment, &document)
+                    .and_then(|boxes| boxes.bounds(&document, slot))
                     .map_err(|err| PageError::new(err.to_string()))?;
                 Ok(DomResult::Geometry(match bounds {
                     Some((x, y, width, height)) => GeometryReport {
@@ -1130,6 +1178,12 @@ impl Page {
                 }))
             }
             DomOp::Selection(op) => {
+                // Dragging a selection runs this for every pointer move, so the
+                // text is extracted only for the operations that hand it out.
+                let reports_text = matches!(
+                    op,
+                    SelectionOp::SelectTextById { .. } | SelectionOp::Extract
+                );
                 let (changed, copied_text) = self
                     .embed
                     .with_document_mut(|document| -> Result<(bool, String), DomError> {
@@ -1202,16 +1256,16 @@ impl Page {
                         }
                     })
                     .map_err(|err| PageError::new(err.to_string()))?;
-                let selected_text = self
-                    .embed
-                    .document()
-                    .and_then(|document| document.extract_selection().ok())
-                    .unwrap_or_default();
+                let selected_text = if reports_text {
+                    self.read_text(TextSource::Selection)?
+                } else {
+                    String::new()
+                };
                 let highlighted_fragments = self.selection_highlight_count()?;
                 Ok(DomResult::Selection(SelectionReport {
                     changed,
-                    selected_text: truncate_wire(&selected_text, MAX_EXPR_BYTES),
-                    copied_text: truncate_wire(&copied_text, MAX_EXPR_BYTES),
+                    selected_text,
+                    copied_text,
                     highlighted_fragments,
                 }))
             }
@@ -1228,7 +1282,7 @@ impl Page {
             DomOp::Activate(target) => {
                 let to_activation =
                     |submission: ae_dom::FormSubmission| -> Result<ActivationResult, DomError> {
-                        if submission.action.len() > MAX_STRING_BYTES {
+                        if submission.action.len() > MAX_URL_BYTES {
                             return Err(DomError::InvalidState);
                         }
                         let method = match submission.method {
@@ -1240,17 +1294,11 @@ impl Page {
                             SubmitEncoding::TextPlain => 1,
                             SubmitEncoding::MultipartUnsupported => 2,
                         };
-                        let body = match submission.body {
-                            Some(body) if body.len() > MAX_FORM_BODY_BYTES => {
-                                return Err(DomError::InvalidState);
-                            }
-                            other => other,
-                        };
                         Ok(ActivationResult::Form {
                             action: submission.action,
                             method,
                             encoding,
-                            body,
+                            body: submission.body,
                         })
                     };
                 let result = self
@@ -1282,7 +1330,7 @@ impl Page {
                                     };
                                 }
                                 if let Some((href, target)) = link_target_at(document, slot)? {
-                                    if href.len() > MAX_STRING_BYTES
+                                    if href.len() > MAX_URL_BYTES
                                         || target
                                             .as_ref()
                                             .is_some_and(|value| value.len() > MAX_STRING_BYTES)
@@ -1377,22 +1425,43 @@ impl Page {
                         collect_element_text(document, slot)
                     })
                     .map_err(|err| PageError::new(err.to_string()))?;
-                Ok(DomResult::Text {
-                    text: truncate_wire(&text, MAX_EXPR_BYTES),
-                })
+                Ok(DomResult::Text { text })
             }
+            DomOp::ReadText(source) => Ok(DomResult::Text {
+                text: self.read_text(source)?,
+            }),
             DomOp::TakeNavigation => {
-                let pending =
-                    self.embed
-                        .take_pending_navigation()
-                        .map(|pending| PendingNavigation {
-                            url: truncate_wire(&pending.url, MAX_STRING_BYTES),
-                            replace: pending.replace,
-                            reload: pending.reload,
-                        });
+                // A URL past the limit cannot be fetched, and a shortened one
+                // would name a different resource.
+                let pending = self
+                    .embed
+                    .take_pending_navigation()
+                    .filter(|pending| pending.url.len() <= MAX_URL_BYTES)
+                    .map(|pending| PendingNavigation {
+                        url: pending.url,
+                        replace: pending.replace,
+                        reload: pending.reload,
+                    });
                 Ok(DomResult::Navigation { pending })
             }
         }
+    }
+
+    /// Reads one text of unbounded size out of the live document.
+    fn read_text(&mut self, source: TextSource) -> Result<String, PageError> {
+        self.embed
+            .with_document_mut(|document| match source {
+                TextSource::FocusedValue => match document.focused_element() {
+                    Some(slot) => document
+                        .control_value(slot)
+                        .or_else(|_| document.text_content(slot)),
+                    None => Ok(String::new()),
+                },
+                // No selection reads as no text.
+                TextSource::Selection => Ok(document.extract_selection().unwrap_or_default()),
+                TextSource::Document => document.session_html(),
+            })
+            .map_err(|err| PageError::new(err.to_string()))
     }
 
     fn selection_highlight_count(&self) -> Result<u16, PageError> {
@@ -1481,14 +1550,59 @@ pub(crate) struct TickReport {
 }
 
 fn element_slot_at_index(document: &Document, target: usize) -> Result<Option<NodeSlot>, DomError> {
-    let mut seen = 0_usize;
+    Ok(element_slots(document)?.get(target).copied())
+}
+
+/// The elements `a[href],button,input,select,textarea,[tabindex]` selects, in
+/// document order.
+fn focus_candidates(document: &Document) -> Result<Vec<NodeSlot>, DomError> {
+    let mut candidates = Vec::new();
+    for slot in element_slots(document)? {
+        let selected = match document.element_local_name(slot)? {
+            "button" | "input" | "select" | "textarea" => true,
+            "a" if document.attribute(slot, "href")?.is_some() => true,
+            _ => document.attribute(slot, "tabindex")?.is_some(),
+        };
+        if selected {
+            candidates.push(slot);
+        }
+    }
+    Ok(candidates)
+}
+
+/// Base-10 `parseInt` of an element's `tabindex` attribute, as the browser
+/// reflection reads it. `None` stands for `NaN`, which sorts as zero.
+fn parse_tab_index(raw: Option<&str>) -> Option<i64> {
+    let text = raw?.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, text.get(1..).unwrap_or("")),
+        Some(b'+') => (false, text.get(1..).unwrap_or("")),
+        _ => (false, text),
+    };
+    let mut value: i64 = 0;
+    let mut saw = false;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        saw = true;
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(byte - b'0'));
+    }
+    if !saw {
+        return None;
+    }
+    Some(if negative { -value } else { value })
+}
+
+/// Every element of the document, in the order of `querySelectorAll('*')`.
+fn element_slots(document: &Document) -> Result<Vec<NodeSlot>, DomError> {
+    let mut elements = Vec::new();
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
         if document.node_type(slot)? == 1 {
-            if seen == target {
-                return Ok(Some(slot));
-            }
-            seen = seen.saturating_add(1);
+            elements.push(slot);
         }
         let mut children = Vec::new();
         let mut child = document.first_child(slot)?;
@@ -1500,7 +1614,7 @@ fn element_slot_at_index(document: &Document, target: usize) -> Result<Option<No
             stack.push(node);
         }
     }
-    Ok(None)
+    Ok(elements)
 }
 
 fn element_index_of_slot(document: &Document, target: NodeSlot) -> Result<Option<usize>, DomError> {
@@ -1777,16 +1891,19 @@ fn find_text_matches(
             let raw = document.character_data(slot)?;
             let lower = raw.to_ascii_lowercase();
             let mut offset = 0_usize;
+            // UTF-16 units before `counted`, carried from match to match.
+            let (mut counted, mut units) = (0_usize, 0_usize);
             while let Some(found) = lower[offset..].find(query_lower) {
                 if matches.len() >= MAX_FIND_MATCHES {
                     break;
                 }
                 let start_byte = offset + found;
                 let end_byte = start_byte + query_lower.len();
-                let start_u16 =
-                    u32::try_from(raw[..start_byte].encode_utf16().count()).unwrap_or(u32::MAX);
-                let end_u16 =
-                    u32::try_from(raw[..end_byte].encode_utf16().count()).unwrap_or(u32::MAX);
+                units += raw[counted..start_byte].encode_utf16().count();
+                counted = start_byte;
+                let length = raw[start_byte..end_byte].encode_utf16().count();
+                let start_u16 = u32::try_from(units).unwrap_or(u32::MAX);
+                let end_u16 = u32::try_from(units + length).unwrap_or(u32::MAX);
                 matches.push((node_handle(slot), start_u16, end_u16));
                 offset = end_byte.max(offset + 1);
             }
@@ -1886,6 +2003,7 @@ fn element_border_box(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
                 | ae_layout::FragmentKind::Flex
                 | ae_layout::FragmentKind::Grid
                 | ae_layout::FragmentKind::Table
+                | ae_layout::FragmentKind::TableRowGroup
                 | ae_layout::FragmentKind::TableRow
                 | ae_layout::FragmentKind::TableCell
                 | ae_layout::FragmentKind::Math
@@ -1894,32 +2012,6 @@ fn element_border_box(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
         fragment.node
     } else {
         None
-    }
-}
-
-fn collect_border_boxes(
-    fragment: &ae_layout::Fragment,
-    target: NodeSlot,
-    out: &mut Vec<ae_layout::PhysicalRect>,
-) {
-    if element_border_box(fragment) == Some(target) {
-        out.push(fragment.rect);
-    }
-    for child in &fragment.children {
-        collect_border_boxes(child, target, out);
-    }
-}
-
-fn collect_text_boxes(
-    fragment: &ae_layout::Fragment,
-    owner: NodeSlot,
-    out: &mut Vec<ae_layout::PhysicalRect>,
-) {
-    if matches!(fragment.kind, ae_layout::FragmentKind::Text) && fragment.node == Some(owner) {
-        out.push(fragment.rect);
-    }
-    for child in &fragment.children {
-        collect_text_boxes(child, owner, out);
     }
 }
 
@@ -1933,87 +2025,98 @@ fn hit_target_node(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
     element_border_box(fragment)
 }
 
-fn collect_inline_descendant_boxes(
-    fragment: &ae_layout::Fragment,
-    document: &Document,
-    target: NodeSlot,
-    out: &mut Vec<ae_layout::PhysicalRect>,
-) -> Result<(), DomError> {
-    if let Some(node) = hit_target_node(fragment)
-        && fragment.rect.width > 0.0
-        && fragment.rect.height > 0.0
-        && is_ancestor_or_self(document, target, node)?
-    {
-        out.push(fragment.rect);
-    }
-    for child in &fragment.children {
-        collect_inline_descendant_boxes(child, document, target, out)?;
-    }
-    Ok(())
+/// The box around a set of fragments, as `(x0, y0, x1, y1)`.
+type Extents = HashMap<NodeSlot, (f64, f64, f64, f64)>;
+
+fn extend(extents: &mut Extents, slot: NodeSlot, rect: ae_layout::PhysicalRect) {
+    let (x1, y1) = (rect.x + rect.width, rect.y + rect.height);
+    extents
+        .entry(slot)
+        .and_modify(|all| {
+            *all = (
+                all.0.min(rect.x),
+                all.1.min(rect.y),
+                all.2.max(x1),
+                all.3.max(y1),
+            );
+        })
+        .or_insert((rect.x, rect.y, x1, y1));
 }
 
-fn is_ancestor_or_self(
-    document: &Document,
-    ancestor: NodeSlot,
-    mut candidate: NodeSlot,
-) -> Result<bool, DomError> {
-    for _ in 0..256 {
-        if candidate == ancestor {
-            return Ok(true);
-        }
-        if let Some(parent) = document.parent(candidate)? {
-            candidate = parent;
-        } else if let Some(host) = document.shadow_host(candidate)? {
-            candidate = host;
-        } else {
-            return Ok(false);
-        }
-    }
-    Ok(false)
+/// Where every node of one layout is, gathered in one walk so that asking about
+/// each node of a large page costs no walk of its own.
+struct BoxIndex {
+    /// The border boxes of each element.
+    own: Extents,
+    /// The text fragments each node owns.
+    text: Extents,
+    /// What each node and its descendants paint, for elements with no box.
+    descendants: Extents,
 }
 
-#[allow(clippy::cast_possible_truncation)]
-fn slot_bounds(
-    root: &ae_layout::Fragment,
-    document: &Document,
-    slot: NodeSlot,
-) -> Result<Option<(f32, f32, f32, f32)>, DomError> {
-    if !document.is_connected(slot)? {
-        return Ok(None);
+impl BoxIndex {
+    fn new(fragment: &ae_layout::Fragment, document: &Document) -> Result<Self, DomError> {
+        let mut index = Self {
+            own: Extents::new(),
+            text: Extents::new(),
+            descendants: Extents::new(),
+        };
+        index.add(fragment, document)?;
+        Ok(index)
     }
-    let mut rects = Vec::new();
-    if document.node_type(slot)? == 3 {
-        if let Some(parent) = document.parent(slot)? {
-            collect_text_boxes(root, parent, &mut rects);
-            if rects.is_empty() {
-                collect_border_boxes(root, parent, &mut rects);
+
+    fn add(&mut self, fragment: &ae_layout::Fragment, document: &Document) -> Result<(), DomError> {
+        if let Some(element) = element_border_box(fragment) {
+            extend(&mut self.own, element, fragment.rect);
+        }
+        if matches!(fragment.kind, ae_layout::FragmentKind::Text)
+            && let Some(owner) = fragment.node
+        {
+            extend(&mut self.text, owner, fragment.rect);
+        }
+        if fragment.rect.width > 0.0 && fragment.rect.height > 0.0 {
+            let mut next = hit_target_node(fragment);
+            // Bounded like every ancestor walk over an untrusted tree.
+            for _ in 0..256 {
+                let Some(node) = next else { break };
+                extend(&mut self.descendants, node, fragment.rect);
+                next = match document.parent(node)? {
+                    Some(parent) => Some(parent),
+                    None => document.shadow_host(node)?,
+                };
             }
         }
-    } else {
-        collect_border_boxes(root, slot, &mut rects);
-        if rects.is_empty() {
-            collect_inline_descendant_boxes(root, document, slot, &mut rects)?;
+        for child in &fragment.children {
+            self.add(child, document)?;
         }
+        Ok(())
     }
-    let Some(first) = rects.first() else {
-        return Ok(None);
-    };
-    let mut x0 = first.x;
-    let mut y0 = first.y;
-    let mut x1 = first.x + first.width;
-    let mut y1 = first.y + first.height;
-    for rect in rects.iter().skip(1) {
-        x0 = x0.min(rect.x);
-        y0 = y0.min(rect.y);
-        x1 = x1.max(rect.x + rect.width);
-        y1 = y1.max(rect.y + rect.height);
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn bounds(
+        &self,
+        document: &Document,
+        slot: NodeSlot,
+    ) -> Result<Option<(f32, f32, f32, f32)>, DomError> {
+        if !document.is_connected(slot)? {
+            return Ok(None);
+        }
+        let found = if document.node_type(slot)? == 3 {
+            document
+                .parent(slot)?
+                .and_then(|parent| self.text.get(&parent).or_else(|| self.own.get(&parent)))
+        } else {
+            self.own.get(&slot).or_else(|| self.descendants.get(&slot))
+        };
+        Ok(found.map(|&(x0, y0, x1, y1)| {
+            (
+                x0 as f32,
+                y0 as f32,
+                (x1 - x0) as f32,
+                (y1 - y0).max(0.0) as f32,
+            )
+        }))
     }
-    Ok(Some((
-        x0 as f32,
-        y0 as f32,
-        (x1 - x0) as f32,
-        (y1 - y0).max(0.0) as f32,
-    )))
 }
 
 /// Directory of a `file:` document, for its relative subresources.
@@ -2137,6 +2240,106 @@ pub(crate) const fn stride(width: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    fn loaded(html: &str) -> Result<(super::Page, Vec<u8>), Box<dyn std::error::Error>> {
+        use super::{NavId, Page, ViewId};
+
+        let (page, report) = Page::load(
+            ViewId::new(1).ok_or("view id")?,
+            NavId::new(1),
+            "https://example.test/",
+            html,
+            800,
+            600,
+            1000,
+            (0, 0),
+            1,
+            None,
+            None,
+            |_| {},
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((page, report.image.pixels))
+    }
+
+    /// The frame the window holds is the ring's, which a repaint changes only
+    /// where it reports damage. Paragraphs a script adds to a painted page
+    /// must reach it whole, as the same page written in markup paints.
+    #[test]
+    fn script_built_paragraphs_reach_the_window_like_parsed_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let style = "<style>p{line-height:1.5}</style>";
+        let words = "w0123abc ".repeat(60);
+        let (_, want) = loaded(&format!(
+            "<!DOCTYPE html>{style}<body><article><div><p>{words}</p><p>{words}</p></div>\
+             <h1>title</h1><p>END MARKER</p></article></body>"
+        ))?;
+        let (mut page, first) = loaded(&format!(
+            "<!DOCTYPE html>{style}<body><article id=\"c\"><h1>title</h1><p>END MARKER</p>\
+             </article><script>var c = document.getElementById('c'); \
+             var d = document.createElement('div'); c.insertBefore(d, c.firstChild);</script></body>"
+        ))?;
+        page.ring = Some(ae_ipc::shm::Ring::create("ae-paint-test", first.len())?);
+        let shown = super::Image {
+            width: 800,
+            height: 600,
+            pixels: first,
+            damage: ae_ipc_schema::DamageRect::full(800, 600),
+        };
+        page.publish(&shown, 1, super::NavId::new(1))
+            .map_err(|error| error.to_string())?;
+        page.mutate(&format!(
+            "for (var i = 0; i < 2; i++) {{ var p = document.createElement('p'); \
+             p.appendChild(document.createTextNode('{words}')); d.appendChild(p); }} 'done'"
+        ))
+        .map_err(|error| error.to_string())?;
+        let grown = page.render().map_err(|error| error.to_string())?;
+        page.publish(&grown, 2, super::NavId::new(1))
+            .map_err(|error| error.to_string())?;
+        let slot = &page.ring.as_ref().ok_or("ring")?.slot()[..want.len()];
+        let rows = |pixels: &[u8]| {
+            pixels
+                .chunks(800 * 4)
+                .enumerate()
+                .filter(|(_, row)| row.iter().any(|&byte| byte != 255))
+                .map(|(y, _)| y)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(slot), rows(&want), "inked rows");
+        assert!(slot == want, "same rows, different pixels");
+        Ok(())
+    }
+
+    /// Spec: SPEC §6 frame transport: the damage a frame reports covers every
+    /// pixel that changed, however many separate bands there are.
+    #[test]
+    fn damage_covers_every_changed_row() {
+        let (width, height, stride) = (8_u32, 64_u32, 32_usize);
+        let before = vec![0_u8; stride * 64];
+        let mut after = before.clone();
+        // Twenty separate one-row bands, more than a frame can list.
+        for row in 0..20 {
+            after[row * 3 * stride + (row % 5) * 4] = 1;
+        }
+        let damage = super::damage_between(&before, &after, width, height, stride);
+        assert!(damage.len() <= ae_ipc::shm::MAX_DAMAGE);
+        for (at, _) in before
+            .iter()
+            .zip(&after)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+        {
+            let (x, y) = ((at % stride) / 4, at / stride);
+            assert!(
+                damage.iter().any(|rect| {
+                    (rect.x..rect.x + rect.width).contains(&u32::try_from(x).unwrap_or(u32::MAX))
+                        && (rect.y..rect.y + rect.height)
+                            .contains(&u32::try_from(y).unwrap_or(u32::MAX))
+                }),
+                "pixel {x},{y} changed outside the damage {damage:?}"
+            );
+        }
+    }
+
     #[test]
     fn tick_paints_only_when_callbacks_or_dom_state_change()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2159,6 +2362,7 @@ mod tests {
             1000,
             (0, 0),
             1,
+            None,
             None,
             |_| {},
         )
@@ -2238,6 +2442,7 @@ mod tests {
             (0, 0),
             1,
             None,
+            None,
             |_| {},
         );
         let stops = match loaded {
@@ -2257,6 +2462,134 @@ mod tests {
         assert_eq!(
             stops.first().map(|stop| stop.label.as_str()),
             Some("input#search")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focus_stop_labels_fit_the_wire_for_long_ids() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{NavId, ViewId};
+        use ae_ipc_schema::{FocusStop, RendererToKernel, encode_renderer_message};
+
+        let id = "i".repeat(5000);
+        let (mut page, _) = loaded(&format!("<!doctype html><body><button id={id}>b</button>"))?;
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        assert_eq!(stops.len(), 1);
+        let label = &stops[0].label;
+        assert_eq!(label.len(), super::MAX_STRING_BYTES);
+        assert!(label.starts_with("button#"));
+        let view = ViewId::new(1).ok_or("view id")?;
+        encode_renderer_message(&RendererToKernel::FocusablesDone {
+            view,
+            nav: NavId::new(1),
+            request: 1,
+            stops: vec![FocusStop {
+                id: 1,
+                handle: stops[0].handle,
+                label: label.clone(),
+            }],
+        })?;
+        let nodes = page.accessibility().map_err(|error| error.to_string())?;
+        let long = nodes
+            .iter()
+            .find(|node| !node.dom_id.is_empty())
+            .ok_or("button missing from the accessibility tree")?;
+        assert_eq!(long.dom_id.len(), super::MAX_STRING_BYTES);
+        encode_renderer_message(&RendererToKernel::AccessibilityDone {
+            view,
+            nav: NavId::new(1),
+            request: 1,
+            nodes,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn many_focus_stops_are_gathered_in_one_layout_pass() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::fmt::Write as _;
+        use std::time::{Duration, Instant};
+
+        let mut html = String::from("<!doctype html><body>");
+        for index in 0..2000 {
+            write!(html, "<button id=b{index}>b</button>")?;
+        }
+        let (mut page, _) = loaded(&html)?;
+        let started = Instant::now();
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        let elapsed = started.elapsed();
+        assert_eq!(stops.len(), 2000);
+        assert_eq!(stops[0].label, "button#b0");
+        assert_eq!(stops[1999].label, "button#b1999");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "focus scan took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_fieldset_optgroup_and_option_are_not_focus_stops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><body>
+            <fieldset id="fs-on" tabindex="0"><legend>on</legend></fieldset>
+            <fieldset id="fs-off" disabled tabindex="0"><legend>off</legend></fieldset>
+            <fieldset id="fs-wrap" disabled>
+                <legend><button id="legend-ok">l</button></legend>
+                <button id="barred-btn">b</button>
+            </fieldset>
+            <select id="sel" multiple>
+                <optgroup id="og-on" tabindex="0" label="on">
+                    <option id="opt-on" tabindex="0">one</option>
+                </optgroup>
+                <optgroup id="og-off" disabled tabindex="0" label="off">
+                    <option id="opt-off-option" tabindex="0">two</option>
+                </optgroup>
+                <option id="opt-off" disabled tabindex="0">three</option>
+            </select>
+        </body>"#;
+        let (mut page, _) = loaded(html)?;
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        let labels: Vec<&str> = stops.iter().map(|stop| stop.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "fieldset#fs-on",
+                "button#legend-ok",
+                "select#sel",
+                "optgroup#og-on",
+                "option#opt-on"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focus_stop_order_matches_tabindex_and_document_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><body>
+            <input id="zero-first">
+            <button id="disabled-btn" disabled>Disabled</button>
+            <input id="neg" tabindex="-1">
+            <div hidden><button id="hidden-btn">Hidden</button></div>
+            <button id="pos-two" tabindex="2">Second</button>
+            <input id="pos-one" tabindex="1">
+            <input id="weird" tabindex=" 3x">
+            <a id="kbd" href="https://example.test/">link</a>
+            <span id="empty" tabindex="0"></span>
+        "</body>"#;
+        let (mut page, _) = loaded(html)?;
+        let stops = page.focusables().map_err(|error| error.to_string())?;
+        let labels: Vec<&str> = stops.iter().map(|stop| stop.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "input#pos-one",
+                "button#pos-two",
+                "input#weird",
+                "input#zero-first",
+                "a#kbd"
+            ]
         );
         Ok(())
     }
@@ -2346,59 +2679,33 @@ fn damage_between(
     stride: usize,
 ) -> Vec<ae_ipc::shm::Rect> {
     let mut rects: Vec<ae_ipc::shm::Rect> = Vec::new();
-    let mut run: Option<(u32, u32, u32, u32)> = None; // x0, x1, y0, y1
+    let row = width.saturating_mul(4) as usize;
     for y in 0..height {
         let at = usize::try_from(y).unwrap_or(0) * stride;
-        let row = width.saturating_mul(4) as usize;
         let (Some(before), Some(after)) = (previous.get(at..at + row), current.get(at..at + row))
         else {
             break;
         };
         let first = before.iter().zip(after).position(|(a, b)| a != b);
         let last = before.iter().zip(after).rposition(|(a, b)| a != b);
-        match (first, last) {
-            (Some(first), Some(last)) => {
-                #[allow(clippy::cast_possible_truncation)]
-                let (x0, x1) = ((first / 4) as u32, (last / 4 + 1) as u32);
-                run = match run {
-                    Some((rx0, rx1, ry0, ry1)) if rx0 == x0 && rx1 == x1 && ry1 + 1 == y => {
-                        Some((rx0, rx1, ry0, y))
-                    }
-                    Some((rx0, rx1, ry0, ry1)) => {
-                        rects.push(ae_ipc::shm::Rect {
-                            x: rx0,
-                            y: ry0,
-                            width: rx1 - rx0,
-                            height: ry1 - ry0 + 1,
-                        });
-                        Some((x0, x1, y, y))
-                    }
-                    None => Some((x0, x1, y, y)),
-                };
+        let (Some(first), Some(last)) = (first, last) else {
+            continue;
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let (x, width) = ((first / 4) as u32, (last / 4 - first / 4 + 1) as u32);
+        match rects.last_mut() {
+            Some(band) if band.x == x && band.width == width && band.y + band.height == y => {
+                band.height += 1;
             }
-            _ => {
-                if let Some((rx0, rx1, ry0, ry1)) = run.take() {
-                    rects.push(ae_ipc::shm::Rect {
-                        x: rx0,
-                        y: ry0,
-                        width: rx1 - rx0,
-                        height: ry1 - ry0 + 1,
-                    });
-                }
-            }
-        }
-        if rects.len() >= ae_ipc::shm::MAX_DAMAGE {
-            return union_of(&rects);
+            _ => rects.push(ae_ipc::shm::Rect {
+                x,
+                y,
+                width,
+                height: 1,
+            }),
         }
     }
-    if let Some((rx0, rx1, ry0, ry1)) = run {
-        rects.push(ae_ipc::shm::Rect {
-            x: rx0,
-            y: ry0,
-            width: rx1 - rx0,
-            height: ry1 - ry0 + 1,
-        });
-    }
+    // Only now, with every row read, may too many bands become their union.
     if rects.len() > ae_ipc::shm::MAX_DAMAGE {
         return union_of(&rects);
     }

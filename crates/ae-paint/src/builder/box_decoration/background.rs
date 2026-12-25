@@ -4,7 +4,6 @@ use super::Corners;
 use super::Edges;
 use super::ItemClip;
 use super::ItemTransform;
-use super::Radius;
 use super::fill_item;
 use super::gradient;
 use super::linear_color;
@@ -12,7 +11,6 @@ use super::mask::emit_gradient_masked_background;
 use super::mask::emit_masked_background;
 use super::mask::emit_masked_gradient_layer;
 use super::mask::mask_image_url;
-use super::rect_path;
 use super::rounded_rect_path;
 use super::shadow::shrink_corners_by_edges;
 use super::svg;
@@ -247,7 +245,7 @@ pub(in crate::builder) fn emit_element_image(
     let Some(key) = fragment.node.and_then(|node| store.by_slot.get(&node)) else {
         return;
     };
-    let Some(image) = store.by_url.get(key) else {
+    let Some(image) = store.pixels(key, computed) else {
         diagnostics.unresolved_images += 1;
         return;
     };
@@ -330,6 +328,7 @@ pub(in crate::builder) fn emit_svg(
     corners: Corners,
     draws: &[ae_layout::SvgDraw],
     slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
     text: &mut super::text::TextDiagnostics,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
@@ -341,133 +340,72 @@ pub(in crate::builder) fn emit_svg(
     };
     let start = items.len();
     let mut overflows = false;
-    let mut draw_idx = 0;
-    while draw_idx < draws.len() {
-        let fill = match &draws[draw_idx] {
-            ae_layout::SvgDraw::Fill(fill) => {
-                draw_idx += 1;
-                fill
+    let lookup = |draw: &ae_layout::SvgImageDraw| {
+        images?
+            .svg_image(&draw.href, draw.stored_arrangement)
+            .cloned()
+    };
+    let mut kinds = Vec::new();
+    for draw in draws {
+        let ae_layout::SvgDraw::Text(run) = draw else {
+            overflows |= svg::SvgPainter {
+                images: &lookup,
+                diagnostics,
             }
-            ae_layout::SvgDraw::Path(path_draw) => {
-                if let Some(mask) = &path_draw.mask {
-                    let mut group = vec![path_draw.as_ref()];
-                    let mut next_idx = draw_idx + 1;
-                    while next_idx < draws.len() {
-                        if let ae_layout::SvgDraw::Path(next_path) = &draws[next_idx]
-                            && next_path.mask.as_ref().is_some_and(|other| {
-                                std::sync::Arc::ptr_eq(mask, other) || mask == other
-                            })
-                        {
-                            group.push(next_path.as_ref());
-                            next_idx += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if svg::emit_masked_path_group(
-                        viewport,
-                        bounds,
-                        &group,
-                        mask,
-                        slot,
-                        diagnostics,
-                        items,
-                    ) {
-                        overflows = true;
-                    }
-                    draw_idx = next_idx;
-                    continue;
-                }
-                if svg::emit_path_draw(viewport, path_draw, slot, diagnostics, items) {
-                    overflows = true;
-                }
-                draw_idx += 1;
-                continue;
-            }
-            ae_layout::SvgDraw::Text(run) => {
-                // Glyph ink can extend outside its typographic bounds.
-                overflows = true;
-                let text_start = items.len();
-                let fragment = run.placed(viewport.x0, viewport.y0);
-                super::text::emit_text(
-                    &fragment,
-                    slot,
-                    Some(&run.style),
-                    false,
-                    false,
-                    false,
-                    text,
-                    items,
-                );
-                if let Some(([rx, ry], angle)) = run.rotation
-                    && angle.abs() > 1e-6
-                    && text_start < items.len()
-                {
-                    let cx = viewport.x0 + rx;
-                    let cy = viewport.y0 + ry;
-                    let cos = angle.cos();
-                    let sin = angle.sin();
-                    transforms.push(ItemTransform {
-                        local: ae_raster::AffineTransform {
-                            a: cos as f32,
-                            b: sin as f32,
-                            c: (-sin) as f32,
-                            d: cos as f32,
-                            e: (cx - cos * cx + sin * cy) as f32,
-                            f: (cy - sin * cx - cos * cy) as f32,
-                        },
-                        items: text_start..items.len(),
-                    });
-                }
-                draw_idx += 1;
-                continue;
-            }
-        };
-        let (ae_layout::SvgPaint::Solid(rgba), None) = (&fill.paint, &fill.lighting) else {
-            if let Some(item) = svg::surface(viewport, fill, slot, diagnostics) {
-                diagnostics.image_items += 1;
-                items.push(item);
-            } else {
-                diagnostics.unsupported_svg_surfaces += 1;
-            }
+            .collect_nested(
+                svg::Frame::viewport(viewport),
+                std::slice::from_ref(draw),
+                &mut kinds,
+            );
+            diagnostics.image_items += kinds.len();
+            items.extend(kinds.drain(..).map(|kind| DisplayItem {
+                node: slot,
+                kind,
+                transform: crate::properties::TransformNodeId::ROOT,
+                clip: None,
+                effect: crate::properties::EffectNodeId::ROOT,
+                scroll: crate::properties::ScrollNodeId::ROOT,
+            }));
             continue;
         };
-        let Some(color) = linear_color(*rgba) else {
-            diagnostics.unresolved_images += 1;
-            continue;
-        };
-        let mut path = Path::builder();
-        let mut has_regions = false;
-        for region in &fill.regions {
-            let mut geometry = region.rect;
-            geometry.x += viewport.x0;
-            geometry.y += viewport.y0;
-            let Some(rect) = BoxRect::from_physical(geometry) else {
-                diagnostics.invalid_rects += 1;
-                continue;
-            };
-            overflows |= rect.x0 < viewport.x0
-                || rect.y0 < viewport.y0
-                || rect.x1 > viewport.x1
-                || rect.y1 > viewport.y1;
-            let corners = Corners::all(Radius {
-                x: region.rx,
-                y: region.ry,
+        // Glyph ink can extend outside its typographic bounds.
+        overflows = true;
+        let text_start = items.len();
+        let fragment = run.placed(viewport.x0, viewport.y0);
+        super::text::emit_text(
+            &fragment,
+            slot,
+            Some(&run.style),
+            false,
+            false,
+            false,
+            super::text::Ancestry {
+                underline_right: false,
+                lines: None,
+                line_baseline: None,
+            },
+            text,
+            items,
+        );
+        if let Some(([rx, ry], angle)) = run.rotation
+            && angle.abs() > 1e-6
+            && text_start < items.len()
+        {
+            let cx = viewport.x0 + rx;
+            let cy = viewport.y0 + ry;
+            let cos = angle.cos();
+            let sin = angle.sin();
+            transforms.push(ItemTransform {
+                local: ae_raster::AffineTransform {
+                    a: cos as f32,
+                    b: sin as f32,
+                    c: (-sin) as f32,
+                    d: cos as f32,
+                    e: (cx - cos * cx + sin * cy) as f32,
+                    f: (cy - sin * cx - cos * cy) as f32,
+                },
+                items: text_start..items.len(),
             });
-            let result = if corners.is_zero() {
-                rect_path(&mut path, rect, true)
-            } else {
-                rounded_rect_path(&mut path, rect, corners, true)
-            };
-            if result.is_err() {
-                diagnostics.invalid_rects += 1;
-                continue;
-            }
-            has_regions = true;
-        }
-        if has_regions {
-            items.push(fill_item(slot, path.finish(), color));
-            diagnostics.image_items += 1;
         }
     }
     ((overflows || !corners.is_zero()) && start < items.len()).then_some(ItemClip {
@@ -1445,7 +1383,7 @@ fn emit_url_background_layer(
         diagnostics.unresolved_images += 1;
         return;
     };
-    let Some(image) = store.by_url.get(&key) else {
+    let Some(image) = store.pixels(&key, computed) else {
         diagnostics.unresolved_images += 1;
         return;
     };

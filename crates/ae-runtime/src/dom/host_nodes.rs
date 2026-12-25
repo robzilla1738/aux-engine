@@ -2306,6 +2306,12 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<Vec<u64>, DomHostError> {
         self.dh_elements_from_point(document, x, y)
     }
+    fn element_viewport_size(&mut self, element: u64) -> Result<(f64, f64), DomHostError> {
+        match unpack(element).0 {
+            0 => Ok(self.view().viewport()),
+            index => Ok(self.nested_viewport(index)?.unwrap_or((0.0, 0.0))),
+        }
+    }
     fn viewport_size(&mut self) -> (f64, f64) {
         self.dh_viewport_size()
     }
@@ -2412,6 +2418,24 @@ impl DomHost for RuntimeDomHost {
     }
     fn svg_text_char_count(&mut self, element: u64) -> Result<u32, DomHostError> {
         self.dh_svg_text_char_count(element)
+    }
+    fn svg_set_current_time(&mut self, svg: u64, seconds: f64) -> Result<(), DomHostError> {
+        self.dh_svg_set_current_time(svg, seconds)
+    }
+    fn svg_current_time(&mut self, svg: u64) -> Result<f64, DomHostError> {
+        self.dh_svg_current_time(svg)
+    }
+    fn svg_pause_animations(&mut self, svg: u64, paused: bool) -> Result<(), DomHostError> {
+        self.dh_svg_pause_animations(svg, paused)
+    }
+    fn svg_animations_paused(&mut self, svg: u64) -> Result<bool, DomHostError> {
+        self.dh_svg_animations_paused(svg)
+    }
+    fn svg_animation_begin(&mut self, element: u64, offset_ms: f64) -> Result<(), DomHostError> {
+        self.dh_svg_animation_begin(element, offset_ms)
+    }
+    fn svg_animation_end(&mut self, element: u64, offset_ms: f64) -> Result<(), DomHostError> {
+        self.dh_svg_animation_end(element, offset_ms)
     }
     fn svg_text_char_start_pos(
         &mut self,

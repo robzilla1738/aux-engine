@@ -750,9 +750,19 @@ impl<'gc> Interp<'gc> {
     /// are processed by the same checkpoint, as required for a microtask checkpoint.
     pub(super) fn drain_microtasks(&mut self) -> Result<(), Fail<'gc>> {
         while let Some(job) = self.microtasks.pop_front() {
-            self.run_microtask(job)?;
+            if let Err(fail) = self.run_microtask(job) {
+                let cut = match &fail {
+                    Fail::Host(_) => true,
+                    Fail::Throw(value) => self.is_stack_overflow_value(*value),
+                };
+                if cut {
+                    self.idb.cut = true;
+                }
+                let _ = self.idb_checkpoint();
+                return Err(fail);
+            }
         }
-        Ok(())
+        self.idb_checkpoint()
     }
 
     fn run_microtask(&mut self, job: Microtask<'gc>) -> Result<(), Fail<'gc>> {

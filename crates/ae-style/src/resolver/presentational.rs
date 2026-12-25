@@ -55,6 +55,7 @@ pub(super) fn collect_hints<E: Element>(element: &E) -> Vec<RawDeclaration> {
                 }
             }
         }
+        collect_outer_svg_transform(element, &mut out);
         return out;
     }
     if ns != HTML_NS {
@@ -199,6 +200,98 @@ fn has_positive_viewbox(raw: &str) -> bool {
         return false;
     };
     x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
+}
+
+/// Spec: SVG 2 coords §"The transform property" — on the outermost `svg`
+/// element the `transform` attribute is a presentation attribute for the CSS
+/// `transform` property, with the SVG grammar (unitless lengths, optional
+/// commas). The parsed list is normalized to one `matrix()` so the CSS
+/// cascade and the box transform pipeline treat it exactly like the property.
+fn collect_outer_svg_transform<E: Element>(element: &E, out: &mut Vec<RawDeclaration>) {
+    if element.tag_name() != "svg"
+        || element
+            .parent_element()
+            .is_some_and(|parent| parent.namespace() == SVG_NS)
+    {
+        return;
+    }
+    let Some(raw) = element.attribute("transform") else {
+        return;
+    };
+    let Some([ma, mb, mc, md, me, mf]) = parse_svg_transform_list(raw.trim()) else {
+        return;
+    };
+    push(
+        out,
+        "transform",
+        &format!("matrix({ma}, {mb}, {mc}, {md}, {me}, {mf})"),
+    );
+}
+
+/// Parses an SVG transform list (SVG 2 §8.5) into one affine matrix
+/// `[a, b, c, d, e, f]`.
+fn parse_svg_transform_list(raw: &str) -> Option<[f64; 6]> {
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let mut result = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut rest = raw;
+    let mut any = false;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\r', '\n', ',']);
+        if rest.is_empty() {
+            break;
+        }
+        let open = rest.find('(')?;
+        let close = rest.find(')')?;
+        if close < open {
+            return None;
+        }
+        let name = rest[..open].trim();
+        let args: Vec<f64> = rest[open + 1..close]
+            .split([' ', '\t', '\r', '\n', ','])
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
+            .collect::<Option<_>>()?;
+        let m = transform_fn_matrix(name, &args)?;
+        result = multiply_affine(result, m);
+        any = true;
+        rest = &rest[close + 1..];
+    }
+    any.then_some(result)
+}
+
+fn transform_fn_matrix(name: &str, args: &[f64]) -> Option<[f64; 6]> {
+    Some(match (name, args) {
+        ("translate", [tx]) => [1.0, 0.0, 0.0, 1.0, *tx, 0.0],
+        ("translate", [tx, ty]) => [1.0, 0.0, 0.0, 1.0, *tx, *ty],
+        ("scale", [s]) => [*s, 0.0, 0.0, *s, 0.0, 0.0],
+        ("scale", [sx, sy]) => [*sx, 0.0, 0.0, *sy, 0.0, 0.0],
+        ("rotate", [deg]) => rotation_matrix(*deg, 0.0, 0.0),
+        ("rotate", [deg, cx, cy]) => rotation_matrix(*deg, *cx, *cy),
+        ("skewX", [deg]) => [1.0, 0.0, deg.to_radians().tan(), 1.0, 0.0, 0.0],
+        ("skewY", [deg]) => [1.0, deg.to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
+        ("matrix", [ma, mb, mc, md, me, mf]) => [*ma, *mb, *mc, *md, *me, *mf],
+        _ => return None,
+    })
+}
+
+fn rotation_matrix(deg: f64, cx: f64, cy: f64) -> [f64; 6] {
+    let (sin, cos) = deg.to_radians().sin_cos();
+    let e = cx - cos * cx + sin * cy;
+    let f = cy - sin * cx - cos * cy;
+    [cos, sin, -sin, cos, e, f]
+}
+
+fn multiply_affine(l: [f64; 6], r: [f64; 6]) -> [f64; 6] {
+    [
+        l[0] * r[0] + l[2] * r[1],
+        l[1] * r[0] + l[3] * r[1],
+        l[0] * r[2] + l[2] * r[3],
+        l[1] * r[2] + l[3] * r[3],
+        l[0] * r[4] + l[2] * r[5] + l[4],
+        l[1] * r[4] + l[3] * r[5] + l[5],
+    ]
 }
 
 fn push(out: &mut Vec<RawDeclaration>, name: &str, value: &str) {

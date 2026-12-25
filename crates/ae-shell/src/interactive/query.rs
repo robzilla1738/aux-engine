@@ -5,8 +5,8 @@ use super::{
     Document, DocumentView, DomHit, DomOp, DomResult, EmbedError, FRAME_CENTER_RGBA, FocusStop,
     FrameId, FrameRaster, GeometryQuery, HostSurface, InteractionError, InteractiveBrowser,
     IsolatedSession, NodeSlot, ProcessId, Rc, SelectionOp, SharedSubresourceCache,
-    ShellDocumentView, StitchedA11yNode, TILE_EDGE_PX, TickOutcome, ViewportRenderer, a11y,
-    geometry, handle_from_slot, kernel_extent, pixel_offset, present_one_frame,
+    ShellDocumentView, StitchedA11yNode, TILE_EDGE_PX, TextSource, TickOutcome, ViewportRenderer,
+    a11y, geometry, handle_from_slot, kernel_extent, pixel_offset, present_one_frame,
     resolve_click_navigation,
 };
 
@@ -682,7 +682,7 @@ impl InteractiveBrowser {
             });
         }
         let root = self.root_frame();
-        let text = self.child_state(root)?.selected_text;
+        let text = self.read_child_text(root, TextSource::Selection)?;
         Ok(ClipboardCopyOutcome {
             text,
             blocked_secure: false,
@@ -1010,16 +1010,6 @@ pub(super) fn maybe_present_gpu_frame(surface: &HostSurface) -> Result<bool, Int
     }
     Ok(false)
 }
-
-/// Serializes the root document as the child holds it, carrying current form
-/// control values into the markup so a restored document keeps typed edits.
-pub(super) const CHILD_SERIALIZE_HTML: &str = "(function(){var c=document.documentElement.cloneNode(true);\
-     var a=document.querySelectorAll('input,textarea'),b=c.querySelectorAll('input,textarea');\
-     for(var i=0;i<a.length&&i<b.length;i++){var t=String(a[i].type||'').toLowerCase();\
-     if(t==='password'){continue;}\
-     if(t==='checkbox'||t==='radio'){if(a[i].checked){b[i].setAttribute('checked','');}else{b[i].removeAttribute('checked');}}\
-     else if('value' in a[i]){b[i].setAttribute('value',a[i].value);}}\
-     return c.outerHTML;})()";
 
 /// Child query for visible links: `x`, `y`, `href`, and trimmed text per line.
 const VISIBLE_LINKS: &str = "(function(){var out=[];var as=document.querySelectorAll('a[href],area[href]');\

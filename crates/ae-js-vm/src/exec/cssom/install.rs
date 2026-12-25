@@ -1007,6 +1007,19 @@ pub(crate) fn install_globals<'gc>(
         N_SVG_GET_START_POS_OF_CHAR,
         fp,
     )?;
+    for (name, arity, id) in [
+        ("setCurrentTime", 1, N_SVG_SET_CURRENT_TIME),
+        ("getCurrentTime", 0, N_SVG_GET_CURRENT_TIME),
+        ("pauseAnimations", 0, N_SVG_PAUSE_ANIMATIONS),
+        ("unpauseAnimations", 0, N_SVG_UNPAUSE_ANIMATIONS),
+        ("animationsPaused", 0, N_SVG_ANIMATIONS_PAUSED),
+        ("beginElement", 0, N_SVG_BEGIN_ELEMENT),
+        ("beginElementAt", 1, N_SVG_BEGIN_ELEMENT),
+        ("endElement", 0, N_SVG_END_ELEMENT),
+        ("endElementAt", 1, N_SVG_END_ELEMENT),
+    ] {
+        def_method(scope, svg_element_proto, name, arity, id, fp)?;
+    }
     let svg_element_ctor =
         make_illegal_interface(scope, "SVGElement", svg_element_proto, fp, None)?;
     def_gc(
@@ -1187,6 +1200,13 @@ pub(crate) fn call<'gc>(
         N_ELEMENT_GET_ANIMATIONS => vm.element_get_animations(this),
         N_SVG_GET_NUMBER_OF_CHARS => vm.svg_get_number_of_chars(this),
         N_SVG_GET_START_POS_OF_CHAR => vm.svg_get_start_pos_of_char(this, args),
+        N_SVG_SET_CURRENT_TIME => vm.svg_set_current_time(this, args),
+        N_SVG_GET_CURRENT_TIME => vm.svg_get_current_time(this),
+        N_SVG_PAUSE_ANIMATIONS => vm.svg_set_paused(this, true),
+        N_SVG_UNPAUSE_ANIMATIONS => vm.svg_set_paused(this, false),
+        N_SVG_ANIMATIONS_PAUSED => vm.svg_animations_paused_native(this),
+        N_SVG_BEGIN_ELEMENT => vm.svg_begin_or_end_element(this, args, false),
+        N_SVG_END_ELEMENT => vm.svg_begin_or_end_element(this, args, true),
         N_SET_POINTER_POSITION => vm.dom_set_pointer_position(args),
         N_DOM_LINK_LOAD_TASK => vm.dom_link_load_task_run(arg(0)),
         _ => Err(host(format!("unknown CSSOM native {id}"))),

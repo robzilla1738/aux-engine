@@ -226,7 +226,7 @@ fn inline_text_uses_font_metrics() -> Result<(), String> {
     near("glyph0 x", text.glyphs[0].x, 0.0)?;
     near("glyph1 x", text.glyphs[1].x, 20.0)?;
     near("baseline", text.glyphs[0].y, 16.0)?;
-    if text.glyphs[0].glyph_id != 34 || text.glyphs[0].missing {
+    if text.glyphs[0].glyph_id != 34 || text.glyphs[0].missing() {
         return Err("A was missing".to_owned());
     }
     Ok(())
@@ -5554,6 +5554,55 @@ fn inline_block_sits_on_the_line_and_wraps_when_it_does_not_fit() -> Result<(), 
         .ok_or("missing wrapped inline-block")?;
     near("wrapped x", wrapped_box.rect.x, 10.0)?;
     near("wrapped y", wrapped_box.rect.y, 16.0)?;
+    Ok(())
+}
+
+/// Spec: CSS Text 3 §5.1. `nowrap` allows no break between atomic inlines.
+#[test]
+fn inline_blocks_do_not_wrap_under_nowrap() -> Result<(), String> {
+    let root_style = styles(&[("width", "50px"), ("white-space", "nowrap")]);
+    let box_style = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("white-space", "nowrap"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&box_style, Vec::new())),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(50.0))
+        .map_err(|err| err.to_string())?;
+    let boxes = inline_blocks(&laid.fragment_tree.root);
+    let second = boxes.get(1).ok_or("missing second inline-block")?;
+    near("second x", second.rect.x, 40.0)?;
+    near("second y", second.rect.y, boxes[0].rect.y)?;
+
+    // Between two `nowrap` inlines the block around them decides.
+    let block = styles(&[("width", "50px")]);
+    let span = styles(&[("display", "inline"), ("white-space", "nowrap")]);
+    let root = element(
+        &block,
+        vec![
+            Node::Element(element(
+                &span,
+                vec![Node::Element(element(&box_style, Vec::new()))],
+            )),
+            Node::Element(element(
+                &span,
+                vec![Node::Element(element(&box_style, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(50.0))
+        .map_err(|err| err.to_string())?;
+    let boxes = inline_blocks(&laid.fragment_tree.root);
+    let second = boxes.get(1).ok_or("missing second wrapped box")?;
+    near("wrapped x", second.rect.x, 0.0)?;
+    assert!(second.rect.y > boxes[0].rect.y, "the second box must wrap");
     Ok(())
 }
 

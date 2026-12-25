@@ -391,7 +391,9 @@ pub(crate) struct UsedStyle {
     pub initial_letter: Option<InitialLetter>,
     pub line_clamp: Option<usize>,
     pub block_ellipsis: BlockEllipsis,
-    pub emphasis_skip: (bool, bool, bool, bool),
+    /// What `text-emphasis-skip` leaves unmarked, when the text has marks at
+    /// all.
+    pub emphasis_skip: Option<(bool, bool, bool, bool)>,
     pub is_vertical: bool,
     /// Whether lines align on the central baseline: vertical text that is not
     /// sideways (CSS Writing Modes 3 §4.1).
@@ -588,7 +590,9 @@ pub(crate) fn resolve_with_fonts(
         initial_letter: initial_letter_of(style),
         line_clamp: line_clamp_of(style),
         block_ellipsis: block_ellipsis_of(style),
-        emphasis_skip: emphasis_skip_of(style),
+        emphasis_skip: (style.get("text-emphasis-style").is_some()
+            || style.get("text-emphasis").is_some())
+        .then(|| emphasis_skip_of(style)),
         is_vertical: is_vertical_writing_mode(style),
         central_baseline: style.custom_properties.get(CENTRAL_BASELINE).is_some(),
         font,
@@ -1751,7 +1755,8 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         ),
         ("text-orientation", &["mixed", "upright", "sideways"]),
         ("text-combine-upright", &["none"]),
-        ("box-decoration-break", &["slice"]),
+        ("box-decoration-break", &["slice", "clone"]),
+        ("font-variation-settings", &["normal"]),
         (
             "text-transform",
             &["none", "capitalize", "uppercase", "lowercase"],

@@ -745,14 +745,13 @@ fn has_grouping_property(style: &ComputedStyle) -> bool {
     }
     if let Some(contain) = style.get("contain") {
         let serialized = contain.serialize().to_ascii_lowercase();
-        if ["paint", "strict", "content", "layout"]
-            .iter()
-            .any(|token| {
-                serialized
-                    .split_ascii_whitespace()
-                    .any(|word| word == *token)
-            })
-        {
+        // `strict` and `content` include paint containment. Layout containment
+        // alone is not a grouping property value.
+        if ["paint", "strict", "content"].iter().any(|token| {
+            serialized
+                .split_ascii_whitespace()
+                .any(|word| word == *token)
+        }) {
             return true;
         }
     }

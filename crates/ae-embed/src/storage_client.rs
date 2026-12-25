@@ -5,18 +5,23 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use ae_ipc_schema::generated::storage::{
-    ClientToStorage, Durability, MAX_SCAN_BATCH, MAX_WRITE_OPS, StorageErrorCode, StorageReqId,
-    StorageToClient, StoreKind, TxId, WriteOp,
+    ClientToStorage, Durability, MAX_INLINE_VALUE_BYTES, MAX_SCAN_BATCH, MAX_WRITE_OPS,
+    StorageErrorCode, StorageReqId, StorageToClient, StoreKind, TxId, WriteOp,
 };
 use ae_kernel::storage_proc::{
     StorageProcessClient, StorageScopeHeader, decode_utf16_le, encode_utf16_le,
 };
 use ae_runtime::{LocalStorageBackend, StorageEstimate, WebStorageRuntime};
-use ae_storage::{StorageBucketKey, StorageError, WebStorageArea, WebStorageItem, WebStorageSet};
+use ae_storage::{
+    StorageBucketKey, StorageError, WebStorageArea, WebStorageItem, WebStorageSet, idb,
+};
 
 use crate::EmbedError;
+use crate::database_thread::DatabaseThread;
 
 const STORAGE_PROC_BIN_ENV: &str = "AE_STORAGE_PROC_BIN";
 const STORAGE_PROC_BIN_NAME: &str = "ae-storage-proc";
@@ -30,12 +35,13 @@ pub(crate) fn open_remote_runtime(
     total_quota: u64,
     bottle_quota: u64,
 ) -> Result<WebStorageRuntime, EmbedError> {
-    let exe = find_storage_proc_exe()?;
+    let exe = storage_process_binary()?;
     let client =
         StorageProcessClient::spawn_with_bottle_quota(&exe, profile_dir, total_quota, bottle_quota)
             .map_err(|err| EmbedError::Response(format!("spawn storage process: {err}")))?;
     let backend = RemoteLocalStorage {
-        client,
+        databases: DatabaseThread::default(),
+        client: Arc::new(Mutex::new(client)),
         total_quota,
         known_usage: BTreeMap::new(),
         next_req: 1,
@@ -49,7 +55,10 @@ pub(crate) fn open_remote_runtime(
 }
 
 /// Locates `ae-storage-proc` from `AE_STORAGE_PROC_BIN` or next to/above `current_exe`.
-fn find_storage_proc_exe() -> Result<PathBuf, EmbedError> {
+///
+/// # Errors
+/// Returns [`EmbedError::Response`] when no such file is found.
+pub fn storage_process_binary() -> Result<PathBuf, EmbedError> {
     if let Some(path) = std::env::var_os(STORAGE_PROC_BIN_ENV) {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
@@ -82,7 +91,9 @@ fn find_storage_proc_exe() -> Result<PathBuf, EmbedError> {
 }
 
 struct RemoteLocalStorage {
-    client: StorageProcessClient,
+    /// Dropped first, so queued writes reach the process before it is stopped.
+    databases: DatabaseThread,
+    client: Arc<Mutex<StorageProcessClient>>,
     total_quota: u64,
     known_usage: BTreeMap<StorageBucketKey, u64>,
     next_req: u64,
@@ -114,7 +125,7 @@ impl RemoteLocalStorage {
             &key.bucket,
         )
         .map_err(|_| StorageError::InvalidName)?;
-        self.client
+        lock(&self.client)?
             .call(&scope, msg)
             .map_err(|err| StorageError::Io(err.to_string()))
     }
@@ -186,8 +197,7 @@ impl LocalStorageBackend for RemoteLocalStorage {
         .map_err(|_| StorageError::InvalidName)?;
         let req_id = self.next_req_id()?;
         let tx_id = self.next_tx_id()?;
-        let reply = self
-            .client
+        let reply = lock(&self.client)?
             .call(
                 &scope,
                 ClientToStorage::CommitWriteSet {
@@ -333,8 +343,16 @@ impl LocalStorageBackend for RemoteLocalStorage {
         area: &WebStorageArea,
         entry_key: &[u16],
         value: &[u16],
-        _bottle_quota: u64,
+        bottle_quota: u64,
     ) -> Result<(Option<Vec<u16>>, WebStorageSet), StorageError> {
+        // A value longer than the storage process accepts is over quota.
+        let encoded = encode_utf16_le(value);
+        if encoded.len() > MAX_INLINE_VALUE_BYTES {
+            return Err(StorageError::QuotaExceeded {
+                used: 0,
+                quota: bottle_quota,
+            });
+        }
         let old_value = self.get(key, area, entry_key)?;
         if old_value.as_deref() == Some(value) {
             return Ok((old_value, WebStorageSet::Unchanged));
@@ -348,7 +366,7 @@ impl LocalStorageBackend for RemoteLocalStorage {
                 kind: StoreKind::LocalStorage,
                 store,
                 key: encode_utf16_le(entry_key),
-                value: encode_utf16_le(value),
+                value: encoded,
                 blob_pipe: None,
                 durability: Durability::Relaxed,
             },
@@ -440,8 +458,34 @@ impl LocalStorageBackend for RemoteLocalStorage {
     }
 
     fn process_info(&self) -> Option<(u32, u64)> {
-        Some((self.client.child_pid(), self.client.restart_count()))
+        let client = lock(&self.client).ok()?;
+        Some((client.child_pid(), client.restart_count()))
     }
+
+    fn idb_send(&mut self, key: &StorageBucketKey, page: u64, commands: Vec<idb::Command>) {
+        self.databases.send(&self.client, key, page, commands);
+    }
+
+    fn idb_receive(
+        &mut self,
+        key: &StorageBucketKey,
+        page: u64,
+        wait: Duration,
+    ) -> Vec<idb::Event> {
+        self.databases.receive(&self.client, key, page, wait)
+    }
+
+    fn idb_awaiting(&self, page: u64) -> bool {
+        self.databases.awaiting(page)
+    }
+}
+
+fn lock(
+    client: &Mutex<StorageProcessClient>,
+) -> Result<MutexGuard<'_, StorageProcessClient>, StorageError> {
+    client
+        .lock()
+        .map_err(|_| StorageError::Io("the storage process channel is poisoned".to_owned()))
 }
 
 fn area_store_name(area: &WebStorageArea) -> Result<String, StorageError> {

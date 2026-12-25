@@ -495,6 +495,63 @@ fn projected_image_above_the_warp_budget_still_draws() -> TestResult {
     // The projected quad covers the scene center; nothing may be dropped.
     assert_eq!(r.image.pixel(1100, 1000), Some([255, 0, 0, 255]));
     assert_eq!(r.image.pixel(300, 1700), Some([255, 0, 0, 255]));
+    // Rows past the first strip are drawn too.
+    assert_eq!(r.image.pixel(1100, 1970), Some([255, 0, 0, 255]));
+    Ok(())
+}
+
+#[test]
+fn a_projected_image_never_shows_what_lies_behind_the_viewer() -> TestResult {
+    let image = Arc::new(Image::new(1, 1, vec![255, 0, 0, 255])?);
+    let mut store = ae_paint::ImagePaintStore {
+        resolve_url: Some(Arc::new(|url: &str| Some(url.to_owned()))),
+        ..ae_paint::ImagePaintStore::default()
+    };
+    store.by_url.insert("red.png".to_owned(), image);
+    let root = styles(&[("display", "block")]);
+    // Part of this plane is behind the eye, where a projection mirrors it.
+    let painted = |fill: (&str, &str)| -> Result<usize, Box<dyn std::error::Error>> {
+        let card = styles(&[
+            ("display", "block"),
+            ("position", "absolute"),
+            ("left", "50px"),
+            ("top", "50px"),
+            ("width", "200px"),
+            ("height", "100px"),
+            fill,
+            (
+                "transform",
+                "perspective(50px) rotateZ(45deg) rotateY(60deg)",
+            ),
+        ]);
+        let r = render_doc(
+            300,
+            200,
+            LinearColor::WHITE,
+            &root,
+            vec![Node::Element(element(&card, vec![]))],
+            |idx| match idx {
+                0 => Some(root.clone()),
+                1 => Some(card.clone()),
+                _ => None,
+            },
+            Some(&store),
+        )?;
+        Ok(r.image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[1] < 128)
+            .count())
+    };
+    let color = painted(("background-color", "rgb(255, 0, 0)"))?;
+    let image = painted(("background-image", "url(red.png)"))?;
+    assert!(color > 1000, "{color}");
+    assert!(
+        image.abs_diff(color) < color / 20,
+        "{image} against {color}"
+    );
     Ok(())
 }
 
@@ -718,5 +775,400 @@ fn animated_3d_transform_resolves_for_compositor_retargeting() -> TestResult {
     let id = trees.transforms.insert_3d(root, Matrix4::IDENTITY)?;
     trees.transforms.set_local_3d(id, matrix, perspective)?;
     assert_eq!(trees.transforms.local_3d(id)?, matrix);
+    Ok(())
+}
+
+#[test]
+fn a_context_inside_a_transformed_flat_parent_is_still_depth_sorted() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+    let wrapper = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("perspective", "500px"),
+    ]);
+    let scene = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("position", "relative"),
+        ("transform-style", "preserve-3d"),
+    ]);
+    let face = |color: &str, depth: &str| {
+        styles(&[
+            ("display", "block"),
+            ("position", "absolute"),
+            ("left", "20px"),
+            ("top", "20px"),
+            ("width", "40px"),
+            ("height", "40px"),
+            ("background-color", color),
+            ("transform", depth),
+        ])
+    };
+    // The nearer plane comes first, so paint order alone would hide it.
+    let near = face("rgb(255, 0, 0)", "translateZ(30px)");
+    let far = face("rgb(0, 0, 255)", "translateZ(-30px)");
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(
+            &wrapper,
+            vec![Node::Element(element(
+                &scene,
+                vec![
+                    Node::Element(element(&near, vec![])),
+                    Node::Element(element(&far, vec![])),
+                ],
+            ))],
+        ))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(wrapper.clone()),
+            2 => Some(scene.clone()),
+            3 => Some(near.clone()),
+            4 => Some(far.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    assert_eq!(r.image.pixel(40, 40), Some([255, 0, 0, 255]));
+    Ok(())
+}
+
+#[test]
+fn layout_containment_alone_does_not_flatten_preserve_3d() -> TestResult {
+    for (value, expected) in [("layout", [255, 0, 0, 255]), ("paint", [0, 0, 255, 255])] {
+        let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+        let scene = styles(&[
+            ("display", "block"),
+            ("width", "80px"),
+            ("height", "80px"),
+            ("position", "relative"),
+            ("transform-style", "preserve-3d"),
+            ("contain", value),
+        ]);
+        let face = |color: &str, depth: &str| {
+            styles(&[
+                ("display", "block"),
+                ("position", "absolute"),
+                ("left", "20px"),
+                ("top", "20px"),
+                ("width", "40px"),
+                ("height", "40px"),
+                ("background-color", color),
+                ("transform", depth),
+            ])
+        };
+        let near = face("rgb(255, 0, 0)", "translateZ(30px)");
+        let far = face("rgb(0, 0, 255)", "translateZ(-30px)");
+        let r = render_doc(
+            80,
+            80,
+            LinearColor::WHITE,
+            &root,
+            vec![Node::Element(element(
+                &scene,
+                vec![
+                    Node::Element(element(&near, vec![])),
+                    Node::Element(element(&far, vec![])),
+                ],
+            ))],
+            |idx| match idx {
+                0 => Some(root.clone()),
+                1 => Some(scene.clone()),
+                2 => Some(near.clone()),
+                3 => Some(far.clone()),
+                _ => None,
+            },
+            None,
+        )?;
+        assert_eq!(r.image.pixel(40, 40), Some(expected), "contain: {value}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plane_behind_its_preserve_3d_parent_is_hidden_by_it() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+    let scene = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("position", "relative"),
+        ("transform-style", "preserve-3d"),
+        ("background-color", "rgb(0, 128, 0)"),
+    ]);
+    let behind = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "20px"),
+        ("top", "20px"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("background-color", "rgb(255, 0, 0)"),
+        ("transform", "translateZ(-30px)"),
+    ]);
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(
+            &scene,
+            vec![Node::Element(element(&behind, vec![]))],
+        ))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(scene.clone()),
+            2 => Some(behind.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    assert_eq!(r.image.pixel(40, 40), Some([0, 128, 0, 255]));
+    Ok(())
+}
+
+#[test]
+fn a_group_in_a_3d_context_stays_one_plane_when_another_crosses_it() -> TestResult {
+    let root = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let scene = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "100px"),
+        ("position", "relative"),
+        ("transform-style", "preserve-3d"),
+    ]);
+    let plane = |extra: &[(&str, &str)]| {
+        let mut pairs = vec![
+            ("display", "block"),
+            ("position", "absolute"),
+            ("left", "20px"),
+            ("top", "20px"),
+            ("width", "60px"),
+            ("height", "60px"),
+        ];
+        pairs.extend_from_slice(extra);
+        styles(&pairs)
+    };
+    let group = plane(&[("opacity", "0.5"), ("background-color", "rgb(0, 0, 255)")]);
+    let inner = styles(&[
+        ("display", "block"),
+        ("width", "60px"),
+        ("height", "30px"),
+        ("background-color", "rgb(0, 255, 0)"),
+    ]);
+    let crossing = plane(&[
+        ("background-color", "rgb(255, 0, 0)"),
+        ("transform", "rotateY(60deg)"),
+    ]);
+    let r = render_doc(
+        100,
+        100,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(
+            &scene,
+            vec![
+                Node::Element(element(&crossing, vec![])),
+                Node::Element(element(
+                    &group,
+                    vec![Node::Element(element(&inner, vec![]))],
+                )),
+            ],
+        ))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(scene.clone()),
+            2 => Some(crossing.clone()),
+            3 => Some(group.clone()),
+            4 => Some(inner.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    // Left of the crossing line the red plane is behind the translucent group.
+    let pixel = r.image.pixel(32, 60).ok_or("missing pixel")?;
+    assert!(pixel[2] > pixel[0], "{pixel:?}");
+    Ok(())
+}
+
+#[test]
+fn a_filter_under_a_3d_transform_works_in_the_elements_own_plane() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "100px"), ("height", "80px")]);
+    let turned = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "20px"),
+        ("top", "20px"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("background-color", "rgb(0, 128, 0)"),
+        ("filter", "drop-shadow(45px 0px 0px rgb(255, 0, 0))"),
+        ("transform", "perspective(300px) rotateY(60deg)"),
+    ]);
+    let r = render_doc(
+        100,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(&turned, vec![]))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(turned.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    // The source of a lone shadow is painted exactly as without the filter.
+    let plain = turned.clone();
+    let mut unfiltered = plain.properties.clone();
+    unfiltered.remove("filter");
+    let plain = ComputedStyle {
+        properties: unfiltered,
+        ..plain
+    };
+    let bare = render_doc(
+        100,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(&plain, vec![]))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(plain.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    let drawn = bare
+        .image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(r.image.pixels.as_chunks::<4>().0)
+        .filter(|(bare, _)| bare[1] < 250 || bare[0] < 250);
+    for (bare, filtered) in drawn {
+        assert_eq!(bare, filtered);
+    }
+    // The half-width plane spans 30..50 on screen, and its shadow, 40px away in
+    // the plane, lands 20px further right.
+    assert_eq!(r.image.pixel(40, 40), Some([0, 128, 0, 255]));
+    assert_eq!(r.image.pixel(60, 40), Some([255, 0, 0, 255]));
+    assert_eq!(r.image.pixel(80, 40), Some([255, 255, 255, 255]));
+    Ok(())
+}
+
+#[test]
+fn a_translucent_3d_element_still_filters_its_backdrop() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+    let base = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("background-color", "rgb(255, 0, 0)"),
+    ]);
+    let glass = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "20px"),
+        ("top", "20px"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("opacity", "0.99"),
+        ("background-color", "rgba(0, 0, 0, 0.01)"),
+        // The blur gives the element a surface of its own.
+        ("filter", "blur(0.2px)"),
+        ("backdrop-filter", "invert(1)"),
+        ("transform", "rotateY(20deg)"),
+    ]);
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![
+            Node::Element(element(&base, vec![])),
+            Node::Element(element(&glass, vec![])),
+        ],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(base.clone()),
+            2 => Some(glass.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    let [red, green, blue, _] = r.image.pixel(40, 40).ok_or("missing pixel")?;
+    assert!(
+        red < 40 && green > 200 && blue > 200,
+        "{red} {green} {blue}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_plain_child_of_a_3d_context_flattens_its_own_descendants() -> TestResult {
+    let root = styles(&[("display", "block"), ("width", "80px"), ("height", "80px")]);
+    let scene = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "80px"),
+        ("position", "relative"),
+        ("transform-style", "preserve-3d"),
+    ]);
+    let plain = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("width", "80px"),
+        ("height", "80px"),
+    ]);
+    let square = |color: &str, depth: &str| {
+        styles(&[
+            ("display", "block"),
+            ("position", "absolute"),
+            ("left", "20px"),
+            ("top", "20px"),
+            ("width", "40px"),
+            ("height", "40px"),
+            ("background-color", color),
+            ("transform", depth),
+        ])
+    };
+    // Nearer than the sibling, but inside a flat child at depth zero.
+    let deep = square("rgb(255, 0, 0)", "translateZ(50px)");
+    let sibling = square("rgb(0, 0, 255)", "translateZ(20px)");
+    let r = render_doc(
+        80,
+        80,
+        LinearColor::WHITE,
+        &root,
+        vec![Node::Element(element(
+            &scene,
+            vec![
+                Node::Element(element(&plain, vec![Node::Element(element(&deep, vec![]))])),
+                Node::Element(element(&sibling, vec![])),
+            ],
+        ))],
+        |idx| match idx {
+            0 => Some(root.clone()),
+            1 => Some(scene.clone()),
+            2 => Some(plain.clone()),
+            3 => Some(deep.clone()),
+            4 => Some(sibling.clone()),
+            _ => None,
+        },
+        None,
+    )?;
+    assert_eq!(r.image.pixel(40, 40), Some([0, 0, 255, 255]));
     Ok(())
 }

@@ -347,3 +347,23 @@ fn a_builtin_that_moves_its_callee_keeps_the_callback_error() -> TestResult {
     );
     Ok(())
 }
+
+/// Automation clients send argument values as literals nested a few dozen
+/// levels. That is shallow source, so it has to evaluate even on a thread
+/// that was never declared and gets only the smallest stack budget.
+#[test]
+fn a_literal_nested_thirty_levels_evaluates() -> TestResult {
+    let literal = format!(
+        "{}1{}",
+        r#"{"o":[{"k":"a","v":"#.repeat(10),
+        "}]}".repeat(10)
+    );
+    let source = format!(
+        "(function (value) {{
+             for (var i = 0; i < 10; i++) value = value.o[0].v;
+             return value;
+         }}).apply(undefined, [{literal}])"
+    );
+    assert_eq!(eval(&source)?, "1");
+    Ok(())
+}

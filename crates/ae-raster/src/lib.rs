@@ -16,6 +16,7 @@ use std::fmt;
 
 pub mod color;
 pub mod cpu;
+pub mod decoration;
 pub mod geometry;
 pub mod glyph;
 pub mod gpu;
@@ -28,6 +29,9 @@ pub use cpu::{
     PixelFormat, Rgba8Premul, RgbaF16, SimdBackend, SrgbSpriteSurface,
     composite_srgb_sprite_over_bg,
 };
+pub use decoration::{
+    LineGeometry, LinePaint, LinePosition, LineSet, LineSpan, LineStroke, LineStyle,
+};
 pub use geometry::{AffineTransform, Point, Rect, Size};
 pub use glyph::{
     FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, SyntheticStyle, rasterize_outline,
@@ -37,7 +41,7 @@ pub use gpu::HybridRasterizer;
 pub use path::{FillRule, LineSegment, Path, PathBuilder, PathCommand};
 pub use scene::{
     BlendMode, DisplayCommand, DisplayScene, GlyphPlacement, GradientKind, GradientSpace,
-    GradientStop, Image, LayerFilter, LinearGradient,
+    GradientStop, Image, LayerFilter, LinearGradient, Projection,
 };
 
 /// Errors returned by validation, path processing, CPU rasterization, or GPU execution.

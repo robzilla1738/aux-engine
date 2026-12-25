@@ -85,11 +85,15 @@ mod marker;
 mod mask;
 mod shadow;
 mod svg;
+pub(super) mod svg_dash;
+mod svg_filter;
 #[cfg(test)]
 mod tests;
 
 pub(super) use mask::build_group_mask;
-pub use svg::rasterize_svg_draws;
+pub use svg::{rasterize_svg_draws, rasterize_svg_draws_with_images};
+pub use svg_filter::FilteredContent;
+pub(crate) use svg_filter::{FilterPass, lower_filtered, lower_filtered_local};
 
 use std::collections::HashSet;
 
@@ -174,9 +178,14 @@ pub(super) struct SharedGridLines {
 
 impl SharedGridLines {
     pub(super) fn collect(table: &Fragment) -> Self {
-        let boxes = table
-            .children
-            .iter()
+        let rows = table.children.iter().flat_map(|child| {
+            if matches!(child.kind, FragmentKind::TableRowGroup) {
+                child.children.iter()
+            } else {
+                std::slice::from_ref(child).iter()
+            }
+        });
+        let boxes = rows
             .filter(|row| matches!(row.kind, FragmentKind::TableRow))
             .flat_map(|row| std::iter::once(row).chain(&row.children))
             .filter_map(|fragment| BoxRect::from_physical(fragment.rect))
@@ -262,7 +271,10 @@ pub(super) fn emit_box(
     });
     let rect = fieldset.map_or(rect, |(border, _)| border);
     let rect = match (&fragment.kind, grid) {
-        (FragmentKind::TableRow | FragmentKind::TableCell, Some(lines)) => lines.align(rect),
+        (
+            FragmentKind::TableRowGroup | FragmentKind::TableRow | FragmentKind::TableCell,
+            Some(lines),
+        ) => lines.align(rect),
         _ => rect,
     };
     let corners = resolve_corners(computed, rect, diagnostics);
@@ -388,6 +400,7 @@ pub(super) fn emit_box(
                 corners,
                 draws,
                 slot,
+                images,
                 paint.text,
                 diagnostics,
                 items,

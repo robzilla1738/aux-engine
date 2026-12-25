@@ -155,7 +155,7 @@ mod tests {
             self.downloads.insert_ready(
                 URL.to_owned(),
                 Some("font/ttf".to_owned()),
-                std::fs::read(ahem)?,
+                std::fs::read(ahem)?.into(),
                 URL.to_owned(),
             );
             self.cache.invalidate_for_resource_arrival(

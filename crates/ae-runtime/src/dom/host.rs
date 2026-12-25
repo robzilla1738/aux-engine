@@ -1,12 +1,12 @@
 use super::{
     AdoptedSheetMap, AnimationLayoutImpact, Arc, CDATA_NODE, DOCUMENT_FRAGMENT_NODE,
     DOCUMENT_SHIFT, Document, DocumentMeta, DocumentRef, DocumentView, DomError, DomHostError,
-    ELEMENT_NODE, FIELD_MASK, GENERATION_SHIFT, HTML_NAMESPACE_URI, LISTED_FORM_ASSOCIATED,
-    LayoutCacheKey, LiveRangeId, MAX_DOCUMENTS, Namespace, NodeSlot, ObserverId, OfflineView,
-    PARSERERROR_NAMESPACE, Rc, Ref, RefCell, RuntimeDomHost, ShadowRootMode, SharedDocuments,
-    SharedDocumentsRef, SlotAssignmentMode, StyleInvalidation, StyledLayout, TEXT_NODE,
-    XMLNS_NAMESPACE, XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser, hit_test, selectors,
-    stylesheets,
+    ELEMENT_NODE, FIELD_MASK, GENERATION_SHIFT, HTML_NAMESPACE_URI, HitScene,
+    LISTED_FORM_ASSOCIATED, LayoutCacheKey, LiveRangeId, MAX_DOCUMENTS, Namespace, NodeSlot,
+    ObserverId, OfflineView, PARSERERROR_NAMESPACE, Rc, Ref, RefCell, RuntimeDomHost,
+    ShadowRootMode, SharedDocuments, SharedDocumentsRef, SlotAssignmentMode, StyleInvalidation,
+    StyledLayout, TEXT_NODE, XMLNS_NAMESPACE, XmlDocument, XmlEvent, XmlName, XmlNodeKind,
+    XmlParser, hit_test, paint_scene, selectors, stylesheets,
 };
 
 pub(crate) fn primary_cssom_state(
@@ -66,6 +66,8 @@ impl RuntimeDomHost {
             pending_deltas: Vec::new(),
             paint_epoch: 0,
             cached_layout: None,
+            cached_hit_scene: None,
+            nested_layouts: std::collections::HashMap::new(),
             layout_anim_impact: None,
             cached_styles: None,
             cached_cssom_styles: None,
@@ -407,6 +409,8 @@ impl RuntimeDomHost {
             pending_deltas: Vec::new(),
             paint_epoch: 0,
             cached_layout: None,
+            cached_hit_scene: None,
+            nested_layouts: std::collections::HashMap::new(),
             layout_anim_impact: None,
             cached_styles: None,
             cached_cssom_styles: None,
@@ -863,6 +867,124 @@ impl RuntimeDomHost {
             shared.cached_layout = Some((key, Arc::clone(&built)));
         }
         Ok(built)
+    }
+
+    /// The viewport of the nested document `index`: the content box of the
+    /// element showing it. `None` for a document nothing renders (parsed or
+    /// detached documents, and frames without a box).
+    ///
+    /// Spec: WHATWG HTML §15.4.1 — a nested browsing context's viewport is
+    /// its container's content box.
+    pub(super) fn nested_viewport(&self, index: usize) -> Result<Option<(f64, f64)>, DomHostError> {
+        let host = self.shared.try_borrow().ok().and_then(|shared| {
+            shared
+                .nested
+                .iter()
+                .find(|(_, (_, child))| *child == index)
+                .map(|(&(_, host), _)| host)
+        });
+        let Some(host) = host else {
+            return Ok(None);
+        };
+        let (overrides, adopted) = self.cssom_state_for_doc(0)?;
+        let viewport = self.view().viewport();
+        self.read_host_at(0, |document| {
+            let cached = self.cached_layout(document, &overrides, &adopted)?;
+            let sizes = paint_scene::frame_content_sizes(&cached.0, &cached.1, viewport, |slot| {
+                slot == host
+            });
+            Ok(sizes.first().map(|&(_, width, height)| (width, height)))
+        })
+    }
+
+    /// The layout of the nested document `index` in its own `viewport`, kept
+    /// until the document, the containing page or the style inputs change.
+    pub(super) fn cached_nested_layout(
+        &self,
+        index: usize,
+        viewport: (f64, f64),
+    ) -> Result<Arc<StyledLayout>, DomHostError> {
+        let document = self.document_at(index)?;
+        let changed = {
+            let mut document = document
+                .try_borrow_mut()
+                .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+            // The nested document's own delta log tells when it changed.
+            let recorded = document.delta_recording();
+            document.set_delta_recording(true);
+            !recorded
+                || document
+                    .take_deltas()
+                    .iter()
+                    .any(ae_dom::DomDelta::invalidates_layout)
+        };
+        let document = document
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        let key = {
+            let shared = self
+                .shared
+                .try_borrow()
+                .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+            let clock = (document.has_active_transitions() || document.has_active_css_animations())
+                .then(|| document.transition_time_ms().to_bits());
+            (
+                shared.delta_seq,
+                self.style.epoch(),
+                clock,
+                viewport.0.to_bits(),
+                viewport.1.to_bits(),
+            )
+        };
+        if !changed
+            && let Ok(shared) = self.shared.try_borrow()
+            && let Some((cached_key, cached)) = shared.nested_layouts.get(&index)
+            && *cached_key == key
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        let (styles, fragment) = self
+            .view()
+            .layout_in_viewport(&document, viewport, &overrides, &adopted)?;
+        let built = Arc::new((Arc::new(styles), fragment));
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            shared
+                .nested_layouts
+                .insert(index, (key, Arc::clone(&built)));
+        }
+        Ok(built)
+    }
+
+    /// The primary document's hit-test boxes, in viewport coordinates.
+    pub(super) fn cached_hit_scene(
+        &self,
+        document: &Document,
+        overrides: &std::collections::HashMap<NodeSlot, String>,
+        adopted: &hit_test::AdoptedSheetMap,
+    ) -> Result<Arc<ae_paint::HitTestScene>, DomHostError> {
+        let layout = self.cached_layout(document, overrides, adopted)?;
+        let scroll = document.scroll_offset();
+        if let Ok(shared) = self.shared.try_borrow()
+            && let Some(cached) = &shared.cached_hit_scene
+            && cached.layout.as_ptr() == Arc::as_ptr(&layout)
+            && cached.scroll == scroll
+            && cached.element_scrolls == *document.element_scroll_offsets()
+        {
+            return Ok(Arc::clone(&cached.scene));
+        }
+        let scene = Arc::new(
+            paint_scene::hit_test_scene(document, &layout.0, &layout.1).map_err(dom_host_error)?,
+        );
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            shared.cached_hit_scene = Some(HitScene {
+                layout: Arc::downgrade(&layout),
+                scroll,
+                element_scrolls: document.element_scroll_offsets().clone(),
+                scene: Arc::clone(&scene),
+            });
+        }
+        Ok(scene)
     }
 
     /// Whether the last style read of this document still holds: one of the

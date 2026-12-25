@@ -76,7 +76,7 @@ use ae_base::NodeSlot;
 use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_raster::{AffineTransform, Point, Rect};
 use ae_style::ComputedStyle;
-use ae_style::computed::PropertyValue;
+use ae_style::computed::{BoxPseudo, PropertyValue};
 
 use crate::display::{
     DisplayItem, DisplayItemKind, DisplayList, HitTestRegion, HitTestScene, PaintPropertyTrees,
@@ -85,9 +85,11 @@ use crate::display::{
 use crate::properties::{ClipNodeId, EffectNodeId, TransformNodeId};
 
 mod box_decoration;
+pub mod decorators;
 pub mod effects;
 
-pub use box_decoration::rasterize_svg_draws;
+pub(crate) use box_decoration::{FilterPass, lower_filtered, lower_filtered_local};
+pub use box_decoration::{FilteredContent, rasterize_svg_draws, rasterize_svg_draws_with_images};
 pub mod text;
 
 /// Computed styles keyed by fragment identity.
@@ -149,6 +151,8 @@ pub struct BuildDiagnostics {
     pub image_items: usize,
     /// Pixels allocated for SVG gradient and lighting surfaces.
     pub svg_surface_pixels: usize,
+    /// Path commands, gradient stops, and dash entries SVG content has emitted.
+    pub svg_output: usize,
     /// SVG effects whose surfaces exceeded the display-list raster budget.
     pub unsupported_svg_surfaces: usize,
     /// Image references that could not be painted (missing pixels, bad URL,
@@ -194,6 +198,8 @@ pub struct DisplayListBuilder<'a> {
     /// Per-element scroll offsets (`(scrollLeft, scrollTop)` in CSS pixels) for
     /// nested `overflow: hidden | scroll | auto` containers.
     element_scroll_offsets: HashMap<NodeSlot, Point>,
+    /// Ancestor boxes whose text decorations reach each text fragment.
+    decorators: decorators::TextDecorators,
     /// Flattened CSS 2.2 Appendix E hit-test regions from the most recent `build`.
     hit_regions: Vec<HitTestRegion>,
     /// Nested scrollable containers recorded during the most recent `build`.
@@ -218,6 +224,7 @@ impl<'a> DisplayListBuilder<'a> {
             force_property_nodes: HashSet::new(),
             animated_handles: HashMap::new(),
             element_scroll_offsets: HashMap::new(),
+            decorators: decorators::TextDecorators::default(),
             hit_regions: Vec::new(),
             scroll_containers: Vec::new(),
             dom_parents: std::collections::HashMap::new(),
@@ -249,6 +256,7 @@ impl<'a> DisplayListBuilder<'a> {
             force_property_nodes: HashSet::new(),
             animated_handles: HashMap::new(),
             element_scroll_offsets: HashMap::new(),
+            decorators: decorators::TextDecorators::default(),
             hit_regions: Vec::new(),
             scroll_containers: Vec::new(),
             dom_parents: std::collections::HashMap::new(),
@@ -289,6 +297,14 @@ impl<'a> DisplayListBuilder<'a> {
     pub fn set_selected_fragments(&mut self, slots: impl IntoIterator<Item = NodeSlot>) {
         self.selection.clear();
         self.selection.extend(slots);
+    }
+
+    /// Supplies the ancestor boxes whose text decorations reach each text
+    /// fragment. Without them a run has only the lines of its own style.
+    ///
+    /// Spec: CSS Text Decoration 4 §2.1.
+    pub fn set_text_decorators(&mut self, decorators: decorators::TextDecorators) {
+        self.decorators = decorators;
     }
 
     /// Records DOM preorder so positioned boxes paint in tree order.
@@ -396,6 +412,9 @@ impl<'a> DisplayListBuilder<'a> {
             text_clip_layers: None,
             current_box_origin: None,
             inline_line_spans,
+            decorators: &self.decorators,
+            ancestor_lines: HashMap::new(),
+            shared_lines: text::SharedLines::default(),
             current_line: None,
             next_line: 0,
         };
@@ -594,9 +613,10 @@ struct Recorder<'a> {
     contexts: Vec<StackingContext>,
     /// Arena of non-SC positioned layers (`z-index: auto`).
     positioned_layers: Vec<PositionedLayer>,
-    /// Maps `(enclosing_sc, parent_effect, element_dom_slot)` to the shared
-    /// stacking context and effect property context for split inline effects.
-    inline_effects: HashMap<(usize, EffectNodeId, NodeSlot), InlineEffectEntry>,
+    /// Maps `(enclosing_sc, parent_effect, element_dom_slot, currentcolor)` to
+    /// the shared stacking context and effect property context for split inline
+    /// effects.
+    inline_effects: HashMap<(usize, EffectNodeId, NodeSlot, [u8; 4]), InlineEffectEntry>,
     /// Active stacking context for the fragment currently being walked.
     active_sc: usize,
     /// CSS 2.2 Appendix E phase of the fragment currently being walked.
@@ -634,8 +654,15 @@ struct Recorder<'a> {
     /// First and last line-box indices spanned by each inline element origin,
     /// used for `box-decoration-break: slice` (CSS Fragmentation 3 §5).
     inline_line_spans: HashMap<(NodeSlot, Option<ae_style::computed::BoxPseudo>), (u32, u32)>,
-    /// Active enclosing `FragmentKind::Line` pre-order index during `walk`.
-    current_line: Option<u32>,
+    /// See [`DisplayListBuilder::set_text_decorators`].
+    decorators: &'a decorators::TextDecorators,
+    /// Resolved ancestor lines, built once per chain of decorating boxes.
+    ancestor_lines: HashMap<decorators::LineKey, Arc<[text::TextDecoration]>>,
+    /// The lists themselves, shared by chains that draw alike.
+    shared_lines: text::SharedLines,
+    /// Pre-order index and baseline of the enclosing `FragmentKind::Line`
+    /// during `walk`.
+    current_line: Option<(u32, f32)>,
     /// Next `FragmentKind::Line` pre-order index to assign during `walk`.
     next_line: u32,
 }
@@ -691,7 +718,7 @@ impl Recorder<'_> {
                 saved_phase: NormalPaintPhase,
                 saved_text_clip: Option<std::sync::Arc<Vec<DisplayItemKind>>>,
                 saved_box_origin: Option<(NodeSlot, Option<ae_style::computed::BoxPseudo>)>,
-                saved_line: Option<u32>,
+                saved_line: Option<(u32, f32)>,
                 popped_grid: bool,
             },
         }
@@ -800,18 +827,25 @@ impl Recorder<'_> {
                     if matches!(fragment.kind, FragmentKind::Line) {
                         let line_id = self.next_line;
                         self.next_line = self.next_line.saturating_add(1);
-                        self.current_line = Some(line_id);
+                        let baseline = fragment.rect.y + fragment.line_ascent();
+                        self.current_line =
+                            text::narrow(baseline).map(|baseline| (line_id, baseline));
                     }
                     let mut children_context = context;
                     let mut children_suppressed = suppressed;
                     let mut child_scroll_container = active_scroll_container;
 
-                    if matches!(fragment.kind, FragmentKind::Effect)
-                        && let Some(style) = style
+                    if matches!(
+                        fragment.kind,
+                        FragmentKind::Effect | FragmentKind::InlineBoundary
+                    ) && let Some(style) = style
                     {
-                        let cache_key = fragment
-                            .node
-                            .map(|node| (self.active_sc, context.effect, node));
+                        // `::first-line` can give one line's fragment of the
+                        // box another `currentcolor`, so it is part of the key.
+                        let cache_key = fragment.node.map(|node| {
+                            let color = style.current_color().to_u8_rgba();
+                            (self.active_sc, context.effect, node, color)
+                        });
                         if let Some(entry) =
                             cache_key.and_then(|key| self.inline_effects.get(&key).copied())
                         {
@@ -910,7 +944,8 @@ impl Recorder<'_> {
                             })
                             .or_else(|| paint_rect(fragment.rect));
                         if !children_suppressed
-                            && fragment.box_pseudo.is_none()
+                            && matches!(fragment.kind, FragmentKind::Effect)
+                            && targets_originating_element(fragment)
                             && let Some(dom_node) = fragment.node
                             && let Some(rect) = inline_bounds
                             && !rect.is_empty()
@@ -1019,6 +1054,9 @@ impl Recorder<'_> {
                         {
                             installed.own.effect = eff_id;
                             installed.children.effect = eff_id;
+                            self.properties
+                                .group_spaces
+                                .insert(eff_id, installed.own.transform);
                             self.property_diagnostics.effect_nodes += 1;
                             group_masked = true;
                         }
@@ -1142,7 +1180,7 @@ impl Recorder<'_> {
                             grids.push(box_decoration::SharedGridLines::collect(fragment));
                             (Some(grids.len() - 1), true)
                         }
-                        FragmentKind::TableRow => (grid_idx, false),
+                        FragmentKind::TableRowGroup | FragmentKind::TableRow => (grid_idx, false),
                         _ => (None, false),
                     };
                     let child_is_flex_or_grid_item =
@@ -1175,7 +1213,7 @@ impl Recorder<'_> {
     /// Returns `(is_first_line, is_last_line)` for an inline fragment across
     /// line breaks (`box-decoration-break: slice`, CSS Fragmentation 3 §5).
     fn inline_fragment_edges(&self, fragment: &Fragment) -> (bool, bool) {
-        let Some(line_id) = self.current_line else {
+        let Some((line_id, _)) = self.current_line else {
             return (true, true);
         };
         let Some(node) = fragment.node else {
@@ -1454,6 +1492,13 @@ impl Recorder<'_> {
                         &mut self.items,
                     )
             });
+        let above = self.decorators.key(slot).map(|key| {
+            let (decorators, diagnostics) = (self.decorators, &mut self.text);
+            let shared = &mut self.shared_lines;
+            Arc::clone(self.ancestor_lines.entry(key).or_insert_with(|| {
+                text::ancestor_lines(&decorators.boxes(key), shared, diagnostics)
+            }))
+        });
         text::emit_text(
             fragment,
             slot,
@@ -1461,6 +1506,11 @@ impl Recorder<'_> {
             in_math,
             self.selection.contains(&slot),
             inline_box_painted,
+            text::Ancestry {
+                underline_right: self.decorators.underline_right(slot),
+                lines: above.as_ref(),
+                line_baseline: self.current_line.map(|(_, baseline)| baseline),
+            },
             &mut self.text,
             &mut self.items,
         );
@@ -1504,7 +1554,7 @@ impl Recorder<'_> {
         is_sc_root: bool,
         scroll_container: Option<NodeSlot>,
     ) {
-        if fragment.box_pseudo.is_some() {
+        if !targets_originating_element(fragment) {
             return;
         }
         let Some(dom_node) = fragment.node else {
@@ -1548,7 +1598,7 @@ impl Recorder<'_> {
         context: effects::PropertyContext,
         scroll_container: Option<NodeSlot>,
     ) {
-        if !matches!(fragment.kind, FragmentKind::Text) || fragment.box_pseudo.is_some() {
+        if !matches!(fragment.kind, FragmentKind::Text) || !targets_originating_element(fragment) {
             return;
         }
         let Some(dom_node) = fragment.node else {
@@ -1790,6 +1840,15 @@ fn drain_range<T>(range: Range<usize>, pool: &mut [Option<T>], out: &mut Vec<T>)
     }
 }
 
+/// Whether a hit on `fragment` targets its element. `::before` and `::after`
+/// boxes hit-test as their originating element (CSS Pseudo-Elements 4 §2).
+fn targets_originating_element(fragment: &Fragment) -> bool {
+    matches!(
+        fragment.box_pseudo,
+        None | Some(BoxPseudo::Before | BoxPseudo::After)
+    )
+}
+
 fn is_pointer_events_none(style: &ComputedStyle) -> bool {
     matches!(
         style.get("pointer-events"),
@@ -1957,6 +2016,7 @@ fn is_box(kind: &FragmentKind) -> bool {
         | FragmentKind::Flex
         | FragmentKind::Grid
         | FragmentKind::Table
+        | FragmentKind::TableRowGroup
         | FragmentKind::TableRow
         | FragmentKind::TableCell
         | FragmentKind::Math => true,
@@ -1965,7 +2025,8 @@ fn is_box(kind: &FragmentKind) -> bool {
         | FragmentKind::Text
         | FragmentKind::MathRule
         | FragmentKind::ColumnRule
-        | FragmentKind::Effect => false,
+        | FragmentKind::Effect
+        | FragmentKind::InlineBoundary => false,
     }
 }
 

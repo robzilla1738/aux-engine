@@ -330,6 +330,8 @@ pub struct Realm {
     performance: perf_api::PerformanceClock,
     /// Persistent per-canvas 2D drawing state keyed by canvas element handle.
     canvas2d: std::collections::BTreeMap<u64, canvas2d::Canvas2dState>,
+    /// Persistent per-realm `IndexedDB` partitions, open handles, and FIFO queue.
+    idb: indexeddb::IdbState,
     /// Loop-OSR compiler, counters, and report (SPEC.md §14). Moved into the
     /// interpreter for one epoch and back out, so the report outlives `eval`.
     jit: jit::JitState,
@@ -624,6 +626,7 @@ impl Realm {
             pending_navigation: None,
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
+            idb: indexeddb::IdbState::default(),
             jit: jit::JitState::default(),
             regex_cache: crate::regex_cache::RegexCache::new(),
         })
@@ -719,7 +722,10 @@ impl Realm {
     ///
     /// # Errors
     /// Returns [`VmError::Host`] when platform object installation fails.
-    pub fn install_web_storage(&mut self, host: Box<dyn WebStorageHost>) -> Result<(), VmError> {
+    pub fn install_web_storage(
+        &mut self,
+        mut host: Box<dyn WebStorageHost>,
+    ) -> Result<(), VmError> {
         let already_installed = self
             .heap
             .mutate(|scope| {
@@ -738,6 +744,9 @@ impl Realm {
             self.heap
                 .register_named_root(native::WEB_STORAGE_SESSION_ROOT, &installed.session)
                 .map_err(host_gc)?;
+        }
+        if let Some(databases) = host.indexed_db() {
+            self.idb.install_host(databases);
         }
         self.web_storage_host = Some(host);
         Ok(())
@@ -1327,7 +1336,12 @@ impl Realm {
             link(&mut self.program, compiled)?
         };
         let _run_span = trace_phase::span(TracePhase::ScriptRun);
-        self.with_interp(move |vm| vm.run(main))
+        self.with_interp(move |vm| {
+            let outcome = vm.run(main)?;
+            vm.idb_collect_after_burst()
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            Ok(outcome)
+        })
     }
 
     /// Runs every timer due at or before `now_ms`.
@@ -1424,15 +1438,10 @@ impl Realm {
         let document_ready_state = self.document_ready_state;
         let allow_cross_origin_navigation = self.allow_cross_origin_navigation;
         let mut pending_navigation = self.pending_navigation.take();
-        let gc_epoch = {
-            let stats = self.heap.stats();
-            stats
-                .minor_collections
-                .saturating_add(stats.major_collections)
-                .saturating_add(1)
-        };
+        let gc_epoch = self.heap.relocation_epoch();
         let performance = self.performance.clone();
         let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
+        let mut idb = Some(std::mem::take(&mut self.idb));
         let mut jit = Some(std::mem::take(&mut self.jit));
         let mut regex_cache = Some(std::mem::take(&mut self.regex_cache));
         let packed = self.heap.mutate(|scope| {
@@ -1468,6 +1477,7 @@ impl Realm {
             vm.gc_epoch = gc_epoch;
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
+            vm.idb = idb.take().unwrap_or_default();
             vm.jit = jit.take().unwrap_or_default();
             vm.regex_cache = regex_cache.take().unwrap_or_default();
             if let Some(saved) = page_modules.as_mut() {
@@ -1516,6 +1526,11 @@ impl Realm {
                 }
             }
             let result = run(&mut vm);
+            if matches!(&result, Err(VmError::Host(_))) {
+                vm.idb.cut = true;
+                let _ = vm.idb_checkpoint();
+                let _ = vm.idb_poll();
+            }
             let saved_out: Result<Option<PageModuleState>, VmError> = if preserve_modules {
                 (|| {
                     let mut envs = page_modules.take().map(|s| s.envs).unwrap_or_default();
@@ -1607,6 +1622,7 @@ impl Realm {
                 vm.module_loader.take(),
                 vm.module_byte_loader.take(),
                 vm.canvas2d,
+                vm.idb,
                 vm.jit,
                 vm.regex_cache,
                 vm.last_observer_layout_rev,
@@ -1634,6 +1650,7 @@ impl Realm {
                 loader,
                 byte_loader,
                 canvas2d_out,
+                idb_out,
                 jit,
                 regex_cache_out,
                 last_observer_layout_rev_out,
@@ -1657,6 +1674,7 @@ impl Realm {
                 self.module_loader = loader.or(module_loader);
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
                 self.canvas2d = canvas2d_out;
+                self.idb = idb_out;
                 self.jit = jit;
                 self.regex_cache = regex_cache_out;
                 self.last_observer_layout_rev = last_observer_layout_rev_out;
@@ -1679,6 +1697,7 @@ impl Realm {
                 self.module_loader = module_loader;
                 self.module_byte_loader = module_byte_loader;
                 self.canvas2d = canvas2d.unwrap_or_default();
+                self.idb = idb.unwrap_or_default();
                 self.jit = jit.unwrap_or_default();
                 self.regex_cache = regex_cache.unwrap_or_default();
                 self.pending_navigation = pending_navigation;
@@ -1970,6 +1989,20 @@ impl Realm {
         Ok((finished, stats))
     }
 
+    /// Returns `true` when an eval finished a sweep and left old-space blocks to compact.
+    #[must_use]
+    pub fn is_compaction_pending(&self) -> bool {
+        self.heap.is_compaction_pending()
+    }
+
+    /// Compacts the old-space blocks an eval had to leave in place.
+    ///
+    /// # Errors
+    /// Propagates collector errors.
+    pub fn compact_old_space(&mut self) -> Result<(), VmError> {
+        self.heap.compact_old_space().map(|_| ()).map_err(host_gc)
+    }
+
     /// Returns `true` when a concurrent SATB major cycle is currently active.
     #[must_use]
     pub fn is_marking_active(&self) -> bool {
@@ -1998,6 +2031,13 @@ impl Realm {
     #[must_use]
     pub fn heap_stats(&self) -> ae_gc::GcHeapStats {
         self.heap.stats()
+    }
+
+    /// Turns the collector's check of its remembered set, which reads the whole
+    /// old space before every scavenge, on or off. Debug builds have it on; a
+    /// measurement of what collections cost turns it off.
+    pub const fn set_remembered_set_verification(&mut self, enabled: bool) {
+        self.heap.set_remembered_set_verification(enabled);
     }
 
     /// Cells still allocated.
@@ -2821,6 +2861,11 @@ pub(crate) struct Interp<'gc> {
     /// the owning [`Realm`] on every eval; the source is shared, not restarted.
     pub(crate) performance: perf_api::PerformanceClock,
     pub(crate) canvas2d: std::collections::BTreeMap<u64, canvas2d::Canvas2dState>,
+    pub(crate) idb: indexeddb::IdbState,
+    /// Event-loop tasks page script has queued in this epoch.
+    pub(crate) script_tasks: u64,
+    /// Listener exceptions seen in this epoch.
+    pub(crate) listener_errors: u64,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
     pub(crate) fetch_host: Option<Box<dyn FetchHost>>,
     pub(crate) pending_fetches: fetch_api::PendingFetches,
@@ -2886,9 +2931,9 @@ pub(crate) struct Interp<'gc> {
     pub(crate) interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Counter throttling `eval_deadline` clock reads to once per 4,096 checks.
     pub(crate) deadline_tick: u16,
-    /// Monotonic GC collection generation (`minor_collections + major_collections + 1`)
-    /// used to invalidate object-pointer caches (such as `Map`/`Set` object-key
-    /// hash buckets) lazily after any moving collection.
+    /// The heap's [`ae_gc::GcHeap::relocation_epoch`], refreshed after every
+    /// safepoint. Object-address caches (such as `Map`/`Set` object-key hash
+    /// buckets) are rebuilt lazily when it has moved on.
     pub(crate) gc_epoch: u64,
     /// Optional cooperative wall-clock deadline checked between independent
     /// macrotasks and animation-frame callbacks.
@@ -2969,6 +3014,7 @@ mod safepoint;
 pub(crate) mod window_extra;
 pub(crate) use safepoint::{NativeCell, NativeRoot};
 pub(crate) mod html_globals;
+pub(crate) mod indexeddb;
 mod selection;
 mod shadow;
 pub(crate) mod streams_blob;

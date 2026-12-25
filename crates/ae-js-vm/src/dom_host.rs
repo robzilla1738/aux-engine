@@ -98,6 +98,11 @@ pub trait WebStorageHost {
     fn remove(&mut self, area: WebStorageType, key: &[u16]) -> Result<(), WebStorageHostError>;
     /// Clears the area.
     fn clear(&mut self, area: WebStorageType) -> Result<(), WebStorageHostError>;
+    /// The `IndexedDB` host of the same document, bound to the same storage
+    /// key; `None` where the document may not use storage.
+    fn indexed_db(&mut self) -> Option<Box<dyn crate::IdbHost>> {
+        None
+    }
 }
 
 /// Failure reported by the embedder's DOM implementation.
@@ -2438,6 +2443,16 @@ pub trait DomHost {
         (0.0, 0.0)
     }
 
+    /// The viewport of the document that owns `element`: the frame's content
+    /// box for a nested document (CSSOM View §6, `clientWidth` of the root
+    /// element).
+    ///
+    /// # Errors
+    /// Returns the host's cascade or layout failure.
+    fn element_viewport_size(&mut self, _element: u64) -> Result<(f64, f64), DomHostError> {
+        Ok(self.viewport_size())
+    }
+
     /// Spec: CSSOM §7.2. Resolve the element's current marker image.
     ///
     /// # Errors
@@ -2682,6 +2697,56 @@ pub trait DomHost {
         _index: u32,
     ) -> Result<(f64, f64), DomHostError> {
         Err(DomHostError::NotSupported("no SVG text shaper".to_owned()))
+    }
+
+    /// `SVGSVGElement.setCurrentTime(seconds)`: seeks the SMIL timeline
+    /// (SVG 2, `SVGSVGElement` interface).
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_set_current_time(&mut self, _svg: u64, _seconds: f64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGSVGElement.getCurrentTime()`, in seconds.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_current_time(&mut self, _svg: u64) -> Result<f64, DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGSVGElement.pauseAnimations()` / `unpauseAnimations()`.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_pause_animations(&mut self, _svg: u64, _paused: bool) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGSVGElement.animationsPaused()`.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_animations_paused(&mut self, _svg: u64) -> Result<bool, DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGAnimationElement.beginElementAt(offset)` (SMIL Animation §3.7.1):
+    /// adds a begin instance time at now + `offset_ms`.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_animation_begin(&mut self, _element: u64, _offset_ms: f64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
+    }
+
+    /// `SVGAnimationElement.endElementAt(offset)`.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SMIL timeline.
+    fn svg_animation_end(&mut self, _element: u64, _offset_ms: f64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no SMIL timeline".to_owned()))
     }
 
     /// Updates pointer coordinates for CSS `:hover` hit-testing.

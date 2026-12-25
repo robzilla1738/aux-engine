@@ -79,6 +79,8 @@
 //! so a stale move (the bytecode keeps the base register alive for compound
 //! assignment) does not require an object to cross the integer ABI.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fmt;
 
 use ae_js_bytecode::{ByteFunc, Constant, DECL_CONST, DECL_LET, Op};
@@ -1053,6 +1055,7 @@ pub(crate) fn plan_for(
     // or a value region a later start would find. Keep the first such
     // plan as a fallback and only publish it when nothing better plans.
     let mut undefined_fallback: Option<RegionPlan> = None;
+    let reads = ReadCounts::new();
     for start in 0..func.ops.len() {
         // A negation over a runtime operand has no int32 lowering when the
         // operand is a BigInt or a double, yet it is a single exact operation.
@@ -1095,7 +1098,7 @@ pub(crate) fn plan_for(
         };
         // Prefixes resume before a binding write or argument construction.
         if goal == Goal::AnyResume
-            && let Ok(plan) = prefix(function, func, constants, start)
+            && let Ok(plan) = prefix(function, func, constants, start, &reads)
         {
             return Ok(plan);
         }
@@ -1155,11 +1158,12 @@ pub(crate) fn plan_additional_for(
 ) -> Vec<RegionPlan> {
     let mut spans = occupied.to_vec();
     let mut plans = Vec::new();
+    let reads = ReadCounts::new();
     let overlaps =
         |spans: &[(u32, u32)], s: u32, e: u32| spans.iter().any(|&(os, oe)| s < oe && e > os);
     for start in 0..func.ops.len() {
         let candidate = suffix(function, func, constants, start, Goal::AnyResume)
-            .or_else(|_| prefix(function, func, constants, start));
+            .or_else(|_| prefix(function, func, constants, start, &reads));
         if let Ok(plan) = candidate {
             let s = plan.region.start_pc;
             let e = plan.region.return_pc;
@@ -2292,6 +2296,7 @@ fn prefix(
     func: &ByteFunc,
     constants: &[Constant],
     start: usize,
+    reads: &ReadCounts,
 ) -> Result<RegionPlan, UnsupportedReason> {
     if dead_start(func, start) {
         return Err(UnsupportedReason::NoRegion);
@@ -2402,7 +2407,9 @@ fn prefix(
     let Some(register) = last else {
         return Err(UnsupportedReason::NoRegion);
     };
-    if !computed_output(ops, register) {
+    if !computed_output(ops, register)
+        || !only_live_write(func, constants, start, end, register, reads)
+    {
         return Err(UnsupportedReason::NoRegion);
     }
     // A binding write must consume exactly the value this prefix computed;
@@ -2443,6 +2450,52 @@ fn prefix(
         },
         leaf,
     })
+}
+
+/// How many ops of one function read each register, counted on first use.
+type ReadCounts = OnceCell<HashMap<u32, usize>>;
+
+fn count_reads<'a>(
+    ops: impl IntoIterator<Item = &'a Op>,
+    constants: &[Constant],
+) -> HashMap<u32, usize> {
+    let mut counts = HashMap::new();
+    for register in ops
+        .into_iter()
+        .flat_map(|op| footprint(op, constants).reads)
+    {
+        *counts.entry(register).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Whether `register` is the only register written in `[start, resume)` that
+/// an op outside the run reads. The leaf hands back that one register, so
+/// anything else the interpreter still needs would be lost.
+fn only_live_write(
+    func: &ByteFunc,
+    constants: &[Constant],
+    start: usize,
+    resume: usize,
+    register: u32,
+    reads: &ReadCounts,
+) -> bool {
+    let Some(ops) = func.ops.get(start..resume) else {
+        return false;
+    };
+    let others: Vec<u32> = ops
+        .iter()
+        .flat_map(|op| footprint(op, constants).writes)
+        .filter(|write| *write != register)
+        .collect();
+    if others.is_empty() {
+        return true;
+    }
+    let all = reads.get_or_init(|| count_reads(&func.ops, constants));
+    let inside = count_reads(ops, constants);
+    others
+        .iter()
+        .all(|write| all.get(write) == inside.get(write))
 }
 
 fn prefix_shadows_typed_operator(ops: &[Op]) -> bool {

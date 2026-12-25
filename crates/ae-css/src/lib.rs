@@ -14,6 +14,7 @@ pub mod conditional;
 pub mod contain;
 pub mod counter_style;
 pub mod display;
+pub mod filter;
 pub mod font_face;
 pub mod font_feature_values;
 pub mod media;

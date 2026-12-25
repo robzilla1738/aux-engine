@@ -325,9 +325,8 @@ impl RuntimeDomHost {
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         let viewport = self.view().viewport();
         self.read_host_at(index, |document| {
-            let cached = self.cached_layout(document, &overrides, &adopted)?;
-            let slot =
-                hit_test::element_from_point_in(&cached.0, &cached.1, viewport, document, x, y)?;
+            let scene = self.cached_hit_scene(document, &overrides, &adopted)?;
+            let slot = hit_test::element_from_point_in(&scene, viewport, document, x, y)?;
             Ok(slot.map(|slot| pack_in(index, slot)))
         })
     }
@@ -344,9 +343,8 @@ impl RuntimeDomHost {
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         let viewport = self.view().viewport();
         self.read_host_at(index, |document| {
-            let cached = self.cached_layout(document, &overrides, &adopted)?;
-            let slots =
-                hit_test::elements_from_point_in(&cached.0, &cached.1, viewport, document, x, y)?;
+            let scene = self.cached_hit_scene(document, &overrides, &adopted)?;
+            let slots = hit_test::elements_from_point_in(&scene, viewport, document, x, y)?;
             Ok(slots.into_iter().map(|slot| pack_in(index, slot)).collect())
         })
     }
@@ -492,20 +490,19 @@ impl RuntimeDomHost {
         element: u64,
     ) -> Result<ae_js_vm::LayoutBoxMetrics, DomHostError> {
         let (index, slot) = unpack(element);
-        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
-        let viewport = self.view().viewport();
         if index != 0 {
-            // A nested (`iframe`/`object`) document lays out fresh instead of
-            // through the primary document's layout cache, so its scrollers
-            // report real boxes and `scrollTop` works in every live document
-            // (CSSOM View §6.5).
+            // A nested (`iframe`/`object`) document is measured in its own
+            // viewport; one that nothing renders has no boxes (CSSOM View §6).
+            let Some(viewport) = self.nested_viewport(index)? else {
+                return Ok(ae_js_vm::LayoutBoxMetrics::EMPTY);
+            };
+            let cached = self.cached_nested_layout(index, viewport)?;
             return self.read_host_at(index, |document| {
-                let (styles, fragment, _impact) = self
-                    .view()
-                    .layout_with_cssom_classified(document, &overrides, &adopted)?;
-                hit_test::box_metrics_in(&styles, &fragment, viewport, document, slot)
+                hit_test::box_metrics_in(&cached.0, &cached.1, viewport, document, slot)
             });
         }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        let viewport = self.view().viewport();
         self.read_host_at(index, |document| {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
             hit_test::box_metrics_in(&cached.0, &cached.1, viewport, document, slot)
@@ -733,6 +730,64 @@ impl RuntimeDomHost {
                 .unwrap_or_default())
         })
     }
+    pub(super) fn dh_svg_set_current_time(
+        &mut self,
+        svg: u64,
+        seconds: f64,
+    ) -> Result<(), DomHostError> {
+        let (index, _slot) = unpack(svg);
+        self.read_host_at(index, |doc| {
+            doc.set_smil_time_ms(seconds * 1000.0);
+            Ok(())
+        })
+    }
+
+    pub(super) fn dh_svg_current_time(&mut self, svg: u64) -> Result<f64, DomHostError> {
+        let (index, _slot) = unpack(svg);
+        self.read_host_at(index, |doc| Ok(doc.smil_time_ms() / 1000.0))
+    }
+
+    pub(super) fn dh_svg_pause_animations(
+        &mut self,
+        svg: u64,
+        paused: bool,
+    ) -> Result<(), DomHostError> {
+        let (index, _slot) = unpack(svg);
+        self.read_host_at(index, |doc| {
+            doc.set_smil_paused(paused);
+            Ok(())
+        })
+    }
+
+    pub(super) fn dh_svg_animations_paused(&mut self, svg: u64) -> Result<bool, DomHostError> {
+        let (index, _slot) = unpack(svg);
+        self.read_host_at(index, |doc| Ok(doc.smil_paused()))
+    }
+
+    pub(super) fn dh_svg_animation_begin(
+        &mut self,
+        element: u64,
+        offset_ms: f64,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        self.read_host_at(index, |doc| {
+            doc.add_smil_begin_instant(slot, doc.smil_time_ms() + offset_ms);
+            Ok(())
+        })
+    }
+
+    pub(super) fn dh_svg_animation_end(
+        &mut self,
+        element: u64,
+        offset_ms: f64,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        self.read_host_at(index, |doc| {
+            doc.add_smil_end_instant(slot, doc.smil_time_ms() + offset_ms);
+            Ok(())
+        })
+    }
+
     pub(super) fn dh_svg_text_char_count(&mut self, element: u64) -> Result<u32, DomHostError> {
         let (index, slot) = unpack(element);
         if index != 0 {
@@ -787,10 +842,8 @@ impl RuntimeDomHost {
         let (overrides, adopted) = self.cssom_state_for_doc(0)?;
         let viewport = self.view().viewport();
         let hit = self.read_host_at(0, |doc| {
-            let cached = self.cached_layout(doc, &overrides, &adopted)?;
-            Ok(hit_test::unretargeted_element_from_point_in(
-                &cached.0, &cached.1, viewport, doc, x, y,
-            ))
+            let scene = self.cached_hit_scene(doc, &overrides, &adopted)?;
+            hit_test::unretargeted_element_from_point_in(&scene, viewport, doc, x, y)
         })?;
         let moved = self.with_at_no_layout(0, |doc| {
             let previous = doc.hovered_element().map(|slot| pack_in(0, slot));

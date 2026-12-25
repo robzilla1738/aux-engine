@@ -17,16 +17,18 @@ use std::path::{Path, PathBuf};
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_ipc::{IpcError, RendererChannel};
 use ae_ipc_schema::generated::storage::{
-    BucketId, ClientToStorage, Durability, KvEntry, MAX_ERROR_BYTES, MAX_INLINE_VALUE_BYTES,
-    MAX_SCAN_BATCH, QuotaInfo, StorageErrorCode, StorageReqId, StorageToClient,
-    StoreEndpointHandle, StoreKind, WriteOp, decode_client_to_storage, decode_storage_to_client,
-    encode_client_to_storage, encode_storage_to_client,
+    BucketId, ClientToStorage, Durability, KvEntry, MAX_ERROR_BYTES, MAX_IDB_BATCH_BYTES,
+    MAX_INLINE_VALUE_BYTES, MAX_SCAN_BATCH, QuotaInfo, StorageErrorCode, StorageReqId,
+    StorageToClient, StoreEndpointHandle, StoreKind, WriteOp, decode_client_to_storage,
+    decode_storage_to_client, encode_client_to_storage, encode_storage_to_client,
 };
 use ae_sandbox::{
     SandboxProfile, SandboxScope, SandboxedChild, apply_current_process_sandbox_with_scope,
     run_sandbox_self_test_for, spawn_sandboxed_child_with_scope,
 };
-use ae_storage::{StorageBucketKey, StorageError, StorageService, TxMode, WebStorageArea};
+use ae_storage::{
+    StorageBucketKey, StorageError, StorageService, TxMode, WebStorageArea, idb, idb_wire,
+};
 
 use crate::KernelError;
 
@@ -37,8 +39,9 @@ pub const STORAGE_BOTTLE_QUOTA_ENV: &str = "AE_STORAGE_BOTTLE_QUOTA_BYTES";
 
 /// Maximum UTF-8 bytes allowed in each field of [`StorageScopeHeader`].
 const MAX_SCOPE_PART_BYTES: usize = 1024;
-/// Maximum raw framed storage envelope size accepted on either side.
-const MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
+/// Largest message accepted on either side: a whole value, or a scan of a whole
+/// storage bottle, in as many transport frames as it takes.
+const MAX_ENVELOPE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum logical handle tokens carried alongside one `StorageToClient` reply.
 const MAX_REPLY_HANDLES: usize = 64;
 
@@ -265,6 +268,75 @@ impl StorageProcessClient {
         }
     }
 
+    /// Runs one batch of `IndexedDB` commands for page `page` and returns the
+    /// encoded event batches waiting for it, in order.
+    ///
+    /// # Errors
+    /// As [`Self::idb_step`].
+    pub fn idb_exchange(
+        &mut self,
+        scope: &StorageScopeHeader,
+        page: u64,
+        mut commands: Vec<u8>,
+    ) -> Result<Vec<Vec<u8>>, KernelError> {
+        let mut replies = Vec::new();
+        loop {
+            let (events, more) = self.idb_step(scope, page, std::mem::take(&mut commands))?;
+            replies.push(events);
+            if !more {
+                return Ok(replies);
+            }
+        }
+    }
+
+    /// One round trip of [`Self::idb_exchange`]: one event batch, and whether
+    /// an empty batch of commands would fetch another. A batch of commands is
+    /// never replayed: after a transport failure the outcome is unknown, so the
+    /// child is restarted and the error returned.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on invalid scope, wire error, or child failure.
+    pub fn idb_step(
+        &mut self,
+        scope: &StorageScopeHeader,
+        page: u64,
+        commands: Vec<u8>,
+    ) -> Result<(Vec<u8>, bool), KernelError> {
+        let result = self.idb_round_trip(scope, page, commands);
+        // A broken transport or window leaves the channel out of step: start
+        // over. A request that never reached the child (too large to encode,
+        // or an invalid scope) is rejected before the exchange and must not
+        // restart the shared process.
+        if matches!(result, Err(KernelError::Ipc(_))) {
+            self.restart()?;
+        }
+        result
+    }
+
+    fn idb_round_trip(
+        &mut self,
+        scope: &StorageScopeHeader,
+        page: u64,
+        commands: Vec<u8>,
+    ) -> Result<(Vec<u8>, bool), KernelError> {
+        let req_id = StorageReqId::new(page.max(1))
+            .ok_or(KernelError::ProtocolViolation("invalid page number"))?;
+        let encoded = encode_client_to_storage(ClientToStorage::Idb {
+            req_id,
+            page,
+            batch: commands,
+        })
+        .map_err(|_| KernelError::ProtocolViolation("database batch could not be encoded"))?;
+        let envelope = scope.encode_with_payload(&encoded.bytes)?;
+        match self.exchange(&envelope)? {
+            StorageToClient::IdbEvents { events, more, .. } => Ok((events, more)),
+            StorageToClient::Failed { .. } => {
+                Err(KernelError::ProtocolViolation("IndexedDB batch refused"))
+            }
+            _ => Err(KernelError::ProtocolViolation("unexpected IndexedDB reply")),
+        }
+    }
+
     /// Kills and reaps the child process, releasing its OS handle.
     pub fn shutdown(mut self) {
         self.terminate_child();
@@ -273,9 +345,13 @@ impl StorageProcessClient {
     fn exchange(&mut self, envelope: &[u8]) -> Result<StorageToClient, KernelError> {
         self.child
             .channel
-            .send_raw(envelope)
+            .send_long(envelope, MAX_ENVELOPE_BYTES)
             .map_err(KernelError::Ipc)?;
-        let reply = self.child.channel.recv_raw().map_err(KernelError::Ipc)?;
+        let reply = self
+            .child
+            .channel
+            .recv_long(MAX_ENVELOPE_BYTES, None)
+            .map_err(KernelError::Ipc)?;
         decode_reply(&reply)
     }
 
@@ -328,7 +404,7 @@ fn spawn_ready(
     let _ = spawned
         .channel
         .set_deadline(Some(std::time::Duration::from_secs(30)));
-    let ready = match spawned.channel.recv_raw() {
+    let ready = match spawned.channel.recv_long(MAX_ENVELOPE_BYTES, None) {
         Ok(frame) => frame,
         Err(err) => {
             let _ = spawned.child.kill();
@@ -411,10 +487,11 @@ pub fn run_storage_process() -> Result<(), String> {
         bucket_ids: BTreeMap::new(),
         next_bucket_id: 1,
         next_endpoint: 1,
+        unsent: BTreeMap::new(),
     };
 
     loop {
-        let frame = match channel.recv_raw() {
+        let frame = match channel.recv_long(MAX_ENVELOPE_BYTES, None) {
             Ok(bytes) => bytes,
             Err(IpcError::Closed) => return Ok(()),
             Err(IpcError::Io(err)) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -454,7 +531,7 @@ fn send_reply(channel: &mut RendererChannel, msg: StorageToClient) -> Result<(),
     }
     framed.extend_from_slice(&encoded.bytes);
     channel
-        .send_raw(&framed)
+        .send_long(&framed, MAX_ENVELOPE_BYTES)
         .map_err(|err| format!("storage IPC send: {err}"))
 }
 
@@ -492,6 +569,8 @@ struct StorageServer {
     bucket_ids: BTreeMap<StorageBucketKey, u64>,
     next_bucket_id: u64,
     next_endpoint: u64,
+    /// Events that did not fit in a page's last reply.
+    unsent: BTreeMap<(StorageBucketKey, u64), Vec<idb::Event>>,
 }
 
 impl StorageServer {
@@ -557,6 +636,48 @@ impl StorageServer {
                 req_id,
                 commit_seq: 0,
             },
+            ClientToStorage::Idb {
+                req_id,
+                page,
+                batch,
+            } => self.on_idb(req_id, &key, page, &batch),
+        }
+    }
+
+    fn on_idb(
+        &mut self,
+        req_id: StorageReqId,
+        key: &StorageBucketKey,
+        page: u64,
+        batch: &[u8],
+    ) -> StorageToClient {
+        let commands = if batch.is_empty() {
+            Vec::new()
+        } else {
+            match idb_wire::decode_commands(batch) {
+                Ok(commands) => commands,
+                Err(err) => return fail(req_id, &err),
+            }
+        };
+        let slot = (key.clone(), page);
+        if commands.contains(&idb::Command::Disconnect) {
+            self.unsent.remove(&slot);
+        }
+        let mut events = self.unsent.remove(&slot).unwrap_or_default();
+        // What did not fit last time goes first, and nothing is added to it.
+        if events.is_empty() || !commands.is_empty() {
+            events.extend(self.service.idb_step(key, page, commands).0);
+        }
+        let (bytes, taken) = idb_wire::encode_events_within(&mut events, MAX_IDB_BATCH_BYTES);
+        let rest = events.split_off(taken);
+        let more = !rest.is_empty() || self.service.idb_has_events(page);
+        if !rest.is_empty() {
+            self.unsent.insert(slot, rest);
+        }
+        StorageToClient::IdbEvents {
+            req_id,
+            events: bytes,
+            more,
         }
     }
 
@@ -820,6 +941,7 @@ impl StorageServer {
         };
         let mut entries = Vec::new();
         let mut more = false;
+        let mut batch_bytes = 0_usize;
         for item in items {
             let key_bytes = encode_utf16_le(&item.key);
             if !start_key.is_empty() && key_bytes.as_slice() < start_key {
@@ -828,13 +950,16 @@ impl StorageServer {
             if !end_key.is_empty() && key_bytes.as_slice() >= end_key {
                 continue;
             }
-            if entries.len() >= limit {
+            // A batch stays well inside one message; `done` says whether
+            // anything was left out.
+            if entries.len() >= limit || batch_bytes > MAX_ENVELOPE_BYTES / 2 {
                 more = true;
                 break;
             }
             let val_bytes = encode_utf16_le(&item.value);
             let total_len = val_bytes.len() as u64;
             let is_blob = val_bytes.len() > MAX_INLINE_VALUE_BYTES;
+            batch_bytes = batch_bytes.saturating_add(key_bytes.len() + val_bytes.len());
             entries.push(KvEntry {
                 key: key_bytes,
                 value: if is_blob { Vec::new() } else { val_bytes },
@@ -917,7 +1042,8 @@ const fn request_id_of(msg: &ClientToStorage) -> StorageReqId {
         | ClientToStorage::Scan { req_id, .. }
         | ClientToStorage::GetQuota { req_id }
         | ClientToStorage::Persist { req_id }
-        | ClientToStorage::Credit { req_id, .. } => *req_id,
+        | ClientToStorage::Credit { req_id, .. }
+        | ClientToStorage::Idb { req_id, .. } => *req_id,
     }
 }
 

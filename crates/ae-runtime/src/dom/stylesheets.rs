@@ -59,9 +59,9 @@ use ae_css::stylesheet::Stylesheet;
 use ae_css::tokenizer::Token;
 use ae_dom::{Document, DomError};
 
-use super::HTML_NAMESPACE_URI;
 #[cfg(test)]
 use super::collect_preorder;
+use super::{HTML_NAMESPACE_URI, SVG_NAMESPACE_URI};
 
 /// `Node.ELEMENT_NODE` (WHATWG DOM §4.4).
 #[cfg(test)]
@@ -591,14 +591,25 @@ pub(super) fn sheet_owners(document: &Document, root: NodeSlot) -> Result<Vec<No
     Ok(result)
 }
 
+/// Whether an element of `local_name` in `namespace` can own a style sheet: an
+/// HTML `style` or `link`, or an SVG `style`.
+///
+/// Spec: WHATWG HTML §4.2.4 and §4.2.6, and SVG 2 §6.2 (the SVG `style`
+/// element applies to the whole document it is in).
+fn styles_document(namespace: Option<&str>, local_name: &str) -> bool {
+    match namespace {
+        Some(HTML_NAMESPACE_URI) => matches!(local_name, "style" | "link"),
+        Some(SVG_NAMESPACE_URI) => local_name == "style",
+        _ => false,
+    }
+}
+
 pub(super) fn is_sheet_owner(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
-    if document.node_type(node)? != 1
-        || document.element_namespace_uri(node)? != Some(HTML_NAMESPACE_URI)
-    {
+    if document.node_type(node)? != 1 {
         return Ok(false);
     }
     let name = document.element_local_name(node)?;
-    if !matches!(name, "style" | "link")
+    if !styles_document(document.element_namespace_uri(node)?, name)
         || !document.attribute(node, "type")?.is_none_or(is_css_type)
     {
         return Ok(false);
@@ -756,7 +767,7 @@ pub fn collect_stylesheets_with_overrides(
             return Ok(());
         }
         let namespace = document.element_namespace_uri(node)?;
-        if namespace != Some(HTML_NAMESPACE_URI) {
+        if !styles_document(namespace, local_name) {
             let namespace = namespace.map(str::to_owned);
             collected.inert.push(InertStyle::new(
                 document,
@@ -1792,7 +1803,8 @@ mod tests {
         document.append_child(root, html)?;
         let body = document.create_element("body")?;
         document.append_child(html, body)?;
-        let style = document.create_element_ns_uri(Some("http://www.w3.org/2000/svg"), "style")?;
+        let style =
+            document.create_element_ns_uri(Some("http://www.w3.org/1998/Math/MathML"), "style")?;
         let text = document.create_text("p { color: rgb(1, 2, 3); }")?;
         document.append_child(style, text)?;
         document.append_child(body, style)?;
@@ -1806,9 +1818,26 @@ mod tests {
         assert_eq!(
             collected.inert()[0].reason,
             InertReason::ForeignNamespace {
-                namespace: Some("http://www.w3.org/2000/svg".to_owned())
+                namespace: Some("http://www.w3.org/1998/Math/MathML".to_owned())
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn svg_style_elements_join_the_author_cascade() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let root = document.root();
+        let svg = document.create_element_ns_uri(Some(SVG_NAMESPACE_URI), "svg")?;
+        document.append_child(root, svg)?;
+        let style = document.create_element_ns_uri(Some(SVG_NAMESPACE_URI), "style")?;
+        let text = document.create_text("rect { fill: rgb(1, 2, 3); }")?;
+        document.append_child(style, text)?;
+        document.append_child(svg, style)?;
+
+        let collected = collect_stylesheets(&document, &mut NoLoader)?;
+        assert_eq!(collected.sheets().len(), 1);
+        assert_eq!(collected.inert().len(), 0);
         Ok(())
     }
 

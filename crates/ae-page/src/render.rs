@@ -76,13 +76,13 @@
 //! - `document.currentScript` is the executing element during classic script
 //!   evaluation (parser-inserted or dynamic) and `null` afterwards. A completed
 //!   load fires `load` on the element; an unreadable source fires `error`.
-//! - Before those scripts, again before the load event, and again before
-//!   animation frames, each element `id` is copied onto `window` when that
-//!   property is still free (WHATWG HTML §7.3.3, named access on the `Window`
-//!   object). After the scripts, `window.onload` or a `<body onload>` attribute
-//!   runs, then a `load` event is dispatched. `document.write` during these
-//!   scripts is not implemented. Module graphs, import maps, and an
-//!   out-of-order `async` ready queue are not implemented.
+//! - Live document element ids resolve as `window` named properties during
+//!   classic and dynamic scripts as well as after DOM mutations (WHATWG HTML
+//!   §7.3.3, named access on the `Window` object). After the scripts,
+//!   `window.onload` or a `<body onload>` attribute runs, then a `load` event
+//!   is dispatched. `document.write` during these scripts is not implemented.
+//!   Module graphs, import maps, and an out-of-order `async` ready queue are
+//!   not implemented.
 //!   XHTML documents use the same post-parse script lifecycle; incremental
 //!   parser-blocking execution is not implemented for text/html.
 //! - Linked stylesheets use the file or network loader. Without a loader,
@@ -553,8 +553,9 @@ pub struct LiveFrame {
     pub content_height: f64,
     /// The scroll offset this render used, already clamped to the content.
     pub scroll: (i32, i32),
-    /// Whether any element carried a running CSS animation at this sample, so
-    /// an interactive host knows it must keep presenting frames.
+    /// Whether any element carried a running CSS animation or pending/active
+    /// SMIL animation at this sample, so an interactive host knows it must
+    /// keep presenting frames.
     pub has_active_animations: bool,
 }
 
@@ -577,8 +578,12 @@ pub struct PreparedLiveScene {
     pub scroll: (i32, i32),
     /// Scrollable overflow height in CSS pixels (CSS Overflow 3 §2.2).
     pub scrollable_height: f64,
-    /// Whether any element carries a running CSS animation at this sample.
+    /// Whether any element carries a running CSS animation or SMIL animation
+    /// with pending or active work at this sample.
     pub has_active_animations: bool,
+    /// SMIL timeline instant in milliseconds at which this scene sampled SVG
+    /// animations, so a retained scene can detect an end-crossing frame.
+    pub smil_time_ms: f64,
     /// Whether the document used external stylesheets, images, fonts, or frames.
     pub used_external_resources: bool,
     /// Whether this pass ran the second `@container` cascade/layout pass.
@@ -594,6 +599,7 @@ impl fmt::Debug for PreparedLiveScene {
             .field("scroll", &self.scroll)
             .field("scrollable_height", &self.scrollable_height)
             .field("has_active_animations", &self.has_active_animations)
+            .field("smil_time_ms", &self.smil_time_ms)
             .field("used_external_resources", &self.used_external_resources)
             .field("container_second_pass", &self.container_second_pass)
             .field("resource_revision", &self.resource_revision)
@@ -634,6 +640,9 @@ pub struct LiveRenderCache {
     brokered_fonts: Option<Arc<FontSet>>,
     frames: HashMap<NodeSlot, LoadedFrame>,
     caches: PageRenderCaches,
+    /// Caches for script measurements of nested documents, so laying one out
+    /// never disturbs the containing page's frames and images.
+    nested_caches: PageRenderCaches,
     glyph_text: Option<GlyphText>,
     resource_revision: u64,
     last_resource_signature: Option<u64>,
@@ -680,11 +689,39 @@ impl LiveRenderCache {
     /// child renderers so no filesystem access is required.
     pub fn set_brokered_fonts(&mut self, fonts: Option<Arc<FontSet>>) {
         self.brokered_fonts.clone_from(&fonts);
+        self.nested_caches = PageRenderCaches {
+            brokered_fonts: fonts.clone(),
+            ..PageRenderCaches::default()
+        };
         self.caches.brokered_fonts = fonts;
         self.caches.fonts.set = None;
         self.glyph_text = None;
         self.last_resource_signature = None;
         self.resource_revision = self.resource_revision.wrapping_add(1);
+    }
+
+    /// Lays out a nested document (`iframe`, `object`) in its own `viewport`
+    /// for a script that measures it.
+    ///
+    /// # Errors
+    /// Returns [`RenderError`] if the loader, the cascade or layout fails.
+    pub fn layout_nested_document(
+        &mut self,
+        document: &Document,
+        base: &RenderOptions,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), RenderError> {
+        self.sync_loader(base)?;
+        lay_out_nested(
+            document,
+            base,
+            viewport,
+            (sheet_overrides, adopted_sheets),
+            self.opened.as_mut().and_then(OpenedLoader::as_page),
+            &mut self.nested_caches,
+        )
     }
 
     /// Synchronizes active CSSOM stylesheet rule overrides and
@@ -845,6 +882,9 @@ pub fn render_live_document_view_cached(
             Some(&mut cache.glyph_text),
         )?;
     let _ = cache.update_resource_revision(resource_sig);
+    let smil_pending =
+        ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
+            .map_err(RenderError::Layout)?;
     #[allow(clippy::cast_possible_truncation)]
     let scroll = (
         (-layout_root.x).round() as i32,
@@ -854,7 +894,7 @@ pub fn render_live_document_view_cached(
         image,
         content_height: scrollable_height,
         scroll,
-        has_active_animations: diagnostics.active_animations > 0,
+        has_active_animations: diagnostics.active_animations > 0 || smil_pending,
     })
 }
 
@@ -951,6 +991,33 @@ pub fn layout_live_document_with_cssom(
     Ok((layout.cascade.styles, layout.laid.fragment_tree.root))
 }
 
+/// One nested document laid out in its own viewport, as its frame is painted.
+fn lay_out_nested(
+    document: &Document,
+    base: &RenderOptions,
+    (width, height): (f64, f64),
+    (sheet_overrides, adopted_sheets): (&HashMap<NodeSlot, String>, &AdoptedSheetMap),
+    loader: Option<&mut dyn PageLoader>,
+    caches: &mut PageRenderCaches,
+) -> Result<(StyleMap, Fragment), RenderError> {
+    let mut options = base.clone();
+    // A zero-sized frame still has a layout.
+    options.viewport_width = width.max(f64::MIN_POSITIVE);
+    options.viewport_height = height;
+    caches.cssom_overrides.clone_from(sheet_overrides);
+    caches.adopted_sheets.clone_from(adopted_sheets);
+    let page = layout_page_with_frames(
+        document,
+        &options,
+        loader,
+        &HashMap::new(),
+        caches,
+        false,
+        None,
+    )?;
+    Ok((page.cascade.styles, page.laid.fragment_tree.root))
+}
+
 /// Prepares document-space styles, layout, and paint images using a persistent
 /// [`LiveRenderCache`], enabling interactive renderers to run incremental
 /// dirty-rect diffing and scroll-blitting on external-resource pages.
@@ -965,6 +1032,7 @@ pub fn prepare_live_document_scene(
 ) -> Result<PreparedLiveScene, RenderError> {
     cache.sync_loader(base)?;
     sync_live_frames(document, base, &mut cache.frames)?;
+    let smil_time_ms = document.smil_time_ms();
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
     let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
@@ -980,7 +1048,9 @@ pub fn prepare_live_document_scene(
         container_second_pass,
     } = layout;
     let scrollable_height = laid.fragment_tree.scrollable_overflow_height();
-    let has_active_animations = cascade.styles.has_active_animations();
+    let smil_pending = ae_runtime::dom::svg::has_pending_smil_work(document, smil_time_ms)
+        .map_err(RenderError::Layout)?;
+    let has_active_animations = cascade.styles.has_active_animations() || smil_pending;
     let used_external_resources = font_faces_installed > 0
         || !image_store.paint.by_url.is_empty()
         || !image_store.paint.frames.is_empty()
@@ -990,12 +1060,14 @@ pub fn prepare_live_document_scene(
         &cascade.styles,
         &laid.fragment_tree,
         &fonts,
+        &|href| image_store.paint.svg_image_sizes(href),
     ) {
         Ok(svg) => svg,
         Err(LayoutTreeError::Unsupported { .. }) => ae_runtime::dom::svg::SvgContent::default(),
         Err(err) => return Err(RenderError::Layout(err)),
     };
     image_store.paint.svg = svg.fills;
+    image_store.paint.svg_root_transforms = svg.root_transforms;
     image_store.paint.frames = rasterize_nested_frames(
         &laid.fragment_tree.root,
         &cascade.styles,
@@ -1020,6 +1092,7 @@ pub fn prepare_live_document_scene(
         scroll: scroll.unwrap_or((0, 0)),
         scrollable_height,
         has_active_animations,
+        smil_time_ms,
         used_external_resources,
         container_second_pass,
         resource_revision,
@@ -1055,6 +1128,9 @@ pub fn render_live_document_view(
     // so the narrowing cast is exact. `scrollable_height` carries the CSS
     // Overflow 3 §2.2 scrollable overflow extent even when `html`/`body` has a
     // viewport-clamped height (`height: 100%`).
+    let smil_pending =
+        ae_runtime::dom::svg::has_pending_smil_work(document, document.smil_time_ms())
+            .map_err(RenderError::Layout)?;
     #[allow(clippy::cast_possible_truncation)]
     let scroll = (
         (-layout_root.x).round() as i32,
@@ -1064,7 +1140,7 @@ pub fn render_live_document_view(
         image,
         content_height: scrollable_height,
         scroll,
-        has_active_animations: diagnostics.active_animations > 0,
+        has_active_animations: diagnostics.active_animations > 0 || smil_pending,
     })
 }
 
@@ -1143,6 +1219,8 @@ pub(crate) struct PageView {
     pub(crate) frames: RefCell<HashMap<NodeSlot, LoadedFrame>>,
     pub(crate) caches: RefCell<PageRenderCaches>,
     pub(crate) post_load: RefCell<PostLoadReport>,
+    /// See [`LiveRenderCache`]'s field of the same name.
+    nested_caches: RefCell<PageRenderCaches>,
 }
 impl PageView {
     pub(crate) fn new(options: RenderOptions, opened: OpenedLoader) -> Self {
@@ -1152,6 +1230,7 @@ impl PageView {
             frames: RefCell::new(HashMap::new()),
             caches: RefCell::new(PageRenderCaches::default()),
             post_load: RefCell::new(PostLoadReport::default()),
+            nested_caches: RefCell::new(PageRenderCaches::default()),
         }
     }
 }
@@ -1159,6 +1238,32 @@ impl PageView {
 impl DocumentView for PageView {
     fn viewport(&self) -> (f64, f64) {
         (self.options.viewport_width, self.options.viewport_height)
+    }
+
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
+        let mut opened = self
+            .opened
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        let mut caches = self
+            .nested_caches
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        lay_out_nested(
+            document,
+            &self.options,
+            viewport,
+            (sheet_overrides, adopted_sheets),
+            opened.as_page(),
+            &mut caches,
+        )
+        .map_err(|error| DomHostError::Host(error.to_string()))
     }
 
     fn samples_live_animation_clock(&self) -> bool {
@@ -1492,6 +1597,85 @@ mod tests {
             viewport_width: width,
             ..RenderOptions::default()
         }
+    }
+
+    #[test]
+    fn render_html_window_named_access_covers_canonical_numeric_ids() -> TestResult {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="0">zero</div>
+            <div id="123">one-two-three</div>
+            <div id="4294967294">edge</div>
+            <div id="4294967295">non-index</div>
+            <script>
+              (function () {
+                var ok = window[0] === document.getElementById('0')
+                  && (0 in window)
+                  && window[123] === document.getElementById('123')
+                  && (123 in window)
+                  && window[4294967294] === document.getElementById('4294967294')
+                  && (4294967294 in window)
+                  && window[4294967295] === document.getElementById('4294967295')
+                  && (4294967295 in window)
+                  && window[7] === undefined && !(7 in window);
+                document.getElementById('0').id = 'renamed-zero';
+                ok = ok && window[0] === undefined && !(0 in window)
+                  && window['renamed-zero'] === document.getElementById('renamed-zero');
+                var made = document.createElement('div');
+                made.id = '77';
+                ok = ok && typeof window[77] === 'undefined' && !(77 in window);
+                document.body.appendChild(made);
+                ok = ok && window[77] === made && (77 in window);
+                made.remove();
+                ok = ok && typeof window[77] === 'undefined' && !(77 in window);
+                if (!ok) throw new Error('numeric window named access failed');
+                console.log('numeric-window-named-ok');
+              })();
+            </script>
+        </body></html>"#;
+        let rendered = render_html(html, &options(200.0))?;
+        assert_eq!(
+            rendered.diagnostics.script_errors, 0,
+            "{:?}",
+            rendered.script_error_messages
+        );
+        assert_eq!(rendered.diagnostics.scripts_executed, 1);
+        assert!(
+            rendered
+                .console_messages
+                .iter()
+                .any(|message| message.contains("numeric-window-named-ok")),
+            "{:?}",
+            rendered.console_messages
+        );
+
+        let xhtml = r#"<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<div id="0">zero</div>
+<div id="123">one-two-three</div>
+<script type="text/javascript"><![CDATA[
+if (window[0] !== document.getElementById('0')
+    || window[123] !== document.getElementById('123')
+    || !(123 in window)) {
+  throw new Error('xhtml numeric window named access failed');
+}
+console.log('xhtml-numeric-window-named-ok');
+]]></script>
+</body></html>"#;
+        let xhtml_rendered = render_xhtml(xhtml, &options(200.0))?;
+        assert_eq!(
+            xhtml_rendered.diagnostics.script_errors, 0,
+            "{:?}",
+            xhtml_rendered.script_error_messages
+        );
+        assert!(
+            xhtml_rendered
+                .console_messages
+                .iter()
+                .any(|message| message.contains("xhtml-numeric-window-named-ok")),
+            "{:?}",
+            xhtml_rendered.console_messages
+        );
+        Ok(())
     }
 
     #[test]
@@ -1965,6 +2149,10 @@ mod tests {
             false
         }
 
+        fn same_pixels(&self, other: &Self) -> bool {
+            self.rgba == other.rgba
+        }
+
         /// Contiguous runs of rows with ink in the `x0..x1` column strip.
         fn ink_row_bands(&self, x0: u32, x1: u32) -> Vec<(u32, u32)> {
             let mut bands = Vec::new();
@@ -1993,6 +2181,275 @@ mod tests {
             height: image.height(),
             rgba: image.rgba().to_vec(),
         })
+    }
+
+    /// Renders `body` under `rules` at 200 px with 16/24 text.
+    fn decorated_page(rules: &str, body: &str) -> Result<DecodedImage, Box<dyn Error>> {
+        let html = format!(
+            "<!doctype html><html><head><style>\
+             html, body {{ margin: 0 }}\
+             body {{ font-size: 16px; line-height: 24px; color: black }}\
+             br {{ line-height: 0 }}\
+             {rules}\
+             </style></head><body>{body}</body></html>"
+        );
+        decode(&render_html(&html, &options(200.0))?)
+    }
+
+    /// A page's commands grow with its text runs, not with the boxes decorating
+    /// them or the dashes their lines break into.
+    #[test]
+    fn deeply_nested_decorations_add_no_commands() -> TestResult {
+        let commands = |style: &str, depth: usize| -> Result<usize, Box<dyn Error>> {
+            let html = format!(
+                "<!doctype html><style>u {{ text-decoration-style: {style} }}</style>{}{}{}",
+                "<u>".repeat(depth),
+                "<span>word </span>".repeat(40),
+                "</u>".repeat(depth)
+            );
+            Ok(render_html(&html, &options(200.0))?
+                .diagnostics
+                .scene_commands)
+        };
+        for style in ["solid", "double", "dotted", "wavy"] {
+            let shallow = commands(style, 1)?;
+            // A line command and a glyph command for each word.
+            assert_eq!(shallow, 80, "{style}");
+            assert_eq!(commands(style, 60)?, shallow, "{style}");
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.7 and Appendix B: vertical Japanese is
+    /// underlined on the right unless the page says otherwise, and turned text
+    /// has one under side whatever it says.
+    #[test]
+    fn a_vertical_underline_takes_its_side_from_the_language_and_the_property() -> TestResult {
+        let page = |lang: &str, rules: &str| {
+            decorated_page(
+                &format!("div {{ writing-mode: vertical-rl; height: 80px }} {rules}"),
+                &format!("<div lang=\"{lang}\"><u>MMMM</u></div>"),
+            )
+        };
+        let right = page("en", "u { text-underline-position: right }")?;
+        let left = page("en", "")?;
+        assert!(!right.same_pixels(&left));
+        assert!(page("ja-JP", "")?.same_pixels(&right));
+        assert!(page("zh", "")?.same_pixels(&left));
+        assert!(page("ja", "u { text-underline-position: left }")?.same_pixels(&left));
+        for turned in [
+            "div { writing-mode: sideways-rl }",
+            "div { writing-mode: sideways-lr }",
+            "div { text-orientation: sideways }",
+        ] {
+            assert!(
+                page("ja", turned)?.same_pixels(&page("en", turned)?),
+                "{turned}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Values 4 §6: a zero length needs no unit.
+    #[test]
+    fn a_unitless_zero_underline_offset_keeps_the_underline() -> TestResult {
+        let page = |offset: &str| {
+            decorated_page(
+                &format!("u {{ text-underline-offset: {offset} }}"),
+                "<u>MMMM</u>",
+            )
+        };
+        let unitless = page("0")?;
+        assert!(unitless.same_pixels(&page("0px")?));
+        assert!(!unitless.same_pixels(&decorated_page("", "MMMM")?));
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1 and §5.1.
+    #[test]
+    fn an_ancestors_underline_paints_over_a_descendants_background() -> TestResult {
+        let page = decorated_page(
+            "u { text-decoration-color: rgb(0, 128, 0); text-decoration-thickness: 2px;\
+                 text-underline-offset: 1px }\
+             span { background: red; color: blue }",
+            "<u><span>MMMM</span></u>",
+        )?;
+        // Baseline 16.8 px plus the 1 px offset is rows 18..=19, inside the
+        // span's background.
+        assert_eq!(page.pixel(9, 18), [0, 128, 0, 255]);
+        assert_eq!(page.pixel(9, 5), [255, 0, 0, 255]);
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2: the decorating box keeps the position of
+    /// its line, and each ancestor contributes its own.
+    #[test]
+    fn descendants_do_not_move_or_replace_an_ancestors_lines() -> TestResult {
+        let geometry = "text-decoration-thickness: 2px; text-underline-offset: 3px;";
+        let rules = format!(
+            "p {{ margin: 0; text-decoration: underline; {geometry} }}\
+             s {{ text-decoration-color: rgb(0, 128, 0); text-decoration-thickness: 2px }}\
+             i {{ font-style: normal; vertical-align: super; font-size: 8px }}"
+        );
+        let page = decorated_page(&rules, "<p><s><i>MMMM</i></s></p>")?;
+        assert_eq!(page.pixel(2, 20), [0, 0, 0, 255], "the block's underline");
+        // The `s` box sits on the line's baseline, though its text is raised.
+        assert!(
+            (10..13).any(|y| page.pixel(2, y) == [0, 128, 0, 255]),
+            "the line-through stays half an ascent above the line's baseline"
+        );
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1 and CSS Lists 3 §3.3: an inside marker
+    /// is decorated with its list item's content, an outside one is not.
+    #[test]
+    fn inside_markers_are_decorated_and_outside_markers_are_not() -> TestResult {
+        for (position, decorated) in [("inside", true), ("outside", false)] {
+            let rules = format!(
+                "ul {{ margin: 0; padding-left: 40px; list-style-position: {position} }}\
+                 li {{ list-style-type: \"M \" }}"
+            );
+            let body = "<ul><li></li></ul>";
+            let plain = decorated_page(&rules, body)?;
+            let underlined = decorated_page(
+                &format!("{rules} ul {{ text-decoration: underline }}"),
+                body,
+            )?;
+            assert_ne!(plain.same_pixels(&underlined), decorated, "{position}");
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1: a block's decorations reach text
+    /// through an anonymous inline box, placed with the text's block's font.
+    #[test]
+    fn a_blocks_underline_is_placed_with_the_font_of_the_lines_block() -> TestResult {
+        let body = "<div><p>MMMM</p></div>";
+        let rules = "div { font-size: 64px } p { font-size: 16px; margin: 0 }";
+        let outer = decorated_page(
+            &format!("{rules} div {{ text-decoration: underline }}"),
+            body,
+        )?;
+        let inner = decorated_page(&format!("{rules} p {{ text-decoration: underline }}"), body)?;
+        assert!(outer.same_pixels(&inner));
+        Ok(())
+    }
+
+    /// Spec: CSS Text Decoration 4 §2.1: no propagation into floats,
+    /// out-of-flow boxes, or atomic inlines.
+    #[test]
+    fn decorations_stop_at_floats_out_of_flow_boxes_and_atomic_inlines() -> TestResult {
+        for boundary in ["display: inline-block", "float: left", "position: absolute"] {
+            let body = "<p><span>MMMM</span></p>";
+            let rules = format!("p {{ margin: 0 }} span {{ {boundary} }}");
+            let plain = decorated_page(&rules, body)?;
+            let underlined =
+                decorated_page(&format!("{rules} p {{ text-decoration: underline }}"), body)?;
+            assert!(plain.same_pixels(&underlined), "{boundary}");
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Fragmentation 3 §5.4: every fragment of a cloned inline has
+    /// its own edges, and the line has room for them.
+    #[test]
+    fn cloned_inline_edges_take_room_on_every_line() -> TestResult {
+        let rules = "div { width: 50px }\
+                     span { box-decoration-break: clone; border: 5px solid green }";
+        let apart = "<div><span>MMMM</span></div><div><span>MMMM</span></div>";
+        for broken in [
+            "<div><span>MMMM<br>MMMM</span></div>",
+            "<div><span>MMMM MMMM</span></div>",
+        ] {
+            assert!(
+                decorated_page(rules, broken)?.same_pixels(&decorated_page(rules, apart)?),
+                "{broken}"
+            );
+        }
+        // Without the two borders, "MM MM" (48 px) fits one 50 px line.
+        let wrapped = decorated_page(rules, "<div><span>MM MM</span></div>")?;
+        assert!(
+            wrapped.has_ink_in(0, 50, 30, 45),
+            "the cloned edges force a second line"
+        );
+        Ok(())
+    }
+
+    /// Spec: CSS Fragmentation 3 §5.4: a box sized to its content counts the
+    /// cloned edges of every line, after a forced break and at each soft one.
+    #[test]
+    fn cloned_edges_count_in_shrink_to_fit_widths() -> TestResult {
+        let rules = "span { box-decoration-break: clone; border: 3px solid green; padding: 0 9px }\
+                     .w { border: 1px solid blue } table { border-spacing: 0 } td { padding: 0 }";
+        let apart = "<div><span>MM</span></div><div><span>MMMMMMMM</span></div>";
+        let broken = "<span>MM<br>MMMMMMMM</span>";
+        for (open, close) in [
+            ("<div class=w style=float:left>", "</div>"),
+            ("<div class=w style=display:inline-block>", "</div>"),
+            ("<div style=display:flex><div class=w>", "</div></div>"),
+            ("<table class=w><tr><td>", "</td></tr></table>"),
+        ] {
+            let got = decorated_page(rules, &format!("{open}{broken}{close}"))?;
+            let want = decorated_page(rules, &format!("{open}{apart}{close}"))?;
+            assert!(got.same_pixels(&want), "{open}");
+        }
+        // Min-content: each word is a line of its own, inside both boxes.
+        let open = "<div class=w style=\"float: left; width: min-content\">";
+        let got = decorated_page(
+            rules,
+            &format!("{open}<span><span>MM MMMM</span></span></div>"),
+        )?;
+        let want = decorated_page(
+            rules,
+            &format!(
+                "{open}<div><span><span>MM</span></span></div>\
+                 <div><span><span>MMMM</span></span></div></div>"
+            ),
+        )?;
+        // The wrapped line keeps its trailing space, so compare the box edges.
+        for y in 0..got.height {
+            for x in 0..got.width {
+                let blue = [0, 0, 255, 255];
+                assert_eq!(
+                    got.pixel(x, y) == blue,
+                    want.pixel(x, y) == blue,
+                    "({x}, {y})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Pseudo-Elements 4 §2.1: on the first line an inline box that
+    /// sets no color inherits the first-line color, and so do its lines.
+    #[test]
+    fn inline_decorating_boxes_take_the_first_line_color() -> TestResult {
+        let body = "<u>MM <b>MM</b> MM</u> <u><b>M</b></u> \
+                    <u style=\"color: blue\"><b>M</b></u>";
+        let split = decorated_page(
+            "div { color: red } div::first-line { color: green }",
+            &format!("<div>{body}</div>"),
+        )?;
+        let whole = decorated_page("div { color: green }", &format!("<div>{body}</div>"))?;
+        assert!(split.same_pixels(&whole));
+        Ok(())
+    }
+
+    /// Spec: CSS Pseudo-Elements 4 §2.1: `currentcolor` in an inline box's
+    /// filter is the first-line color on the first line only.
+    #[test]
+    fn filter_currentcolor_follows_the_first_line_color() -> TestResult {
+        let rules = "div { color: red }\
+                     span { filter: drop-shadow(100px 0 0 currentColor) }";
+        let first_line = format!("{rules} div::first-line {{ color: green }}");
+        let split = decorated_page(&first_line, "<div><span>MMMM<br>MMMM</span></div>")?;
+        let apart = decorated_page(
+            rules,
+            "<div style=\"color: green\"><span>MMMM</span></div><div><span>MMMM</span></div>",
+        )?;
+        assert!(split.same_pixels(&apart));
+        Ok(())
     }
 
     #[test]

@@ -148,6 +148,30 @@ pub(crate) fn get<'a>(node: &'a Node, key: &[u8]) -> Option<&'a [u8]> {
     }
 }
 
+/// The greatest entry in `node` that `upper` admits.
+pub(crate) fn last<'a>(node: &'a Node, upper: &Bound) -> Option<(&'a [u8], &'a [u8])> {
+    match node {
+        Node::Leaf(leaf) => {
+            let end = match upper {
+                Bound::Unbounded => leaf.keys.len(),
+                Bound::Included(key) => lower_index(leaf, &Bound::Excluded(key.clone())),
+                Bound::Excluded(key) => lower_index(leaf, &Bound::Included(key.clone())),
+            };
+            let index = end.checked_sub(1)?;
+            Some((leaf.keys.get(index)?, leaf.values.get(index)?))
+        }
+        Node::Branch(branch) => {
+            let start = match upper {
+                Bound::Unbounded => branch.children.len().saturating_sub(1),
+                Bound::Included(key) | Bound::Excluded(key) => child_index(&branch.keys, key),
+            };
+            (0..=start)
+                .rev()
+                .find_map(|index| last(branch.children.get(index)?, upper))
+        }
+    }
+}
+
 pub(crate) fn value_len(node: &Node, key: &[u8]) -> Option<usize> {
     get(node, key).map(<[u8]>::len)
 }

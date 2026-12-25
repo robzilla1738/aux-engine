@@ -489,6 +489,7 @@ pub(crate) fn install(
                     .insert_full(current, *opacity, FilterEffect::None, *blend_mode, None)
             {
                 current = id;
+                trees.group_spaces.insert(id, installed.own.transform);
                 diagnostics.effect_nodes += 1;
             } else {
                 diagnostics.property_node_failures += 1;
@@ -511,6 +512,7 @@ pub(crate) fn install(
                         .insert_full(current, node_opacity, *filter, node_blend, None)
                 {
                     current = id;
+                    trees.group_spaces.insert(id, installed.own.transform);
                     diagnostics.effect_nodes += 1;
                 } else {
                     diagnostics.property_node_failures += 1;
@@ -651,18 +653,6 @@ fn finite(value: f64) -> Option<f32> {
 fn length(value: &ComponentValue, reference: f32, ctx: &ValueContext) -> Option<f32> {
     let parsed = LengthPercentage::parse(std::slice::from_ref(value)).ok()?;
     length_percentage_px(&parsed, reference, ctx)
-}
-
-/// Resolves an absolute `<length>` (no percentages), for properties where they are invalid.
-fn absolute_length(value: &ComponentValue, ctx: &ValueContext) -> Option<f32> {
-    match LengthPercentage::parse(std::slice::from_ref(value)).ok()? {
-        LengthPercentage::Percentage(_) => None,
-        other @ (LengthPercentage::Length(_, _) | LengthPercentage::Calc(_)) => {
-            let mut abs_ctx = *ctx;
-            abs_ctx.percentage_basis = None;
-            finite(other.resolve(&abs_ctx)?)
-        }
-    }
 }
 
 /// Resolves a parsed `<length-percentage>` against `reference`.

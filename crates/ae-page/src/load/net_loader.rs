@@ -179,7 +179,14 @@ impl NetworkProfile {
                     head = Some(h);
                 }
                 LoadEvent::Data { chunk, .. } => {
+                    // Return the consumed bytes as delivery credit: the
+                    // reactor stops reading the socket once the initial
+                    // credit window is spent, so without this grant any
+                    // body over `DEFAULT_INITIAL_CREDIT` stalls until the
+                    // navigation budget expires.
+                    let consumed = chunk.len();
                     body.extend_from_slice(&chunk);
+                    let _ = self.service.credit(id, consumed);
                 }
                 LoadEvent::End { .. } => {
                     let head = head.ok_or_else(|| {
@@ -284,7 +291,8 @@ impl NetworkProfile {
                     .min(Duration::from_millis(1));
                 if !wait_slice.is_zero()
                     && let Ok(event) = in_flight[0].rx.recv_timeout(wait_slice)
-                    && let Some(outcome) = apply_load_event(&mut in_flight[0], event)
+                    && let Some(outcome) =
+                        apply_batch_event(&mut in_flight[0], event, &self.service)
                 {
                     let finished = in_flight.swap_remove(0);
                     record_batch_completion(
@@ -453,7 +461,7 @@ fn apply_load_event(
             }
             Some(Ok(ReadyBody {
                 content_type: content_type_of_headers(&head.headers),
-                body: std::mem::take(&mut active.body),
+                body: Arc::new(std::mem::take(&mut active.body)),
                 final_url: head.url,
             }))
         }
@@ -467,6 +475,20 @@ fn apply_load_event(
     }
 }
 
+/// Applies one event to a batch load, returning the body bytes consumed to
+/// the reactor as delivery credit so a body larger than the initial window
+/// keeps streaming.
+fn apply_batch_event(
+    active: &mut InFlightLoad,
+    event: LoadEvent,
+    service: &NetworkService,
+) -> Option<Result<ReadyBody, ResourceFailure>> {
+    if let LoadEvent::Data { chunk, .. } = &event {
+        let _ = service.credit(active.id, chunk.len());
+    }
+    apply_load_event(active, event)
+}
+
 fn drain_in_flight(
     active: &mut InFlightLoad,
     now: Instant,
@@ -475,7 +497,7 @@ fn drain_in_flight(
     loop {
         match active.rx.try_recv() {
             Ok(event) => {
-                if let Some(outcome) = apply_load_event(active, event) {
+                if let Some(outcome) = apply_batch_event(active, event, service) {
                     return Some(outcome);
                 }
             }
@@ -740,7 +762,7 @@ impl std::error::Error for NetworkError {}
 pub(crate) enum Slot {
     Ready {
         content_type: Option<String>,
-        body: Vec<u8>,
+        body: Arc<Vec<u8>>,
         final_url: String,
     },
     Failed(ResourceFailure),
@@ -844,7 +866,7 @@ impl SharedSubresourceCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.get(key) {
-            Some(Slot::Ready { body, .. }) => Some(body.clone()),
+            Some(Slot::Ready { body, .. }) => Some(body.as_ref().clone()),
             Some(Slot::Failed(_)) | None => None,
         }
     }
@@ -862,7 +884,7 @@ impl SharedSubresourceCache {
         match guard.get(key) {
             Some(Slot::Ready {
                 body, content_type, ..
-            }) => Some((body.clone(), content_type.clone())),
+            }) => Some((body.as_ref().clone(), content_type.clone())),
             Some(Slot::Failed(_)) | None => None,
         }
     }
@@ -925,7 +947,7 @@ impl SharedSubresourceCache {
         &self,
         key: String,
         content_type: Option<String>,
-        body: Vec<u8>,
+        body: Arc<Vec<u8>>,
         final_url: String,
     ) {
         self.insert(
@@ -1212,7 +1234,7 @@ impl NetLoader {
                 })?;
             return Ok(ReadyBody {
                 content_type: Some(mime),
-                body,
+                body: Arc::new(body),
                 final_url: key,
             });
         }
@@ -1459,7 +1481,7 @@ impl NetLoader {
                     final_url,
                 } => Ok(ReadyBody {
                     content_type: content_type.clone(),
-                    body: body.clone(),
+                    body: Arc::clone(body),
                     final_url: final_url.clone(),
                 }),
                 Slot::Failed(failure) => Err(failure.clone()),
@@ -1520,7 +1542,8 @@ impl NetLoader {
 #[derive(Clone)]
 pub(crate) struct ReadyBody {
     pub(crate) content_type: Option<String>,
-    pub(crate) body: Vec<u8>,
+    /// Shared with the subresource cache; reading never copies the body.
+    pub(crate) body: Arc<Vec<u8>>,
     pub(crate) final_url: String,
 }
 
@@ -1619,7 +1642,7 @@ impl PageLoader for NetLoader {
     }
 
     fn read_bytes(&self, href: &str) -> Option<Vec<u8>> {
-        Some(self.read_accepted(href, binary_mime)?.body)
+        Some(self.read_accepted(href, binary_mime)?.body.as_ref().clone())
     }
 
     fn read_decoded_image(&self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
@@ -2280,7 +2303,7 @@ pub(crate) fn fetch_body(
     }
     Ok(ReadyBody {
         content_type: content_type_of(&response),
-        body: response.body,
+        body: Arc::new(response.body),
         final_url: response.url,
     })
 }
@@ -2744,6 +2767,84 @@ mod tests {
         }
         let text = String::from_utf8_lossy(&buffer);
         text.split_whitespace().nth(1).unwrap_or("/").to_owned()
+    }
+
+    #[test]
+    fn cached_bodies_are_shared_without_copying() -> TestResult {
+        use std::sync::Arc;
+
+        let base = "http://127.0.0.1:9/";
+        let key = "http://127.0.0.1:9/shared.css";
+        let content = vec![b'x'; 64 * 1024];
+        let cache = super::SharedSubresourceCache::new();
+        cache.insert_ready(
+            key.to_owned(),
+            Some("text/css".to_owned()),
+            Arc::new(content.clone()),
+            key.to_owned(),
+        );
+        assert_eq!(cache.cached_body(key).as_deref(), Some(content.as_slice()));
+        let profile = super::NetworkProfile::default_profile()?.clone();
+        let loader = super::NetLoader::open_with_profile(
+            base,
+            NetworkPolicy::default(),
+            Some(cache.clone()),
+            profile,
+        )?;
+        let first = loader
+            .cached(key)
+            .ok_or("shared entry missed")?
+            .map_err(|failure| format!("{failure:?}"))?;
+        let second = loader
+            .cached(key)
+            .ok_or("shared entry missed")?
+            .map_err(|failure| format!("{failure:?}"))?;
+        assert_eq!(first.body.as_slice(), content.as_slice());
+        assert!(
+            Arc::ptr_eq(&first.body, &second.body),
+            "cached reads copied the body"
+        );
+        let in_render = loader.in_render.borrow();
+        let super::Slot::Ready { body, .. } =
+            in_render.get(key).ok_or("not cached for the render")?
+        else {
+            return Err("shared entry failed".into());
+        };
+        assert!(Arc::ptr_eq(&first.body, body));
+        Ok(())
+    }
+
+    #[test]
+    fn prefetched_bodies_larger_than_the_delivery_window_arrive_whole() -> TestResult {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let bytes = 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/big", listener.local_addr()?);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    line.clear();
+                }
+                let mut stream = reader.into_inner();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/css\r\n\
+                     content-length: {bytes}\r\nconnection: close\r\n\r\n"
+                );
+                if stream.write_all(head.as_bytes()).is_ok() {
+                    let _ = stream.write_all(&vec![b'a'; bytes]);
+                }
+            }
+        });
+        let loader = super::NetLoader::open(&url, NetworkPolicy::default())?;
+        loader.prefetch_parallel(std::slice::from_ref(&url), &[]);
+        let got = super::PageLoader::read_text(&loader, &url).map(|body| body.len());
+        assert_eq!(got, Some(bytes), "{:?}", loader.failures.borrow());
+        Ok(())
     }
 
     fn write_response(

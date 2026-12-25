@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::RasterError;
 use crate::color::{ColorSpace, LinearColor};
+use crate::decoration::{LineSet, LineSpan};
 use crate::geometry::{AffineTransform, Rect};
 use crate::glyph::GlyphMask;
 use crate::path::{FillRule, Path};
@@ -234,6 +235,24 @@ pub enum GradientKind {
     },
 }
 
+/// Where an image lying on a plane seen in perspective shows.
+///
+/// Spec: CSS Transforms 2 §10.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Projection {
+    /// Row-major 3x3 homography from device pixel positions to the plane.
+    pub to_plane: [f32; 9],
+    /// The homogeneous `w` of the plane point `(x, y)` is
+    /// `depth[0] x + depth[1] y + depth[2]`; the plane shows where it is positive.
+    pub depth: [f32; 3],
+    /// The part of the plane that is painted.
+    pub area: Rect,
+    /// The plane rectangle one copy of the image covers.
+    pub tile: Rect,
+    /// Whether copies repeat over `area`.
+    pub repeating: bool,
+}
+
 /// One raster display command in exact paint order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayCommand {
@@ -243,6 +262,19 @@ pub enum DisplayCommand {
         rect: Rect,
         /// Linear-light straight-alpha color.
         color: LinearColor,
+        /// Optional axis-aligned clip rectangle.
+        clip: Option<Rect>,
+    },
+    /// The decoration lines across one run of text: one command however many
+    /// lines and dashes there are. A rasterizer expands the part it is drawing
+    /// with [`LineSet::draw`] and keeps nothing.
+    ///
+    /// Spec: CSS Text Decoration 4 §5.1.
+    TextLines {
+        /// The lines, shared by the runs they cross.
+        lines: Arc<LineSet>,
+        /// Where they lie across this run.
+        span: LineSpan,
         /// Optional axis-aligned clip rectangle.
         clip: Option<Rect>,
     },
@@ -332,6 +364,22 @@ pub enum DisplayCommand {
         tile: Rect,
         /// Source pixels (sRGB-encoded RGBA8).
         image: Arc<Image>,
+        /// Effect opacity multiplier in `[0, 1]`.
+        opacity: f32,
+        /// Optional axis-aligned clip rectangle.
+        clip: Option<Rect>,
+    },
+    /// An image on a plane seen in perspective. The source is sampled where
+    /// the scene is drawn, so the command costs no pixels of its own.
+    ///
+    /// Spec: CSS Transforms 2 §10; the source is sampled bilinearly.
+    ProjectedImage {
+        /// Device pixels the projection can reach.
+        rect: Rect,
+        /// Source pixels (sRGB-encoded RGBA8).
+        image: Arc<Image>,
+        /// How device pixels map into the image.
+        projection: Projection,
         /// Effect opacity multiplier in `[0, 1]`.
         opacity: f32,
         /// Optional axis-aligned clip rectangle.
@@ -587,6 +635,7 @@ impl DisplayCommand {
     pub const fn clip(&self) -> Option<Rect> {
         match self {
             Self::SolidRect { clip, .. }
+            | Self::TextLines { clip, .. }
             | Self::LinearGradientRect { clip, .. }
             | Self::FillPath { clip, .. }
             | Self::FillGradient { clip, .. }
@@ -594,6 +643,7 @@ impl DisplayCommand {
             | Self::GlyphRun { clip, .. }
             | Self::Image { clip, .. }
             | Self::RepeatedImage { clip, .. }
+            | Self::ProjectedImage { clip, .. }
             | Self::EndClipLayer { clip, .. } => *clip,
             Self::BeginLayer
             | Self::EndLayer { .. }
@@ -664,12 +714,23 @@ impl DisplayScene {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_command(command: &DisplayCommand) -> Result<(), RasterError> {
     match command {
         DisplayCommand::SolidRect { rect, clip, .. } => {
             validate_rect(*rect, "solid rect")?;
             if let Some(clip) = clip {
                 validate_rect(*clip, "solid rect clip")?;
+            }
+        }
+        DisplayCommand::TextLines { span, clip, .. } => {
+            if !span.is_finite() {
+                return Err(RasterError::Validation(
+                    "decoration line placement must be finite".into(),
+                ));
+            }
+            if let Some(clip) = clip {
+                validate_rect(*clip, "decoration line clip")?;
             }
         }
         DisplayCommand::LinearGradientRect {
@@ -740,6 +801,16 @@ fn validate_command(command: &DisplayCommand) -> Result<(), RasterError> {
             opacity,
             clip,
         } => validate_image_command(*rect, Some(*tile), image, *opacity, *clip)?,
+        DisplayCommand::ProjectedImage {
+            rect,
+            image,
+            projection,
+            opacity,
+            clip,
+        } => {
+            validate_image_command(*rect, Some(projection.tile), image, *opacity, *clip)?;
+            validate_projection(projection)?;
+        }
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }
         | DisplayCommand::EndBlendLayer { .. }
@@ -808,6 +879,21 @@ fn validate_image_command(
     if image.pixels.len() != expected {
         return Err(RasterError::Validation(
             "image byte length does not match its dimensions".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_projection(projection: &Projection) -> Result<(), RasterError> {
+    validate_rect(projection.area, "projected image area")?;
+    if !projection
+        .to_plane
+        .iter()
+        .chain(&projection.depth)
+        .all(|v| v.is_finite())
+    {
+        return Err(RasterError::Validation(
+            "image projection must be finite".into(),
         ));
     }
     Ok(())
@@ -963,7 +1049,19 @@ fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> 
                     "alpha mask layer ended before it began".into(),
                 ));
             }
-            _ => {}
+            // The guarded arms above matched the unbalanced ends.
+            DisplayCommand::EndClipLayer { .. }
+            | DisplayCommand::EndAlphaMask
+            | DisplayCommand::SolidRect { .. }
+            | DisplayCommand::TextLines { .. }
+            | DisplayCommand::LinearGradientRect { .. }
+            | DisplayCommand::FillPath { .. }
+            | DisplayCommand::FillGradient { .. }
+            | DisplayCommand::BackdropFilter { .. }
+            | DisplayCommand::GlyphRun { .. }
+            | DisplayCommand::Image { .. }
+            | DisplayCommand::RepeatedImage { .. }
+            | DisplayCommand::ProjectedImage { .. } => {}
         }
     }
     if stack.is_empty() {

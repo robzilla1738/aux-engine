@@ -4,6 +4,8 @@
 //!
 //! Spec: CSS Display 3 §2 (box tree) and CSS 2.2 §9.4 (normal flow).
 
+use std::num::NonZeroU32;
+
 use ae_base::NodeSlot;
 
 use crate::exclusion::FloatSide;
@@ -45,14 +47,80 @@ pub struct PositionedGlyph {
     pub y: f64,
     /// Horizontal advance in CSS pixels.
     pub advance: f64,
+    /// The face that shaped this glyph (`None` if synthetic).
+    pub face_index: Option<FaceIndex>,
+    /// The cluster was kept even though the font does not cover it, packed
+    /// into the sign bit of the glyph's size scale so a glyph stays 40 bytes.
+    size_and_missing: u32,
+}
+
+impl PositionedGlyph {
+    /// Builds a positioned glyph, packing its missing flag and size scale
+    /// into one word.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        glyph_id: u32,
+        cluster: u32,
+        x: f64,
+        y: f64,
+        advance: f64,
+        missing: bool,
+        face_index: Option<FaceIndex>,
+        size_scale: f64,
+    ) -> Self {
+        #[allow(clippy::cast_possible_truncation)]
+        let scale = size_scale as f32;
+        let bits = if scale.is_finite() && scale > 0.0 {
+            scale.to_bits() & 0x7fff_ffff
+        } else {
+            1.0_f32.to_bits()
+        };
+        let size_and_missing = bits | if missing { 0x8000_0000 } else { 0 };
+        Self {
+            glyph_id,
+            cluster,
+            x,
+            y,
+            advance,
+            face_index,
+            size_and_missing,
+        }
+    }
+
     /// The cluster was kept even though the font does not cover it.
-    pub missing: bool,
-    /// Index into the [`ae_text::FontSet`] that shaped this glyph (`None` if synthetic).
-    pub face_index: Option<usize>,
+    #[must_use]
+    pub const fn missing(&self) -> bool {
+        self.size_and_missing & 0x8000_0000 != 0
+    }
+
     /// Size the glyph was shaped at over the element's computed `font-size`:
     /// `1.0` unless `font-size-adjust`, `size-adjust`, or a synthesized small
     /// capital, subscript, or superscript changed it.
-    pub size_scale: f64,
+    #[must_use]
+    pub fn size_scale(&self) -> f32 {
+        f32::from_bits(self.size_and_missing & 0x7fff_ffff)
+    }
+}
+
+/// An index into the [`ae_text::FontSet`], in four bytes: a page holds one for
+/// every glyph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FaceIndex(NonZeroU32);
+
+impl FaceIndex {
+    /// `None` when `index` is past what any font set can hold.
+    #[must_use]
+    pub fn new(index: usize) -> Option<Self> {
+        let past = u32::try_from(index).ok()?.checked_add(1)?;
+        NonZeroU32::new(past).map(Self)
+    }
+
+    /// The index in the font set.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0.get() as usize - 1
+    }
 }
 
 /// What a fragment generated.
@@ -81,6 +149,8 @@ pub enum FragmentKind {
     Table,
     /// A table row.
     TableRow,
+    /// A table row group's border box (`thead`, `tbody`, `tfoot`).
+    TableRowGroup,
     /// A table cell.
     TableCell,
     /// A `MathML` layout box (`display: math`).
@@ -93,6 +163,11 @@ pub enum FragmentKind {
     /// the multicol container, inserted before that segment's column content so
     /// the columns paint over it (CSS Multicol 1 §4).
     ColumnRule,
+    /// A non-replaced inline element split around in-flow block children
+    /// (CSS 2.2 §9.2.1.1). Wraps the block fragments its DOM descendants place
+    /// so paint installs the inline element's transform context and grouping
+    /// boundary (CSS Transforms 2 §4).
+    InlineBoundary,
     /// An inline that establishes an opacity or filter group around an
     /// out-of-flow descendant.
     ///
@@ -253,6 +328,13 @@ impl Fragment {
     #[must_use]
     pub fn line_ascent(&self) -> f64 {
         self.line_ascent
+    }
+
+    /// Whether this is the text of a marker outside its list item. It has no
+    /// node or pseudo-element of its own to tell it from the item's text.
+    #[must_use]
+    pub fn is_outside_marker(&self) -> bool {
+        self.outside_marker
     }
 
     /// Whether this fragment contains a shaped outside marker. Its ink

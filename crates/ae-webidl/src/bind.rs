@@ -564,6 +564,94 @@ fn lower_member(
     })
 }
 
+/// The iterable/async-iterable/maplike/setlike arms of [`member_shape`].
+fn iteration_member_shape<'a>(
+    interface_name: &str,
+    member: &'a IdlInterfaceMember,
+    names: &Names,
+) -> Result<(String, &'a Vec<ExtendedAttribute>, bool, MemberKind), BindError> {
+    Ok(match member {
+        IdlInterfaceMember::Iterable {
+            key_type,
+            value_type,
+            ext_attrs,
+        } => {
+            let context = format!("{interface_name}.iterable");
+            (
+                "iterable".to_owned(),
+                ext_attrs,
+                false,
+                MemberKind::Iterable {
+                    key: key_type
+                        .as_deref()
+                        .map(|key| typed(&context, key, names))
+                        .transpose()?,
+                    value: typed(&context, value_type, names)?,
+                },
+            )
+        }
+        IdlInterfaceMember::AsyncIterable {
+            key_type,
+            value_type,
+            ext_attrs,
+            ..
+        } => {
+            let context = format!("{interface_name}.async_iterable");
+            (
+                "async_iterable".to_owned(),
+                ext_attrs,
+                false,
+                MemberKind::Iterable {
+                    key: key_type
+                        .as_deref()
+                        .map(|key| typed(&context, key, names))
+                        .transpose()?,
+                    value: typed(&context, value_type, names)?,
+                },
+            )
+        }
+        IdlInterfaceMember::Maplike {
+            key_type,
+            value_type,
+            ext_attrs,
+            ..
+        } => {
+            let context = format!("{interface_name}.maplike");
+            (
+                "maplike".to_owned(),
+                ext_attrs,
+                false,
+                MemberKind::Iterable {
+                    key: Some(typed(&context, key_type, names)?),
+                    value: typed(&context, value_type, names)?,
+                },
+            )
+        }
+        IdlInterfaceMember::Setlike {
+            value_type,
+            ext_attrs,
+            ..
+        } => {
+            let context = format!("{interface_name}.setlike");
+            (
+                "setlike".to_owned(),
+                ext_attrs,
+                false,
+                MemberKind::Iterable {
+                    key: None,
+                    value: typed(&context, value_type, names)?,
+                },
+            )
+        }
+        other => {
+            return Err(BindError::Type {
+                context: interface_name.to_owned(),
+                message: format!("not an iteration member: {other:?}"),
+            });
+        }
+    })
+}
+
 fn member_shape<'a>(
     interface_name: &str,
     member: &'a IdlInterfaceMember,
@@ -642,24 +730,11 @@ fn member_shape<'a>(
                 },
             )
         }
-        IdlInterfaceMember::Iterable {
-            key_type,
-            value_type,
-            ext_attrs,
-        } => {
-            let context = format!("{interface_name}.iterable");
-            (
-                "iterable".to_owned(),
-                ext_attrs,
-                false,
-                MemberKind::Iterable {
-                    key: key_type
-                        .as_deref()
-                        .map(|key| typed(&context, key, names))
-                        .transpose()?,
-                    value: typed(&context, value_type, names)?,
-                },
-            )
+        IdlInterfaceMember::Iterable { .. }
+        | IdlInterfaceMember::AsyncIterable { .. }
+        | IdlInterfaceMember::Maplike { .. }
+        | IdlInterfaceMember::Setlike { .. } => {
+            iteration_member_shape(interface_name, member, names)?
         }
     })
 }

@@ -238,6 +238,7 @@ const VERIFY_STEP_IDS: &[&str] = &[
     "smoke/oracle-js",
     "fuzz-compile",
     "cargo-deny",
+    "input-eval-gate",
     "ledger",
     "oxlint",
     "binding-parity",
@@ -401,7 +402,7 @@ fn run_verify_step(
             "ae-shell-headless tests passed",
         ),
         "specgen" => {
-            run_specgen_check(root, target)?;
+            run_specgen_check(root, target, corpora)?;
             Ok(StepOutcome::Pass("ae-specgen emit/check clean".to_owned()))
         }
         "smoke/html5lib-tokenizer" => {
@@ -421,6 +422,12 @@ fn run_verify_step(
             Ok(StepOutcome::Pass("fuzz bins compile".to_owned()))
         }
         "cargo-deny" => run_cargo_deny(root),
+        "input-eval-gate" => {
+            run_input_eval_gate(root)?;
+            Ok(StepOutcome::Pass(
+                "input path evaluates no script text".to_owned(),
+            ))
+        }
         "ledger" => {
             run_ledger(root)?;
             Ok(StepOutcome::Pass("0 violations".to_owned()))
@@ -464,13 +471,36 @@ fn receipt_path_for(report_path: &Path) -> PathBuf {
     report_path.with_file_name(receipt_name)
 }
 
-fn run_specgen_check(root: &Path, target: &Path) -> Result<(), String> {
+fn run_specgen_check(root: &Path, target: &Path, corpora: &str) -> Result<(), String> {
     let bin = debug_bin(target, "ae-specgen");
     let bin_str = bin.display().to_string();
     let out = root.join("target/specgen-verify");
     let out_arg = out.display().to_string();
     run_step(root, &bin_str, &["--emit", &out_arg])?;
-    run_step(root, &bin_str, &["--check", &out_arg])
+    run_step(root, &bin_str, &["--check", &out_arg])?;
+    // DOM-01: the committed WebIDL bindings must match what the pinned webref
+    // snapshot generates, so stale generated output fails CI. Without the
+    // snapshot (corpus-pins.toml `corpus.webref`) that check cannot run, which
+    // is a failure, never a pass.
+    let webref_idl = Path::new(corpora).join("webref/ed/idl");
+    if !webref_idl.is_dir() {
+        return Err(format!(
+            "missing pinned webref corpus at {}, so the generated bindings were not checked; run \
+             `node tools/ci/provision-corpora.ts --workspace-tests --corpora-root {corpora} \
+             --out target/workspace-pins.json`",
+            webref_idl.display()
+        ));
+    }
+    let webref_arg = webref_idl.display().to_string();
+    let bindings_arg = root
+        .join("crates/ae-js-vm/src/bindings")
+        .display()
+        .to_string();
+    run_step(
+        root,
+        &bin_str,
+        &["--webref", &webref_arg, "--check-bindings", &bindings_arg],
+    )
 }
 
 /// Real `ae-html` tokenizer or tree-construction smoke check (no fixture doubles).
@@ -594,6 +624,97 @@ fn run_wasm_smoke(root: &Path, target: &Path) -> Result<String, String> {
     )?;
     let text = fs::read_to_string(&out).map_err(|err| format!("read {rel_out}: {err}"))?;
     verify_wast_report(&text)
+}
+
+/// Source files that make up the trusted native input path (INPUT-01). Input
+/// events must reach the DOM as native dispatches, never as evaluated script
+/// text, so these files may not call a script evaluation entry point or build
+/// JavaScript source.
+const INPUT_PATH_SOURCES: [&str; 2] = [
+    "crates/ae-runtime/src/input",
+    "crates/ae-js-vm/src/exec/dom_event/host_input.rs",
+];
+
+/// Tokens that mark script evaluation or script-source construction. `eval(`
+/// is matched on an identifier boundary so names such as `retrieval(` do not
+/// trip the gate.
+const INPUT_EVAL_TOKENS: [&str; 5] = [
+    "eval(",
+    "eval_module(",
+    "eval_script(",
+    "new Function",
+    "javascript:",
+];
+
+/// INPUT-01 grep gate: no file on the trusted native input path evaluates
+/// script text.
+fn run_input_eval_gate(root: &Path) -> Result<(), String> {
+    let mut findings = Vec::new();
+    for entry in INPUT_PATH_SOURCES {
+        let path = root.join(entry);
+        let mut files = Vec::new();
+        collect_rust_sources(&path, &mut files)?;
+        for file in files {
+            let source = fs::read_to_string(&file)
+                .map_err(|err| format!("input-eval-gate: read {}: {err}", file.display()))?;
+            scan_input_eval_tokens(root, &file, &source, &mut findings);
+        }
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "input-eval-gate: the input path must not evaluate script text:\n{}",
+        findings.join("\n")
+    ))
+}
+
+/// Collects `.rs` files under `path` (or `path` itself when it is a file).
+fn collect_rust_sources(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    let metadata = fs::metadata(path)
+        .map_err(|err| format!("input-eval-gate: stat {}: {err}", path.display()))?;
+    if metadata.is_file() {
+        files.push(path.to_path_buf());
+        return Ok(());
+    }
+    let entries = fs::read_dir(path)
+        .map_err(|err| format!("input-eval-gate: read {}: {err}", path.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("input-eval-gate: read {}: {err}", path.display()))?;
+        let child = entry.path();
+        if child.is_dir() {
+            collect_rust_sources(&child, files)?;
+        } else if child.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            files.push(child);
+        }
+    }
+    Ok(())
+}
+
+/// Records every line of `source` that carries an evaluation token.
+fn scan_input_eval_tokens(root: &Path, file: &Path, source: &str, findings: &mut Vec<String>) {
+    let label = file
+        .strip_prefix(root)
+        .unwrap_or(file)
+        .display()
+        .to_string();
+    for (number, line) in source.lines().enumerate() {
+        for token in INPUT_EVAL_TOKENS {
+            let Some(at) = line.find(token) else {
+                continue;
+            };
+            // `eval(` only counts on an identifier boundary.
+            if token == "eval(" {
+                let preceding = line[..at].chars().next_back();
+                if preceding.is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+                    continue;
+                }
+            }
+            findings.push(format!("  {label}:{}: {}", number + 1, line.trim()));
+            break;
+        }
+    }
 }
 
 fn run_parse_audits(root: &Path, target: &Path) -> Result<(), String> {
@@ -1168,6 +1289,27 @@ fn run_step(root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "starts processes, which Miri cannot do")]
+    fn specgen_check_fails_without_the_webref_corpus() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("xtask-specgen-{}", std::process::id()));
+        let debug = root.join("target/debug");
+        std::fs::create_dir_all(&debug).map_err(|err| err.to_string())?;
+        // Stands in for an `ae-specgen` whose emit and check succeed.
+        let stub = debug.join("ae-specgen");
+        let _ = std::fs::remove_file(&stub);
+        std::os::unix::fs::symlink("/usr/bin/true", &stub).map_err(|err| err.to_string())?;
+        let corpora = root.join("corpora").display().to_string();
+        let outcome = super::run_specgen_check(&root, &root.join("target"), &corpora);
+        let _ = std::fs::remove_dir_all(&root);
+        match outcome {
+            Err(detail) if detail.contains("webref") => Ok(()),
+            other => Err(format!(
+                "a missing corpus must fail the step, got {other:?}"
+            )),
+        }
+    }
 
     use super::{
         perf_lab_args, verify_html5lib_report, verify_oracle_report, verify_parse_audit_report,

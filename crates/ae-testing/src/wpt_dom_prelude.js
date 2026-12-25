@@ -2169,6 +2169,16 @@
         element.removeAttribute("srcdoc");
         element.__wptNavigated = true;
       },
+      get hash() {
+        var href = this.href;
+        var at = href.indexOf("#");
+        return at < 0 ? "" : href.slice(at);
+      },
+      get search() {
+        var base = this.href.split("#")[0];
+        var at = base.indexOf("?");
+        return at < 0 ? "" : base.slice(at);
+      },
       toString: function () {
         return this.href;
       }
@@ -2225,9 +2235,195 @@
       }, 0);
     };
     view.eval = function (source) {
+      // Once the frame's document has run scripts of its own, direct `eval`
+      // calls against the frame resolve through the same frame scope those
+      // scripts used, so they see the frame's `document` and globals.
+      if (frameScopes.has(view)) {
+        return runInFrameScope(frameScopes.get(view), String(source));
+      }
       return window.eval(source);
     };
   }
+
+  // ---------------------------------------------------------------------
+  // Frame document scripts
+  //
+  // The runner hands a newly attached frame document's classic scripts to
+  // `runFrameScripts` before it fires the frame's `load` event, matching the
+  // order a real page runs them in. The bridge is one realm, so each script is
+  // evaluated inside `with (scope)` where `scope` is a Proxy that resolves
+  // `window`/`self`/`document`/`frameElement`/`location`/`parent`/`top` to the
+  // frame's own objects, reads other names from the frame view first and the
+  // parent global second, and lands every free assignment on the frame view.
+  // Hoisted `var`/`function` declarations still instantiate on the shared
+  // global (eval's variable environment), so each run snapshots the global's
+  // data properties and afterwards moves new or changed bindings onto the
+  // frame view, restoring the parent's originals: the parent page keeps its
+  // own helpers while `contentWindow.<fn>` reaches the frame's.
+  //
+  // Documented limits: top-level `let`/`const` in a frame script live in the
+  // shared global lexical scope and are not visible on `contentWindow`, and a
+  // frame script's strict-mode directive is inert (the `with` wrapper is
+  // sloppy by construction).
+  var frameScopes = new WeakMap();
+
+  function frameScope(element, view, childDoc) {
+    if (frameScopes.has(view)) {
+      return frameScopes.get(view);
+    }
+    var bindings = {
+      window: view,
+      self: view,
+      document: childDoc,
+      frameElement: element,
+      parent: window,
+      top: window,
+      location: view.location
+    };
+    var scope = new Proxy({}, {
+      has: function () {
+        return true;
+      },
+      get: function (target, key) {
+        if (key === Symbol.unscopables) {
+          return undefined;
+        }
+        if (key in bindings) {
+          return bindings[key];
+        }
+        if (key in view) {
+          return view[key];
+        }
+        return window[key];
+      },
+      set: function (target, key, value) {
+        view[key] = value;
+        return true;
+      }
+    });
+    frameScopes.set(view, scope);
+    return scope;
+  }
+
+  function runInFrameScope(scope, source) {
+    var previous = window.aeRunnerFrameScope;
+    window.aeRunnerFrameScope = scope;
+    try {
+      // `window.eval` is an indirect eval: the script runs at global scope.
+      return window.eval("with(window.aeRunnerFrameScope){\n" + source + "\n}");
+    } finally {
+      window.aeRunnerFrameScope = previous;
+    }
+  }
+
+  function runOneFrameScript(view, scope, source) {
+    var names = Object.getOwnPropertyNames(window);
+    var saved = Object.create(null);
+    for (var index = 0; index < names.length; index++) {
+      var descriptor;
+      try {
+        descriptor = Object.getOwnPropertyDescriptor(window, names[index]);
+      } catch {
+        continue;
+      }
+      if (descriptor && "value" in descriptor) {
+        saved[names[index]] = descriptor.value;
+      }
+    }
+    var failure = "";
+    try {
+      runInFrameScope(scope, source);
+    } catch (error) {
+      failure = String(error);
+    }
+    var after = Object.getOwnPropertyNames(window);
+    for (var at = 0; at < after.length; at++) {
+      var key = after[at];
+      if (key === "aeRunnerFrameScope") {
+        continue;
+      }
+      var current;
+      try {
+        current = Object.getOwnPropertyDescriptor(window, key);
+      } catch {
+        continue;
+      }
+      if (!current || !("value" in current)) {
+        continue;
+      }
+      if (!(key in saved)) {
+        try {
+          view[key] = current.value;
+          delete window[key];
+        } catch {
+          // A non-deletable binding stays; the frame view copy still wins for
+          // frame-scoped lookups.
+        }
+      } else if (current.value !== saved[key]) {
+        try {
+          view[key] = current.value;
+          window[key] = saved[key];
+        } catch {
+          // A non-writable binding keeps the engine's own value.
+        }
+      }
+    }
+    return failure;
+  }
+
+  state.runFrameScripts = function (ordinal, scripts) {
+    var elements = frameElements();
+    var element = elements[ordinal];
+    if (!element) {
+      return "no frame element at ordinal " + ordinal;
+    }
+    var view = null;
+    var childDoc = null;
+    try {
+      view = element.contentWindow;
+      childDoc = element.contentDocument;
+    } catch {
+      return "frame has no nested context";
+    }
+    if (!view || !childDoc) {
+      return "frame has no nested document";
+    }
+    decorateFrame(element, view);
+    var scope = frameScope(element, view, childDoc);
+    var failures = [];
+    for (var index = 0; index < scripts.length; index++) {
+      var failure = runOneFrameScript(view, scope, scripts[index].source);
+      if (failure) {
+        failures.push(scripts[index].label + ": " + failure);
+      }
+    }
+    return failures.join("; ");
+  };
+
+  state.runFrameBodyLoad = function (ordinal) {
+    var elements = frameElements();
+    var element = elements[ordinal];
+    if (!element) {
+      return "";
+    }
+    var view = null;
+    var childDoc = null;
+    try {
+      view = element.contentWindow;
+      childDoc = element.contentDocument;
+    } catch {
+      return "";
+    }
+    if (!view || !childDoc || !childDoc.body || !childDoc.body.getAttribute) {
+      return "";
+    }
+    var handler = childDoc.body.getAttribute("onload");
+    if (!handler) {
+      return "";
+    }
+    decorateFrame(element, view);
+    return runOneFrameScript(view, frameScope(element, view, childDoc), handler);
+  };
 
   state.singleError = function (name, message) {
     if (state.single === null) {

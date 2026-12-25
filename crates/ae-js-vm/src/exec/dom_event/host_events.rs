@@ -259,4 +259,182 @@ impl crate::Realm {
                 .map_err(|fail| vm.fail_to_vm(fail))
         })
     }
+
+    /// Fires a trusted host `MouseEvent` with full modifiers, buttons, and related target.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_mouse_event_with(
+        &mut self,
+        handle: u64,
+        data: HostMouseData<'_>,
+    ) -> Result<bool, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_host_mouse_event_with(handle, data)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a trusted host `PointerEvent` including coalesced/predicted samples.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_pointer_event(
+        &mut self,
+        handle: u64,
+        data: HostPointerData<'_>,
+    ) -> Result<bool, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_host_pointer_event(handle, data)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a trusted host `WheelEvent`.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_wheel_event(
+        &mut self,
+        handle: u64,
+        data: HostWheelData,
+    ) -> Result<bool, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_host_wheel_event(handle, data)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a trusted host `KeyboardEvent`.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_key_event(
+        &mut self,
+        handle: u64,
+        data: HostKeyData<'_>,
+    ) -> Result<bool, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_host_key_event(handle, data)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a trusted host `CompositionEvent`.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_composition_event(
+        &mut self,
+        handle: u64,
+        data: HostCompositionData<'_>,
+    ) -> Result<bool, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_host_composition_event(handle, data)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a trusted host `InputEvent` (`beforeinput` / `input`).
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_input_event(
+        &mut self,
+        handle: u64,
+        data: HostInputEventData<'_>,
+    ) -> Result<bool, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_host_input_event(handle, data)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// A text control's selection in UTF-16 units, if one was recorded.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot be entered.
+    pub fn dom_text_selection(
+        &mut self,
+        handle: u64,
+    ) -> Result<Option<(u32, u32, bool)>, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.forms_user_selection(handle)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// The node handle native input at `(x, y)` goes to, if the point is in
+    /// the viewport.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot be entered or the
+    /// document cannot be laid out.
+    pub fn dom_input_target_at(&mut self, x: f64, y: f64) -> Result<Option<u64>, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.dom_host_call(|host| host.input_target_at(x, y))
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Requests submission of the form `handle` with no submitter, as implicit
+    /// submission does for a form without a submit button.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot run it.
+    pub fn request_form_submit(&mut self, handle: u64) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            let form = vm.dom_wrap(handle).map_err(|fail| vm.fail_to_vm(fail))?;
+            vm.dom_form_request_submit(form, Val::undef())
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            vm.drain_microtasks().map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Moves a text control's selection after a user edit or caret key.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot be entered.
+    pub fn set_dom_text_selection(
+        &mut self,
+        handle: u64,
+        start: u32,
+        end: u32,
+        backward: bool,
+    ) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.forms_set_user_selection(handle, start, end, backward)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a trusted host `FocusEvent` (`focus`, `blur`, `focusin`, `focusout`).
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_focus_event(
+        &mut self,
+        handle: u64,
+        data: HostFocusData<'_>,
+    ) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_host_focus_event(handle, data)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a trusted host `TouchEvent`.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_touch_event(
+        &mut self,
+        handle: u64,
+        data: HostTouchData<'_>,
+    ) -> Result<bool, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_host_touch_event(handle, data)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
 }

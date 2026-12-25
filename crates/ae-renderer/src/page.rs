@@ -33,7 +33,15 @@ use ae_page::render::{
 };
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
-use ae_runtime::dom::{AdoptedSheetMap, StyleElement, node_handle, node_slot};
+use ae_runtime::dom::paint_scene::{HitTestScene, hit_test_scene};
+use ae_runtime::dom::{AdoptedSheetMap, element_from_hit_scene, node_handle, node_slot};
+use ae_runtime::input::{
+    InputDispatcher, InputEventSink, InputModifiers, NativeCompositionAction,
+    NativeCompositionEvent, NativeKeyAction, NativeKeyEvent, NativePointerAction,
+    NativePointerEvent, NativePointerType, NativeWheelDeltaMode, NativeWheelEvent, PointerSample,
+    buttons_for, closest_link_slot, collect_focusables, document_fallback_target,
+    event_path_elements,
+};
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
 ///
@@ -135,6 +143,14 @@ pub(crate) struct PageError {
 }
 
 impl PageError {
+    /// An answer too large to send.
+    pub(crate) fn too_large(detail: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::PayloadTooLarge,
+            detail: detail.into(),
+        }
+    }
+
     fn new(detail: impl Into<String>) -> Self {
         Self {
             code: ErrorCode::RenderFailed,
@@ -147,6 +163,32 @@ impl std::fmt::Display for PageError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.detail)
     }
+}
+
+/// Key of the renderer's cached hit-test scene: everything a scene depends on
+/// that can change without rebuilding the `Page`.
+#[derive(Debug, Clone, PartialEq)]
+struct HitSceneKey {
+    epoch: u64,
+    resource_revision: u64,
+    tree_version: u64,
+    state_version: u64,
+    width: u32,
+    height: u32,
+    scale_milli: u32,
+    scroll: (i32, i32),
+    element_scrolls: HashMap<NodeSlot, (f32, f32)>,
+    hovered: Option<NodeSlot>,
+    focused: Option<NodeSlot>,
+    focus_visible: bool,
+    transition_time_bits: Option<u64>,
+}
+
+/// One cached paint-order hit-test scene and the state it was built from.
+#[derive(Debug)]
+struct CachedHitScene {
+    key: HitSceneKey,
+    scene: Arc<HitTestScene>,
 }
 
 /// One live document bound to one view generation.
@@ -167,6 +209,14 @@ pub(crate) struct Page {
     ring: Option<ae_ipc::shm::Ring>,
     /// Previous raster, for damage diffing.
     previous: Option<Vec<u8>>,
+    /// Per-view trusted native input dispatcher (zero JS `eval`).
+    input: InputDispatcher,
+    /// Target of the `click` the last pointer release fired, waiting for the
+    /// host to run its activation.
+    clicked: Option<NodeSlot>,
+    /// Paint-order hit-test scene shared by pointer moves, clicks and
+    /// `elementFromPoint`-style queries until the document changes.
+    hit_scene: Option<CachedHitScene>,
 }
 
 impl Page {
@@ -196,6 +246,9 @@ impl Page {
             render_cache: Rc::new(RefCell::new(LiveRenderCache::new())),
             ring: None,
             previous: None,
+            input: InputDispatcher::new(),
+            clicked: None,
+            hit_scene: None,
         })
     }
 
@@ -317,6 +370,9 @@ impl Page {
             render_cache,
             ring: None,
             previous: None,
+            input: InputDispatcher::new(),
+            clicked: None,
+            hit_scene: None,
         };
         let image = page.render()?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -473,6 +529,7 @@ impl Page {
         self.width = width;
         self.height = height;
         self.scale_milli = scale_milli;
+        self.hit_scene = None;
         self.render()
     }
 
@@ -570,157 +627,69 @@ impl Page {
         Ok((value, mutations))
     }
 
-    /// Hit-tests a viewport point, returning the element under it.
-    ///
-    /// Adds the document scroll to a viewport point.
-    ///
-    /// The runtime's hit testing is content-space today (no scroll offset), so
-    /// a caller's client coordinates are translated before it runs.
-    fn content_point(&self, x: f32, y: f32) -> ((f32, f32), (f32, f32)) {
-        let (sx, sy) = self
-            .embed
-            .document()
-            .map_or((0, 0), |document| document.scroll_offset());
-        #[allow(clippy::cast_precision_loss)]
-        ((x + sx as f32, y + sy as f32), (x, y))
-    }
-
-    /// Uses the runtime's own `document.elementFromPoint`, so flat-tree order,
-    /// clipping and transforms are the engine's, not a reimplementation.
+    /// Hit-tests a viewport point directly against the live fragment tree
+    /// (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when layout or document inspection fails.
     pub(crate) fn hit_test(&mut self, x: f32, y: f32) -> Result<Option<HitDescriptor>, PageError> {
-        let ((_, _), (vx, vy)) = self.content_point(x, y);
-        let json = self.evaluate(&format!(
-            "(function(){{function p(a,b){{var e=document.elementFromPoint(a,b);\
-             if(!e||e===document.documentElement||e===document.body){{var v=document.elementFromPoint({vx},{vy});if(v)e=v;}}\
-             return e;}}\n             var e=p({vx},{vy});if(!e)return '';\
-             var a=e.closest('a');\
-             if(!a&&document.querySelectorAll){{var ls=document.querySelectorAll('a[href],area[href]');\
-             for(var i=0;i<ls.length;i++){{var q=ls[i].getBoundingClientRect();\
-             if({vx}>=q.left&&{vx}<=q.right&&{vy}>=q.top&&{vy}<=q.bottom){{a=ls[i];break;}}}}}}\
-             var t=a||e;var r=t.getBoundingClientRect();\
-             var all=document.querySelectorAll('*'),idx=-1;\
-             for(var ii=0;ii<all.length;ii++){{if(all[ii]===t){{idx=ii;break;}}}}\
-             return JSON.stringify({{tag:t.tagName.toLowerCase(),id:t.id||'',href:(a&&a.href)||'',\
-             idx:idx,x:r.left,y:r.top,w:r.width,h:r.height}});}})()"
-        ))?;
-        if json.is_empty() {
+        let Some(hit) = self.hit_test_viewport(x, y)? else {
             return Ok(None);
-        }
-        let idx = json_number(&json, "idx");
-        let handle = if idx >= 0.0 && idx.fract() == 0.0 {
-            // The script's `idx` is a DOM index; non-negative integral f32
-            // values fit the JS array-index range this hit test uses.
-            #[allow(clippy::cast_possible_truncation)]
-            let index = usize::try_from(idx as i64).unwrap_or(usize::MAX);
-            let doc = self
-                .embed
-                .document()
-                .ok_or_else(|| PageError::new("page has no live document"))?;
-            element_slot_at_index(&doc, index)
-                .map_err(|err| PageError::new(err.to_string()))?
-                .map_or(0, node_handle)
-        } else {
-            0
         };
+        let Some(document) = self.embed.document() else {
+            return Err(PageError::new("page has no live document"));
+        };
+        let (_styles, fragment) = self.live_layout(&document)?;
+        let link = closest_link_slot(&document, hit);
+        let target = link.as_ref().map_or(hit, |(slot, _)| *slot);
+        let href = match link {
+            Some((_, raw)) => resolve_href(&document, &raw),
+            None => String::new(),
+        };
+        let tag = document
+            .element_local_name(target)
+            .unwrap_or_default()
+            .to_owned();
+        let dom_id = document
+            .attribute(target, "id")
+            .ok()
+            .flatten()
+            .unwrap_or("")
+            .to_owned();
+        let bounds = slot_bounds(&fragment, &document, target)
+            .map_err(|err| PageError::new(err.to_string()))?
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
         Ok(Some(HitDescriptor {
-            tag: truncate_wire(&json_field(&json, "tag"), MAX_STRING_BYTES),
-            dom_id: truncate_wire(&json_field(&json, "id"), MAX_STRING_BYTES),
-            handle,
-            href: json_field(&json, "href"),
-            x: json_number(&json, "x"),
-            y: json_number(&json, "y"),
-            width: json_number(&json, "w"),
-            height: json_number(&json, "h"),
+            tag: truncate_wire(&tag.to_ascii_lowercase(), MAX_STRING_BYTES),
+            dom_id: truncate_wire(&dom_id, MAX_STRING_BYTES),
+            handle: node_handle(target),
+            href,
+            x: bounds.0,
+            y: bounds.1,
+            width: bounds.2,
+            height: bounds.3,
         }))
     }
 
-    /// Lists the document's sequential focus stops in tree order.
-    ///
-    /// Positive `tabindex` ordering and shadow boundaries are not re-ordered
-    /// here; the list is document order, which is what the parent's tree needs.
+    /// Lists the document's sequential focus stops directly from the live DOM
+    /// and fragment tree (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the document cannot be read or laid out.
+    /// Returns [`PageError`] when layout or document inspection fails.
     pub(crate) fn focusables(&mut self) -> Result<Vec<FocusStop>, PageError> {
-        let options = render_options(self.width, self.height, self.scale_milli);
-        let (overrides, adopted) = self.embed.cssom_state();
-        let doc = self
-            .embed
-            .document()
-            .ok_or_else(|| PageError::new("page has no live document"))?;
-        let fragment = {
-            let mut cache = self.render_cache.borrow_mut();
-            cache.set_cssom_state(overrides.clone(), adopted.clone());
-            let (_styles, fragment) =
-                layout_live_document_with_cssom(&doc, &options, &overrides, &adopted, &mut cache)
-                    .map_err(|err| PageError::new(err.to_string()))?;
-            fragment
+        let Some(document) = self.embed.document() else {
+            return Err(PageError::new("page has no live document"));
         };
-        // One layout pass answers the visibility test for every candidate;
-        // calling back into the script engine's `getBoundingClientRect` for
-        // each control would lay the page out once per control.
-        let boxes =
-            BoxIndex::new(&fragment, &doc).map_err(|err| PageError::new(err.to_string()))?;
-        let candidates = focus_candidates(&doc).map_err(|err| PageError::new(err.to_string()))?;
-        let mut positive: Vec<(i64, FocusStop)> = Vec::new();
-        let mut sequential: Vec<FocusStop> = Vec::new();
-        for slot in candidates {
-            let tag = doc
-                .element_local_name(slot)
-                .map_err(|err| PageError::new(err.to_string()))?
-                .to_ascii_lowercase();
-            if StyleElement::new(&doc, slot).is_actually_disabled() {
-                continue;
-            }
-            if doc
-                .attribute(slot, "hidden")
-                .map_err(|err| PageError::new(err.to_string()))?
-                .is_some()
-            {
-                continue;
-            }
-            let tab = parse_tab_index(
-                doc.attribute(slot, "tabindex")
-                    .map_err(|err| PageError::new(err.to_string()))?,
-            );
-            if tab.is_some_and(|value| value < 0) {
-                continue;
-            }
-            let Some((_, _, width, height)) = boxes
-                .bounds(&doc, slot)
-                .map_err(|err| PageError::new(err.to_string()))?
-            else {
-                continue;
-            };
-            if width <= 0.0 && height <= 0.0 {
-                continue;
-            }
-            let id = doc
-                .attribute(slot, "id")
-                .map_err(|err| PageError::new(err.to_string()))?
-                .unwrap_or("");
-            let label = truncate_wire(&format!("{tag}#{id}"), MAX_STRING_BYTES);
-            let stop = FocusStop {
-                id: 0,
-                handle: node_handle(slot),
-                label,
-            };
-            match tab {
-                Some(value) if value > 0 => positive.push((value, stop)),
-                _ => sequential.push(stop),
-            }
-        }
-        // A stable sort keeps document order among equal positive tabindexes.
-        positive.sort_by_key(|(tab, _)| *tab);
-        let ordered = positive.into_iter().map(|(_, stop)| stop).chain(sequential);
-        let mut stops = Vec::new();
-        for (index, mut stop) in ordered.take(MAX_FOCUS_STOPS).enumerate() {
-            let local = u32::try_from(index).map_err(|_| PageError::new("focus stop overflow"))?;
-            stop.id = local.saturating_add(1);
-            stops.push(stop);
+        let (_styles, fragment) = self.live_layout(&document)?;
+        let candidates = collect_focusables(&fragment, &document, MAX_FOCUS_STOPS);
+        let mut stops = Vec::with_capacity(candidates.len());
+        for (idx, candidate) in candidates.into_iter().enumerate() {
+            let local = u32::try_from(idx).map_err(|_| PageError::new("focus stop overflow"))?;
+            stops.push(FocusStop {
+                id: local.saturating_add(1),
+                handle: node_handle(candidate.slot),
+                label: truncate_wire(&candidate.label, MAX_STRING_BYTES),
+            });
         }
         Ok(stops)
     }
@@ -741,15 +710,11 @@ impl Page {
         )
     }
 
-    /// Dispatches a pointer event and reports the child's observable result.
-    ///
-    /// `Down` focuses the hit element (and places the caret at the end of a text
-    /// control), `Up` with `click_count == 1` also fires `click`. Events are
-    /// script-dispatched, so `isTrusted` is false until trusted dispatch is
-    /// bridged; focus, caret and activation behaviour are restored explicitly.
+    /// Dispatches a trusted native pointer or wheel event directly through
+    /// `ae-runtime::input` and `ae-js-vm` host-event dispatch (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when hit-testing or event dispatch fails.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pointer(
         &mut self,
@@ -760,77 +725,88 @@ impl Page {
         dy: f32,
         button: u8,
         click_count: u8,
+        modifiers: u8,
     ) -> Result<PointerReport, PageError> {
-        let action = match pointer {
-            PointerKind::Down => "if(e.focus)e.focus();var v=e.value;\
-                 if(e.setSelectionRange&&typeof e.selectionStart==='number'&&typeof v==='string'){{e.setSelectionRange(v.length,v.length);}}\
-                 f('pointerdown');ok=f('mousedown');"
-                .to_owned(),
-            PointerKind::Up => {
-                if click_count >= 1 {
-                    "f('pointerup');f('mouseup');ok=f('click');".to_owned()
-                } else {
-                    "f('pointerup');f('mouseup');ok=true;".to_owned()
-                }
-            }
-            PointerKind::Move => "f('pointermove');f('mousemove');".to_owned(),
-            PointerKind::Wheel => "f('wheel');".to_owned(),
-        };
-        let ((cx, cy), _client) = self.content_point(x, y);
-        let script = format!(
-            "(function(){{var before=document.activeElement;var ok=true;\
-             function p(a,b){{var e=document.elementFromPoint(a,b);\
-             if(!e||e===document.documentElement||e===document.body){{var v=document.elementFromPoint({x},{y});if(v)e=v;}}\
-             return e;}}\n             var e=p({cx},{cy});if(!e)return '0\\t1\\t-1';\
-             function f(t){{return e.dispatchEvent(new MouseEvent(t,{{clientX:{x},clientY:{y},\
-             button:{button},bubbles:true,cancelable:true}}));}}\
-             {action}var all=document.querySelectorAll('*'),idx=-1;\
-             for(var ii=0;ii<all.length;ii++){{if(all[ii]===e){{idx=ii;break;}}}}\
-             return (document.activeElement!==before?'2':'1')+'\\t'+(ok?1:0)+'\\t'+idx;}})()"
-        );
-        let (value, mutations) = self.mutate(&script)?;
-        let mut fields = value.split('\t');
-        let focus_moved = fields.next() == Some("2");
-        let allowed = fields.next() != Some("0");
-        let idx = fields
-            .next()
-            .and_then(|raw| raw.parse::<i64>().ok())
-            .unwrap_or(-1);
-        // `value` starts with 2 when focus moved, which is a visible state
-        // change even when no node or attribute changed.
-        let mut changed = mutations.saturating_add(u32::from(focus_moved));
-        if pointer == PointerKind::Wheel && (dx != 0.0 || dy != 0.0) {
-            changed = changed.saturating_add(self.scroll_by(dx, dy)?);
+        let doc_ref = self
+            .embed
+            .document_ref()
+            .ok_or_else(|| PageError::new("page has no live document"))?;
+        let before_epoch = self.embed.dom_mutation_epoch();
+        let hit_target = self.hit_test_viewport(x, y)?;
+        let mods = InputModifiers::from_bits(modifiers);
+        self.clicked = None;
+        if pointer == PointerKind::Down {
+            let _ = self.embed.take_accepted_submission();
         }
-        let mut hover_changed = false;
-        if matches!(pointer, PointerKind::Move | PointerKind::Down) {
-            let target = if idx >= 0 {
-                let doc = self
-                    .embed
-                    .document()
-                    .ok_or_else(|| PageError::new("page has no live document"))?;
-                element_slot_at_index(&doc, usize::try_from(idx).unwrap_or(usize::MAX))
-                    .map_err(|err| PageError::new(err.to_string()))?
-            } else {
-                None
+        let outcome = if pointer == PointerKind::Wheel {
+            let Some(target) = hit_target else {
+                return Ok(PointerReport {
+                    changed: 0,
+                    allowed: true,
+                    hover_changed: false,
+                });
             };
-            let mut moved = false;
-            self.embed
-                .with_document_mut(|document| {
-                    let previous = document.hovered_element();
-                    if previous != target {
-                        document.set_hovered_element(target);
-                        moved = true;
-                    }
-                    Ok(())
-                })
-                .map_err(|err| PageError::new(err.to_string()))?;
-            hover_changed = moved;
+            let ev = NativeWheelEvent {
+                x: f64::from(x),
+                y: f64::from(y),
+                dx: f64::from(dx),
+                dy: f64::from(dy),
+                dz: 0.0,
+                delta_mode: NativeWheelDeltaMode::Pixel,
+                modifiers: mods,
+                timestamp_us: 0,
+            };
+            let mut sink = self.embed.input_sink();
+            self.input
+                .dispatch_wheel(&mut sink, target, &ev, f64::from(self.height))
+                .map_err(PageError::new)?
+        } else {
+            let (action, buttons, pressure) = match pointer {
+                PointerKind::Down => (
+                    NativePointerAction::Down,
+                    buttons_for(u16::from(button)),
+                    0.5,
+                ),
+                PointerKind::Up => (NativePointerAction::Up, 0, 0.0),
+                PointerKind::Move | PointerKind::Wheel => (NativePointerAction::Move, 0, 0.0),
+            };
+            let ev = NativePointerEvent {
+                pointer_id: 1,
+                pointer_type: NativePointerType::Mouse,
+                action,
+                button: i32::from(button),
+                buttons,
+                click_count,
+                modifiers: mods,
+                is_primary: true,
+                sample: PointerSample {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    pressure,
+                    ..PointerSample::default()
+                },
+                coalesced: Vec::new(),
+                predicted: Vec::new(),
+            };
+            let mut sink = self.embed.input_sink();
+            self.input
+                .dispatch_pointer(&mut sink, &doc_ref, hit_target, &ev)
+                .map_err(PageError::new)?
+        };
+        self.clicked = outcome.activation_target;
+        let mut changed = u32::from(self.embed.dom_mutation_epoch() != before_epoch)
+            .saturating_add(u32::from(outcome.changes.focus))
+            .saturating_add(u32::from(outcome.changes.edited));
+        if let Some((sdx, sdy)) = outcome.scroll_delta {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                changed = changed.saturating_add(self.scroll_by(sdx as f32, sdy as f32)?);
+            }
         }
         Ok(PointerReport {
             changed,
-            allowed,
-            hover_changed,
+            allowed: outcome.allowed,
+            hover_changed: outcome.changes.hover,
         })
     }
 
@@ -847,12 +823,11 @@ impl Page {
         Ok(u32::from((nx, ny) != before))
     }
 
-    /// Dispatches a key transition to the focused element.
-    ///
-    /// Printable text on a text control is inserted, with `input` fired after.
+    /// Dispatches a trusted native key transition directly through
+    /// `ae-runtime::input` (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when dispatch fails.
     pub(crate) fn key(
         &mut self,
         kind: KeyKind,
@@ -862,64 +837,89 @@ impl Page {
         modifiers: u8,
         repeat: bool,
     ) -> Result<KeyReport, PageError> {
-        let event = if kind == KeyKind::Down {
-            "keydown"
-        } else {
-            "keyup"
+        let doc_ref = self
+            .embed
+            .document_ref()
+            .ok_or_else(|| PageError::new("page has no live document"))?;
+        let target = {
+            let document = doc_ref.borrow();
+            document
+                .focused_element()
+                .or_else(|| document_fallback_target(&document))
         };
-        let insert = if kind == KeyKind::Down && !text.is_empty() {
-            format!(
-                "if(e&&typeof e.value==='string'){{e.value=e.value+{text:?};\
-                 e.dispatchEvent(new Event('input',{{bubbles:true}}));}}"
-            )
-        } else {
-            String::new()
+        let Some(target) = target else {
+            return Ok(KeyReport {
+                changed: 0,
+                allowed: true,
+            });
         };
-        let down = kind == KeyKind::Down;
-        let space = name == " ";
-        let enter = name == "Enter";
-        let script = format!(
-            "(function(){{var e=document.activeElement;\
-             var ev=new KeyboardEvent({event:?},{{key:{name:?},code:{code:?},\
-             modifiers:{modifiers},repeat:{repeat},bubbles:true,cancelable:true}});\
-             (e||document).dispatchEvent(ev);{insert}\
-             var allowed=true;\
-             if({down}&&e&&e.click&&({space}||{enter})){{\
-             allowed=e.dispatchEvent(new MouseEvent('click',{{bubbles:true,cancelable:true}}));}}\
-             return allowed?1:0;}})()"
-        );
-        let (value, mutations) = self.mutate(&script)?;
+        let before_epoch = self.embed.dom_mutation_epoch();
+        let ev = NativeKeyEvent {
+            action: if kind == KeyKind::Down {
+                NativeKeyAction::Down
+            } else {
+                NativeKeyAction::Up
+            },
+            key: name.to_owned(),
+            code: code.to_owned(),
+            text: text.to_owned(),
+            modifiers: InputModifiers::from_bits(modifiers),
+            repeat,
+            is_composing: self.input.is_composing(),
+            timestamp_us: 0,
+        };
+        if kind == KeyKind::Down {
+            let _ = self.embed.take_accepted_submission();
+        }
+        let mut sink = self.embed.input_sink();
+        let outcome = self
+            .input
+            .dispatch_key(&mut sink, &doc_ref, target, &ev)
+            .map_err(PageError::new)?;
+        let changed = u32::from(self.embed.dom_mutation_epoch() != before_epoch)
+            .saturating_add(u32::from(outcome.changes.edited));
         Ok(KeyReport {
-            changed: mutations,
-            allowed: value == "1",
+            changed,
+            allowed: outcome.allowed,
         })
     }
 
-    /// Advances an IME composition on the focused text control.
+    /// Advances an IME composition via trusted `CompositionEvent` and
+    /// `InputEvent` dispatch (zero JS `eval`).
     ///
     /// # Errors
-    /// Returns [`PageError`] when the expression fails.
+    /// Returns [`PageError`] when dispatch fails.
     pub(crate) fn ime(&mut self, ime: ImeKind, text: &str) -> Result<u32, PageError> {
-        let script = match ime {
-            ImeKind::Preedit => format!(
-                "(function(){{var e=document.activeElement;if(!e)return 0;\
-                 e.setAttribute('data-ime-preedit',{text:?});\
-                 e.dispatchEvent(new CompositionEvent('compositionupdate',\
-                 {{data:{text:?},bubbles:true}}));return 1;}})()"
-            ),
-            ImeKind::Commit => format!(
-                "(function(){{var e=document.activeElement;if(!e)return 0;\
-                 e.removeAttribute('data-ime-preedit');\
-                 if(typeof e.value==='string'){{e.value=e.value+{text:?};\
-                 e.dispatchEvent(new Event('input',{{bubbles:true}}));}}\
-                 e.dispatchEvent(new CompositionEvent('compositionend',\
-                 {{data:{text:?},bubbles:true}}));return 1;}})()"
-            ),
-            ImeKind::Cancel => "(function(){var e=document.activeElement;                 if(e)e.removeAttribute('data-ime-preedit');return 1;})()"
-                .to_owned(),
+        let doc_ref = self
+            .embed
+            .document_ref()
+            .ok_or_else(|| PageError::new("page has no live document"))?;
+        let target = {
+            let document = doc_ref.borrow();
+            document
+                .focused_element()
+                .or_else(|| document_fallback_target(&document))
         };
-        let (_, mutations) = self.mutate(&script)?;
-        Ok(mutations)
+        let Some(target) = target else {
+            return Ok(0);
+        };
+        let before_epoch = self.embed.dom_mutation_epoch();
+        let ev = NativeCompositionEvent {
+            action: match ime {
+                ImeKind::Preedit => NativeCompositionAction::Preedit,
+                ImeKind::Commit => NativeCompositionAction::Commit,
+                ImeKind::Cancel => NativeCompositionAction::Cancel,
+            },
+            text: text.to_owned(),
+            timestamp_us: 0,
+        };
+        let mut sink = self.embed.input_sink();
+        let outcome = self
+            .input
+            .dispatch_composition(&mut sink, &doc_ref, target, &ev)
+            .map_err(PageError::new)?;
+        Ok(u32::from(self.embed.dom_mutation_epoch() != before_epoch)
+            .saturating_add(u32::from(outcome.changes.edited)))
     }
 
     /// Flattens the live document's accessibility tree with frame-local bounds.
@@ -1073,36 +1073,24 @@ impl Page {
                             .map_err(|err| PageError::new(err.to_string()))?;
                     }
                     FocusAction::None => {
-                        let _ = self.embed.eval_js(
-                            "(function(){var a=document.activeElement;\
-                             if(a&&a!==document.body&&a!==document.documentElement&&a.blur)a.blur();\
-                             return 1;})()",
-                        );
+                        if let Some(doc_ref) = self.embed.document_ref() {
+                            let mut sink = self.embed.input_sink();
+                            let _ = self.input.set_focus(&mut sink, &doc_ref, None, false);
+                        }
                     }
                     FocusAction::Handle(handle) => {
-                        let index = self.embed.document().and_then(|document| {
+                        if let Some(doc_ref) = self.embed.document_ref() {
                             let slot = node_slot(handle);
-                            if document.is_connected(slot).unwrap_or(false) {
-                                element_index_of_slot(&document, slot).ok().flatten()
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(index) = index {
-                            let script = format!(
-                                "(function(){{var e=document.querySelectorAll('*')[{index}];\
-                                 if(e&&e.focus)e.focus();return 1;}})()"
-                            );
-                            let _ = self.embed.eval_js(&script);
+                            let mut sink = self.embed.input_sink();
+                            let _ = self.input.set_focus(&mut sink, &doc_ref, Some(slot), false);
                         }
                     }
                     FocusAction::ElementId(id) => {
-                        let script = format!(
-                            "(function(){{var e=document.getElementById({id:?});\
-                             if(e&&e.focus)e.focus();else if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();\
-                             return 1;}})()"
-                        );
-                        let _ = self.embed.eval_js(&script);
+                        if let Some(doc_ref) = self.embed.document_ref() {
+                            let target = find_element_by_id(&doc_ref.borrow(), &id).ok().flatten();
+                            let mut sink = self.embed.input_sink();
+                            let _ = self.input.set_focus(&mut sink, &doc_ref, target, false);
+                        }
                     }
                 }
                 let (focused, focused_id) = match self.embed.document() {
@@ -1178,6 +1166,7 @@ impl Page {
                 }))
             }
             DomOp::Selection(op) => {
+                let extract = matches!(op, SelectionOp::Extract);
                 // Dragging a selection runs this for every pointer move, so the
                 // text is extracted only for the operations that hand it out.
                 let reports_text = matches!(
@@ -1256,8 +1245,18 @@ impl Page {
                         }
                     })
                     .map_err(|err| PageError::new(err.to_string()))?;
+                // A focused text control keeps its own selection, outside the
+                // document's (HTML §4.10.20); extraction reports that one.
+                let control = if extract {
+                    self.control_selected_text()?
+                } else {
+                    None
+                };
                 let selected_text = if reports_text {
-                    self.read_text(TextSource::Selection)?
+                    match control {
+                        Some(text) => text,
+                        None => self.read_text(TextSource::Selection)?,
+                    }
                 } else {
                     String::new()
                 };
@@ -1301,13 +1300,30 @@ impl Page {
                             body: submission.body,
                         })
                     };
+                let clicked = self.clicked.take();
+                let implicit = if target == ActivationTarget::FocusedForm {
+                    self.submit_implicitly()?
+                } else {
+                    None
+                };
+                let accepted = self.embed.take_accepted_submission();
                 let result = self
                     .embed
                     .with_document_mut(|document| -> Result<ActivationResult, DomError> {
                         match target {
-                            ActivationTarget::Handle(handle) => {
-                                let slot = node_slot(handle);
-                                if !document.is_connected(slot).unwrap_or(false) {
+                            ActivationTarget::Handle(_) | ActivationTarget::Clicked => {
+                                let slot = match target {
+                                    ActivationTarget::Handle(handle) => Some(node_slot(handle)),
+                                    _ => clicked
+                                        .map(|hit| activation_element(document, hit))
+                                        .transpose()?,
+                                };
+                                let Some(slot) = slot else {
+                                    return Ok(ActivationResult::None);
+                                };
+                                if !document.is_connected(slot).unwrap_or(false)
+                                    || document.is_disabled_control(slot)?
+                                {
                                     return Ok(ActivationResult::None);
                                 }
                                 let tag = document.element_local_name(slot)?.to_ascii_lowercase();
@@ -1324,12 +1340,22 @@ impl Page {
                                 // DOM single-activation-target behavior (checkbox/radio
                                 // checkedness, form submit event, summary toggle).
                                 if document.is_submitter(slot)? {
-                                    return match document.form_submission(slot)? {
-                                        Some(submission) => to_activation(submission),
-                                        None => Ok(ActivationResult::None),
-                                    };
+                                    // A form-less button has no submission action; keep
+                                    // looking for an enclosing link. A button with a form
+                                    // owner wins over that link, and a canceled `submit`
+                                    // event stops it.
+                                    if let Some(owner) = document.form_owner(slot)? {
+                                        if accepted != Some(owner) {
+                                            return Ok(ActivationResult::None);
+                                        }
+                                        return match document.form_submission(slot)? {
+                                            Some(submission) => to_activation(submission),
+                                            None => Ok(ActivationResult::None),
+                                        };
+                                    }
                                 }
                                 if let Some((href, target)) = link_target_at(document, slot)? {
+                                    let href = against_base_element(document, href);
                                     if href.len() > MAX_URL_BYTES
                                         || target
                                             .as_ref()
@@ -1346,13 +1372,9 @@ impl Page {
                                 }
                             }
                             ActivationTarget::FocusedForm => {
-                                let Some(focused) = document.focused_element() else {
-                                    return Err(DomError::InvalidState);
-                                };
-                                let Some(form) = document.form_owner(focused)? else {
+                                let Some((form, submitter)) = implicit else {
                                     return Ok(ActivationResult::None);
                                 };
-                                let submitter = document.implicit_submission(form)?;
                                 match document.form_submission_for(form, submitter)? {
                                     Some(submission) => to_activation(submission),
                                     None => Ok(ActivationResult::None),
@@ -1447,6 +1469,97 @@ impl Page {
         }
     }
 
+    /// Implicit submission from the focused field: a click at the form's
+    /// default button, or a submission request for a form without one. Returns
+    /// the form and submitter the page let through.
+    ///
+    /// Spec: WHATWG HTML §4.10.21.2.
+    fn submit_implicitly(&mut self) -> Result<Option<(NodeSlot, Option<NodeSlot>)>, PageError> {
+        let found = self
+            .embed
+            .with_document_mut(|document| -> Result<_, DomError> {
+                let Some(focused) = document.focused_element() else {
+                    return Err(DomError::InvalidState);
+                };
+                let Some(form) = document.form_owner(focused)? else {
+                    return Ok(None);
+                };
+                let submitter = document.implicit_submission(form)?;
+                Ok(match submitter {
+                    Some(button) if document.is_disabled_control(button)? => None,
+                    // Without a button, only a form with one such field.
+                    None if fields_blocking_submission(document, form)? > 1 => None,
+                    _ => Some((form, submitter)),
+                })
+            })
+            .map_err(|err| PageError::new(err.to_string()))?;
+        let Some((form, submitter)) = found else {
+            return Ok(None);
+        };
+        // Nothing an earlier event left counts for this one.
+        let _ = self.embed.take_accepted_submission();
+        match submitter {
+            Some(button) => {
+                let mut sink = self.embed.input_sink();
+                sink.mouse_event(
+                    button,
+                    "click",
+                    0.0,
+                    0.0,
+                    0,
+                    0,
+                    0,
+                    InputModifiers::default(),
+                    None,
+                    true,
+                    true,
+                )
+                .map_err(PageError::new)?;
+            }
+            None => self
+                .embed
+                .request_form_submit(form)
+                .map_err(|err| PageError::new(err.to_string()))?,
+        }
+        let accepted = self.embed.take_accepted_submission();
+        Ok((accepted == Some(form)).then_some((form, submitter)))
+    }
+
+    /// The selected part of the focused text control's value, or `None` when
+    /// no text control is focused.
+    fn control_selected_text(&mut self) -> Result<Option<String>, PageError> {
+        let focused = self
+            .embed
+            .with_document_mut(|document| -> Result<_, DomError> {
+                let Some(slot) = document.focused_element() else {
+                    return Ok(None);
+                };
+                if !is_text_entry_control(document, slot)? {
+                    return Ok(None);
+                }
+                Ok(Some((slot, document.control_value(slot)?)))
+            })
+            .map_err(|err| PageError::new(err.to_string()))?;
+        let Some((slot, value)) = focused else {
+            return Ok(None);
+        };
+        let selection = self
+            .embed
+            .input_sink()
+            .text_selection(slot)
+            .map_err(PageError::new)?;
+        Ok(Some(selection.map_or_else(String::new, |selection| {
+            let units: Vec<u16> = value.encode_utf16().collect();
+            let clamp =
+                |offset: u32| usize::try_from(offset).map_or(units.len(), |o| o.min(units.len()));
+            String::from_utf16_lossy(
+                units
+                    .get(clamp(selection.start)..clamp(selection.end))
+                    .unwrap_or_default(),
+            )
+        })))
+    }
+
     /// Reads one text of unbounded size out of the live document.
     fn read_text(&mut self, source: TextSource) -> Result<String, PageError> {
         self.embed
@@ -1485,6 +1598,98 @@ impl Page {
         count_selection_fragments(&fragment, &document, &mut count)
             .map_err(|err| PageError::new(err.to_string()))?;
         Ok(count)
+    }
+
+    /// Lays out `document` through the page's shared render cache, with the
+    /// live CSSOM state, so geometry queries see what is painted.
+    /// The layout viewport in CSS pixels, where pointer coordinates are.
+    fn css_viewport(&self) -> (f64, f64) {
+        let options = render_options(self.width, self.height, self.scale_milli);
+        (options.viewport_width, options.viewport_height)
+    }
+
+    /// The element at viewport point `(x, y)`, reusing the cached paint-order
+    /// hit-test scene while the document, resources, and scroll state hold.
+    fn hit_test_viewport(&mut self, x: f32, y: f32) -> Result<Option<NodeSlot>, PageError> {
+        let viewport = self.css_viewport();
+        let key = self.hit_scene_key()?;
+        if let Some(cached) = self.hit_scene.as_ref()
+            && cached.key == key
+        {
+            let scene = Arc::clone(&cached.scene);
+            let document = self
+                .embed
+                .document()
+                .ok_or_else(|| PageError::new("page has no live document"))?;
+            return element_from_hit_scene(&scene, viewport, &document, f64::from(x), f64::from(y))
+                .map_err(|err| PageError::new(err.to_string()));
+        }
+        let scene = {
+            let document = self
+                .embed
+                .document()
+                .ok_or_else(|| PageError::new("page has no live document"))?;
+            let (styles, fragment) = self.live_layout(&document)?;
+            Arc::new(
+                hit_test_scene(&document, &styles, &fragment)
+                    .map_err(|err| PageError::new(err.to_string()))?,
+            )
+        };
+        let key = self.hit_scene_key()?;
+        let hit = {
+            let document = self
+                .embed
+                .document()
+                .ok_or_else(|| PageError::new("page has no live document"))?;
+            element_from_hit_scene(&scene, viewport, &document, f64::from(x), f64::from(y))
+                .map_err(|err| PageError::new(err.to_string()))?
+        };
+        self.hit_scene = Some(CachedHitScene { key, scene });
+        Ok(hit)
+    }
+
+    fn hit_scene_key(&self) -> Result<HitSceneKey, PageError> {
+        // Drain host deltas before borrowing the document for the remaining
+        // fields: a held document borrow blocks the delta sync and would make
+        // the stored key stale on the very next query.
+        let epoch = self.embed.dom_mutation_epoch();
+        let resource_revision = self.render_cache.borrow().resource_revision();
+        let document = self
+            .embed
+            .document()
+            .ok_or_else(|| PageError::new("page has no live document"))?;
+        // The wall-clock fallback of `transition_time_ms` moves on every call,
+        // so it only belongs in the key while geometry-affecting motion is
+        // actually running.
+        let transition_time_bits = (document.has_geometry_affecting_transitions()
+            || document.has_active_css_animations())
+        .then(|| document.transition_time_ms().to_bits());
+        Ok(HitSceneKey {
+            epoch,
+            resource_revision,
+            tree_version: document.tree_version(),
+            state_version: document.state_version(),
+            width: self.width,
+            height: self.height,
+            scale_milli: self.scale_milli,
+            scroll: document.scroll_offset(),
+            element_scrolls: document.element_scroll_offsets().clone(),
+            hovered: document.hovered_element(),
+            focused: document.focused_element(),
+            focus_visible: document.focus_visible(),
+            transition_time_bits,
+        })
+    }
+
+    fn live_layout(
+        &self,
+        document: &Document,
+    ) -> Result<(StyleMap, ae_layout::Fragment), PageError> {
+        let options = render_options(self.width, self.height, self.scale_milli);
+        let (overrides, adopted) = self.embed.cssom_state();
+        let mut cache = self.render_cache.borrow_mut();
+        layout_live_document_with_cssom(document, &options, &overrides, &adopted, &mut cache)
+            .map_err(|err| PageError::new(err.to_string()))
     }
 
     /// Installs or clears host-brokered read-only fonts on the shared cache.
@@ -1549,95 +1754,14 @@ pub(crate) struct TickReport {
     pub(crate) active_dom_animations: bool,
 }
 
-fn element_slot_at_index(document: &Document, target: usize) -> Result<Option<NodeSlot>, DomError> {
-    Ok(element_slots(document)?.get(target).copied())
-}
-
-/// The elements `a[href],button,input,select,textarea,[tabindex]` selects, in
-/// document order.
-fn focus_candidates(document: &Document) -> Result<Vec<NodeSlot>, DomError> {
-    let mut candidates = Vec::new();
-    for slot in element_slots(document)? {
-        let selected = match document.element_local_name(slot)? {
-            "button" | "input" | "select" | "textarea" => true,
-            "a" if document.attribute(slot, "href")?.is_some() => true,
-            _ => document.attribute(slot, "tabindex")?.is_some(),
-        };
-        if selected {
-            candidates.push(slot);
-        }
+fn resolve_href(document: &Document, raw: &str) -> String {
+    let href = against_base_element(document, raw.to_owned());
+    if let Some(base) = document.document_url()
+        && let Ok(joined) = base.join(&href)
+    {
+        return joined.to_string();
     }
-    Ok(candidates)
-}
-
-/// Base-10 `parseInt` of an element's `tabindex` attribute, as the browser
-/// reflection reads it. `None` stands for `NaN`, which sorts as zero.
-fn parse_tab_index(raw: Option<&str>) -> Option<i64> {
-    let text = raw?.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    let (negative, digits) = match text.as_bytes().first() {
-        Some(b'-') => (true, text.get(1..).unwrap_or("")),
-        Some(b'+') => (false, text.get(1..).unwrap_or("")),
-        _ => (false, text),
-    };
-    let mut value: i64 = 0;
-    let mut saw = false;
-    for byte in digits.bytes() {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        saw = true;
-        value = value
-            .saturating_mul(10)
-            .saturating_add(i64::from(byte - b'0'));
-    }
-    if !saw {
-        return None;
-    }
-    Some(if negative { -value } else { value })
-}
-
-/// Every element of the document, in the order of `querySelectorAll('*')`.
-fn element_slots(document: &Document) -> Result<Vec<NodeSlot>, DomError> {
-    let mut elements = Vec::new();
-    let mut stack = vec![document.root()];
-    while let Some(slot) = stack.pop() {
-        if document.node_type(slot)? == 1 {
-            elements.push(slot);
-        }
-        let mut children = Vec::new();
-        let mut child = document.first_child(slot)?;
-        while let Some(node) = child {
-            children.push(node);
-            child = document.next_sibling(node)?;
-        }
-        for node in children.into_iter().rev() {
-            stack.push(node);
-        }
-    }
-    Ok(elements)
-}
-
-fn element_index_of_slot(document: &Document, target: NodeSlot) -> Result<Option<usize>, DomError> {
-    let mut seen = 0_usize;
-    let mut stack = vec![document.root()];
-    while let Some(slot) = stack.pop() {
-        if document.node_type(slot)? == 1 {
-            if slot == target {
-                return Ok(Some(seen));
-            }
-            seen = seen.saturating_add(1);
-        }
-        let mut children = Vec::new();
-        let mut child = document.first_child(slot)?;
-        while let Some(node) = child {
-            children.push(node);
-            child = document.next_sibling(node)?;
-        }
-        for node in children.into_iter().rev() {
-            stack.push(node);
-        }
-    }
-    Ok(None)
+    href
 }
 
 fn find_element_by_id(document: &Document, target_id: &str) -> Result<Option<NodeSlot>, DomError> {
@@ -1818,6 +1942,47 @@ fn is_password_input(document: &Document, element: NodeSlot) -> Result<bool, Dom
         .is_some_and(|kind| kind.eq_ignore_ascii_case("password")))
 }
 
+/// How many of `form`'s fields block implicit submission: the one-line text
+/// fields of HTML §4.10.21.2 step 3.
+fn fields_blocking_submission(document: &mut Document, form: NodeSlot) -> Result<usize, DomError> {
+    let mut count = 0;
+    let mut stack = vec![document.root()];
+    while let Some(node) = stack.pop() {
+        if document.node_type(node)? == 1
+            && document.element_local_name(node)? == "input"
+            && matches!(
+                document
+                    .attribute(node, "type")?
+                    .unwrap_or("text")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "text"
+                    | "search"
+                    | "url"
+                    | "tel"
+                    | "email"
+                    | "password"
+                    | "date"
+                    | "month"
+                    | "week"
+                    | "time"
+                    | "datetime-local"
+                    | "number"
+                    | ""
+            )
+            && document.form_owner(node)? == Some(form)
+        {
+            count += 1;
+        }
+        let mut child = document.first_child(node)?;
+        while let Some(next) = child {
+            stack.push(next);
+            child = document.next_sibling(next)?;
+        }
+    }
+    Ok(count)
+}
+
 fn is_text_entry_control(document: &Document, element: NodeSlot) -> Result<bool, DomError> {
     let tag = document.element_local_name(element)?;
     if tag == "textarea" {
@@ -1833,6 +1998,48 @@ fn is_text_entry_control(document: &Document, element: NodeSlot) -> Result<bool,
         input_type.as_str(),
         "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
     ))
+}
+
+/// The element whose activation behaviour a `click` at `target` runs: the
+/// nearest inclusive ancestor that has one, else `target` itself.
+///
+/// Spec: WHATWG DOM §2.9, the activation target of an event path.
+fn activation_element(document: &Document, target: NodeSlot) -> Result<NodeSlot, DomError> {
+    for node in event_path_elements(document, target) {
+        let name = document.element_local_name(node)?;
+        let activates = matches!(name, "button" | "input" | "label" | "summary")
+            || (matches!(name, "a" | "area") && document.attribute(node, "href")?.is_some());
+        if activates {
+            return Ok(node);
+        }
+    }
+    Ok(target)
+}
+
+/// `href` resolved against the document's `<base href>`, when it has one. Without
+/// one the host resolves it against the frame's address.
+///
+/// Spec: WHATWG HTML §2.4.3, the document base URL.
+fn against_base_element(document: &Document, href: String) -> String {
+    let mut base = None;
+    let _ = document.visit_shadow_including_elements(|slot, host| {
+        if base.is_none()
+            && host.is_none()
+            && document.element_local_name(slot)? == "base"
+            && let Some(value) = document.attribute(slot, "href")?
+        {
+            base = Some(value.to_owned());
+        }
+        Ok(())
+    });
+    let Some(base) = base else {
+        return href;
+    };
+    let resolved = match document.document_url() {
+        Some(page) => page.join(&base).and_then(|base| base.join(&href)),
+        None => ae_url::Url::parse(&base).and_then(|base| base.join(&href)),
+    };
+    resolved.map_or(href, |url| url.to_string())
 }
 
 fn link_target_at(
@@ -2023,6 +2230,115 @@ fn hit_target_node(fragment: &ae_layout::Fragment) -> Option<NodeSlot> {
         return fragment.node;
     }
     element_border_box(fragment)
+}
+
+fn collect_border_boxes(
+    fragment: &ae_layout::Fragment,
+    target: NodeSlot,
+    out: &mut Vec<ae_layout::PhysicalRect>,
+) {
+    if element_border_box(fragment) == Some(target) {
+        out.push(fragment.rect);
+    }
+    for child in &fragment.children {
+        collect_border_boxes(child, target, out);
+    }
+}
+
+fn collect_text_boxes(
+    fragment: &ae_layout::Fragment,
+    owner: NodeSlot,
+    out: &mut Vec<ae_layout::PhysicalRect>,
+) {
+    if matches!(fragment.kind, ae_layout::FragmentKind::Text) && fragment.node == Some(owner) {
+        out.push(fragment.rect);
+    }
+    for child in &fragment.children {
+        collect_text_boxes(child, owner, out);
+    }
+}
+
+fn collect_inline_descendant_boxes(
+    fragment: &ae_layout::Fragment,
+    document: &Document,
+    target: NodeSlot,
+    out: &mut Vec<ae_layout::PhysicalRect>,
+) -> Result<(), DomError> {
+    if let Some(node) = hit_target_node(fragment)
+        && fragment.rect.width > 0.0
+        && fragment.rect.height > 0.0
+        && is_ancestor_or_self(document, target, node)?
+    {
+        out.push(fragment.rect);
+    }
+    for child in &fragment.children {
+        collect_inline_descendant_boxes(child, document, target, out)?;
+    }
+    Ok(())
+}
+
+fn is_ancestor_or_self(
+    document: &Document,
+    ancestor: NodeSlot,
+    mut candidate: NodeSlot,
+) -> Result<bool, DomError> {
+    for _ in 0..256 {
+        if candidate == ancestor {
+            return Ok(true);
+        }
+        if let Some(parent) = document.parent(candidate)? {
+            candidate = parent;
+        } else if let Some(host) = document.shadow_host(candidate)? {
+            candidate = host;
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn slot_bounds(
+    root: &ae_layout::Fragment,
+    document: &Document,
+    slot: NodeSlot,
+) -> Result<Option<(f32, f32, f32, f32)>, DomError> {
+    if !document.is_connected(slot)? {
+        return Ok(None);
+    }
+    let mut rects = Vec::new();
+    if document.node_type(slot)? == 3 {
+        if let Some(parent) = document.parent(slot)? {
+            collect_text_boxes(root, parent, &mut rects);
+            if rects.is_empty() {
+                collect_border_boxes(root, parent, &mut rects);
+            }
+        }
+    } else {
+        collect_border_boxes(root, slot, &mut rects);
+        if rects.is_empty() {
+            collect_inline_descendant_boxes(root, document, slot, &mut rects)?;
+        }
+    }
+    let Some(first) = rects.first() else {
+        return Ok(None);
+    };
+    let mut x0 = first.x;
+    let mut y0 = first.y;
+    let mut x1 = first.x + first.width;
+    let mut y1 = first.y + first.height;
+    for rect in rects.iter().skip(1) {
+        x0 = x0.min(rect.x);
+        y0 = y0.min(rect.y);
+        x1 = x1.max(rect.x + rect.width);
+        y1 = y1.max(rect.y + rect.height);
+    }
+    Ok(Some((
+        x0 as f32,
+        y0 as f32,
+        (x1 - x0) as f32,
+        (y1 - y0).max(0.0) as f32,
+    )))
 }
 
 /// The box around a set of fragments, as `(x0, y0, x1, y1)`.
@@ -2259,6 +2575,167 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
         Ok((page, report.image.pixels))
+    }
+
+    /// The cached paint-order hit scene follows DOM mutations and scrolling.
+    #[test]
+    fn cached_hit_scene_tracks_scroll_and_style_mutation() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><body style='margin:0'>             <div id=a style='width:100px;height:40px'></div>             <div id=b style='width:100px;height:40px'></div>             <div style='height:1200px'></div></body>",
+        )?;
+        let hit_id = |page: &mut super::Page| -> Result<String, Box<dyn std::error::Error>> {
+            Ok(page
+                .hit_test(50.0, 20.0)
+                .map_err(|error| error.to_string())?
+                .map(|hit| hit.dom_id)
+                .unwrap_or_default())
+        };
+        assert_eq!(hit_id(&mut page)?, "a");
+        assert_eq!(
+            hit_id(&mut page)?,
+            "a",
+            "second query uses the cached scene"
+        );
+        let _ = page.scroll(0, 40).map_err(|error| error.to_string())?;
+        assert_eq!(hit_id(&mut page)?, "b", "scroll rebuilds the scene");
+        let _ = page.scroll(0, 0).map_err(|error| error.to_string())?;
+        let _ = page
+            .evaluate("document.getElementById('b').style.marginTop='-40px'; 1")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(hit_id(&mut page)?, "b", "style mutation rebuilds the scene");
+        Ok(())
+    }
+
+    fn hit_id(
+        page: &mut super::Page,
+        x: f32,
+        y: f32,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        Ok(page
+            .hit_test(x, y)
+            .map_err(|error| error.to_string())?
+            .map(|hit| hit.dom_id)
+            .unwrap_or_default())
+    }
+
+    #[test]
+    fn hit_scene_key_is_stable_while_nothing_changes() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><body style='margin:0'><div id=a style='width:100px;height:40px'></div></body>",
+        )?;
+        let first = page.hit_scene_key().map_err(|error| error.to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = page.hit_scene_key().map_err(|error| error.to_string())?;
+        assert_eq!(
+            first, second,
+            "a static page's hit scene key must not follow the wall clock"
+        );
+        assert_eq!(hit_id(&mut page, 50.0, 20.0)?, "a");
+        let scene = page
+            .hit_scene
+            .as_ref()
+            .map(|cached| std::sync::Arc::as_ptr(&cached.scene))
+            .ok_or("missing cached hit scene")?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(hit_id(&mut page, 50.0, 20.0)?, "a");
+        let again = page
+            .hit_scene
+            .as_ref()
+            .map(|cached| std::sync::Arc::as_ptr(&cached.scene))
+            .ok_or("missing cached hit scene")?;
+        assert_eq!(
+            scene, again,
+            "an unchanged page must reuse its cached hit scene"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resize_invalidates_the_cached_hit_scene() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><style>body{margin:0}#a{width:100vw;height:50px}</style><div id=a></div>",
+        )?;
+        let _ = page.advance_animation_clock(0);
+        assert_eq!(
+            hit_id(&mut page, 920.0, 20.0)?,
+            "",
+            "outside the 800px viewport"
+        );
+        let _ = page
+            .resize(1000, 600, 1000)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            hit_id(&mut page, 920.0, 20.0)?,
+            "a",
+            "inside the resized viewport"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focus_visible_invalidates_the_cached_hit_scene() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><style>body{margin:0}#b{position:fixed;left:0;top:0;width:60px;height:40px;border:0;padding:0}#b:focus-visible{left:300px}</style><button id=b></button>",
+        )?;
+        let _ = page.advance_animation_clock(0);
+        assert_eq!(hit_id(&mut page, 20.0, 20.0)?, "b");
+        let _ = page
+            .dom(ae_ipc_schema::DomOp::Focus(
+                ae_ipc_schema::FocusAction::ElementId("b".to_owned()),
+            ))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            hit_id(&mut page, 20.0, 20.0)?,
+            "b",
+            "script focus is not focus-visible"
+        );
+        let _ = page
+            .dom(ae_ipc_schema::DomOp::Focus(
+                ae_ipc_schema::FocusAction::SetVisible(true),
+            ))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            hit_id(&mut page, 20.0, 20.0)?,
+            "",
+            "old location after focus-visible moves it"
+        );
+        assert_eq!(
+            hit_id(&mut page, 320.0, 20.0)?,
+            "b",
+            "new focus-visible location"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn control_state_edit_invalidates_the_cached_hit_scene()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut page, _) = loaded(
+            "<!DOCTYPE html><style>body{margin:0}#i{position:fixed;left:0;top:0;width:100px;height:40px;padding:0;border:0}#i:placeholder-shown{pointer-events:none}#under{position:fixed;left:0;top:0;width:100px;height:40px}</style><div id=under></div><input id=i placeholder=p>",
+        )?;
+        let _ = page
+            .dom(ae_ipc_schema::DomOp::Focus(
+                ae_ipc_schema::FocusAction::ElementId("i".to_owned()),
+            ))
+            .map_err(|error| error.to_string())?;
+        let _ = page.advance_animation_clock(0);
+        assert_eq!(hit_id(&mut page, 50.0, 20.0)?, "under");
+        assert_eq!(hit_id(&mut page, 50.0, 20.0)?, "under");
+        let _ = page
+            .key(ae_ipc_schema::KeyKind::Down, "a", "KeyA", "a", 0, false)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            hit_id(&mut page, 50.0, 20.0)?,
+            "i",
+            "editing clears :placeholder-shown"
+        );
+        assert_eq!(
+            page.evaluate("document.getElementById('i').value")
+                .map_err(|error| error.to_string())?,
+            "a"
+        );
+        Ok(())
     }
 
     /// The frame the window holds is the ring's, which a repaint changes only
@@ -2616,53 +3093,6 @@ fn round_i32(value: f32) -> i32 {
     } else {
         0
     }
-}
-
-/// Reads a string member out of a flat JSON object produced by the page.
-///
-/// The hit-test script is ours, so a strict parser is overkill; scanning for the
-/// key and honouring backslash escapes is enough and stays total.
-fn json_field(json: &str, key: &str) -> String {
-    let needle = format!("\"{key}\"");
-    let Some(start) = json.find(&needle) else {
-        return String::new();
-    };
-    let rest = json.get(start + needle.len()..).unwrap_or("");
-    let rest = rest.trim_start().strip_prefix(':').unwrap_or(rest);
-    let rest = rest.trim_start().strip_prefix('"').unwrap_or(rest);
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => break,
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Reads a numeric member, defaulting to `0.0`.
-fn json_number(json: &str, key: &str) -> f32 {
-    let needle = format!("\"{key}\"");
-    let Some(start) = json.find(&needle) else {
-        return 0.0;
-    };
-    let rest = json.get(start + needle.len()..).unwrap_or("");
-    let rest = rest
-        .trim_start()
-        .strip_prefix(':')
-        .unwrap_or(rest)
-        .trim_start();
-    let literal: String = rest
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E'))
-        .collect();
-    literal.parse::<f32>().unwrap_or(0.0)
 }
 
 /// Row-span damage between two frames, merged into at most

@@ -35,7 +35,6 @@
 
 use ae_gc::Gc;
 
-use super::dom::HTML_NAMESPACE_URI;
 use super::exec_run::{fail_gc, parse_key};
 use super::{Fail, Interp, OwnProperty, PKey, PropertyDesc, Val, host};
 use crate::cell::{
@@ -216,30 +215,7 @@ impl<'gc> Interp<'gc> {
         let mut names: Vec<String> = Vec::new();
         match shape {
             LegacyShape::Collection => {
-                // Spec: WHATWG DOM §4.9. An element's ID contributes regardless
-                // of namespace; its `name` attribute contributes only for an
-                // HTML-namespace element, and only when non-empty. Both lists
-                // omit duplicates, keeping the first position.
-                for handle in self.dom_collection_handles(cell)? {
-                    let id = self.dom_host_call(|host| host.get_attribute(handle, "id"))?;
-                    if let Some(id) = id
-                        && !id.is_empty()
-                        && !names.iter().any(|name| name == &id)
-                    {
-                        names.push(id);
-                    }
-                    let namespace = self.dom_host_call(|host| host.namespace_uri(handle))?;
-                    if namespace.as_deref() != Some(HTML_NAMESPACE_URI) {
-                        continue;
-                    }
-                    let name = self.dom_host_call(|host| host.get_attribute(handle, "name"))?;
-                    if let Some(name) = name
-                        && !name.is_empty()
-                        && !names.iter().any(|existing| existing == &name)
-                    {
-                        names.push(name);
-                    }
-                }
+                names.clone_from(&self.dom_collection_names(cell)?.ordered);
             }
             LegacyShape::AttributeMap => {
                 let (_, element) = self.dom_attribute_map_element(Val::from_cell(cell))?;
@@ -315,21 +291,6 @@ impl<'gc> Interp<'gc> {
         Ok(true)
     }
 
-    /// The named property visibility algorithm (Web IDL §3.9.7) over a
-    /// pre-computed supported-name list.
-    fn dom_legacy_named_visible_among(
-        &mut self,
-        cell: Gc<'gc, JsCell>,
-        shape: LegacyShape,
-        names: &[String],
-        name: &str,
-    ) -> Result<bool, Fail<'gc>> {
-        if !names.iter().any(|candidate| candidate == name) {
-            return Ok(false);
-        }
-        self.dom_legacy_named_not_shadowed(cell, shape, name)
-    }
-
     /// Whether `name` is a visible named property of `cell`.
     pub(crate) fn dom_legacy_named_visible(
         &mut self,
@@ -353,8 +314,15 @@ impl<'gc> Interp<'gc> {
             let names = self.dom_legacy_supported_names(cell, shape)?;
             return Ok(names.iter().any(|candidate| candidate == name));
         }
+        if matches!(shape, LegacyShape::Collection) {
+            // A name a property already shadows (`length`, `item`) is answered
+            // without reading the members.
+            return Ok(self.dom_legacy_named_not_shadowed(cell, shape, name)?
+                && self.dom_collection_names(cell)?.get(name).is_some());
+        }
         let names = self.dom_legacy_supported_names(cell, shape)?;
-        self.dom_legacy_named_visible_among(cell, shape, &names, name)
+        Ok(names.iter().any(|candidate| candidate == name)
+            && self.dom_legacy_named_not_shadowed(cell, shape, name)?)
     }
 
     /// Web IDL §3.9.2: `[[Set]]` reads its own descriptor with
@@ -389,25 +357,10 @@ impl<'gc> Interp<'gc> {
         name: &str,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         match shape {
-            LegacyShape::Collection => {
-                // WHATWG DOM §4.9: the named getter prefers the first member
-                // whose ID matches, over any member whose `name` matches, so the
-                // ID pass runs over the whole collection first.
-                for handle in self.dom_collection_handles(cell)? {
-                    let id = self.dom_host_call(|host| host.get_attribute(handle, "id"))?;
-                    if id.as_deref() == Some(name) {
-                        return Ok(Some(self.dom_wrap(handle)?));
-                    }
-                }
-                for handle in self.dom_collection_handles(cell)? {
-                    let attribute =
-                        self.dom_host_call(|host| host.get_attribute(handle, "name"))?;
-                    if attribute.as_deref() == Some(name) {
-                        return Ok(Some(self.dom_wrap(handle)?));
-                    }
-                }
-                Ok(None)
-            }
+            LegacyShape::Collection => match self.dom_collection_named_member(cell, name)? {
+                Some(handle) => Ok(Some(self.dom_wrap(handle)?)),
+                None => Ok(None),
+            },
             LegacyShape::AttributeMap => {
                 let (_, element) = self.dom_attribute_map_element(Val::from_cell(cell))?;
                 let names = self.dom_host_call(|host| host.attribute_names_ns(element))?;
@@ -551,7 +504,7 @@ impl<'gc> Interp<'gc> {
         let names = self.dom_legacy_supported_names(cell, shape)?;
         let mut keys = Vec::with_capacity(names.len());
         for name in &names {
-            if self.dom_legacy_named_visible_among(cell, shape, &names, name)? {
+            if self.dom_legacy_named_not_shadowed(cell, shape, name)? {
                 keys.push(PKey::Str(name.as_str().into()));
             }
         }

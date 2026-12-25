@@ -1,11 +1,24 @@
 use super::{
     ActivationResult, ActivationTarget, CaretMove, ClickNavigation, ClickOutcome, DomError, DomHit,
-    DomOp, DomResult, EditableOp, FocusAction, FocusTarget, FrameId, HoverOutcome,
-    InteractionError, InteractiveBrowser, NodeSlot, PointerDownOutcome, PointerDownState,
-    PointerStep, SelectionOp, SelectionOutcome, TextSource, ViewportRenderer,
-    activation_form_navigation, broker, dom_hit_from, handle_from_slot, input_edit,
-    resolve_click_navigation, slot_from_handle,
+    DomOp, DomResult, FocusAction, FocusTarget, FrameId, HoverOutcome, InteractionError,
+    InteractiveBrowser, NodeSlot, PointerDownOutcome, PointerDownState, PointerStep, SelectionOp,
+    SelectionOutcome, TextSource, ViewportRenderer, activation_form_navigation, broker,
+    dom_hit_from, handle_from_slot, resolve_click_navigation, slot_from_handle,
 };
+
+/// The wire's modifier bits (`idl/input.aeidl`).
+const META: u8 = 4;
+const SHIFT: u8 = 8;
+
+/// `KeyboardEvent.code` of the US-layout key that types `character`, or empty.
+fn key_code_of(character: char) -> String {
+    match character {
+        'a'..='z' | 'A'..='Z' => format!("Key{}", character.to_ascii_uppercase()),
+        '0'..='9' => format!("Digit{character}"),
+        ' ' => "Space".to_owned(),
+        _ => String::new(),
+    }
+}
 
 impl InteractiveBrowser {
     /// Hit-tests `(root_x, root_y)` across OOPIF boundaries down to the deepest
@@ -35,6 +48,7 @@ impl InteractiveBrowser {
             frame_id,
             target.process_id,
             (target.content_x, target.content_y),
+            (target.viewport_x, target.viewport_y),
             (origin.x, origin.y),
             element,
             &info,
@@ -89,18 +103,6 @@ impl InteractiveBrowser {
     ) -> Result<Option<String>, InteractionError> {
         let hit = self.hit_test_point_with_renderer(renderer, root_x, root_y)?;
         self.link_for_dom_hit(&hit)
-    }
-
-    /// Resolves the hit's nearest link into a click navigation.
-    fn resolved_hit_navigation(
-        &self,
-        hit: &DomHit,
-    ) -> Result<Option<ClickNavigation>, InteractionError> {
-        let Some(href) = hit.href.as_deref() else {
-            return Ok(None);
-        };
-        let frame_url = self.frame_ref(hit.frame_id)?.url.clone();
-        Ok(resolve_click_navigation(&frame_url, href, None))
     }
 
     /// Resolves the hit's nearest link against its frame URL.
@@ -185,11 +187,7 @@ impl InteractiveBrowser {
         click_count: u8,
         modifiers: u8,
     ) -> Result<PointerStep, InteractionError> {
-        let (scroll_x, scroll_y) = self.frame_scroll(hit.frame_id)?;
-        #[allow(clippy::cast_precision_loss)]
-        let x = hit.frame_content_x - scroll_x as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let y = hit.frame_content_y - scroll_y as f32;
+        let (x, y) = (hit.frame_viewport_x, hit.frame_viewport_y);
         let request = self.submit_pointer(
             hit.frame_id,
             pointer,
@@ -412,17 +410,6 @@ impl InteractiveBrowser {
             0,
         )?;
         let applied = step.changed;
-        let target_element = hit
-            .element
-            .or_else(|| down.as_ref().and_then(|d| d.element));
-        let Some(element) = target_element else {
-            return Ok(ClickOutcome {
-                navigation: self.resolved_hit_navigation(&hit)?,
-                hit,
-                activated: applied,
-                applied,
-            });
-        };
         let frame_id = hit.frame_id;
         let has_drag_selection = dragging && self.child_state(frame_id)?.has_selected_text;
         if has_drag_selection {
@@ -439,7 +426,7 @@ impl InteractiveBrowser {
             .or_else(|| self.frame_location_href(frame_id));
         let activated = step.allowed;
         let mut navigation = if activated {
-            self.activation_target(frame_id, element)?
+            self.click_activation(frame_id)?
         } else {
             None
         };
@@ -466,14 +453,13 @@ impl InteractiveBrowser {
         let state = self.child_state(frame_id)?;
         let focused = state.focused_handle.and_then(slot_from_handle);
         if focused == Some(element) && state.focused_is_text_entry {
-            let value = self.read_child_text(frame_id, TextSource::FocusedValue)?;
-            let edit = self.control_edits.entry((frame_id, element)).or_default();
-            edit.sync_with_dom(&value);
             if click_count >= 2 {
-                edit.select_all();
-                return Ok(true);
+                return self.press_key(frame_id, "a", "KeyA", "", META);
             }
-            return Ok(edit.clear_selection());
+            if self.control_selection(frame_id)?.is_empty() {
+                return Ok(false);
+            }
+            return self.press_key(frame_id, "ArrowRight", "ArrowRight", "", 0);
         }
         let op = if click_count >= 2 {
             SelectionOp::SelectElementText {
@@ -509,18 +495,11 @@ impl InteractiveBrowser {
     pub fn click_at(&mut self, root_x: f32, root_y: f32) -> Result<ClickOutcome, InteractionError> {
         let hit = self.hit_test_point(root_x, root_y)?;
         let down = self.child_pointer(&hit, ae_kernel::PointerKind::Down, 0.0, 0.0, 0, 1, 0)?;
-        let Some(element) = hit.element else {
-            let step = self.child_pointer(&hit, ae_kernel::PointerKind::Up, 0.0, 0.0, 0, 1, 0)?;
-            return Ok(ClickOutcome {
-                hit: hit.clone(),
-                navigation: self.resolved_hit_navigation(&hit)?,
-                activated: step.changed,
-                applied: step.changed,
-            });
-        };
         let frame_id = hit.frame_id;
         let before_loc = self.frame_location_href(frame_id);
-        if down.allowed {
+        if down.allowed
+            && let Some(element) = hit.element
+        {
             let _ = self.refresh_frame_focusables(frame_id);
             if let Some(target_stop) = self.stop_id_for_slot(frame_id, element) {
                 self.advance_focus_until(frame_id, target_stop)?;
@@ -533,7 +512,7 @@ impl InteractiveBrowser {
         let applied = up.changed;
         let activated = up.allowed;
         let mut navigation = if activated {
-            self.activation_target(frame_id, element)?
+            self.click_activation(frame_id)?
         } else {
             None
         };
@@ -562,6 +541,15 @@ impl InteractiveBrowser {
         Ok((state.scroll_x, state.scroll_y))
     }
 
+    /// Runs the activation behavior of the `click` the frame's last pointer
+    /// release fired; nothing when it fired none.
+    fn click_activation(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<Option<ClickNavigation>, InteractionError> {
+        self.run_activation(frame_id, ActivationTarget::Clicked)
+    }
+
     /// Runs the activation behavior for a completed click at `element` and
     /// returns the navigation it requests, if any.
     ///
@@ -575,10 +563,18 @@ impl InteractiveBrowser {
         frame_id: FrameId,
         element: NodeSlot,
     ) -> Result<Option<ClickNavigation>, InteractionError> {
-        let DomResult::Activation(result) = self.await_dom(
+        self.run_activation(
             frame_id,
-            DomOp::Activate(ActivationTarget::Handle(handle_from_slot(element))),
-        )?
+            ActivationTarget::Handle(handle_from_slot(element)),
+        )
+    }
+
+    fn run_activation(
+        &mut self,
+        frame_id: FrameId,
+        target: ActivationTarget,
+    ) -> Result<Option<ClickNavigation>, InteractionError> {
+        let DomResult::Activation(result) = self.await_dom(frame_id, DomOp::Activate(target))?
         else {
             return Err(InteractionError::InvalidState(
                 "unexpected activation outcome".to_owned(),
@@ -638,27 +634,19 @@ impl InteractiveBrowser {
             let _ = self.type_into_focused("\n")?;
             return Ok(None);
         }
-        let (name, code) = if is_enter {
-            ("Enter", "Enter")
+        let (name, code, text) = if is_enter {
+            ("Enter", "Enter", "")
         } else {
-            (" ", "Space")
+            (" ", "Space", " ")
         };
-        let request =
-            self.submit_key(frame_id, ae_kernel::KeyKind::Down, name, code, "", 0, false)?;
-        let allowed = match self.await_request(request)? {
-            ae_kernel::Outcome::Input(input) => {
-                if let Some(frame) = input.frame.as_ref() {
-                    let (document, generation) = (self.document, self.surface_generation);
-                    self.accept_presented(frame, document, generation);
-                }
-                input.allowed
-            }
-            _ => {
-                return Err(InteractionError::InvalidState(
-                    "unexpected key outcome".to_owned(),
-                ));
-            }
-        };
+        let before_loc = self.frame_location_href(frame_id);
+        let pressed = self.send_key(frame_id, ae_kernel::KeyKind::Down, name, code, text, 0)?;
+        let released = self.send_key(frame_id, ae_kernel::KeyKind::Up, name, code, "", 0)?;
+        // A canceled `keydown` stops the default action; so does a canceled
+        // `click`, which `Space` fires on release.
+        if !pressed || (!is_enter && !released) {
+            return Ok(None);
+        }
         let clickable = if is_enter {
             has_link
                 || tag == "button"
@@ -672,13 +660,7 @@ impl InteractiveBrowser {
                     ))
         };
         if clickable {
-            let before_loc = self.frame_location_href(frame_id);
-            let activated = allowed;
-            let mut navigation = if activated {
-                self.activation_target(frame_id, slot)?
-            } else {
-                None
-            };
+            let mut navigation = self.activation_target(frame_id, slot)?;
             if navigation.is_none() {
                 navigation = self.script_location_navigation(frame_id, before_loc.as_deref())?;
             }
@@ -706,19 +688,10 @@ impl InteractiveBrowser {
             .is_ok_and(|state| state.focused_is_text_entry || state.focused_is_editable)
     }
 
-    /// Whether the currently focused control has an active marked-text (IME) range.
+    /// Whether the focused frame has an active marked-text (IME) range.
     #[must_use]
     pub fn has_marked_text(&mut self) -> bool {
-        let focused = self.kernel.focused();
-        let Ok(state) = self.child_state(focused.frame_id) else {
-            return false;
-        };
-        let Some(slot) = state.focused_handle.and_then(slot_from_handle) else {
-            return false;
-        };
-        self.control_edits
-            .get(&(focused.frame_id, slot))
-            .is_some_and(input_edit::ControlEditSession::has_marked_text)
+        self.composing == Some(self.kernel.focused().frame_id)
     }
 
     /// Returns the `id` attribute of the currently focused DOM element, if any.
@@ -775,10 +748,23 @@ impl InteractiveBrowser {
     /// # Errors
     /// Returns [`InteractionError`] if focus traversal or DOM focus sync fails.
     pub fn tab_next(&mut self) -> Result<(FocusTarget, Option<String>), InteractionError> {
+        let before = self.kernel.focused();
+        if !self.send_key(
+            before.frame_id,
+            ae_kernel::KeyKind::Down,
+            "Tab",
+            "Tab",
+            "",
+            0,
+        )? {
+            let focused_id = self.focused_element_id();
+            return Ok((before, focused_id));
+        }
         self.refresh_all_focusables()?;
         let target = self.kernel.focus_next()?;
         let focused_id = self.sync_dom_focus_to_target(target)?;
         self.set_focus_visible(true)?;
+        self.send_key(target.frame_id, ae_kernel::KeyKind::Up, "Tab", "Tab", "", 0)?;
         Ok((target, focused_id))
     }
 
@@ -807,10 +793,30 @@ impl InteractiveBrowser {
     /// # Errors
     /// Returns [`InteractionError`] if focus traversal or DOM focus sync fails.
     pub fn tab_prev(&mut self) -> Result<(FocusTarget, Option<String>), InteractionError> {
+        let before = self.kernel.focused();
+        if !self.send_key(
+            before.frame_id,
+            ae_kernel::KeyKind::Down,
+            "Tab",
+            "Tab",
+            "",
+            SHIFT,
+        )? {
+            let focused_id = self.focused_element_id();
+            return Ok((before, focused_id));
+        }
         self.refresh_all_focusables()?;
         let target = self.kernel.focus_prev()?;
         let focused_id = self.sync_dom_focus_to_target(target)?;
         self.set_focus_visible(true)?;
+        self.send_key(
+            target.frame_id,
+            ae_kernel::KeyKind::Up,
+            "Tab",
+            "Tab",
+            "",
+            SHIFT,
+        )?;
         Ok((target, focused_id))
     }
 
@@ -860,99 +866,68 @@ impl InteractiveBrowser {
             .find_map(|stop| (slot_from_handle(stop.handle) == Some(slot)).then_some(stop.id))
     }
 
-    /// Types `text` into the currently focused form control (`<input>`/`<textarea>`)
-    /// or `contenteditable` element, honoring caret position and active selection,
-    /// and re-compositing the owning frame.
+    /// Types `text` into the focused text control or editing host one character
+    /// at a time, as a keyboard does, and returns the resulting value.
+    ///
+    /// Each character is a `keydown` whose default action types it, then a
+    /// `keyup`; a line break is `Enter`. A page that cancels `keydown`,
+    /// `keypress` or `beforeinput` keeps its text.
+    ///
+    /// Spec: UI Events §5 and Input Events 2 §4.
     ///
     /// # Errors
     /// Returns [`InteractionError`] if no editable element is focused or paint fails.
     pub fn type_into_focused(&mut self, text: &str) -> Result<String, InteractionError> {
-        let focused = self.kernel.focused();
-        let frame_id = focused.frame_id;
-        let control_info = self.focused_text_control_info(frame_id)?;
-        if let Some((slot, dom_value, is_password)) = control_info {
-            let next_value = {
-                let edit = self.control_edits.entry((frame_id, slot)).or_default();
-                edit.sync_with_dom(&dom_value);
-                edit.insert_text(text).to_owned()
+        let frame_id = self.editable_frame()?;
+        for character in text.chars().filter(|character| *character != '\r') {
+            let mut buffer = [0_u8; 4];
+            let typed: &str = character.encode_utf8(&mut buffer);
+            let (name, code) = if character == '\n' {
+                ("Enter", "Enter".to_owned())
+            } else {
+                (typed, key_code_of(character))
             };
-            self.write_control_value(frame_id, slot, &next_value, is_password)?;
-            self.push_control_value(frame_id, &next_value);
-            let _ = self.composite_frame(frame_id)?;
-            return Ok(next_value);
+            let sent = if character == '\n' { "\n" } else { typed };
+            self.press_key(frame_id, name, &code, sent, 0)?;
         }
-        let DomResult::Text {
-            text: resulting_value,
-        } = self.await_dom(
-            frame_id,
-            DomOp::Editable(EditableOp::InsertText(text.to_owned())),
-        )?
-        else {
-            return Err(InteractionError::InvalidState(
-                "unexpected editable outcome".to_owned(),
-            ));
-        };
-        let _ = self.composite_frame(frame_id)?;
-        Ok(resulting_value)
+        self.edited_value(frame_id)
     }
 
-    /// Deletes the active selection or one character before the caret in the
-    /// focused control and returns the resulting value or element text.
+    /// Pastes `text` into the focused field: the paste shortcut, whose default
+    /// action inserts it.
     ///
-    /// Spec: WHATWG HTML §4.10.5.5 (`input` value sanitization runs on each
-    /// edit) and §6.6.5 (Backspace deletes backward in an editing host).
+    /// # Errors
+    /// Returns [`InteractionError`] if no editable element is focused or paint fails.
+    pub fn paste_into_focused(&mut self, text: &str) -> Result<String, InteractionError> {
+        let frame_id = self.editable_frame()?;
+        self.press_key(frame_id, "v", "KeyV", text, META)?;
+        self.edited_value(frame_id)
+    }
+
+    /// Presses `Backspace` in the focused field and returns the resulting value
+    /// or element text.
     ///
     /// # Errors
     /// Returns [`InteractionError`] when no editable element is focused or
     /// paint fails.
     pub fn backspace_in_focused(&mut self) -> Result<String, InteractionError> {
-        let focused = self.kernel.focused();
-        let frame_id = focused.frame_id;
-        if let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? {
-            let next_value = {
-                let edit = self.control_edits.entry((frame_id, slot)).or_default();
-                edit.sync_with_dom(&dom_value);
-                edit.backspace().to_owned()
-            };
-            self.write_control_value(frame_id, slot, &next_value, is_password)?;
-            self.push_control_value(frame_id, &next_value);
-            let _ = self.composite_frame(frame_id)?;
-            return Ok(next_value);
-        }
-        let DomResult::Text { text: resulting } =
-            self.await_dom(frame_id, DomOp::Editable(EditableOp::Backspace))?
-        else {
-            return Err(InteractionError::InvalidState(
-                "unexpected editable outcome".to_owned(),
-            ));
-        };
-        let _ = self.composite_frame(frame_id)?;
-        Ok(resulting)
+        let frame_id = self.editable_frame()?;
+        self.press_key(frame_id, "Backspace", "Backspace", "", 0)?;
+        self.edited_value(frame_id)
     }
 
-    /// Deletes the active selection or one character after the caret (`ForwardDelete`).
+    /// Presses `Delete` (forward delete) in the focused field.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] when no editable control is focused.
+    /// Returns [`InteractionError`] when no editable element is focused.
     pub fn delete_forward_in_focused(&mut self) -> Result<String, InteractionError> {
-        let focused = self.kernel.focused();
-        let frame_id = focused.frame_id;
-        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
-            return Err(InteractionError::Dom(DomError::InvalidState));
-        };
-        let next_value = {
-            let edit = self.control_edits.entry((frame_id, slot)).or_default();
-            edit.sync_with_dom(&dom_value);
-            edit.delete_forward().to_owned()
-        };
-        self.write_control_value(frame_id, slot, &next_value, is_password)?;
-        self.push_control_value(frame_id, &next_value);
-        let _ = self.composite_frame(frame_id)?;
-        Ok(next_value)
+        let frame_id = self.editable_frame()?;
+        self.press_key(frame_id, "Delete", "Delete", "", 0)?;
+        self.edited_value(frame_id)
     }
 
-    /// Moves the caret inside the currently focused text control, optionally
-    /// extending selection (`Shift`).
+    /// Presses an arrow, `Home` or `End` in the focused text control, extending
+    /// the selection with `Shift`.
     ///
     /// # Errors
     /// Returns [`InteractionError`] when reading the focused control fails.
@@ -961,100 +936,66 @@ impl InteractiveBrowser {
         dir: CaretMove,
         extend: bool,
     ) -> Result<bool, InteractionError> {
-        let focused = self.kernel.focused();
-        let frame_id = focused.frame_id;
-        let Some((slot, dom_value, _)) = self.focused_text_control_info(frame_id)? else {
+        let frame_id = self.kernel.focused().frame_id;
+        if self.focused_text_control_info(frame_id)?.is_none() {
             return Ok(false);
+        }
+        let name = match dir {
+            CaretMove::Left => "ArrowLeft",
+            CaretMove::Right => "ArrowRight",
+            CaretMove::Home => "Home",
+            CaretMove::End => "End",
         };
-        let edit = self.control_edits.entry((frame_id, slot)).or_default();
-        edit.sync_with_dom(&dom_value);
-        edit.move_caret(dir, extend);
-        let range = edit.selection_range().unwrap_or_else(|| {
-            let end = edit.text().chars().count();
-            (end, end)
-        });
-        self.push_control_selection(frame_id, range.0, range.1);
-        Ok(true)
+        let modifiers = if extend { SHIFT } else { 0 };
+        let allowed = self.press_key(frame_id, name, name, "", modifiers)?;
+        Ok(allowed)
     }
 
-    /// Updates or begins marked-text (IME) composition inside the focused control.
+    /// Updates or begins marked-text (IME) composition inside the focused field.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if no text control is focused or DOM write fails.
+    /// Returns [`InteractionError`] if no editable element is focused.
     pub fn ime_preedit_in_focused(
         &mut self,
         marked: &str,
-        selection_utf16: (u32, u32),
+        // The page places the caret after the marked text; the selection within
+        // it is drawn by the platform's input method.
+        _selection_utf16: (u32, u32),
     ) -> Result<String, InteractionError> {
-        let focused = self.kernel.focused();
-        let frame_id = focused.frame_id;
-        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
-            return Err(InteractionError::Dom(DomError::InvalidState));
-        };
-        let next_value = {
-            let edit = self.control_edits.entry((frame_id, slot)).or_default();
-            edit.sync_with_dom(&dom_value);
-            edit.set_marked_text(marked, selection_utf16).to_owned()
-        };
-        self.write_control_value(frame_id, slot, &next_value, is_password)?;
-        let _ = self.submit_ime(frame_id, ae_kernel::ImeKind::Preedit, marked);
-        self.push_control_value(frame_id, &next_value);
-        let _ = self.composite_frame(frame_id)?;
-        Ok(next_value)
+        let frame_id = self.editable_frame()?;
+        self.compose(frame_id, ae_kernel::ImeKind::Preedit, marked)?;
+        self.composing = (!marked.is_empty()).then_some(frame_id);
+        self.edited_value(frame_id)
     }
 
-    /// Commits marked-text (IME) composition inside the focused control.
+    /// Commits marked-text (IME) composition inside the focused field;
+    /// `None` keeps what is marked.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if no text control is focused or DOM write fails.
+    /// Returns [`InteractionError`] if no editable element is focused.
     pub fn ime_commit_in_focused(
         &mut self,
         committed: Option<&str>,
     ) -> Result<String, InteractionError> {
-        let focused = self.kernel.focused();
-        let frame_id = focused.frame_id;
-        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
-            return Err(InteractionError::Dom(DomError::InvalidState));
-        };
-        let next_value = {
-            let edit = self.control_edits.entry((frame_id, slot)).or_default();
-            edit.sync_with_dom(&dom_value);
-            edit.commit_marked_text(committed).to_owned()
-        };
-        self.write_control_value(frame_id, slot, &next_value, is_password)?;
-        let _ = self.submit_ime(
+        let frame_id = self.editable_frame()?;
+        self.compose(
             frame_id,
             ae_kernel::ImeKind::Commit,
             committed.unwrap_or(""),
-        );
-        self.push_control_value(frame_id, &next_value);
-        let _ = self.composite_frame(frame_id)?;
-        Ok(next_value)
+        )?;
+        self.composing = None;
+        self.edited_value(frame_id)
     }
 
-    /// Cancels active marked-text (IME) composition inside the focused control,
-    /// removing uncommitted text while preserving focus.
+    /// Cancels the open composition, removing its uncommitted text.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if DOM write fails.
+    /// Returns [`InteractionError`] if the frame does not answer.
     pub fn ime_cancel_in_focused(&mut self) -> Result<bool, InteractionError> {
-        let focused = self.kernel.focused();
-        let frame_id = focused.frame_id;
-        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
+        let Some(frame_id) = self.composing.take() else {
             return Ok(false);
         };
-        let cancelled = {
-            let edit = self.control_edits.entry((frame_id, slot)).or_default();
-            edit.sync_with_dom(&dom_value);
-            if !edit.cancel_marked_text() {
-                return Ok(false);
-            }
-            edit.text().to_owned()
-        };
-        self.write_control_value(frame_id, slot, &cancelled, is_password)?;
-        let _ = self.submit_ime(frame_id, ae_kernel::ImeKind::Cancel, "");
-        self.push_control_value(frame_id, &cancelled);
-        let _ = self.composite_frame(frame_id)?;
+        self.compose(frame_id, ae_kernel::ImeKind::Cancel, "")?;
         Ok(true)
     }
 
@@ -1065,15 +1006,8 @@ impl InteractiveBrowser {
     /// Returns [`InteractionError`] if DOM selection fails.
     pub fn select_all_in_root(&mut self) -> Result<bool, InteractionError> {
         let focused = self.kernel.focused();
-        if let Some((slot, dom_value, _)) = self.focused_text_control_info(focused.frame_id)? {
-            let edit = self
-                .control_edits
-                .entry((focused.frame_id, slot))
-                .or_default();
-            edit.sync_with_dom(&dom_value);
-            edit.select_all();
-            let end = edit.text().chars().count();
-            self.push_control_selection(focused.frame_id, 0, end);
+        if self.focused_text_control_info(focused.frame_id)?.is_some() {
+            self.press_key(focused.frame_id, "a", "KeyA", "", META)?;
             return Ok(true);
         }
         let root = self.root_frame();
@@ -1093,10 +1027,11 @@ impl InteractiveBrowser {
     /// Returns [`InteractionError`] if the document borrow fails.
     pub fn clear_active_selection(&mut self) -> Result<bool, InteractionError> {
         let focused = self.kernel.focused();
-        if let Some((slot, _, _)) = self.focused_text_control_info(focused.frame_id)?
-            && let Some(edit) = self.control_edits.get_mut(&(focused.frame_id, slot))
-            && edit.clear_selection()
+        if self.focused_text_control_info(focused.frame_id)?.is_some()
+            && !self.control_selection(focused.frame_id)?.is_empty()
         {
+            // An arrow without `Shift` collapses the selection.
+            self.press_key(focused.frame_id, "ArrowRight", "ArrowRight", "", 0)?;
             return Ok(true);
         }
         let root = self.root_frame();
@@ -1108,6 +1043,95 @@ impl InteractiveBrowser {
             ));
         };
         Ok(report.changed)
+    }
+
+    /// The focused frame, when its focus takes text.
+    fn editable_frame(&mut self) -> Result<FrameId, InteractionError> {
+        let frame_id = self.kernel.focused().frame_id;
+        let state = self.child_state(frame_id)?;
+        if state.focused_is_text_entry || state.focused_is_editable {
+            Ok(frame_id)
+        } else {
+            Err(InteractionError::Dom(DomError::InvalidState))
+        }
+    }
+
+    /// The focused field's value after an edit, on a frame painted with it.
+    fn edited_value(&mut self, frame_id: FrameId) -> Result<String, InteractionError> {
+        let value = self.read_child_text(frame_id, TextSource::FocusedValue)?;
+        let _ = self.composite_frame(frame_id)?;
+        Ok(value)
+    }
+
+    /// The text selected in the frame's focused text control.
+    pub(super) fn control_selection(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<String, InteractionError> {
+        let DomResult::Selection(report) =
+            self.await_dom(frame_id, DomOp::Selection(SelectionOp::Extract))?
+        else {
+            return Err(InteractionError::InvalidState(
+                "unexpected selection outcome".to_owned(),
+            ));
+        };
+        Ok(report.selected_text)
+    }
+
+    /// Sends one key transition to `frame_id`; `false` when the page canceled it.
+    pub(super) fn send_key(
+        &mut self,
+        frame_id: FrameId,
+        kind: ae_kernel::KeyKind,
+        name: &str,
+        code: &str,
+        text: &str,
+        modifiers: u8,
+    ) -> Result<bool, InteractionError> {
+        let request = self.submit_key(frame_id, kind, name, code, text, modifiers, false)?;
+        let ae_kernel::Outcome::Input(input) = self.await_request(request)? else {
+            return Err(InteractionError::InvalidState(
+                "unexpected key outcome".to_owned(),
+            ));
+        };
+        if let Some(frame) = input.frame.as_ref() {
+            let (document, generation) = (self.document, self.surface_generation);
+            self.accept_presented(frame, document, generation);
+        }
+        Ok(input.allowed)
+    }
+
+    /// Presses and releases one key; `false` when the page canceled the press.
+    pub(super) fn press_key(
+        &mut self,
+        frame_id: FrameId,
+        name: &str,
+        code: &str,
+        text: &str,
+        modifiers: u8,
+    ) -> Result<bool, InteractionError> {
+        let allowed = self.send_key(
+            frame_id,
+            ae_kernel::KeyKind::Down,
+            name,
+            code,
+            text,
+            modifiers,
+        )?;
+        self.send_key(frame_id, ae_kernel::KeyKind::Up, name, code, "", modifiers)?;
+        Ok(allowed)
+    }
+
+    /// Sends one IME step to `frame_id` and waits for it.
+    fn compose(
+        &mut self,
+        frame_id: FrameId,
+        ime: ae_kernel::ImeKind,
+        text: &str,
+    ) -> Result<(), InteractionError> {
+        let request = self.submit_ime(frame_id, ime, text)?;
+        let _ = self.await_request(request)?;
+        Ok(())
     }
 
     pub(super) fn focused_text_control_info(
@@ -1123,52 +1147,6 @@ impl InteractiveBrowser {
         }
         let value = self.read_child_text(frame_id, TextSource::FocusedValue)?;
         Ok(Some((slot, value, state.focused_is_password)))
-    }
-
-    pub(super) fn write_control_value(
-        &mut self,
-        frame_id: FrameId,
-        slot: NodeSlot,
-        value: &str,
-        is_password: bool,
-    ) -> Result<(), InteractionError> {
-        let DomResult::Ack { .. } = self.await_dom(
-            frame_id,
-            DomOp::ControlWrite {
-                handle: Some(handle_from_slot(slot)),
-                value: value.to_owned(),
-                reflect_attribute: !is_password,
-            },
-        )?
-        else {
-            return Err(InteractionError::InvalidState(
-                "unexpected control-write outcome".to_owned(),
-            ));
-        };
-        Ok(())
-    }
-
-    /// Pushes an authoritative control value into the child's focused input.
-    ///
-    /// The host edit session mirrors the value into the child's realm so page
-    /// `input` listeners and the child's caret see the edit.
-    pub(super) fn push_control_value(&mut self, frame_id: FrameId, value: &str) {
-        let script = format!(
-            "(function(){{var e=document.activeElement;if(!e||typeof e.value!=='string')return '';\
-             e.value={value:?};\
-             if(e.setSelectionRange&&typeof e.selectionStart==='number'){{e.setSelectionRange(e.value.length,e.value.length);}}\
-             e.dispatchEvent(new Event('input',{{bubbles:true}}));return e.value;}})()"
-        );
-        let _ = self.evaluate_child(frame_id, &script);
-    }
-
-    /// Pushes a caret or selection range into the child's focused control.
-    fn push_control_selection(&mut self, frame_id: FrameId, start: usize, end: usize) {
-        let script = format!(
-            "(function(){{var e=document.activeElement;\
-             if(e&&e.setSelectionRange&&typeof e.selectionStart==='number')e.setSelectionRange({start},{end});}})()"
-        );
-        let _ = self.evaluate_child(frame_id, &script);
     }
 
     /// Moves focus to the next stop (`Tab`) and returns the focused id.

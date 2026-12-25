@@ -1474,29 +1474,30 @@ impl<'gc> Interp<'gc> {
         let Some(source) = self.primitive_string_units(input)? else {
             return Ok(input);
         };
-        let caller_index = self
-            .frames
-            .len()
-            .checked_sub(1)
-            .ok_or_else(|| host("eval without a calling frame"))?;
+        let caller_index = self.frames.len().checked_sub(1);
         let (
             caller_var_env,
             caller_this_owner,
             caller_in_function,
             caller_super_property,
             caller_super_call,
-        ) = {
+        ) = if direct {
+            let index = caller_index.ok_or_else(|| host("eval without a calling frame"))?;
             let frame = self
                 .frames
-                .get(caller_index)
+                .get(index)
                 .ok_or_else(|| host("eval without a calling frame"))?;
             (
                 frame.var_env,
-                frame.this_owner.unwrap_or(caller_index),
+                frame.this_owner.unwrap_or(index),
                 self.meta(frame.func).is_ok_and(|meta| meta.new_target),
                 frame.super_property,
                 frame.super_call,
             )
+        } else {
+            // Indirect eval uses the realm's global environment; it does not
+            // depend on a JavaScript caller frame being on the stack.
+            (VariableEnv::Global, 0, false, false, false)
         };
         let inherited_strict = direct && strict_caller;
         let script = parse_script_units(&source, inherited_strict)
@@ -1524,9 +1525,8 @@ impl<'gc> Interp<'gc> {
         // static block inherits the arguments-less lexical context, so its
         // source text is scanned before any compilation or execution.
         let caller_no_arguments = direct
-            && self
-                .frames
-                .get(caller_index)
+            && caller_index
+                .and_then(|index| self.frames.get(index))
                 .is_some_and(|frame| self.meta(frame.func).is_ok_and(|meta| meta.no_arguments));
         if caller_no_arguments && ae_js_bytecode::script_contains_arguments(&script.body) {
             return Err(self
@@ -1537,8 +1537,8 @@ impl<'gc> Interp<'gc> {
         // function's captured private-name chain is visible inside the eval
         // source. Indirect eval receives the empty private environment.
         let caller_private: std::sync::Arc<Vec<(String, String)>> = if direct {
-            self.frames
-                .get(caller_index)
+            caller_index
+                .and_then(|index| self.frames.get(index))
                 .and_then(|frame| self.program.functions.get(value::u32_as_usize(frame.func)))
                 .map(|func| std::sync::Arc::clone(&func.private_names))
                 .unwrap_or_default()
@@ -1576,9 +1576,8 @@ impl<'gc> Interp<'gc> {
             var_env = VariableEnv::Declarative(lex_env);
         } else if direct
             && let VariableEnv::Declarative(target) = var_env
-            && self
-                .frames
-                .get(caller_index)
+            && caller_index
+                .and_then(|index| self.frames.get(index))
                 .is_some_and(|frame| frame.param_phase)
         {
             // ECMA-262 §19.2.1.4 step 3.b: a var name may not hoist over a
@@ -1620,9 +1619,8 @@ impl<'gc> Interp<'gc> {
                 .frames
                 .get(caller_this_owner)
                 .ok_or_else(|| host("missing eval this owner"))?;
-            let caller = self
-                .frames
-                .get(caller_index)
+            let caller = caller_index
+                .and_then(|index| self.frames.get(index))
                 .ok_or_else(|| host("eval without a calling frame"))?;
             (
                 Val {
@@ -1693,29 +1691,30 @@ impl<'gc> Interp<'gc> {
         let Some(source) = self.primitive_string_units(input)? else {
             return Ok(input);
         };
-        let caller_index = self
-            .frames
-            .len()
-            .checked_sub(1)
-            .ok_or_else(|| host("eval without a calling frame"))?;
+        let caller_index = self.frames.len().checked_sub(1);
         let (
             caller_var_env,
             caller_this_owner,
             caller_in_function,
             caller_super_property,
             caller_super_call,
-        ) = {
+        ) = if direct {
+            let index = caller_index.ok_or_else(|| host("eval without a calling frame"))?;
             let frame = self
                 .frames
-                .get(caller_index)
+                .get(index)
                 .ok_or_else(|| host("eval without a calling frame"))?;
             (
                 frame.var_env,
-                frame.this_owner.unwrap_or(caller_index),
+                frame.this_owner.unwrap_or(index),
                 self.meta(frame.func).is_ok_and(|meta| meta.new_target),
                 frame.super_property,
                 frame.super_call,
             )
+        } else {
+            // Indirect eval uses the realm's global environment; it does not
+            // depend on a JavaScript caller frame being on the stack.
+            (VariableEnv::Global, 0, false, false, false)
         };
         let inherited_strict = direct && strict_caller;
         let script = parse_script_units(&source, inherited_strict)
@@ -1738,9 +1737,8 @@ impl<'gc> Interp<'gc> {
         // static block inherits the arguments-less lexical context, so its
         // source text is scanned before any compilation or execution.
         let caller_no_arguments = direct
-            && self
-                .frames
-                .get(caller_index)
+            && caller_index
+                .and_then(|index| self.frames.get(index))
                 .is_some_and(|frame| self.meta(frame.func).is_ok_and(|meta| meta.no_arguments));
         if caller_no_arguments && ae_js_bytecode::script_contains_arguments(&script.body) {
             return Err(self
@@ -1792,9 +1790,8 @@ impl<'gc> Interp<'gc> {
                 .frames
                 .get(caller_this_owner)
                 .ok_or_else(|| host("missing eval this owner"))?;
-            let caller = self
-                .frames
-                .get(caller_index)
+            let caller = caller_index
+                .and_then(|index| self.frames.get(index))
                 .ok_or_else(|| host("eval without a calling frame"))?;
             (
                 Val {

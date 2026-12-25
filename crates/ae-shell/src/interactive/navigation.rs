@@ -418,7 +418,7 @@ impl InteractiveBrowser {
             }
             self.history.navigate(url, NavigateDisposition::Allow)?
         };
-        self.control_edits.clear();
+        self.composing = None;
         self.pointer_down_state = None;
         match outcome {
             HistoryOutcome::Aborted => Err(InteractionError::InvalidState(

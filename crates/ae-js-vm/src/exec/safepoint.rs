@@ -208,8 +208,7 @@ impl<'gc> Interp<'gc> {
                 interrupt deadline_tick gc_epoch task_deadline eval_deadline
                 last_observer_layout_rev has_animation_event_listeners
                 document_ready_state allow_cross_origin_navigation
-                pending_navigation dom_collection_cache timer_nesting idb
-                script_tasks listener_errors;
+                pending_navigation timer_nesting idb script_tasks listener_errors;
         }
         Ok(())
     }

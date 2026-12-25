@@ -192,6 +192,21 @@ impl Document {
         self.stored_value(node)
     }
 
+    /// The value after the input type's value sanitization algorithm; other
+    /// controls report [`Self::control_value`].
+    ///
+    /// Spec: WHATWG HTML §4.10.5.1.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a control.
+    pub fn sanitized_value(&mut self, node: NodeSlot) -> Result<String, DomError> {
+        self.ensure(node)?;
+        if self.is_html(node, "input")? {
+            return self.sanitized_input_value(node);
+        }
+        self.control_value(node)
+    }
+
     /// Sets IDL checkedness. Checking a named radio clears the rest of its group.
     ///
     /// # Errors
@@ -269,7 +284,11 @@ impl Document {
             .entries
             .get_mut(&node)
             .ok_or(DomError::InvalidNode)?;
+        let changed = entry.flags.contains(ControlFlags::DISABLED) != disabled;
         entry.flags.set(ControlFlags::DISABLED, disabled);
+        if changed {
+            self.touch_state();
+        }
         Ok(())
     }
 
@@ -284,6 +303,20 @@ impl Document {
             .get(&node)
             .map(|entry| entry.flags.contains(ControlFlags::DISABLED))
             .ok_or(DomError::InvalidNode)
+    }
+
+    /// Whether `element` is a form control that is disabled, by its own
+    /// attribute or by a `fieldset`. Such a control takes no `click`.
+    ///
+    /// Spec: WHATWG HTML §4.10.18.5.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale node.
+    pub fn is_disabled_control(&self, element: NodeSlot) -> Result<bool, DomError> {
+        if self.node_type(element)? != 1 || !self.is_control(element)? {
+            return Ok(false);
+        }
+        Ok(self.attribute(element, "disabled")?.is_some() || self.effectively_disabled(element)?)
     }
 
     /// Records that `select` is a customizable select. The popup machine is the same.
@@ -382,7 +415,9 @@ impl Document {
         self.select_mut(select, |state| {
             state.chosen = Some(vec![option]);
             state.phase = SelectPhase::Closed;
-        })
+        })?;
+        self.touch_state();
+        Ok(())
     }
 
     /// Builds the entry list for `form`.
@@ -493,7 +528,9 @@ impl Document {
                 }
             }
         }
-        self.select_mut(select, |state| state.chosen = Some(matched))
+        self.select_mut(select, |state| state.chosen = Some(matched))?;
+        self.touch_state();
+        Ok(())
     }
 
     fn uncheck_radio_peers(&mut self, node: NodeSlot) -> Result<(), DomError> {
@@ -572,7 +609,9 @@ impl Document {
         self.select_mut(select, |state| {
             state.chosen = Some(chosen);
             state.phase = SelectPhase::Open;
-        })
+        })?;
+        self.touch_state();
+        Ok(())
     }
 
     fn reject_submitter(&mut self, form: NodeSlot, submitter: NodeSlot) -> Result<(), DomError> {
@@ -1105,8 +1144,12 @@ impl Document {
             .entries
             .get_mut(&node)
             .ok_or(DomError::InvalidNode)?;
+        let changed = !entry.flags.contains(ControlFlags::DIRTY_VALUE) || entry.value != value;
         entry.value = value;
         entry.flags.set(ControlFlags::DIRTY_VALUE, true);
+        if changed {
+            self.touch_state();
+        }
         Ok(())
     }
 
@@ -1124,7 +1167,11 @@ impl Document {
             .entries
             .get_mut(&node)
             .ok_or(DomError::InvalidNode)?;
+        let changed = entry.flags.contains(ControlFlags::CHECKED) != checked;
         entry.flags.set(ControlFlags::CHECKED, checked);
+        if changed {
+            self.touch_state();
+        }
         Ok(())
     }
 

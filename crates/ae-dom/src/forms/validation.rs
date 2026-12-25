@@ -349,6 +349,7 @@ impl Document {
             entry.flags.set(ControlFlags::USER_EDITED, true);
             entry.flags.set(ControlFlags::USER_VALIDITY, true);
         }
+        self.touch_state();
         Ok(())
     }
 
@@ -726,6 +727,7 @@ impl Document {
         if let Some(select) = entry.select.as_mut() {
             select.chosen = None;
         }
+        self.touch_state();
         Ok(())
     }
 }

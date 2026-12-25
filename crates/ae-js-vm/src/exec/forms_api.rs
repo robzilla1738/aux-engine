@@ -172,25 +172,29 @@ impl<'gc> Interp<'gc> {
 
     /// `Document.forms`, WHATWG HTML §4.10.4.
     pub(crate) fn dom_document_forms(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        let forms = self.dom_host_call(|host| host.forms())?;
-        self.dom_collection(&forms, DOM_HTML_COLLECTION_PROTO_ROOT, COLLECTION_HTML)
+        let document = self.dom_document_handle(this)?;
+        self.dom_versioned_collection(document, "forms", |vm| {
+            let forms = vm.dom_host_call(|host| host.forms())?;
+            vm.dom_collection(&forms, DOM_HTML_COLLECTION_PROTO_ROOT, COLLECTION_HTML)
+        })
     }
 
     /// `HTMLFormElement.elements`, WHATWG HTML §4.10.4: the listed elements whose
     /// form owner is the form, in tree order.
     pub(crate) fn dom_form_elements(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let form = self.form_receiver(this, &[FormInterface::Form])?;
-        let controls = self.dom_host_call(|host| host.form_controls(form))?;
-        let collection = self.dom_collection(
-            &controls,
-            DOM_HTML_FORM_CONTROLS_PROTO_ROOT,
-            COLLECTION_FORM_CONTROLS,
-        )?;
-        if let Some(cell) = collection.cell {
-            self.form_define_named(cell, &controls)?;
-        }
-        Ok(collection)
+        self.dom_versioned_collection(form, "elements", |vm| {
+            let controls = vm.dom_host_call(|host| host.form_controls(form))?;
+            let collection = vm.dom_collection(
+                &controls,
+                DOM_HTML_FORM_CONTROLS_PROTO_ROOT,
+                COLLECTION_FORM_CONTROLS,
+            )?;
+            if let Some(cell) = collection.cell {
+                vm.form_define_named(cell, &controls)?;
+            }
+            Ok(collection)
+        })
     }
 
     /// `HTMLFormElement.length`: the number of listed elements.
@@ -276,6 +280,10 @@ impl<'gc> Interp<'gc> {
         };
         if !self.form_dispatch(form, "submit")? {
             self.dom_host_call(|host| host.submit_form(form, submitter))?;
+            self.dom_host_call(|host| {
+                host.accept_submission(form);
+                Ok::<(), crate::DomHostError>(())
+            })?;
         }
         Ok(Val::undef())
     }
@@ -356,6 +364,9 @@ impl<'gc> Interp<'gc> {
         let type_arg = self.new_string(event_type)?;
         let event =
             self.dom_event_constructor(type_arg, init, Val::undef(), true, false, false, 1)?;
+        // The user agent fires these, even for a script's `requestSubmit()`
+        // (WHATWG DOM §2.9).
+        self.dom_event_trust(event)?;
         let target = self.dom_wrap(target)?;
         self.dom_dispatch_event(target, event, 1)?;
         let prevented = self.dom_event_default_prevented(event)?;
@@ -423,7 +434,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.form_receiver(this, &VALUE_INTERFACES)?;
         let text = self.to_string(value)?;
-        self.dom_host_call(|host| host.set_control_value(handle, &text))?;
+        self.forms_set_value_from_script(handle, &text)?;
         Ok(Val::undef())
     }
 
@@ -619,11 +630,13 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    /// `HTMLSelectElement.options`; an `HTMLOptionsCollection` snapshot in tree order.
+    /// `HTMLSelectElement.options`; an `HTMLOptionsCollection` in tree order.
     pub(crate) fn dom_select_options(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let select = self.form_receiver(this, &[FormInterface::Select])?;
-        let options = self.select_options(select)?;
-        self.collections_options_collection(this, &options)
+        self.dom_versioned_collection(select, "options", |vm| {
+            let options = vm.select_options(select)?;
+            vm.collections_options_collection(this, &options)
+        })
     }
 
     /// `HTMLSelectElement.length`: the number of options.

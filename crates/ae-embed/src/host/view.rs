@@ -16,7 +16,7 @@ use super::delegate::{
     NavigationDecision, NavigationGeneration, PromptDecision, PromptRequest,
 };
 use super::diag::{Clock, Diagnostics, OutcomeClass};
-use super::error::{FrameReject, HostError, InputReject, SurfaceReject};
+use super::error::{FrameReject, HostError, SurfaceReject};
 use super::event::{
     Correlation, DownloadEvent, Event, EventKind, FrameEvent, InputRecord, MAX_VALUE_CHARS,
     NavigationOutcome, NavigationRecord, NavigationStep, PageEvent, PromptEvent, SurfaceEvent,
@@ -32,7 +32,7 @@ use super::ids::{
     ViewHandle,
 };
 use super::input::{
-    AccessibleHandle, GestureContext, HitTarget, InputEvent, InputReport, InputSource, Modifiers,
+    AccessibleHandle, GestureContext, HitTarget, InputSource, Modifiers,
     PromptOutcome as PromptResult, RevokeReason, ShortcutAction,
 };
 use super::surface::{SurfaceDescriptor, SurfaceTable};
@@ -183,6 +183,11 @@ pub(super) struct ViewState {
     pub(super) composition: CompositionSession,
     pub(super) focus: Option<HitTarget>,
     pub(super) capture: bool,
+    pub(super) input: ae_runtime::input::InputDispatcher,
+    /// Node the button went down on; the release is delivered to it.
+    pub(super) pressed: Option<HitTarget>,
+    /// Button held by the active press, for the pointer-move `buttons` mask.
+    pub(super) pressed_button: Option<super::input::PointerButton>,
     pub(super) shortcuts: BTreeMap<String, ShortcutAction>,
     pub(super) pending: BTreeSet<CommandId>,
     pub(super) active_navigation: Option<ActiveNavigation>,
@@ -234,6 +239,9 @@ impl ViewState {
             composition: CompositionSession::default(),
             focus: None,
             capture: false,
+            input: ae_runtime::input::InputDispatcher::new(),
+            pressed: None,
+            pressed_button: None,
             shortcuts: default_shortcuts(),
             pending: BTreeSet::new(),
             active_navigation: None,
@@ -270,7 +278,13 @@ impl ViewState {
         }
     }
 
-    fn emit(&self, bus: &mut EventBus, ts_us: u64, kind: EventKind, diag: &mut Diagnostics) {
+    pub(super) fn emit(
+        &self,
+        bus: &mut EventBus,
+        ts_us: u64,
+        kind: EventKind,
+        diag: &mut Diagnostics,
+    ) {
         bus.push(
             Event {
                 serial: 0,
@@ -627,6 +641,8 @@ impl ViewState {
         self.owner = DocumentOwner::Host;
         self.focus = None;
         self.capture = false;
+        self.pressed = None;
+        self.input.reset();
         self.frames.retire_all();
         self.frames.reset_sequence();
         self.url.clone_from(&request.url);
@@ -1051,317 +1067,11 @@ impl ViewState {
         ))
     }
 
-    // ---- input ------------------------------------------------------------
-
-    /// Applies one input event.
-    ///
-    /// # Errors
-    /// [`HostError::Input`] when the event cannot be trusted or applied.
-    #[allow(clippy::too_many_lines)]
-    pub(super) fn dispatch_input(
-        &mut self,
-        event: InputEvent,
-        bus: &mut EventBus,
-        diag: &mut Diagnostics,
-        clock: &dyn Clock,
-    ) -> Result<InputReport, HostError> {
-        if let Some(error) = self.lost_error() {
-            diag.bump(OutcomeClass::Error);
-            return Err(error);
-        }
-        let mut report = InputReport::idle();
-        report.capture_held = self.capture;
-        match event {
-            InputEvent::PointerDown {
-                target,
-                x,
-                y,
-                button,
-            } => {
-                let Some(target) = target else {
-                    diag.bump(OutcomeClass::Error);
-                    return Err(HostError::Input(InputReject::NoTarget));
-                };
-                if !self.surface_visible() {
-                    diag.bump(OutcomeClass::Error);
-                    return Err(HostError::Input(InputReject::SurfaceHidden));
-                }
-                let allowed = self
-                    .embed
-                    .fire_mouse_event(
-                        target.to_slot(),
-                        ae_js_vm::HostMouseEvent::Down,
-                        f64::from(x),
-                        f64::from(y),
-                        button.dom_button(),
-                    )
-                    .map_err(|error| HostError::Engine(error.to_string()))?;
-                report.prevented = !allowed;
-                if allowed {
-                    self.focus_target(target)?;
-                }
-            }
-            InputEvent::PointerMove { x, y } => {
-                if !self.capture {
-                    let _ = (x, y);
-                }
-            }
-            InputEvent::PointerUp { x, y, button } => {
-                let target = self.focus;
-                let Some(target) = target else {
-                    diag.bump(OutcomeClass::Error);
-                    return Err(HostError::Input(InputReject::NoTarget));
-                };
-                let allowed = self
-                    .embed
-                    .fire_mouse_event(
-                        target.to_slot(),
-                        ae_js_vm::HostMouseEvent::Up,
-                        f64::from(x),
-                        f64::from(y),
-                        button.dom_button(),
-                    )
-                    .map_err(|error| HostError::Engine(error.to_string()))?;
-                if allowed && button == super::input::PointerButton::Primary {
-                    let clicked = self
-                        .embed
-                        .fire_mouse_event(
-                            target.to_slot(),
-                            ae_js_vm::HostMouseEvent::Click,
-                            f64::from(x),
-                            f64::from(y),
-                            button.dom_button(),
-                        )
-                        .map_err(|error| HostError::Engine(error.to_string()))?;
-                    report.prevented = !clicked;
-                } else {
-                    report.prevented = !allowed;
-                }
-            }
-            InputEvent::PointerCancel => {
-                self.capture = false;
-                let ts = clock.now_us();
-                self.emit(
-                    bus,
-                    ts,
-                    EventKind::Input(InputRecord::CaptureReleased),
-                    diag,
-                );
-            }
-            InputEvent::Text { text } => {
-                self.insert_text(&text)?;
-            }
-            InputEvent::Key { key, modifiers } => {
-                if key == "Backspace" {
-                    self.delete_back()?;
-                } else if let Some(action) = self.match_shortcut(&key, modifiers) {
-                    report.shortcut = Some(action.clone());
-                    let ts = clock.now_us();
-                    self.emit(
-                        bus,
-                        ts,
-                        EventKind::Input(InputRecord::Shortcut { action }),
-                        diag,
-                    );
-                }
-            }
-            InputEvent::ImeStart => {
-                self.composition = CompositionSession::default();
-                let ts = clock.now_us();
-                self.emit(
-                    bus,
-                    ts,
-                    EventKind::Input(InputRecord::CompositionStarted),
-                    diag,
-                );
-            }
-            InputEvent::ImeUpdate { text } => {
-                if self
-                    .composition
-                    .set_marked_text(&text, zero_range(), None)
-                    .is_err()
-                {
-                    diag.bump(OutcomeClass::Error);
-                    return Err(HostError::Input(InputReject::NoComposition));
-                }
-                let marked = self
-                    .composition
-                    .marked_text()
-                    .ok()
-                    .flatten()
-                    .unwrap_or("")
-                    .to_owned();
-                report.marked_text = Some(marked.clone());
-                let ts = clock.now_us();
-                self.emit(
-                    bus,
-                    ts,
-                    EventKind::Input(InputRecord::MarkedText { text: marked }),
-                    diag,
-                );
-            }
-            InputEvent::ImeCommit => {
-                let marked = self
-                    .composition
-                    .marked_text()
-                    .ok()
-                    .flatten()
-                    .map(str::to_owned);
-                self.composition.unmark_text();
-                if let Some(text) = marked.filter(|text| !text.is_empty()) {
-                    self.insert_text(&text)?;
-                }
-                let ts = clock.now_us();
-                self.emit(
-                    bus,
-                    ts,
-                    EventKind::Input(InputRecord::CompositionCommitted),
-                    diag,
-                );
-            }
-            InputEvent::ImeCancel => {
-                let had = self.composition.has_marked_text();
-                self.composition.unmark_text();
-                if !had {
-                    diag.bump(OutcomeClass::Error);
-                    return Err(HostError::Input(InputReject::NoComposition));
-                }
-                let ts = clock.now_us();
-                self.emit(
-                    bus,
-                    ts,
-                    EventKind::Input(InputRecord::CompositionCancelled {
-                        reason: "host".to_owned(),
-                    }),
-                    diag,
-                );
-            }
-            InputEvent::Select {
-                start,
-                start_offset,
-                end,
-                end_offset,
-            } => {
-                self.embed
-                    .with_document_mut(|document| {
-                        document.set_selection(
-                            start.to_slot(),
-                            start_offset,
-                            end.to_slot(),
-                            end_offset,
-                        )
-                    })
-                    .map_err(|error| HostError::Engine(error.to_string()))?;
-            }
-            InputEvent::Focus { target } => match target {
-                Some(target) => self.focus_target(target)?,
-                None => self.focus = None,
-            },
-        }
-        report.capture_held = self.capture;
-        Ok(report)
-    }
-
-    fn surface_visible(&self) -> bool {
+    pub(super) fn surface_visible(&self) -> bool {
         self.surface
             .descriptor()
             .is_some_and(|descriptor| descriptor.visible)
             && self.surface.state().accepts_frames()
-    }
-
-    /// Sets focus to `target` and places the caret at the end of editable text.
-    fn focus_target(&mut self, target: HitTarget) -> Result<(), HostError> {
-        let slot = target.to_slot();
-        let editable = self
-            .embed
-            .with_document_mut(|document| {
-                let name = document.node_name(slot)?;
-                let text_like = matches!(name.as_str(), "INPUT" | "TEXTAREA");
-                let editable = document.is_editable(slot).unwrap_or(false);
-                Ok((text_like, editable))
-            })
-            .map_err(|error| HostError::Engine(error.to_string()))?;
-        let _ = editable;
-        self.focus = Some(target);
-        Ok(())
-    }
-
-    fn insert_text(&mut self, text: &str) -> Result<(), HostError> {
-        let Some(target) = self.focus else {
-            return Err(HostError::Input(InputReject::NoFocus));
-        };
-        let slot = target.to_slot();
-        self.embed
-            .with_document_mut(|document| {
-                document.set_user_activation(true);
-                let name = document.node_name(slot)?;
-                if matches!(name.as_str(), "INPUT" | "TEXTAREA") {
-                    let current = document.attribute(slot, "value")?.unwrap_or("").to_owned();
-                    let mut next = current;
-                    next.push_str(text);
-                    return document.set_attribute(slot, "value", &next);
-                }
-                if !document.is_editable(slot).unwrap_or(false) {
-                    return Err(ae_dom::DomError::InvalidState);
-                }
-                match document.first_child(slot)? {
-                    Some(child) if document.node_name(child)? == "#text" => {
-                        let mut next = document.text_content(child)?;
-                        next.push_str(text);
-                        document.set_text_content(child, &next)
-                    }
-                    _ => {
-                        let child = document.create_text(text)?;
-                        document.append_child(slot, child).map(|_| ())
-                    }
-                }
-            })
-            .map_err(|error| HostError::Engine(error.to_string()))
-    }
-
-    fn delete_back(&mut self) -> Result<(), HostError> {
-        let Some(target) = self.focus else {
-            return Err(HostError::Input(InputReject::NoFocus));
-        };
-        let slot = target.to_slot();
-        self.embed
-            .with_document_mut(|document| {
-                document.set_user_activation(true);
-                let name = document.node_name(slot)?;
-                if matches!(name.as_str(), "INPUT" | "TEXTAREA") {
-                    let current = document.attribute(slot, "value")?.unwrap_or("").to_owned();
-                    let mut next = current;
-                    next.pop();
-                    return document.set_attribute(slot, "value", &next);
-                }
-                if let Some(child) = document.first_child(slot)?
-                    && document.node_name(child)? == "#text"
-                {
-                    let mut next = document.text_content(child)?;
-                    next.pop();
-                    return document.set_text_content(child, &next);
-                }
-                Ok(())
-            })
-            .map_err(|error| HostError::Engine(error.to_string()))
-    }
-
-    fn match_shortcut(&self, key: &str, modifiers: Modifiers) -> Option<ShortcutAction> {
-        let mut chord = String::new();
-        if modifiers.meta {
-            chord.push_str("meta+");
-        }
-        if modifiers.control {
-            chord.push_str("ctrl+");
-        }
-        if modifiers.alt {
-            chord.push_str("alt+");
-        }
-        if modifiers.shift {
-            chord.push_str("shift+");
-        }
-        chord.push_str(&key.to_ascii_lowercase());
-        self.shortcuts.get(&chord).cloned()
     }
 
     // ---- delegate requests ------------------------------------------------
@@ -1596,7 +1306,7 @@ fn scale_milli(scale: f64) -> u32 {
     }
 }
 
-fn zero_range() -> CodeUnitRange {
+pub(super) fn zero_range() -> CodeUnitRange {
     CodeUnitRange::default()
 }
 
@@ -1716,6 +1426,8 @@ impl ViewState {
         self.owner = DocumentOwner::Host;
         self.focus = None;
         self.capture = false;
+        self.pressed = None;
+        self.input.reset();
         self.frames.retire_all();
         self.frames.reset_sequence();
         self.url.clone_from(&target.final_url);

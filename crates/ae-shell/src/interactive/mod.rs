@@ -45,9 +45,9 @@ use ae_embed::{DocumentView, EmbedError};
 use ae_js_vm::DomHostError;
 use ae_kernel::{
     ActivationResult, ActivationTarget, BfcachePolicy, ChildFrame, DocumentSnapshot, DomOp,
-    DomResult, EditableOp, FocusAction, FocusStop, FocusTarget, FrameBox, GeometryQuery,
-    HistoryError, HistoryEvent, HistoryOutcome, IsolatedSession, IsolationMode, KernelError,
-    NavigateDisposition, PendingNavigation, SelectionOp, SessionHistory, StaleReason, TextSource,
+    DomResult, FocusAction, FocusStop, FocusTarget, FrameBox, GeometryQuery, HistoryError,
+    HistoryEvent, HistoryOutcome, IsolatedSession, IsolationMode, KernelError, NavigateDisposition,
+    PendingNavigation, SelectionOp, SessionHistory, StaleReason, TextSource,
 };
 use ae_net::Headers;
 use ae_net::NetworkPartitionKey;
@@ -729,8 +729,8 @@ pub struct InteractiveBrowser {
     external_presenter: bool,
     /// Active primary-button press state for pointer-down -> drag -> up lifecycles.
     pointer_down_state: Option<PointerDownState>,
-    /// Per-control caret, selection, and IME composition state.
-    control_edits: HashMap<(FrameId, NodeSlot), input_edit::ControlEditSession>,
+    /// The frame holding an open IME composition.
+    composing: Option<FrameId>,
     /// Per-history-entry saved scroll and keyboard focus state for Back/Forward.
     entry_view_states: HashMap<u64, HistoryEntryViewState>,
     /// Last observed JS `history.length` to distinguish `pushState` vs `replaceState`.
@@ -1070,7 +1070,7 @@ impl InteractiveBrowser {
             system_fonts,
             external_presenter,
             pointer_down_state: None,
-            control_edits: HashMap::new(),
+            composing: None,
             entry_view_states: HashMap::new(),
             last_js_history_len: 1,
             trace,

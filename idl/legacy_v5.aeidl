@@ -4,7 +4,7 @@ import types;
 ///
 /// New callers should use the capability-based `Control`, `Frame`, `Loader`, `Input`, and `A11y`
 /// interfaces, which remove every fixed cap listed in §4.5.
-interface LegacyV5 @id(13) @version(6) @legacy_header {
+interface LegacyV5 @id(13) @version(7) @legacy_header {
     const MAX_STRING_BYTES = 4096;
     /// Longest URL either side may name (2 MiB).
     const MAX_URL_BYTES = 2097152;
@@ -206,6 +206,7 @@ interface LegacyV5 @id(13) @version(6) @legacy_header {
     enum LegacyActivationTarget {
         Handle(u64) = 0,
         FocusedForm = 1,
+        Clicked = 2,
     }
 
     enum LegacyActivationResult {

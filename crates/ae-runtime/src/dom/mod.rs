@@ -36,10 +36,11 @@
 //! so a selector sees the same nodes through `document.querySelector` and through a style
 //! pass.
 //!
-//! Focus lives here: [`RuntimeDomHost`] owns the document's focused element
-//! (WHATWG HTML §6.6.2), which backs `document.activeElement` and the
-//! `focus`/`blur` event sequence the VM runs. A node leaving the tree clears
-//! that focus on the next read, per the focus fixup rule. `ae_dom` keeps a
+//! Focus lives in the primary [`ae_dom::Document`] (WHATWG HTML §6.6.2):
+//! trusted native input and this host both move it there, and
+//! `document.activeElement` and the `focus`/`blur` event sequence the VM runs
+//! read it back. A node leaving the tree clears that focus on the next read,
+//! per the focus fixup rule. `ae_dom` keeps a
 //! separate focus slot for modal dialogs, so a dialog focus set outside the DOM
 //! bridge is not reported by `document.activeElement` in this tier.
 //!
@@ -69,7 +70,7 @@ use ae_js_vm::{
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 pub use hit_test::{
     AdoptedSheetMap, AnimationLayoutImpact, DocumentView, FileDocumentView, OfflineView,
-    classify_animation_layout_impact,
+    classify_animation_layout_impact, element_at_point, element_from_hit_scene,
 };
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
@@ -137,7 +138,7 @@ impl DocumentMeta {
 /// Cloning shares the same documents: an embedder can install one handle in a
 /// realm and keep another for devtools bridges. Document 0 is the realm's
 /// primary document; `DOMParser` and `createHTMLDocument` append more.
-type LayoutCacheKey = (u64, u64, Option<u64>, u64, u64);
+type LayoutCacheKey = (u64, u64, Option<u64>, u64, u64, u64);
 
 /// A layout with the styles it was built from.
 type StyledLayout = (Arc<ae_render_tree::StyleMap>, ae_layout::Fragment);
@@ -189,8 +190,8 @@ pub(crate) struct SharedDocuments {
     /// Layouts of nested documents, by document index.
     nested_layouts: std::collections::HashMap<usize, (LayoutCacheKey, Arc<StyledLayout>)>,
     /// Classified layout/geometry impact of active `@keyframes` animations for
-    /// `(delta_seq, style_epoch)`.
-    layout_anim_impact: Option<(u64, u64, AnimationLayoutImpact)>,
+    /// `(delta_seq, style_epoch, state_version)`.
+    layout_anim_impact: Option<(u64, u64, u64, AnimationLayoutImpact)>,
     cached_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
     cached_cssom_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
     /// Cached first HTML `<base href>` attribute in primary document (`(delta_seq, raw_href)`).
@@ -296,13 +297,6 @@ impl StyleInvalidation {
 pub struct RuntimeDomHost {
     view: Rc<RefCell<Rc<dyn DocumentView>>>,
     shared: SharedDocumentsRef,
-    /// The primary document's focused element, `None` while focus rests on the
-    /// viewport.
-    ///
-    /// Spec: WHATWG HTML §6.6.2, "focused area of the document". This is the
-    /// storage behind `document.activeElement` and the `focus`/`blur` event
-    /// sequence.
-    focused: Option<NodeSlot>,
     /// `true` when the selection's focus precedes its anchor (Selection API
     /// §Definition, "direction"). `ae-dom` stores the range in tree order, so
     /// the direction lives beside it.
@@ -312,6 +306,8 @@ pub struct RuntimeDomHost {
     /// `getRangeAt()` returns a view that mutations keep adjusting, and its points
     /// may live in another document than the primary one.
     selection_live: Option<(usize, LiveRangeId, u64)>,
+    /// The form whose `submit` event nothing canceled, until the host takes it.
+    accepted_submission: Option<u64>,
     /// Bumped on every mutating document borrow. The mutation epoch mixed into
     /// live-collection cache keys also covers detached subtrees, which never bump
     /// the document/layout epochs.

@@ -42,6 +42,12 @@ pub(super) fn is_geometry_invariant_transition_property(name: &str) -> bool {
     )
 }
 
+/// Draws a tree stamp that no document has had.
+fn next_tree_version() -> u64 {
+    static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Document {
     /// Spec: WHATWG DOM §4.5. Limited quirks still reports `CSS1Compat`.
     #[must_use]
@@ -71,6 +77,31 @@ impl Document {
     /// type alone; an XHTML document is an XML document and allows CDATA sections.
     fn is_html_document(&self) -> bool {
         self.content_type == "text/html"
+    }
+
+    /// A stamp that changes whenever a node is linked or unlinked or an
+    /// attribute changes, so a caller can keep what it read until then. No two
+    /// documents share a stamp, and it is never zero.
+    #[must_use]
+    pub const fn tree_version(&self) -> u64 {
+        self.tree_version
+    }
+
+    pub(super) fn touch_tree(&mut self) {
+        self.tree_version = next_tree_version();
+    }
+
+    /// Monotonic revision of interaction state that participates in style and
+    /// hit testing without changing the tree (focus, hover, control state,
+    /// scrolling). Caches that read layout or hit boxes include this stamp so
+    /// direct document edits invalidate them even outside the DOM host.
+    #[must_use]
+    pub const fn state_version(&self) -> u64 {
+        self.state_version
+    }
+
+    pub(crate) fn touch_state(&mut self) {
+        self.state_version = self.state_version.wrapping_add(1);
     }
 
     /// Document backed by the small embedder cage.
@@ -128,7 +159,8 @@ impl Document {
             html_hooks: crate::html_steps::HtmlHooks::default(),
             focused_element: None,
             focus_visible: false,
-            user_activation: false,
+            user_activation: None,
+            has_been_activated: false,
             page_clipboard: String::new(),
             drag: None,
             find_matches: Vec::new(),
@@ -148,6 +180,8 @@ impl Document {
             smil_overridden: std::cell::Cell::new(false),
             smil_revision: std::cell::Cell::new(0),
             suppress_transition_mutations: std::cell::Cell::new(false),
+            tree_version: next_tree_version(),
+            state_version: 1,
             canvas_bitmaps: std::collections::HashMap::new(),
             canvas_revision: 0,
             canvas_slot_revisions: std::collections::HashMap::new(),
@@ -215,6 +249,7 @@ impl Document {
                 old_element,
                 new_element: slot,
             });
+            self.touch_state();
         }
     }
 
@@ -479,7 +514,7 @@ impl Document {
     /// Cloning, importing, and parsing into an HTML document must keep a CDATA
     /// section, which the HTML-document check in
     /// [`Self::create_cdata_section`] would otherwise reject.
-    fn create_cdata_section_raw(&mut self, data: &str) -> Result<NodeSlot, DomError> {
+    pub(crate) fn create_cdata_section_raw(&mut self, data: &str) -> Result<NodeSlot, DomError> {
         self.create_text_with_cdata(data, true)
     }
 

@@ -96,6 +96,10 @@ pub struct DomHit {
     pub frame_content_x: f32,
     /// Content-space point inside `frame_id`.
     pub frame_content_y: f32,
+    /// Viewport-space point inside `frame_id`.
+    pub frame_viewport_x: f32,
+    /// Viewport-space point inside `frame_id`.
+    pub frame_viewport_y: f32,
 }
 
 /// Rasterized live frame plus paint metrics, from

@@ -34,7 +34,7 @@ use crate::WireError;
 /// Wire identifier for `LegacyV5`.
 pub const INTERFACE_ID: u16 = 13;
 /// Frozen wire version for `LegacyV5`.
-pub const INTERFACE_VERSION: u16 = 6;
+pub const INTERFACE_VERSION: u16 = 7;
 
 /// Bound constant `MAX_STRING_BYTES`.
 pub const MAX_STRING_BYTES: usize = 4096;
@@ -1294,6 +1294,8 @@ pub enum LegacyActivationTarget {
     Handle(u64),
     /// Variant `FocusedForm`.
     FocusedForm,
+    /// Variant `Clicked`.
+    Clicked,
 }
 
 impl LegacyActivationTarget {
@@ -1306,6 +1308,9 @@ impl LegacyActivationTarget {
             Self::FocusedForm => {
                 w.write_u8(1);
             }
+            Self::Clicked => {
+                w.write_u8(2);
+            }
         }
         Ok(())
     }
@@ -1313,6 +1318,7 @@ impl LegacyActivationTarget {
         match r.read_u8()? {
             0 => Ok(Self::Handle(r.read_u64()?)),
             1 => Ok(Self::FocusedForm),
+            2 => Ok(Self::Clicked),
             other => Err(WireError::UnknownVariant(other)),
         }
     }
@@ -1320,6 +1326,7 @@ impl LegacyActivationTarget {
         match self {
             Self::Handle(v) => format!("Handle({})", format!("{}", v)),
             Self::FocusedForm => "FocusedForm".to_owned(),
+            Self::Clicked => "Clicked".to_owned(),
         }
     }
 }
@@ -3079,7 +3086,7 @@ pub fn trace_legacy_kernel(bytes: &[u8], handles: &[RawHandle]) -> Result<String
             format!("BulkCommand {{ bytes={} }}", format!("{}", bytes))
         }
     };
-    Ok(format!("LegacyV5.v6 LegacyKernel::{body}"))
+    Ok(format!("LegacyV5.v7 LegacyKernel::{body}"))
 }
 
 /// Messages for `LegacyRenderer`.
@@ -4463,7 +4470,7 @@ pub fn trace_legacy_renderer(bytes: &[u8], handles: &[RawHandle]) -> Result<Stri
             trace_bytes(bytes)
         ),
     };
-    Ok(format!("LegacyV5.v6 LegacyRenderer::{body}"))
+    Ok(format!("LegacyV5.v7 LegacyRenderer::{body}"))
 }
 
 #[cfg(test)]

@@ -30,13 +30,13 @@ use std::time::Instant;
 use ae_base::{ProcessId, SiteKey};
 use ae_ipc::{IpcError, RendererChannel, RendererWriter};
 use ae_ipc_schema::{
-    ErrorCode, FrameSeq, KernelToRenderer, MAX_CHUNK_BYTES, MAX_INLINE_ANSWER_BYTES,
-    MAX_PENDING_COMMANDS, NavId, PROTOCOL_LEGACY_VERSION, PROTOCOL_MAX_VERSION,
-    PROTOCOL_MIN_VERSION, PROTOCOL_MISMATCH_EXIT, PROTOCOL_VERSION, PixelFormat, RendererToKernel,
-    ShutdownReason, TaskId, ViewId, WireError, negotiate_version,
+    ErrorCode, FrameSeq, KernelToRenderer, MAX_BULK_BYTES, MAX_CHUNK_BYTES,
+    MAX_INLINE_ANSWER_BYTES, MAX_PENDING_COMMANDS, NavId, PROTOCOL_LEGACY_VERSION,
+    PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, PROTOCOL_MISMATCH_EXIT, PROTOCOL_VERSION,
+    PixelFormat, RendererToKernel, ShutdownReason, TaskId, ViewId, WireError, negotiate_version,
 };
 use ae_sandbox::{SandboxProfile, apply_current_process_sandbox, run_sandbox_self_test};
-use page::{FRAME_FORMAT, Page, stride};
+use page::{FRAME_FORMAT, Page, PageError, stride};
 
 /// Exit code for a renderer that broke the protocol or lost its site lock.
 const EXIT_PROTOCOL_VIOLATION: u8 = 4;
@@ -1152,6 +1152,17 @@ impl State {
                     )?;
                     return Ok(None);
                 }
+                // An answer the wire cannot carry is refused; failing to
+                // encode it would end this renderer.
+                let result = result.and_then(|(value, mutations)| {
+                    if value.len() > MAX_BULK_BYTES {
+                        Err(PageError::too_large(
+                            "the result is larger than one message",
+                        ))
+                    } else {
+                        Ok((value, mutations))
+                    }
+                });
                 match result {
                     Ok((value, mutations)) => {
                         let painted = mutations > 0;
@@ -1326,11 +1337,10 @@ impl State {
                 click_count,
                 modifiers,
             } => {
-                let _ = modifiers;
                 let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
-                match page.pointer(pointer, x, y, dx, dy, button, click_count) {
+                match page.pointer(pointer, x, y, dx, dy, button, click_count, modifiers) {
                     Ok(report) => {
                         let painted = report.changed > 0 || report.hover_changed;
                         send(

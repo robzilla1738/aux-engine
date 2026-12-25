@@ -279,28 +279,15 @@ pub(crate) fn install_dom<'gc>(
         function_proto,
         None,
     )?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         event_target_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::EVENT_TARGET_SPEC,
         &[
-            Method {
-                name: "addEventListener",
-                id: N_EVENT_TARGET_ADD_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "removeEventListener",
-                id: N_EVENT_TARGET_REMOVE_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "dispatchEvent",
-                id: N_EVENT_TARGET_DISPATCH_EVENT,
-                length: 1,
-            },
+            ("addEventListener", N_EVENT_TARGET_ADD_LISTENER),
+            ("removeEventListener", N_EVENT_TARGET_REMOVE_LISTENER),
+            ("dispatchEvent", N_EVENT_TARGET_DISPATCH_EVENT),
         ],
     )?;
     def_gc(
@@ -659,33 +646,16 @@ pub(crate) fn install_dom<'gc>(
         function_proto,
         None,
     )?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         ce_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::html_core::CUSTOM_ELEMENT_REGISTRY_SPEC,
         &[
-            Method {
-                name: "define",
-                id: N_CE_DEFINE,
-                length: 2,
-            },
-            Method {
-                name: "get",
-                id: N_CE_GET,
-                length: 1,
-            },
-            Method {
-                name: "whenDefined",
-                id: N_CE_WHEN_DEFINED,
-                length: 1,
-            },
-            Method {
-                name: "upgrade",
-                id: N_CE_UPGRADE,
-                length: 1,
-            },
+            ("define", N_CE_DEFINE),
+            ("get", N_CE_GET),
+            ("whenDefined", N_CE_WHEN_DEFINED),
+            ("upgrade", N_CE_UPGRADE),
         ],
     )?;
     let custom_elements = ordinary(scope)?;
@@ -870,28 +840,15 @@ pub(crate) fn install_dom<'gc>(
     // `Window` is an `EventTarget` (WHATWG HTML §7.3, WHATWG DOM §2.7). The
     // global has no host handle, so these register in the shared listener
     // registry under `window_event::WINDOW_TARGET_KEY`.
-    install(
+    crate::webidl_rt::install_interface_ops(
         scope,
         global,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::EVENT_TARGET_SPEC,
         &[
-            Method {
-                name: "addEventListener",
-                id: N_WINDOW_ADD_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "removeEventListener",
-                id: N_WINDOW_REMOVE_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "dispatchEvent",
-                id: N_WINDOW_DISPATCH_EVENT,
-                length: 1,
-            },
+            ("addEventListener", N_WINDOW_ADD_LISTENER),
+            ("removeEventListener", N_WINDOW_REMOVE_LISTENER),
+            ("dispatchEvent", N_WINDOW_DISPATCH_EVENT),
         ],
     )?;
     // Selection API §Extensions to `Window`: `Window.getSelection()` forwards to
@@ -1031,17 +988,12 @@ pub(crate) fn install_dom<'gc>(
     def_gc(scope, global, "DOMParser", parser_ctor, true, false, true)?;
     let xml_ser_proto = ordinary(scope)?;
     set_proto(scope, xml_ser_proto, object_proto)?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         xml_ser_proto,
-        object_proto,
-        string_proto,
         function_proto,
-        &[Method {
-            name: "serializeToString",
-            id: N_XML_SERIALIZER_SERIALIZE,
-            length: 1,
-        }],
+        &crate::bindings::html_core::XML_SERIALIZER_SPEC,
+        &[("serializeToString", N_XML_SERIALIZER_SERIALIZE)],
     )?;
     def_brand(scope, xml_ser_proto, string_proto, "XMLSerializer")?;
     let xml_ser_ctor = make_fn(

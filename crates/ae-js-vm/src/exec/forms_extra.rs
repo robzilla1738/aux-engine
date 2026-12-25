@@ -595,8 +595,10 @@ impl<'gc> Interp<'gc> {
                 return Ok(Val::null());
             }
         }
-        let labels = self.forms_label_handles(handle)?;
-        self.dom_collection(&labels, DOM_NODE_LIST_PROTO_ROOT, 0)
+        self.dom_versioned_collection(handle, "labels", |vm| {
+            let labels = vm.forms_label_handles(handle)?;
+            vm.dom_collection(&labels, DOM_NODE_LIST_PROTO_ROOT, 0)
+        })
     }
 
     fn forms_select_length_set(
@@ -714,6 +716,54 @@ impl<'gc> Interp<'gc> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let end = end.max(0.0).trunc() as u32;
         Ok(Some((start, end, direction)))
+    }
+
+    /// Writes a control's value for script and, when the value changed, puts
+    /// a recorded selection back at the end.
+    ///
+    /// Spec: WHATWG HTML §4.10.5.4, the `value` IDL attribute setter.
+    pub(super) fn forms_set_value_from_script(
+        &mut self,
+        handle: u64,
+        text: &str,
+    ) -> Result<(), Fail<'gc>> {
+        if self.forms_selection_cached(handle)?.is_none() {
+            return self.dom_host_call(|host| host.set_control_value(handle, text));
+        }
+        let before = self.dom_host_call(|host| host.sanitized_control_value(handle))?;
+        self.dom_host_call(|host| host.set_control_value(handle, text))?;
+        let after = self.dom_host_call(|host| host.sanitized_control_value(handle))?;
+        if before != after {
+            let end = u32::try_from(self.forms_control_utf16(handle)?.len()).unwrap_or(u32::MAX);
+            self.forms_store_selection(handle, end, end, "none")?;
+        }
+        Ok(())
+    }
+
+    /// The selection a user's next keystroke replaces, in UTF-16 units.
+    pub(crate) fn forms_user_selection(
+        &mut self,
+        handle: u64,
+    ) -> Result<Option<(u32, u32, bool)>, Fail<'gc>> {
+        Ok(self
+            .forms_selection_cached(handle)?
+            .map(|(start, end, direction)| (start, end, direction == "backward")))
+    }
+
+    /// Records the selection left by a user edit or caret key.
+    pub(crate) fn forms_set_user_selection(
+        &mut self,
+        handle: u64,
+        start: u32,
+        end: u32,
+        backward: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let direction = match (start == end, backward) {
+            (true, _) => "none",
+            (false, true) => "backward",
+            (false, false) => "forward",
+        };
+        self.forms_store_selection(handle, start, end, direction)
     }
 
     fn forms_selection_state(&mut self, handle: u64) -> Result<(u32, u32, String), Fail<'gc>> {
@@ -1045,8 +1095,10 @@ impl<'gc> Interp<'gc> {
 
     fn forms_datalist_options(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let datalist = self.forms_element(this, &["datalist"])?;
-        let options = self.forms_descendants(datalist, |local| local == "option")?;
-        self.dom_collection(&options, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_versioned_collection(datalist, "datalist", |vm| {
+            let options = vm.forms_descendants(datalist, |local| local == "option")?;
+            vm.dom_collection(&options, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        })
     }
 
     fn forms_option_form(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1160,13 +1212,15 @@ impl<'gc> Interp<'gc> {
 
     fn forms_fieldset_elements(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let fieldset = self.forms_element(this, &["fieldset"])?;
-        let controls = self.forms_descendants(fieldset, |local| {
-            matches!(
-                local,
-                "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
-            )
-        })?;
-        self.dom_collection(&controls, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_versioned_collection(fieldset, "fieldset", |vm| {
+            let controls = vm.forms_descendants(fieldset, |local| {
+                matches!(
+                    local,
+                    "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
+                )
+            })?;
+            vm.dom_collection(&controls, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        })
     }
 
     fn forms_related_root(&mut self, node: u64) -> Result<u64, Fail<'gc>> {
@@ -1266,8 +1320,10 @@ impl<'gc> Interp<'gc> {
 
     fn forms_map_areas(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let map = self.forms_element(this, &["map"])?;
-        let areas = self.forms_descendants(map, |local| local == "area")?;
-        self.dom_collection(&areas, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_versioned_collection(map, "areas", |vm| {
+            let areas = vm.forms_descendants(map, |local| local == "area")?;
+            vm.dom_collection(&areas, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        })
     }
 
     fn forms_style_disabled(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

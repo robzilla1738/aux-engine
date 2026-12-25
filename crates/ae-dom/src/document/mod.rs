@@ -286,7 +286,10 @@ pub struct Document {
     /// Whether the current focus was established by a keyboard-style
     /// interaction, so `:focus-visible` may match (Selectors 4 §8.2).
     pub(crate) focus_visible: bool,
-    pub(crate) user_activation: bool,
+    /// When the last activating input arrived, until something consumes it.
+    pub(crate) user_activation: Option<std::time::Instant>,
+    /// Whether any activating input has arrived (HTML §6.4.2 sticky activation).
+    pub(crate) has_been_activated: bool,
     pub(crate) page_clipboard: String,
     pub(crate) drag: Option<crate::editing::DragState>,
     pub(crate) find_matches: Vec<crate::editing::Range>,
@@ -339,6 +342,13 @@ pub struct Document {
     /// when a partial stylesheet-less cascade queries layout without external
     /// `<link>` sheets so it cannot corrupt real transitions/animations).
     suppress_transition_mutations: std::cell::Cell<bool>,
+    /// Stamp of the last change to a tree link or an attribute, unique across
+    /// documents.
+    pub(crate) tree_version: u64,
+    /// Monotonic revision of interaction state that participates in style and
+    /// hit testing without changing the DOM tree: focus, `:focus-visible`,
+    /// hover, control value/checkedness/selection/disabledness and scrolling.
+    pub(crate) state_version: u64,
     /// Canvas 2D bitmaps keyed by the element that owns them.
     pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
     /// Monotonic revision bumped on every `<canvas>` bitmap mutation.

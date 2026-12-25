@@ -661,7 +661,7 @@ impl InteractiveBrowser {
         &mut self,
     ) -> Result<ClipboardCopyOutcome, InteractionError> {
         let focused = self.kernel.focused();
-        if let Some((slot, dom_value, is_password)) =
+        if let Some((_, dom_value, is_password)) =
             self.focused_text_control_info(focused.frame_id)?
         {
             if is_password {
@@ -670,14 +670,13 @@ impl InteractiveBrowser {
                     blocked_secure: true,
                 });
             }
-            let edit = self
-                .control_edits
-                .entry((focused.frame_id, slot))
-                .or_default();
-            edit.sync_with_dom(&dom_value);
-            let text = edit.selected_text().unwrap_or(dom_value);
+            let selected = self.control_selection(focused.frame_id)?;
             return Ok(ClipboardCopyOutcome {
-                text,
+                text: if selected.is_empty() {
+                    dom_value
+                } else {
+                    selected
+                },
                 blocked_secure: false,
             });
         }
@@ -697,7 +696,7 @@ impl InteractiveBrowser {
     pub fn cut_in_focused(&mut self) -> Result<ClipboardCopyOutcome, InteractionError> {
         let focused = self.kernel.focused();
         let frame_id = focused.frame_id;
-        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
+        let Some((_, _, is_password)) = self.focused_text_control_info(frame_id)? else {
             return Ok(ClipboardCopyOutcome::default());
         };
         if is_password {
@@ -706,17 +705,17 @@ impl InteractiveBrowser {
                 blocked_secure: true,
             });
         }
-        let (cut_text, remaining) = {
-            let edit = self.control_edits.entry((frame_id, slot)).or_default();
-            edit.sync_with_dom(&dom_value);
-            let cut = edit.cut_selection_or_all();
-            (cut, edit.text().to_owned())
-        };
-        if !cut_text.is_empty() {
-            self.write_control_value(frame_id, slot, &remaining, false)?;
-            self.push_control_value(frame_id, &remaining);
-            let _ = self.composite_frame(frame_id)?;
+        // With nothing selected, cut takes the whole value.
+        if self.control_selection(frame_id)?.is_empty() {
+            self.press_key(frame_id, "a", "KeyA", "", 4)?;
         }
+        let selected = self.control_selection(frame_id)?;
+        let cut_text = if !selected.is_empty() && self.press_key(frame_id, "x", "KeyX", "", 4)? {
+            let _ = self.composite_frame(frame_id)?;
+            selected
+        } else {
+            String::new()
+        };
         Ok(ClipboardCopyOutcome {
             text: cut_text,
             blocked_secure: false,
@@ -1038,6 +1037,7 @@ pub(super) fn dom_hit_from(
     frame_id: FrameId,
     process_id: ProcessId,
     content: (f32, f32),
+    viewport: (f32, f32),
     origin: (f32, f32),
     element: Option<NodeSlot>,
     info: &ae_kernel::HitTargetInfo,
@@ -1068,6 +1068,8 @@ pub(super) fn dom_hit_from(
         bounds_in_root,
         frame_content_x: content.0,
         frame_content_y: content.1,
+        frame_viewport_x: viewport.0,
+        frame_viewport_y: viewport.1,
     }
 }
 

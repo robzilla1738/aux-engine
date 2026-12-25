@@ -2386,7 +2386,7 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("Temporal intrinsic prototype is missing"))
     }
 
-    pub(in crate::exec) fn kind(&self, cell: Gc<'gc, JsCell>) -> Result<u8, Fail<'gc>> {
+    pub(crate) fn kind(&self, cell: Gc<'gc, JsCell>) -> Result<u8, Fail<'gc>> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.kind())
     }
 

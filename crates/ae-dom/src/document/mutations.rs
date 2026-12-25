@@ -754,10 +754,26 @@ impl Document {
     ///
     /// # Errors
     /// Returns a DOM error on an invalid node or ancestor.
-    pub fn is_connected(&self, node: NodeSlot) -> Result<bool, DomError> {
-        let root = self.shadow_including_root(node)?;
-        let index = self.must(root)?;
-        Ok(self.columns.kind[index] == NodeKind::Document)
+    pub fn is_connected(&self, mut node: NodeSlot) -> Result<bool, DomError> {
+        let limit = self.columns.kind.len().saturating_add(1);
+        for _ in 0..limit {
+            let index = self.must(node)?;
+            // Marked on insertion, so a node of the document's own tree is
+            // answered without walking to its root.
+            if self.indexes.is_in_doc_tree(index) {
+                return Ok(true);
+            }
+            if let Some(parent) = self.columns.parent[index] {
+                node = parent;
+            } else if self.columns.kind[index] == NodeKind::ShadowRoot
+                && let Some(host) = self.columns.host[index]
+            {
+                node = host;
+            } else {
+                return Ok(self.columns.kind[index] == NodeKind::Document);
+            }
+        }
+        Err(DomError::InvalidNode)
     }
 
     pub(crate) fn attached_shadow(&self, index: usize) -> Option<NodeSlot> {
@@ -913,20 +929,79 @@ impl Document {
     ) -> Result<(), DomError> {
         let parent_index = self.must(parent)?;
         let node_index = self.must(node)?;
-        let parent_kind = self.columns.kind[parent_index];
-        if !is_parent_kind(parent_kind) {
+        if !is_parent_kind(self.columns.kind[parent_index]) {
             return Err(DomError::HierarchyRequest);
         }
         if self.shadow_chain_contains(node, parent)? {
             return Err(DomError::HierarchyRequest);
         }
+        let node_kind = self.columns.kind[node_index];
+        let fragment_child_kinds = if node_kind == NodeKind::DocumentFragment {
+            self.child_kinds(node)
+        } else {
+            Vec::new()
+        };
+        self.ensure_pre_insert_kinds(parent, child, node_kind, &fragment_child_kinds)
+    }
+
+    /// Ensure pre-insertion validity (WHATWG DOM §4.2.3) of a node of `source`
+    /// into `parent` before `child` in this document, without adopting it
+    /// first.
+    ///
+    /// The §5.6 "insert node into range" and `surroundContents` steps validate
+    /// before the adopt that pre-insert itself performs, so a node that fails
+    /// validation must still be in its original document afterwards. A node of
+    /// another document is never a host-including inclusive ancestor of
+    /// `parent`, so that check needs no cross-document walk.
+    ///
+    /// # Errors
+    /// The same [`DomError::HierarchyRequest`] / [`DomError::NotFound`]
+    /// outcomes as the same-document check.
+    pub fn ensure_pre_insert_from(
+        &self,
+        parent: NodeSlot,
+        child: Option<NodeSlot>,
+        source: &Document,
+        node: NodeSlot,
+    ) -> Result<(), DomError> {
+        let parent_index = self.must(parent)?;
+        let node_index = source.must(node)?;
+        if !is_parent_kind(self.columns.kind[parent_index]) {
+            return Err(DomError::HierarchyRequest);
+        }
+        let node_kind = source.columns.kind[node_index];
+        let fragment_child_kinds = if node_kind == NodeKind::DocumentFragment {
+            source.child_kinds(node)
+        } else {
+            Vec::new()
+        };
+        self.ensure_pre_insert_kinds(parent, child, node_kind, &fragment_child_kinds)
+    }
+
+    /// The kinds of `node`'s children, in tree order.
+    fn child_kinds(&self, node: NodeSlot) -> Vec<NodeKind> {
+        self.children(node)
+            .into_iter()
+            .filter_map(|child| self.must(child).ok().map(|index| self.columns.kind[index]))
+            .collect()
+    }
+
+    /// The kind-driven tail of ensure pre-insert validity, shared by the
+    /// same-document and cross-document entry points: the reference-child
+    /// check, the allowed node kinds, and the Document-parent constraints.
+    fn ensure_pre_insert_kinds(
+        &self,
+        parent: NodeSlot,
+        child: Option<NodeSlot>,
+        node_kind: NodeKind,
+        fragment_child_kinds: &[NodeKind],
+    ) -> Result<(), DomError> {
         if let Some(child) = child {
             let child_index = self.must(child)?;
             if self.columns.parent[child_index] != Some(parent) {
                 return Err(DomError::NotFound);
             }
         }
-        let node_kind = self.columns.kind[node_index];
         if !matches!(
             node_kind,
             NodeKind::DocumentFragment
@@ -938,6 +1013,7 @@ impl Document {
         ) {
             return Err(DomError::HierarchyRequest);
         }
+        let parent_kind = self.columns.kind[self.must(parent)?];
         if parent_kind != NodeKind::Document {
             if node_kind == NodeKind::DocumentType {
                 return Err(DomError::HierarchyRequest);
@@ -951,7 +1027,9 @@ impl Document {
             // doctype and the root, and after the root.
             NodeKind::ProcessingInstruction | NodeKind::Comment => Ok(()),
             NodeKind::DocumentType => self.ensure_doctype_document(parent, child),
-            NodeKind::DocumentFragment => self.ensure_fragment_document(parent, node, child),
+            NodeKind::DocumentFragment => {
+                self.ensure_fragment_document_kinds(parent, fragment_child_kinds, child)
+            }
             NodeKind::Element => {
                 if self.has_element_child(parent) {
                     return Err(DomError::HierarchyRequest);
@@ -995,17 +1073,17 @@ impl Document {
     ///
     /// Spec: WHATWG DOM §4.2.3. A fragment may acquire a doctype child only through
     /// this API, and this branch rejects that, so the fragment child counts here are
-    /// elements and text.
-    fn ensure_fragment_document(
+    /// elements and text. The fragment's child kinds arrive as values so a
+    /// fragment of another document validates against this document's tree.
+    fn ensure_fragment_document_kinds(
         &self,
         parent: NodeSlot,
-        fragment: NodeSlot,
+        fragment_child_kinds: &[NodeKind],
         child: Option<NodeSlot>,
     ) -> Result<(), DomError> {
-        let children = self.children(fragment);
         let mut elements = 0;
-        for child_node in &children {
-            match self.columns.kind[child_node.index()] {
+        for kind in fragment_child_kinds {
+            match kind {
                 NodeKind::Element => elements += 1,
                 NodeKind::Text => return Err(DomError::HierarchyRequest),
                 NodeKind::ProcessingInstruction
@@ -1167,6 +1245,7 @@ impl Document {
     ) -> Result<(), DomError> {
         let parent_index = self.must(parent)?;
         let node_index = self.must(node)?;
+        self.touch_tree();
         self.columns.parent[node_index] = Some(parent);
         if let Some(child) = child {
             let child_index = self.must(child)?;
@@ -1207,6 +1286,7 @@ impl Document {
 
     fn unlink(&mut self, node: NodeSlot) -> Result<(), DomError> {
         let index = self.must(node)?;
+        self.touch_tree();
         if self.indexes.is_in_doc_tree(index) {
             self.index_subtree_removed(node);
         }
@@ -1372,6 +1452,7 @@ impl Document {
         index: usize,
         entries: Vec<AttrEntry>,
     ) {
+        self.touch_tree();
         let old = self.columns.attrs[index].take();
         let new = self.attr_store.intern(&mut self.atoms, entries);
         if self.indexes.is_in_doc_tree(index) {
@@ -1543,6 +1624,7 @@ impl Document {
                 }
             }
             self.columns.attrs[to] = Some(src);
+            self.touch_tree();
             return Ok(());
         }
         let element = self.node_slot_at(to).ok_or(DomError::InvalidNode)?;

@@ -661,7 +661,6 @@ impl<'gc> Interp<'gc> {
             document_ready_state: "loading",
             allow_cross_origin_navigation: false,
             pending_navigation: None,
-            dom_collection_cache: None,
             timer_nesting: 0,
             prefix_stop: None,
             jit: jit::JitState::default(),

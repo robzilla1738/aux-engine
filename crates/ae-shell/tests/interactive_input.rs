@@ -98,11 +98,11 @@ fn click_dispatches_trusted_events_and_follows_a_link() -> TestResult {
         target, "https://click.test/next?q=1",
         "relative href resolves against the frame URL"
     );
-    // The realm listener saw the click at the viewport position. The child
-    // dispatch is script-dispatched, so it counts 100 per click (1 is trusted).
+    // The realm listener saw the click at the viewport position, once and
+    // trusted: it counts 1 per trusted click and 100 per script-made one.
     assert_eq!(
         eval(&mut browser, "String(window.clicks)").map_err(failure)?,
-        "100"
+        "1"
     );
     assert_eq!(
         eval(&mut browser, "String(window.clientX)").map_err(failure)?,

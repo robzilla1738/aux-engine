@@ -416,6 +416,16 @@ impl Realm {
         self.pending_navigation.take()
     }
 
+    /// The form that was last submitted with its `submit` event not canceled,
+    /// if any since the last call. A host that carries out submissions takes
+    /// it, so `preventDefault()` on `submit` stops the navigation.
+    #[must_use]
+    pub fn take_accepted_submission(&mut self) -> Option<u64> {
+        self.dom_host
+            .as_mut()
+            .and_then(|host| host.take_accepted_submission())
+    }
+
     /// Resets `document.readyState` back to `"loading"` and clears any stale
     /// pending navigation when the embedder loads a new HTML document into the
     /// realm (WHATWG HTML §13.2.7).
@@ -2947,11 +2957,6 @@ pub(crate) struct Interp<'gc> {
     pub(crate) document_ready_state: &'static str,
     pub(crate) allow_cross_origin_navigation: bool,
     pub(crate) pending_navigation: Option<crate::PendingLocationNavigation>,
-    /// Single-entry epoch-keyed cache for live `HTMLCollection`/`NodeList`
-    /// host queries so indexed loops (`for (i = 0; i < els.length; i++) els[i]`)
-    /// stay O(N) instead of O(N²) while remaining 100% live across any DOM
-    /// mutation (`epoch == 0` disables caching for stateless test hosts).
-    pub(crate) dom_collection_cache: Option<(u64, u64, u32, String, String, Vec<u64>)>,
     /// Current timer nesting level (WHATWG HTML §8.6.1 step 10). Zero outside
     /// timer callbacks; incremented for timers scheduled inside a callback so
     /// nesting > 5 clamps delays < 4 ms to 4 ms (step 11).
@@ -3016,6 +3021,7 @@ pub(crate) use safepoint::{NativeCell, NativeRoot};
 pub(crate) mod html_globals;
 pub(crate) mod indexeddb;
 mod selection;
+mod selection_modify;
 mod shadow;
 pub(crate) mod streams_blob;
 pub(crate) mod streams_writable;
@@ -3039,7 +3045,12 @@ pub(crate) mod xslt;
 pub(crate) use animation_frame::install as install_animation_frames;
 pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};
 pub(crate) use dom::DomConstructor;
-pub use dom_event::HostMouseEvent;
+pub use dom_event::{
+    HostCompositionData, HostFocusData, HostInputEventData, HostInputModifiers, HostKeyData,
+    HostMouseData, HostMouseEvent, HostPointerData, HostPointerSample, HostTouchData,
+    HostTouchPoint, HostWheelData,
+};
+pub(crate) use dom_event::{N_POINTER_GET_COALESCED, N_POINTER_GET_PREDICTED};
 pub(crate) use exec_run::{fail_gc, write_slot};
 pub use fetch_api::{
     FetchEvent, FetchHost, FetchId, HostFetchHead, HostFetchRequest, HostFetchResponse,

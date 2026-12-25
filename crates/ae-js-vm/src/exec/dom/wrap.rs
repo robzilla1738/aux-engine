@@ -568,9 +568,9 @@ impl<'gc> Interp<'gc> {
     ///
     /// Spec: WHATWG DOM §4.2.6 (`getElementsBy*`), §4.8 (`NodeList`), §4.9
     /// (`HTMLCollection`). The cell stores the scope handle in `text`, the query
-    /// kind in `iter_index`, and the query argument in `name`; every `length`,
-    /// `item`, indexed read, named lookup, and iteration re-runs the query
-    /// against the host, so tree mutations are visible through every path.
+    /// kind in `iter_index`, and the query argument in `name`; `length`, `item`,
+    /// indexed reads, named lookups and iteration all read the members of the
+    /// current tree version, so tree mutations are visible through every path.
     fn dom_live_collection(
         &mut self,
         scope: u64,
@@ -662,241 +662,12 @@ impl<'gc> Interp<'gc> {
         Ok(cell)
     }
 
-    /// The collection's members in tree order.
-    ///
-    /// A live collection re-runs its `(scope, query)` host call on every read;
-    /// a snapshot collection reads the wrappers captured at creation.
-    pub(crate) fn dom_collection_handles(
-        &mut self,
-        cell: Gc<'gc, JsCell>,
-    ) -> Result<Vec<u64>, Fail<'gc>> {
-        let (source, scope_text, argument, local_name) = {
-            let object = self.scope.get(cell).map_err(fail_gc)?;
-            (
-                object.iter_index(),
-                object.text().to_owned(),
-                object.name().to_owned(),
-                object.keys_slice().first().cloned().unwrap_or_default(),
-            )
-        };
-        if source == COLLECTION_SNAPSHOT {
-            let items = match self
-                .scope
-                .read_field(cell, |collection| collection.target())
-                .map_err(fail_gc)?
-            {
-                Some(items) => Val::from_cell(items),
-                None => return Err(host("DOM collection lost its items")),
-            };
-            let length = self.length_of(items)?;
-            let length = if length.is_finite() && length > 0.0 {
-                length as usize
-            } else {
-                0
-            };
-            let mut handles = Vec::with_capacity(length);
-            for index in 0..length {
-                let index = u32::try_from(index).unwrap_or(u32::MAX);
-                let wrapper = self.get_index(items, index)?;
-                let Some(wrapper) = wrapper.cell else {
-                    return Err(host("DOM collection lost a wrapper"));
-                };
-                handles.push(self.dom_cell_handle(wrapper)?);
-            }
-            return Ok(handles);
-        }
-        let scope = scope_text
-            .parse::<u64>()
-            .map_err(|_| host("DOM collection holds a corrupt scope handle"))?;
-        let epoch = self
-            .dom_host
-            .as_ref()
-            .map_or(0, |host| host.dom_mutation_epoch());
-        if epoch != 0
-            && let Some((c_epoch, c_scope, c_source, c_arg, c_local, c_handles)) =
-                &self.dom_collection_cache
-            && *c_epoch == epoch
-            && *c_scope == scope
-            && *c_source == source
-            && *c_arg == argument
-            && *c_local == local_name
-        {
-            return Ok(c_handles.clone());
-        }
-        let handles = match source {
-            COLLECTION_CHILD_NODES => self.dom_host_call(|host| host.child_nodes(scope)),
-            COLLECTION_STYLE_SHEETS => self.dom_host_call(|host| host.style_sheet_owners(scope)),
-            COLLECTION_CHILDREN => self.dom_host_call(|host| host.children(scope)),
-            COLLECTION_TAG_NAME => {
-                self.dom_host_call(|host| host.get_elements_by_tag_name(scope, &argument))
-            }
-            COLLECTION_CLASS_NAME => {
-                self.dom_host_call(|host| host.get_elements_by_class_name(scope, &argument))
-            }
-            COLLECTION_NAME => {
-                self.dom_host_call(|host| host.get_elements_by_name(scope, &argument))
-            }
-            COLLECTION_TAG_NAME_NS => {
-                let namespace = if argument.is_empty() {
-                    None
-                } else {
-                    Some(argument.as_str())
-                };
-                self.dom_host_call(|host| {
-                    host.get_elements_by_tag_name_ns(scope, namespace, &local_name)
-                })
-            }
-            COLLECTION_TABLE_BODIES => self.dom_host_call(|host| host.table_bodies(scope)),
-            COLLECTION_TABLE_ROWS => self.dom_host_call(|host| host.table_rows(scope)),
-            COLLECTION_SECTION_ROWS => self.dom_host_call(|host| host.table_section_rows(scope)),
-            COLLECTION_ROW_CELLS => self.dom_host_call(|host| host.table_row_cells(scope)),
-            _ => Err(host("DOM collection has an unknown source")),
-        }?;
-        if epoch != 0 {
-            self.dom_collection_cache =
-                Some((epoch, scope, source, argument, local_name, handles.clone()));
-        }
-        Ok(handles)
-    }
-
-    /// Fast-path lookup into `dom_collection_cache` for live collections
-    /// without cloning the cached handle vector on `.length` or `[i]`.
-    fn dom_live_collection_cached_slice(
-        &mut self,
-        cell: Gc<'gc, JsCell>,
-    ) -> Result<Option<&[u64]>, Fail<'gc>> {
-        let (source, scope_text, argument, local_name) = {
-            let object = self.scope.get(cell).map_err(fail_gc)?;
-            if object.iter_index() == COLLECTION_SNAPSHOT {
-                return Ok(None);
-            }
-            (
-                object.iter_index(),
-                object.text().to_owned(),
-                object.name().to_owned(),
-                object.keys_slice().first().cloned().unwrap_or_default(),
-            )
-        };
-        let epoch = self
-            .dom_host
-            .as_ref()
-            .map_or(0, |host| host.dom_mutation_epoch());
-        if epoch == 0 {
-            return Ok(None);
-        }
-        let scope = scope_text
-            .parse::<u64>()
-            .map_err(|_| host("DOM collection holds a corrupt scope handle"))?;
-        let hit = self.dom_collection_cache.as_ref().is_some_and(
-            |(c_epoch, c_scope, c_source, c_arg, c_local, _)| {
-                *c_epoch == epoch
-                    && *c_scope == scope
-                    && *c_source == source
-                    && *c_arg == argument
-                    && *c_local == local_name
-            },
-        );
-        if !hit {
-            let handles = match source {
-                COLLECTION_CHILD_NODES => self.dom_host_call(|host| host.child_nodes(scope)),
-                COLLECTION_STYLE_SHEETS => {
-                    self.dom_host_call(|host| host.style_sheet_owners(scope))
-                }
-                COLLECTION_CHILDREN => self.dom_host_call(|host| host.children(scope)),
-                COLLECTION_TAG_NAME => {
-                    self.dom_host_call(|host| host.get_elements_by_tag_name(scope, &argument))
-                }
-                COLLECTION_CLASS_NAME => {
-                    self.dom_host_call(|host| host.get_elements_by_class_name(scope, &argument))
-                }
-                COLLECTION_NAME => {
-                    self.dom_host_call(|host| host.get_elements_by_name(scope, &argument))
-                }
-                COLLECTION_TAG_NAME_NS => {
-                    let namespace = if argument.is_empty() {
-                        None
-                    } else {
-                        Some(argument.as_str())
-                    };
-                    self.dom_host_call(|host| {
-                        host.get_elements_by_tag_name_ns(scope, namespace, &local_name)
-                    })
-                }
-                COLLECTION_TABLE_BODIES => self.dom_host_call(|host| host.table_bodies(scope)),
-                COLLECTION_TABLE_ROWS => self.dom_host_call(|host| host.table_rows(scope)),
-                COLLECTION_SECTION_ROWS => {
-                    self.dom_host_call(|host| host.table_section_rows(scope))
-                }
-                COLLECTION_ROW_CELLS => self.dom_host_call(|host| host.table_row_cells(scope)),
-                _ => Err(host("DOM collection has an unknown source")),
-            }?;
-            self.dom_collection_cache = Some((epoch, scope, source, argument, local_name, handles));
-        }
-        Ok(self
-            .dom_collection_cache
-            .as_ref()
-            .map(|(_, _, _, _, _, h)| h.as_slice()))
-    }
-
-    /// Whether a collection cell is host-backed (live) rather than a fixed
-    /// `querySelectorAll` snapshot.
-    pub(crate) fn dom_collection_is_live(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_index() != COLLECTION_SNAPSHOT)
-    }
-
-    /// The number of members the collection currently has.
-    pub(crate) fn dom_collection_member_count(
-        &mut self,
-        cell: Gc<'gc, JsCell>,
-    ) -> Result<u32, Fail<'gc>> {
-        if let Some(slice) = self.dom_live_collection_cached_slice(cell)? {
-            return Ok(u32::try_from(slice.len()).unwrap_or(u32::MAX));
-        }
-        let length = self.dom_collection_handles(cell)?.len();
-        Ok(u32::try_from(length).unwrap_or(u32::MAX))
-    }
-
-    /// Whether `index` is a supported property index of the collection.
-    pub(crate) fn dom_collection_has_index(
-        &mut self,
-        cell: Gc<'gc, JsCell>,
-        index: u32,
-    ) -> Result<bool, Fail<'gc>> {
-        if let Some(slice) = self.dom_live_collection_cached_slice(cell)? {
-            return Ok((index as usize) < slice.len());
-        }
-        let handles = self.dom_collection_handles(cell)?;
-        Ok((index as usize) < handles.len())
-    }
-
     /// `NodeList.prototype.length` / `HTMLCollection.prototype.length` getter,
-    /// WHATWG DOM §4.8/§4.9. Live collections re-read the host.
+    /// WHATWG DOM §4.8/§4.9.
     pub(crate) fn dom_collection_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_collection_cell(this)?;
         let length = self.dom_collection_member_count(cell)?;
         Ok(Val::number(f64::from(length)))
-    }
-
-    /// The collection's value at `index`, for the indexed property getter and
-    /// `item` (WHATWG DOM §4.8/§4.9). An out-of-range index is `None` for the
-    /// getter — the ordinary lookup answers `undefined` — and `null` for `item`.
-    pub(crate) fn dom_collection_index(
-        &mut self,
-        cell: Gc<'gc, JsCell>,
-        index: u32,
-    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-        if let Some(slice) = self.dom_live_collection_cached_slice(cell)? {
-            let handle = slice.get(index as usize).copied();
-            return match handle {
-                Some(h) => Ok(Some(self.dom_collection_member(cell, h)?)),
-                None => Ok(None),
-            };
-        }
-        let handles = self.dom_collection_handles(cell)?;
-        match handles.get(index as usize) {
-            Some(handle) => Ok(Some(self.dom_collection_member(cell, *handle)?)),
-            None => Ok(None),
-        }
     }
 
     /// `NodeList.prototype.item` / `HTMLCollection.prototype.item`, WHATWG DOM
@@ -930,24 +701,10 @@ impl<'gc> Interp<'gc> {
         if name.is_empty() {
             return Ok(Val::null());
         }
-        let handles = self.dom_collection_handles(cell)?;
-        for handle in &handles {
-            let id = self.dom_host_call(|host| host.get_attribute(*handle, "id"))?;
-            if id.as_deref() == Some(name.as_str()) {
-                return self.dom_wrap(*handle);
-            }
+        match self.dom_collection_named_member(cell, &name)? {
+            Some(handle) => self.dom_wrap(handle),
+            None => Ok(Val::null()),
         }
-        for handle in &handles {
-            let namespace = self.dom_host_call(|host| host.namespace_uri(*handle))?;
-            if namespace.as_deref() != Some(HTML_NAMESPACE_URI) {
-                continue;
-            }
-            let attribute = self.dom_host_call(|host| host.get_attribute(*handle, "name"))?;
-            if attribute.as_deref() == Some(name.as_str()) {
-                return self.dom_wrap(*handle);
-            }
-        }
-        Ok(Val::null())
     }
 
     /// The collection's current members as a fresh array of wrapper values.
@@ -1228,7 +985,7 @@ impl<'gc> Interp<'gc> {
 
     /// Adopts `node` into `parent`'s node document when they belong to
     /// different documents (WHATWG DOM §4.2.3 pre-insert step 7 / replace step 10).
-    pub(super) fn dom_adopt_into_parent(
+    pub(crate) fn dom_adopt_into_parent(
         &mut self,
         parent: u64,
         node: u64,
@@ -1514,11 +1271,19 @@ impl<'gc> Interp<'gc> {
         if child == Some(node) {
             return Ok(Val::undef());
         }
+        let focused = self.dom_host_call(|host| host.focused_element())?;
         if self.dom_host_call(|host| host.parent(node))?.is_some() {
             self.dom_pre_remove_node(node)?;
         }
         node = self.dom_adopt_into_parent(parent, node)?;
         self.dom_host_call(|host| host.insert_before(parent, node, child))?;
+        // A move is not a removal: the focused element keeps focus.
+        if let Some(focused) = focused
+            && self.dom_host_call(|host| host.focused_element())?.is_none()
+            && self.is_connected_to_document(focused)?
+        {
+            self.dom_host_call(|host| host.set_focused_element(Some(focused)))?;
+        }
         Ok(Val::undef())
     }
 

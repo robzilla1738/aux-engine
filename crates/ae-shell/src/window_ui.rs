@@ -3687,7 +3687,7 @@ impl Session {
                 self.present(window)
             }
             InputFocus::Page => {
-                if self.active_mut().browser.type_into_focused(&clean).is_ok() {
+                if self.active_mut().browser.paste_into_focused(&clean).is_ok() {
                     self.active_mut().invalidate_cache();
                     return self.present(window);
                 }

@@ -116,8 +116,8 @@ pub(super) fn def_dom_unscopables<'gc>(
 pub(super) fn install_parent_node_mixin<'gc>(
     scope: &mut GcScope<'gc>,
     proto: Gc<'gc, JsCell>,
-    object_proto: Gc<'gc, JsCell>,
-    string_proto: Gc<'gc, JsCell>,
+    _object_proto: Gc<'gc, JsCell>,
+    _string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
     for (key, id) in [
@@ -128,33 +128,16 @@ pub(super) fn install_parent_node_mixin<'gc>(
     ] {
         def_dom_attribute(scope, proto, key, id, function_proto)?;
     }
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::ELEMENT_SPEC,
         &[
-            Method {
-                name: "prepend",
-                id: N_DOM_PREPEND,
-                length: 0,
-            },
-            Method {
-                name: "append",
-                id: N_DOM_APPEND,
-                length: 0,
-            },
-            Method {
-                name: "replaceChildren",
-                id: N_DOM_REPLACE_CHILDREN,
-                length: 0,
-            },
-            Method {
-                name: "moveBefore",
-                id: N_DOM_MOVE_BEFORE,
-                length: 2,
-            },
+            ("prepend", N_DOM_PREPEND),
+            ("append", N_DOM_APPEND),
+            ("replaceChildren", N_DOM_REPLACE_CHILDREN),
+            ("moveBefore", N_DOM_MOVE_BEFORE),
         ],
     )
 }
@@ -178,37 +161,20 @@ pub(super) fn install_non_document_type_child_node_mixin<'gc>(
 pub(super) fn install_child_node_mixin<'gc>(
     scope: &mut GcScope<'gc>,
     proto: Gc<'gc, JsCell>,
-    object_proto: Gc<'gc, JsCell>,
-    string_proto: Gc<'gc, JsCell>,
+    _object_proto: Gc<'gc, JsCell>,
+    _string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::ELEMENT_SPEC,
         &[
-            Method {
-                name: "before",
-                id: N_DOM_BEFORE,
-                length: 0,
-            },
-            Method {
-                name: "after",
-                id: N_DOM_AFTER,
-                length: 0,
-            },
-            Method {
-                name: "replaceWith",
-                id: N_DOM_REPLACE_WITH,
-                length: 0,
-            },
-            Method {
-                name: "remove",
-                id: N_DOM_REMOVE,
-                length: 0,
-            },
+            ("before", N_DOM_BEFORE),
+            ("after", N_DOM_AFTER),
+            ("replaceWith", N_DOM_REPLACE_WITH),
+            ("remove", N_DOM_REMOVE),
         ],
     )
 }
@@ -1032,38 +998,17 @@ pub(crate) fn install_web_storage(scope: &mut GcScope<'_>) -> Result<InstalledWe
         function_proto,
         storage_proto,
     )?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         storage_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::html_core::STORAGE_SPEC,
         &[
-            Method {
-                name: "key",
-                id: N_STORAGE_KEY,
-                length: 1,
-            },
-            Method {
-                name: "getItem",
-                id: N_STORAGE_GET,
-                length: 1,
-            },
-            Method {
-                name: "setItem",
-                id: N_STORAGE_SET,
-                length: 2,
-            },
-            Method {
-                name: "removeItem",
-                id: N_STORAGE_REMOVE,
-                length: 1,
-            },
-            Method {
-                name: "clear",
-                id: N_STORAGE_CLEAR,
-                length: 0,
-            },
+            ("key", N_STORAGE_KEY),
+            ("getItem", N_STORAGE_GET),
+            ("setItem", N_STORAGE_SET),
+            ("removeItem", N_STORAGE_REMOVE),
+            ("clear", N_STORAGE_CLEAR),
         ],
     )?;
     def_dom_attribute(
@@ -1289,68 +1234,23 @@ pub(super) fn install_canvas_context<'gc>(
     let path2d_proto = ordinary(scope)?;
     set_proto(scope, path2d_proto, object_proto)?;
     def_brand(scope, path2d_proto, string_proto, "Path2D")?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         path2d_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::html_core::PATH2_D_SPEC,
         &[
-            Method {
-                name: "addPath",
-                id: N_PATH2D_ADD_PATH,
-                length: 1,
-            },
-            Method {
-                name: "closePath",
-                id: N_CANVAS_CLOSE_PATH,
-                length: 0,
-            },
-            Method {
-                name: "moveTo",
-                id: N_CANVAS_MOVE_TO,
-                length: 2,
-            },
-            Method {
-                name: "lineTo",
-                id: N_CANVAS_LINE_TO,
-                length: 2,
-            },
-            Method {
-                name: "quadraticCurveTo",
-                id: N_CANVAS_QUAD_TO,
-                length: 4,
-            },
-            Method {
-                name: "bezierCurveTo",
-                id: N_CANVAS_BEZIER_TO,
-                length: 6,
-            },
-            Method {
-                name: "arc",
-                id: N_CANVAS_ARC,
-                length: 5,
-            },
-            Method {
-                name: "arcTo",
-                id: N_CANVAS_ARC_TO,
-                length: 5,
-            },
-            Method {
-                name: "ellipse",
-                id: N_CANVAS_ELLIPSE,
-                length: 7,
-            },
-            Method {
-                name: "rect",
-                id: N_CANVAS_RECT,
-                length: 4,
-            },
-            Method {
-                name: "roundRect",
-                id: N_CANVAS_ROUND_RECT,
-                length: 4,
-            },
+            ("addPath", N_PATH2D_ADD_PATH),
+            ("closePath", N_CANVAS_CLOSE_PATH),
+            ("moveTo", N_CANVAS_MOVE_TO),
+            ("lineTo", N_CANVAS_LINE_TO),
+            ("quadraticCurveTo", N_CANVAS_QUAD_TO),
+            ("bezierCurveTo", N_CANVAS_BEZIER_TO),
+            ("arc", N_CANVAS_ARC),
+            ("arcTo", N_CANVAS_ARC_TO),
+            ("ellipse", N_CANVAS_ELLIPSE),
+            ("rect", N_CANVAS_RECT),
+            ("roundRect", N_CANVAS_ROUND_RECT),
         ],
     )?;
     let path2d_ctor = def_constructible_interface(
@@ -1404,38 +1304,17 @@ pub(super) fn install_css_style_declaration<'gc>(
         Some(N_STYLE_CSS_FLOAT_SET),
         function_proto,
     )?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         style_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::cssom::CSS_STYLE_DECLARATION_SPEC,
         &[
-            Method {
-                name: "item",
-                id: N_STYLE_ITEM,
-                length: 1,
-            },
-            Method {
-                name: "getPropertyValue",
-                id: N_STYLE_GET_PROPERTY_VALUE,
-                length: 1,
-            },
-            Method {
-                name: "getPropertyPriority",
-                id: N_STYLE_GET_PROPERTY_PRIORITY,
-                length: 1,
-            },
-            Method {
-                name: "setProperty",
-                id: N_STYLE_SET_PROPERTY,
-                length: 2,
-            },
-            Method {
-                name: "removeProperty",
-                id: N_STYLE_REMOVE_PROPERTY,
-                length: 1,
-            },
+            ("item", N_STYLE_ITEM),
+            ("getPropertyValue", N_STYLE_GET_PROPERTY_VALUE),
+            ("getPropertyPriority", N_STYLE_GET_PROPERTY_PRIORITY),
+            ("setProperty", N_STYLE_SET_PROPERTY),
+            ("removeProperty", N_STYLE_REMOVE_PROPERTY),
         ],
     )?;
     def_brand(scope, style_proto, string_proto, "CSSStyleDeclaration")?;
@@ -1542,33 +1421,22 @@ pub(super) fn install_abort<'gc>(
         Some(onabort_getter),
         Some(onabort_setter),
     )?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         signal_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::ABORT_SIGNAL_SPEC,
+        &[("throwIfAborted", N_ABORT_SIGNAL_THROW_IF_ABORTED)],
+    )?;
+    crate::webidl_rt::install_interface_ops(
+        scope,
+        signal_proto,
+        function_proto,
+        &crate::bindings::dom::EVENT_TARGET_SPEC,
         &[
-            Method {
-                name: "throwIfAborted",
-                id: N_ABORT_SIGNAL_THROW_IF_ABORTED,
-                length: 0,
-            },
-            Method {
-                name: "addEventListener",
-                id: N_ABORT_ADD_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "removeEventListener",
-                id: N_ABORT_REMOVE_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "dispatchEvent",
-                id: N_ABORT_DISPATCH_EVENT,
-                length: 1,
-            },
+            ("addEventListener", N_ABORT_ADD_LISTENER),
+            ("removeEventListener", N_ABORT_REMOVE_LISTENER),
+            ("dispatchEvent", N_ABORT_DISPATCH_EVENT),
         ],
     )?;
     def_brand(scope, signal_proto, string_proto, "AbortSignal")?;
@@ -1632,17 +1500,12 @@ pub(super) fn install_abort<'gc>(
         N_ABORT_CONTROLLER_SIGNAL,
         function_proto,
     )?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         controller_proto,
-        object_proto,
-        string_proto,
         function_proto,
-        &[Method {
-            name: "abort",
-            id: N_ABORT_CONTROLLER_ABORT,
-            length: 0,
-        }],
+        &crate::bindings::dom::ABORT_CONTROLLER_SPEC,
+        &[("abort", N_ABORT_CONTROLLER_ABORT)],
     )?;
     def_brand(scope, controller_proto, string_proto, "AbortController")?;
     mutate(scope, controller_proto, |cell, token| {

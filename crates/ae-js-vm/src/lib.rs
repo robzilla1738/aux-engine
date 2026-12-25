@@ -77,8 +77,10 @@
 //! image from `ae-jit-masm` is not mapped or run.
 
 mod bigint;
+mod bindings;
 mod buffer;
 mod cell;
+mod collection_snapshot;
 mod date;
 mod exec;
 pub mod frame;
@@ -91,11 +93,14 @@ mod native;
 mod regex_cache;
 mod temporal;
 mod value;
+mod webidl_rt;
 
 pub use exec::{
     ConsoleHost, ConsoleLevel, ConsoleRecord, EvalOutcome, FetchEvent, FetchHost, FetchId,
-    HostFetchHead, HostFetchRequest, HostFetchResponse, HostMouseEvent, Realm, RealmSnapshot,
-    TimerOutcome, VmError,
+    HostCompositionData, HostFetchHead, HostFetchRequest, HostFetchResponse, HostFocusData,
+    HostInputEventData, HostInputModifiers, HostKeyData, HostMouseData, HostMouseEvent,
+    HostPointerData, HostPointerSample, HostTouchData, HostTouchPoint, HostWheelData, Realm,
+    RealmSnapshot, TimerOutcome, VmError,
 };
 
 pub use exec::jit;

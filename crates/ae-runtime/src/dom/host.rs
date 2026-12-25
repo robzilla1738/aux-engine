@@ -77,9 +77,9 @@ impl RuntimeDomHost {
             Self {
                 view: Rc::new(RefCell::new(Rc::new(OfflineView))),
                 shared,
-                focused: None,
                 selection_backwards: false,
                 selection_live: None,
+                accepted_submission: None,
                 mutation_serial: std::cell::Cell::new(0),
                 observers: Vec::new(),
                 ranges: std::collections::HashMap::new(),
@@ -420,9 +420,9 @@ impl RuntimeDomHost {
             Self {
                 view: Rc::new(RefCell::new(Rc::new(OfflineView))),
                 shared,
-                focused: None,
                 selection_backwards: false,
                 selection_live: None,
+                accepted_submission: None,
                 mutation_serial: std::cell::Cell::new(0),
                 observers: Vec::new(),
                 ranges: std::collections::HashMap::new(),
@@ -768,12 +768,15 @@ impl RuntimeDomHost {
     pub(super) fn cached_anim_impact(
         &self,
         shared: &SharedDocuments,
+        state_version: u64,
     ) -> Option<AnimationLayoutImpact> {
         let style_epoch = self.style.epoch();
         shared
             .layout_anim_impact
-            .filter(|&(de, se, _)| de == shared.delta_seq && se == style_epoch)
-            .map(|(_, _, impact)| impact)
+            .filter(|&(de, se, sv, _)| {
+                de == shared.delta_seq && se == style_epoch && sv == state_version
+            })
+            .map(|(_, _, _, impact)| impact)
     }
 
     pub(super) fn resample_time_for_layout(&self, document: &Document) -> Option<f64> {
@@ -781,8 +784,10 @@ impl RuntimeDomHost {
             return None;
         }
         let shared = self.shared.try_borrow().ok()?;
-        (self.cached_anim_impact(&shared) == Some(AnimationLayoutImpact::CompositorTransformOnly))
-            .then(|| document.transition_time_ms())
+        let state_version = document.state_version();
+        (self.cached_anim_impact(&shared, state_version)
+            == Some(AnimationLayoutImpact::CompositorTransformOnly))
+        .then(|| document.transition_time_ms())
     }
 
     fn style_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
@@ -800,6 +805,7 @@ impl RuntimeDomHost {
             transition_clock,
             vw.to_bits(),
             vh.to_bits(),
+            document.state_version(),
         ))
     }
 
@@ -813,11 +819,12 @@ impl RuntimeDomHost {
         // the view samples live `@keyframes` that require a full layout rebuild
         // (`AnimationLayoutImpact::FullRebuild`). Strictly paint-only or
         // `CompositorTransformOnly` animations leave `Fragment` invariant.
+        let state_version = document.state_version();
         let layout_depends_on_clock = document.has_geometry_affecting_transitions()
             || (view.samples_live_animation_clock()
                 && document.has_active_css_animations()
                 && !matches!(
-                    self.cached_anim_impact(&shared),
+                    self.cached_anim_impact(&shared, state_version),
                     Some(
                         AnimationLayoutImpact::None
                             | AnimationLayoutImpact::CompositorTransformOnly
@@ -831,6 +838,7 @@ impl RuntimeDomHost {
             transition_clock,
             vw.to_bits(),
             vh.to_bits(),
+            state_version,
         ))
     }
 
@@ -859,7 +867,8 @@ impl RuntimeDomHost {
         let style_epoch = self.style.epoch();
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
             let delta_seq = shared.delta_seq;
-            shared.layout_anim_impact = Some((delta_seq, style_epoch, impact));
+            let state_version = document.state_version();
+            shared.layout_anim_impact = Some((delta_seq, style_epoch, state_version, impact));
         }
         if let Some(key) = self.layout_cache_key(document)
             && let Ok(mut shared) = self.shared.try_borrow_mut()
@@ -921,6 +930,7 @@ impl RuntimeDomHost {
         let document = document
             .try_borrow()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        let state_version = document.state_version();
         let key = {
             let shared = self
                 .shared
@@ -934,6 +944,7 @@ impl RuntimeDomHost {
                 clock,
                 viewport.0.to_bits(),
                 viewport.1.to_bits(),
+                state_version,
             )
         };
         if !changed
@@ -1494,13 +1505,13 @@ pub(super) fn element_child(
 /// shadow-including connectivity: an element can take focus only while it is in
 /// the document, including inside an open or closed shadow tree. The
 /// remaining clauses are the click-focusable element set, any element carrying a
-/// `tabindex` attribute, and the disabled/`input type=hidden` exclusions. A stale
-/// slot is not focusable; focus is a no-op rather than an error.
+/// `tabindex` attribute, and the disabled/`input type=hidden`/inert exclusions. A
+/// stale slot is not focusable; focus is a no-op rather than an error.
 pub(super) fn is_focusable(document: &Document, slot: NodeSlot) -> Result<bool, DomError> {
     let Ok(node_type) = document.node_type(slot) else {
         return Ok(false);
     };
-    if node_type != 1 || !document.is_connected(slot)? {
+    if node_type != 1 || !document.is_connected(slot)? || document.in_inert_subtree(slot)? {
         return Ok(false);
     }
     if document.element_namespace(slot)? != Namespace::Html

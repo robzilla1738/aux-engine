@@ -1327,6 +1327,17 @@ pub trait DomHost {
         Ok(self.get_attribute(handle, "disabled")?.is_some())
     }
 
+    /// A control's value after value sanitization (WHATWG HTML §4.10.5.1).
+    fn sanitized_control_value(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.control_value(handle)
+    }
+
+    /// Whether `handle` is a form control disabled by its own attribute or a
+    /// `fieldset` (WHATWG HTML §4.10.18.5).
+    fn disabled_control(&mut self, _handle: u64) -> Result<bool, DomHostError> {
+        Ok(false)
+    }
+
     /// Sets a control's own disabled state. The default reflects the attribute.
     fn set_control_disabled(&mut self, handle: u64, disabled: bool) -> Result<(), DomHostError> {
         if disabled {
@@ -2071,8 +2082,40 @@ pub trait DomHost {
     /// `Range.insertNode(node)`, §5.6.
     fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
 
+    /// The §5.6 "insert node into range" validity steps that must run before
+    /// `node` — a node of a *different* document than the range's — is adopted:
+    /// the start-container checks and ensure-pre-insertion validity against
+    /// the prospective parent and reference child. The binding calls this only
+    /// when the documents differ, then adopts and calls
+    /// [`Self::range_insert_node`]; a failing check leaves both trees
+    /// unchanged. A host without multiple documents never receives the call,
+    /// so the default refuses rather than skipping the validation.
+    fn range_insert_node_pre_check(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        let _ = (range, node);
+        Err(DomHostError::NotSupported(String::from(
+            "cross-document Range.insertNode is not supported by this host",
+        )))
+    }
+
     /// `Range.surroundContents(newParent)`, §5.6.
     fn range_surround_contents(&mut self, range: u64, new_parent: u64) -> Result<(), DomHostError>;
+
+    /// The §5.6 `surroundContents` steps 1–2 (partial-containment and parent
+    /// kind checks) for a `new_parent` of a *different* document than the
+    /// range's, validated before anything is extracted or adopted. The binding
+    /// composes the remaining steps from the host's own primitives; a host
+    /// without multiple documents never receives the call, so the default
+    /// refuses rather than skipping the validation.
+    fn range_surround_contents_pre_check(
+        &mut self,
+        range: u64,
+        new_parent: u64,
+    ) -> Result<(), DomHostError> {
+        let _ = (range, new_parent);
+        Err(DomHostError::NotSupported(String::from(
+            "cross-document Range.surroundContents is not supported by this host",
+        )))
+    }
 
     /// `Range.toString()`, §5.6 (stringifier).
     fn range_to_string(&mut self, range: u64) -> Result<String, DomHostError>;
@@ -2600,6 +2643,39 @@ pub trait DomHost {
     /// animation-clock advances). Used by embedders to avoid repainting after
     /// no-op `requestAnimationFrame` or `setInterval` callbacks.
     fn dom_mutation_epoch(&self) -> u64 {
+        0
+    }
+
+    /// The node a pointer at the viewport point `(x, y)` is over, inside shadow
+    /// trees too: the same hit test as `elementFromPoint`, before retargeting.
+    ///
+    /// # Errors
+    /// Returns a host error when the document cannot be laid out.
+    fn input_target_at(&mut self, _x: f64, _y: f64) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// Records that `form`'s `submit` event was not canceled.
+    fn accept_submission(&mut self, _form: u64) {}
+
+    /// The form [`Self::accept_submission`] last recorded, once.
+    fn take_accepted_submission(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// The window's activation state, `(sticky, transient)`: whether a person
+    /// has ever interacted with it and whether they just did (HTML §6.4.2).
+    fn user_activation(&self) -> (bool, bool) {
+        (false, false)
+    }
+
+    /// Version of the tree that holds `scope`, for live-collection snapshots.
+    ///
+    /// Two equal versions mean that no node was linked or unlinked and no
+    /// attribute changed in that document in between, so the members of a
+    /// collection over it and their `id`/`name` are unchanged. `0` means
+    /// unknown: nothing may be cached.
+    fn dom_tree_version(&self, _scope: u64) -> u64 {
         0
     }
 

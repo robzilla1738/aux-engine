@@ -636,7 +636,7 @@ function main(): void {
     join(dirname(manifestPath), "corpus-local-patches.toml"),
   );
   if (workspaceTests || test262Only) {
-    const names = test262Only ? ["test262"] : ["wpt", "html5lib-tests"];
+    const names = test262Only ? ["test262"] : ["wpt", "html5lib-tests", "webref"];
     pins.corpora = names.map((name) => {
       const matches = pins.corpora.filter((pin) => pin.name === name);
       if (matches.length !== 1) throw new Error(`expected exactly one corpus pin for '${name}'`);

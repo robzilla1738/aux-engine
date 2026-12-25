@@ -148,6 +148,7 @@ impl Document {
         if self.html_hooks.scroll != (x, y) {
             self.html_hooks.scroll = (x, y);
             self.html_hooks.scroll_pending = true;
+            self.touch_state();
         }
     }
 
@@ -168,10 +169,13 @@ impl Document {
     pub fn set_element_scroll_offset(&mut self, element: NodeSlot, x: f32, y: f32) {
         let sx = if x.is_finite() { x.max(0.0) } else { 0.0 };
         let sy = if y.is_finite() { y.max(0.0) } else { 0.0 };
-        if sx == 0.0 && sy == 0.0 {
-            self.html_hooks.element_scrolls.remove(&element);
+        let previous = if sx == 0.0 && sy == 0.0 {
+            self.html_hooks.element_scrolls.remove(&element)
         } else {
-            self.html_hooks.element_scrolls.insert(element, (sx, sy));
+            self.html_hooks.element_scrolls.insert(element, (sx, sy))
+        };
+        if previous != Some((sx, sy)) && !(sx == 0.0 && sy == 0.0 && previous.is_none()) {
+            self.touch_state();
         }
     }
 

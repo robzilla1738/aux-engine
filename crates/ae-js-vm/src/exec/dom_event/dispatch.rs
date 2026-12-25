@@ -44,6 +44,15 @@ impl<'gc> Interp<'gc> {
         Ok(cell)
     }
 
+    /// Marks `event`, which the user agent made, as trusted (WHATWG DOM §2.2).
+    pub(crate) fn dom_event_trust(&mut self, event: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let Some(cell) = event.cell else {
+            return Err(super::host("event is not an object"));
+        };
+        let flags = self.dom_event_flags(cell)? | FLAG_TRUSTED;
+        self.dom_event_set_flags(cell, flags)
+    }
+
     pub(super) fn dom_event_flags(&mut self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id())
     }
@@ -525,7 +534,11 @@ impl<'gc> Interp<'gc> {
     }
 
     /// WHATWG DOM §2.8: retarget `a` against `b_key`.
-    fn dom_retarget_handle(&mut self, mut a: u64, b_key: Option<&str>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_retarget_handle(
+        &mut self,
+        mut a: u64,
+        b_key: Option<&str>,
+    ) -> Result<u64, Fail<'gc>> {
         let b_handle = b_key.and_then(|k| k.parse::<u64>().ok());
         loop {
             let root = self.dom_uncomposed_root(a)?;
@@ -1099,14 +1112,16 @@ impl<'gc> Interp<'gc> {
                 }
             }
 
-            // Trusted pointer activation belongs to the embedder. Script-generated
-            // clicks run WHATWG DOM §2.9 single-activation-target selection.
-            let activation =
-                if !keep_trusted && type_name == "click" && flags & FLAG_MOUSE_EVENT != 0 {
-                    vm.select_and_pre_activate(path, flags & FLAG_BUBBLES != 0)?
-                } else {
-                    None
-                };
+            // Every click — trusted native input and script-generated alike —
+            // runs WHATWG DOM §2.9 single-activation-target selection, so
+            // checkbox/radio checkedness, label forwarding, summary toggling,
+            // form submission, and hyperlink navigation intent happen in the
+            // engine; the embedder only consumes the recorded intents.
+            let activation = if type_name == "click" && flags & FLAG_MOUSE_EVENT != 0 {
+                vm.select_and_pre_activate(path, flags & FLAG_BUBBLES != 0)?
+            } else {
+                None
+            };
 
             let prepare_item = |vm: &mut Interp<'gc>, key: &str| -> Result<bool, Fail<'gc>> {
                 let ec = vm.dom_event_argument(event.get(vm))?;
@@ -1480,7 +1495,7 @@ impl<'gc> Interp<'gc> {
             ActivationTarget::FormSubmit { submitter } => {
                 if accepted
                     && self.is_connected_to_document(submitter)?
-                    && !self.dom_host_call(|h| h.control_disabled(submitter))?
+                    && !self.dom_host_call(|h| h.disabled_control(submitter))?
                     && let Some(form) = self.dom_host_call(|h| h.form_owner(submitter))?
                     && self.is_connected_to_document(form)?
                 {
@@ -1492,7 +1507,7 @@ impl<'gc> Interp<'gc> {
             ActivationTarget::FormReset { control } => {
                 if accepted
                     && self.is_connected_to_document(control)?
-                    && !self.dom_host_call(|h| h.control_disabled(control))?
+                    && !self.dom_host_call(|h| h.disabled_control(control))?
                     && let Some(form) = self.dom_host_call(|h| h.form_owner(control))?
                     && self.is_connected_to_document(form)?
                 {

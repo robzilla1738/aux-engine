@@ -10,7 +10,7 @@ Detailed historical narratives remain in [MOONSHOT-05-STATUS.md](MOONSHOT-05-STA
 
 ## Scoreboard
 
-Generated from **186** evidence receipts. Gate states: **0 pass**, **67 fail**, **2 unrun**, **32 stale**, **7 inconclusive**, **18 unmeasured**. Receipt-backed regressions: **0**. Ranked failures: **2225**. Parse errors: **0**.
+Generated from **206** evidence receipts. Gate states: **0 pass**, **72 fail**, **2 unrun**, **32 stale**, **7 inconclusive**, **18 unmeasured**. Receipt-backed regressions: **0**. Ranked failures: **2414**. Parse errors: **0**.
 
 Verdicts are computed from receipts, never copied from runner labels. Pass requires aux-engine/receipt/2, a clean SHA matching the tip or an ancestor with unchanged gate inputs, selection.kind=full, skip=unrun=manual=0, and reconciled sums/diagnostics. Legacy, unstamped, or outdated passing receipts are marked stale; unrun, inconclusive, fail, and unmeasured remain separate states.
 
@@ -35,7 +35,7 @@ The machine-readable dashboard JSON records `engineTipSha`, each gate's `tipMatc
 | Speedometer 3.x | `perf/speedometer` | `unmeasured` | not measured (no receipt) | — | not stamped |
 | Test262 | `test262/full/all-tiers` | `fail` | 119140/209344 passed, 90140 failed, 64 errors | [evidence/conformance/test262-all-tiers-2026-12-22.receipt.json](../evidence/conformance/test262-all-tiers-2026-12-22.receipt.json) | `ab94a3b3c0867a582355c28c18458b668a7e9511` |
 | WebGPU & Wasm bench | `perf/webgpu-wasm` | `unmeasured` | not measured (no receipt) | — | not stamped |
-| WPT overall | `wpt/full-corpus` | `fail` | 19234/134275 passed, 32161 failed, 3568 errors, 76265 unrun, 3047 manual | [evidence/conformance/wpt-full-suite-2026-12-22.receipt.json](../evidence/conformance/wpt-full-suite-2026-12-22.receipt.json) | `7018f83b12bfc6687f89bc48e3c1047c53cbfeed` |
+| WPT overall | `wpt/full-corpus` | `fail` | 27/134275 passed, 213 failed, 134020 unrun, 15 manual | [evidence/wpt-input01-2026-12-22/wpt-input01-harness.receipt.receipt.json](../evidence/wpt-input01-2026-12-22/wpt-input01-harness.receipt.receipt.json) | `d3046bbd7dbed900fd42672cc1a98445f5969c36` |
 | WPT per directory | `wpt/per-directory` | `unmeasured` | not measured (no receipt) | — | not stamped |
 
 ### Other recorded gates
@@ -472,6 +472,7 @@ Subset receipts measure specific directories and never replace the whole-corpus 
 | WPT css/css-display testharness | `stale` | 55/55 passed | [evidence/wpt-css-testharness-css-display.json](../evidence/wpt-css-testharness-css-display.json) | not stamped |
 | WPT css/css-nesting testharness | `stale` | 126/126 passed | [evidence/wpt-css-testharness-css-nesting.json](../evidence/wpt-css-testharness-css-nesting.json) | not stamped |
 | WPT css/css-shadow testharness | `stale` | 407/407 passed | [evidence/wpt-css-testharness-css-shadow.json](../evidence/wpt-css-testharness-css-shadow.json) | not stamped |
+| wpt/dom | `fail` | 77/184 passed, 97 failed, 1 errors, 9 skipped | [evidence/wpt-input01-2026-12-22/wpt-touch-events-full.receipt.json](../evidence/wpt-input01-2026-12-22/wpt-touch-events-full.receipt.json) | `d3046bbd7dbed900fd42672cc1a98445f5969c36` |
 | WPT dom/abort testharness | `inconclusive` | 35/37 passed, 2 skipped | [evidence/wpt-dom-abort-full.json](../evidence/wpt-dom-abort-full.json) | not stamped |
 | WPT dom/collections testharness | `fail` | 50/55 passed, 5 failed | [evidence/wpt-dom-collections-full.json](../evidence/wpt-dom-collections-full.json) | not stamped |
 | WPT dom/crashtests testharness | `fail` | 0/2 passed, 2 errors | [evidence/wpt-dom-crashtests-full.json](../evidence/wpt-dom-crashtests-full.json) | not stamped |
@@ -481,7 +482,7 @@ Subset receipts measure specific directories and never replace the whole-corpus 
 | WPT dom/observable testharness | `fail` | 2/284 passed, 49 failed, 1 errors, 232 skipped | [evidence/wpt-dom-observable-full.json](../evidence/wpt-dom-observable-full.json) | not stamped |
 | WPT dom/ranges testharness | `fail` | 186/6068 passed, 5654 failed, 40 errors, 188 skipped | [evidence/wpt-dom-ranges-full.json](../evidence/wpt-dom-ranges-full.json) | not stamped |
 | WPT dom/traversal testharness | `fail` | 59/68 passed, 3 failed, 6 errors | [evidence/wpt-dom-traversal-full.json](../evidence/wpt-dom-traversal-full.json) | not stamped |
-| Full WPT corpus (all standard directories, wptserve + testdriver) | `fail` | 19234/134275 passed, 32161 failed, 3568 errors, 76265 unrun, 3047 manual | [evidence/conformance/wpt-full-suite-2026-12-22.receipt.json](../evidence/conformance/wpt-full-suite-2026-12-22.receipt.json) | `7018f83b12bfc6687f89bc48e3c1047c53cbfeed` |
+| Full WPT corpus (all standard directories, wptserve + testdriver) | `fail` | 27/134275 passed, 213 failed, 134020 unrun, 15 manual | [evidence/wpt-input01-2026-12-22/wpt-input01-harness.receipt.receipt.json](../evidence/wpt-input01-2026-12-22/wpt-input01-harness.receipt.receipt.json) | `d3046bbd7dbed900fd42672cc1a98445f5969c36` |
 | WPT html/dom/reflection-embedded.html testharness | `fail` | 3568/9429 passed, 5861 failed | [evidence/wpt-html-dom-reflection-embedded.json](../evidence/wpt-html-dom-reflection-embedded.json) | not stamped |
 | WPT html/dom/reflection-forms-weekmonth.html testharness | `fail` | 297/1618 passed, 1321 failed | [evidence/wpt-html-dom-reflection-forms-weekmonth.json](../evidence/wpt-html-dom-reflection-forms-weekmonth.json) | not stamped |
 | WPT html/dom/reflection-forms.html testharness | `fail` | 3420/8856 passed, 5436 failed | [evidence/wpt-html-dom-reflection-forms.json](../evidence/wpt-html-dom-reflection-forms.json) | not stamped |
@@ -494,7 +495,11 @@ Subset receipts measure specific directories and never replace the whole-corpus 
 | WPT html/dom/reflection-sections.html testharness | `fail` | 3045/6189 passed, 3144 failed | [evidence/wpt-html-dom-reflection-sections.json](../evidence/wpt-html-dom-reflection-sections.json) | not stamped |
 | WPT html/dom/reflection-tabular.html testharness | `fail` | 2032/6506 passed, 4474 failed | [evidence/wpt-html-dom-reflection-tabular.json](../evidence/wpt-html-dom-reflection-tabular.json) | not stamped |
 | WPT html/dom/reflection-text.html testharness | `fail` | 6103/11333 passed, 5230 failed | [evidence/wpt-html-dom-reflection-text.json](../evidence/wpt-html-dom-reflection-text.json) | not stamped |
+| WPT input-events testharness | `fail` | 130/928 passed, 552 failed, 246 skipped | [evidence/wpt-input01-2026-12-22/wpt-input-events-full.json](../evidence/wpt-input01-2026-12-22/wpt-input-events-full.json) | not stamped |
 | WPT per-directory parity vs best shipping engine | `unmeasured` | not measured (no receipt) | — | not stamped |
+| WPT pointerevents testharness | `fail` | 181/547 passed, 302 failed, 9 errors, 55 skipped | [evidence/wpt-input01-2026-12-22/wpt-pointerevents-full.json](../evidence/wpt-input01-2026-12-22/wpt-pointerevents-full.json) | not stamped |
+| WPT touch-events testharness | `fail` | 77/184 passed, 97 failed, 1 errors, 9 skipped | [evidence/wpt-input01-2026-12-22/wpt-touch-events-full.json](../evidence/wpt-input01-2026-12-22/wpt-touch-events-full.json) | not stamped |
+| WPT uievents testharness | `fail` | 261/422 passed, 118 failed, 10 errors, 33 skipped | [evidence/wpt-input01-2026-12-22/wpt-uievents-full.json](../evidence/wpt-input01-2026-12-22/wpt-uievents-full.json) | not stamped |
 
 #### Web-platform measurements
 
@@ -545,6 +550,10 @@ Subset receipts measure specific directories and never replace the whole-corpus 
 | WPT html/dom/reflection-sections.html testharness pass rate | 49.2 % | higher-is-better | [evidence/wpt-html-dom-reflection-sections.json](../evidence/wpt-html-dom-reflection-sections.json) | not stamped |
 | WPT html/dom/reflection-tabular.html testharness pass rate | 31.23 % | higher-is-better | [evidence/wpt-html-dom-reflection-tabular.json](../evidence/wpt-html-dom-reflection-tabular.json) | not stamped |
 | WPT html/dom/reflection-text.html testharness pass rate | 53.85 % | higher-is-better | [evidence/wpt-html-dom-reflection-text.json](../evidence/wpt-html-dom-reflection-text.json) | not stamped |
+| WPT input-events testharness pass rate | 14.01 % | higher-is-better | [evidence/wpt-input01-2026-12-22/wpt-input-events-full.json](../evidence/wpt-input01-2026-12-22/wpt-input-events-full.json) | not stamped |
+| WPT pointerevents testharness pass rate | 33.09 % | higher-is-better | [evidence/wpt-input01-2026-12-22/wpt-pointerevents-full.json](../evidence/wpt-input01-2026-12-22/wpt-pointerevents-full.json) | not stamped |
+| WPT touch-events testharness pass rate | 41.85 % | higher-is-better | [evidence/wpt-input01-2026-12-22/wpt-touch-events-full.json](../evidence/wpt-input01-2026-12-22/wpt-touch-events-full.json) | not stamped |
+| WPT uievents testharness pass rate | 61.85 % | higher-is-better | [evidence/wpt-input01-2026-12-22/wpt-uievents-full.json](../evidence/wpt-input01-2026-12-22/wpt-uievents-full.json) | not stamped |
 
 ## Live-site rendering breadth
 
@@ -711,7 +720,7 @@ No receipt-backed regressions were detected against recorded baselines.
 
 ## Ranked failure queue
 
-Showing the top 50 of 2225 ranked failures. Ranking orders by blocked tests descending, then blocked sites descending, then failure id.
+Showing the top 50 of 2414 ranked failures. Ranking orders by blocked tests descending, then blocked sites descending, then failure id.
 
 | Rank | Tests blocked | Sites blocked | Priority | Owner | Gate | Failure |
 | ---: | ---: | ---: | --- | --- | --- | --- |
@@ -738,33 +747,33 @@ Showing the top 50 of 2225 ranked failures. Ranking orders by blocked tests desc
 | 21 | 300 | 0 | yes | renderer | `perf/replay-300` | Canonical 300-page replay first-paint/LCP median 32.172 ms vs Chrome 28 ms (ratio 1.149; repeated-sweep median ratio 1.149). |
 | 22 | 297 | 0 | no | web-platform | `wpt/dom/nodes` | Document-characterSet-normalization-1.html: 297 failing/error subtests (samples: Name "IBM866" has label "866" (characterSet); Name "IBM866" has label "866" (inputEncoding); Name "IBM866" has label "866" (charset)) |
 | 23 | 262 | 0 | no | js-vm | `test262/subset/test262-arguments-all/tier1-baseline-jit` | 262 additional failed cases are counted by the tier summary without a per-case failure row |
-| 24 | 180 | 0 | no | js-vm | `test262/subset/test262-array-filter-all/tier1-baseline-jit` | 180 additional failed cases are counted by the tier summary without a per-case failure row |
-| 25 | 119 | 0 | no | js-vm | `test262/subset/test262-array-map-all/tier1-baseline-jit` | 119 additional failed cases are counted by the tier summary without a per-case failure row |
-| 26 | 117 | 0 | no | web-platform | `wpt/dom/ranges` | Range-mutations-splitText.html: 117 failing/error subtests (samples: setup(); paras[0].firstChild.splitText(376), with unselected range on paras[0].firstChild from 0 to 1; paras[0].firstChild.splitText(376), with selected range on paras[0].firstChild from 0 to 1) |
-| 27 | 114 | 0 | no | js-vm | `test262/subset/test262-array-some-all/tier1-baseline-jit` | 114 additional failed cases are counted by the tier summary without a per-case failure row |
-| 28 | 109 | 0 | no | js-vm | `test262/subset/test262-array-every-all/tier1-baseline-jit` | 109 additional failed cases are counted by the tier summary without a per-case failure row |
-| 29 | 98 | 0 | no | web-platform | `wpt/dom/nodes` | Document-createElement.html: 98 failing/error subtests (samples: createElement(undefined) in XML document; createElement(undefined) in XHTML document; createElement(null) in XML document) |
-| 30 | 85 | 0 | no | js-vm | `test262/subset/test262-arguments-all/tier3-peak-optimizing-compiler` | 85 additional failed cases are counted by the tier summary without a per-case failure row |
-| 31 | 77 | 0 | no | web-platform | `wpt/dom/ranges` | Range-mutations-insertBefore.html: 77 failing/error subtests (samples: setup(); testDiv.insertBefore(paras[0], paras[1]), with unselected range collapsed at (paras[0], 0); testDiv.insertBefore(paras[0], paras[1]), with selected range collapsed at (paras[0], 0)) |
-| 32 | 71 | 0 | no | js-vm | `test262/subset/test262-arguments-all/tier2-fast-optimizing-jit` | 71 additional failed cases are counted by the tier summary without a per-case failure row |
-| 33 | 71 | 0 | no | web-platform | `wpt/dom/ranges` | Range-mutations-appendChild.html: 71 failing/error subtests (samples: setup(); testDiv.appendChild(testDiv.lastChild), with unselected range collapsed at (testDiv.lastChild, 0); testDiv.appendChild(testDiv.lastChild), with selected range collapsed at (testDiv.lastChild, 0)) |
-| 34 | 68 | 0 | no | js-vm | `test262/subset/test262-array-filter-all/tier3-peak-optimizing-compiler` | 68 additional failed cases are counted by the tier summary without a per-case failure row |
-| 35 | 61 | 0 | no | web-platform | `wpt/dom/ranges` | Range-mutations-replaceChild.html: 61 failing/error subtests (samples: setup(); testDiv.replaceChild(paras[0], paras[0]), with unselected range collapsed at (paras[0], 0); testDiv.replaceChild(paras[0], paras[0]), with selected range collapsed at (paras[0], 0)) |
-| 36 | 60 | 0 | no | web-platform | `wpt/dom/nodes` | ParentNode-querySelector-All.html: 60 failing/error subtests (samples: Document.querySelectorAll returns NodeList instance; Detached Element.querySelectorAll returns NodeList instance; Fragment.querySelectorAll returns NodeList instance) |
-| 37 | 57 | 0 | no | js-vm | `test262/subset/test262-array-map-all/tier3-peak-optimizing-compiler` | 57 additional failed cases are counted by the tier summary without a per-case failure row |
-| 38 | 54 | 0 | no | js-vm | `test262/subset/test262-array-every-all/tier3-peak-optimizing-compiler` | 54 additional failed cases are counted by the tier summary without a per-case failure row |
-| 39 | 53 | 0 | no | js-vm | `test262/subset/test262-array-some-all/tier3-peak-optimizing-compiler` | 53 additional failed cases are counted by the tier summary without a per-case failure row |
-| 40 | 53 | 0 | no | webidl | `wpt-idlharness/crates/ae-testing/idlharness` | FileAPI.idlharness.any.js: 53 failing/error subtests (samples: Partial interface URL: original interface defined; Blob interface: operation textStream(); Blob interface: new Blob(["x"]) must inherit property "textStream()" with the proper type) |
-| 41 | 48 | 0 | no | js-vm | `test262/subset/test262-array-some-all/tier2-fast-optimizing-jit` | 48 additional failed cases are counted by the tier summary without a per-case failure row |
-| 42 | 47 | 0 | no | js-vm | `test262/subset/test262-array-every-all/tier2-fast-optimizing-jit` | 47 additional failed cases are counted by the tier summary without a per-case failure row |
-| 43 | 45 | 0 | no | js-vm | `test262/subset/test262-less-than-all/tier1-baseline-jit` | 45 additional failed cases are counted by the tier summary without a per-case failure row |
-| 44 | 44 | 0 | no | js-vm | `test262/subset/test262-array-from-all/tier1-baseline-jit` | 44 additional failed cases are counted by the tier summary without a per-case failure row |
-| 45 | 44 | 0 | no | js-vm | `test262/subset/test262-less-than-all/tier3-peak-optimizing-compiler` | 44 additional failed cases are counted by the tier summary without a per-case failure row |
-| 46 | 40 | 0 | no | js-vm | `test262/subset/test262-modulus-all/tier1-baseline-jit` | 40 additional failed cases are counted by the tier summary without a per-case failure row |
-| 47 | 38 | 0 | no | js-vm | `test262/subset/test262-while-all-tiers-smoke/tier1-baseline-jit` | 38 additional failed cases are counted by the tier summary without a per-case failure row |
-| 48 | 38 | 0 | no | js-vm | `test262/subset/test262-while-all/tier1-baseline-jit` | 38 additional failed cases are counted by the tier summary without a per-case failure row |
-| 49 | 37 | 0 | no | js-vm | `test262/subset/test262-array-map-all/tier2-fast-optimizing-jit` | 37 additional failed cases are counted by the tier summary without a per-case failure row |
-| 50 | 37 | 0 | no | js-vm | `test262/subset/test262-modulus-all/tier3-peak-optimizing-compiler` | 37 additional failed cases are counted by the tier summary without a per-case failure row |
+| 24 | 220 | 0 | no | web-platform | `wpt/input-events` | input-events-get-target-ranges-joining-dl-elements.tentative.html: 220 failing/error subtests (samples: at "<dl><dt>list-item1[]</dt></dl><dl><dt>list-item2</dt></dl>"; at "<dl><dt>list-item1[</dt></dl><dl><dt>}list-item2</dt></dl>"; at "<dl><dt>[list-item1</dt></dl><dl><dt>}list-item2</dt></dl>") |
+| 25 | 180 | 0 | no | js-vm | `test262/subset/test262-array-filter-all/tier1-baseline-jit` | 180 additional failed cases are counted by the tier summary without a per-case failure row |
+| 26 | 158 | 0 | no | web-platform | `wpt/input-events` | input-events-get-target-ranges-deleting-in-list-items.tentative.html: 158 failing/error subtests (samples: at "<undefined><li>list[-item1</li><li>list]-item2</li></undefined>"; at "<undefined><li>list-[item1</li><li>]list-item2</li></undefined>"; at "<undefined><li>list-[item1</li><li>}list-item2</li></undefined>") |
+| 27 | 119 | 0 | no | js-vm | `test262/subset/test262-array-map-all/tier1-baseline-jit` | 119 additional failed cases are counted by the tier summary without a per-case failure row |
+| 28 | 117 | 0 | no | web-platform | `wpt/dom/ranges` | Range-mutations-splitText.html: 117 failing/error subtests (samples: setup(); paras[0].firstChild.splitText(376), with unselected range on paras[0].firstChild from 0 to 1; paras[0].firstChild.splitText(376), with selected range on paras[0].firstChild from 0 to 1) |
+| 29 | 114 | 0 | no | js-vm | `test262/subset/test262-array-some-all/tier1-baseline-jit` | 114 additional failed cases are counted by the tier summary without a per-case failure row |
+| 30 | 109 | 0 | no | js-vm | `test262/subset/test262-array-every-all/tier1-baseline-jit` | 109 additional failed cases are counted by the tier summary without a per-case failure row |
+| 31 | 98 | 0 | no | web-platform | `wpt/dom/nodes` | Document-createElement.html: 98 failing/error subtests (samples: createElement(undefined) in XML document; createElement(undefined) in XHTML document; createElement(null) in XML document) |
+| 32 | 85 | 0 | no | js-vm | `test262/subset/test262-arguments-all/tier3-peak-optimizing-compiler` | 85 additional failed cases are counted by the tier summary without a per-case failure row |
+| 33 | 79 | 0 | no | web-platform | `wpt/pointerevents` | idlharness.https.window.js: 79 failing/error subtests (samples: PointerEvent interface: existence and properties of interface object; PointerEvent interface object length; PointerEvent interface object name) |
+| 34 | 77 | 0 | no | web-platform | `wpt/dom/ranges` | Range-mutations-insertBefore.html: 77 failing/error subtests (samples: setup(); testDiv.insertBefore(paras[0], paras[1]), with unselected range collapsed at (paras[0], 0); testDiv.insertBefore(paras[0], paras[1]), with selected range collapsed at (paras[0], 0)) |
+| 35 | 76 | 0 | no | web-platform | `wpt/input-events` | input-events-get-target-ranges-joining-dl-element-and-another-list.tentative.html: 76 failing/error subtests (samples: at "<ul><li>list-item1[]</li></ul><dl><dt>list-item2</dt></dl>"; at "<dl><dt>list-item1</dt><dt>list-item2[]</dt></dl><ul><li>list-item3</li></ul>"; at "<dl><dt>list-item1</dt><dt>[list-item2</dt></dl… |
+| 36 | 75 | 0 | no | web-platform | `wpt/input-events` | input-events-exec-command.html: 75 failing/error subtests (samples: Calling execCommand("insertText", false, a) (inputType value); Calling execCommand("insertText", false, bc) (inputType value); execCommand("insertText") should insert "abc" into the editor) |
+| 37 | 71 | 0 | no | js-vm | `test262/subset/test262-arguments-all/tier2-fast-optimizing-jit` | 71 additional failed cases are counted by the tier summary without a per-case failure row |
+| 38 | 71 | 0 | no | web-platform | `wpt/dom/ranges` | Range-mutations-appendChild.html: 71 failing/error subtests (samples: setup(); testDiv.appendChild(testDiv.lastChild), with unselected range collapsed at (testDiv.lastChild, 0); testDiv.appendChild(testDiv.lastChild), with selected range collapsed at (testDiv.lastChild, 0)) |
+| 39 | 68 | 0 | no | js-vm | `test262/subset/test262-array-filter-all/tier3-peak-optimizing-compiler` | 68 additional failed cases are counted by the tier summary without a per-case failure row |
+| 40 | 67 | 0 | no | web-platform | `wpt/touch-events` | idlharness.window.js: 67 failing/error subtests (samples: Touch interface: existence and properties of interface object; Touch interface object length; Touch interface object name) |
+| 41 | 61 | 0 | no | web-platform | `wpt/dom/ranges` | Range-mutations-replaceChild.html: 61 failing/error subtests (samples: setup(); testDiv.replaceChild(paras[0], paras[0]), with unselected range collapsed at (paras[0], 0); testDiv.replaceChild(paras[0], paras[0]), with selected range collapsed at (paras[0], 0)) |
+| 42 | 60 | 0 | no | web-platform | `wpt/dom/nodes` | ParentNode-querySelector-All.html: 60 failing/error subtests (samples: Document.querySelectorAll returns NodeList instance; Detached Element.querySelectorAll returns NodeList instance; Fragment.querySelectorAll returns NodeList instance) |
+| 43 | 57 | 0 | no | js-vm | `test262/subset/test262-array-map-all/tier3-peak-optimizing-compiler` | 57 additional failed cases are counted by the tier summary without a per-case failure row |
+| 44 | 54 | 0 | no | js-vm | `test262/subset/test262-array-every-all/tier3-peak-optimizing-compiler` | 54 additional failed cases are counted by the tier summary without a per-case failure row |
+| 45 | 53 | 0 | no | js-vm | `test262/subset/test262-array-some-all/tier3-peak-optimizing-compiler` | 53 additional failed cases are counted by the tier summary without a per-case failure row |
+| 46 | 53 | 0 | no | webidl | `wpt-idlharness/crates/ae-testing/idlharness` | FileAPI.idlharness.any.js: 53 failing/error subtests (samples: Partial interface URL: original interface defined; Blob interface: operation textStream(); Blob interface: new Blob(["x"]) must inherit property "textStream()" with the proper type) |
+| 47 | 48 | 0 | no | js-vm | `test262/subset/test262-array-some-all/tier2-fast-optimizing-jit` | 48 additional failed cases are counted by the tier summary without a per-case failure row |
+| 48 | 47 | 0 | no | js-vm | `test262/subset/test262-array-every-all/tier2-fast-optimizing-jit` | 47 additional failed cases are counted by the tier summary without a per-case failure row |
+| 49 | 45 | 0 | no | js-vm | `test262/subset/test262-less-than-all/tier1-baseline-jit` | 45 additional failed cases are counted by the tier summary without a per-case failure row |
+| 50 | 44 | 0 | no | js-vm | `test262/subset/test262-array-from-all/tier1-baseline-jit` | 44 additional failed cases are counted by the tier summary without a per-case failure row |
 
 The complete ranked queue is stored in the machine-readable dashboard JSON.
 

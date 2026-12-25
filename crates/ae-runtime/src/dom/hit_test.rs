@@ -30,6 +30,7 @@ use std::collections::HashMap;
 
 use super::dom_host_error;
 use super::layout_tree::{LayoutArena, viewport_overflow_source};
+use super::paint_scene;
 use super::stylesheets::{
     FileLoader, NoLoader, StylesheetLoader, collect_stylesheets_with_overrides,
     effective_sheet_text,
@@ -381,6 +382,42 @@ pub(super) fn media_environment((width, height): (f64, f64)) -> MediaEnvironment
         device_height: height,
         ..MediaEnvironment::default()
     }
+}
+
+/// The element at the viewport point `(x, y)` of a laid-out document, before
+/// shadow retargeting: the one native input is dispatched to. `None` outside
+/// the viewport. `elementFromPoint` answers with the same hit test.
+///
+/// Spec: CSSOM View §5.
+///
+/// # Errors
+/// Returns a host error when the fragment tree cannot be hit tested.
+pub fn element_at_point(
+    document: &Document,
+    styles: &StyleMap,
+    root: &Fragment,
+    viewport: (f64, f64),
+    x: f64,
+    y: f64,
+) -> Result<Option<NodeSlot>, DomHostError> {
+    let scene = paint_scene::hit_test_scene(document, styles, root).map_err(dom_host_error)?;
+    unretargeted_element_from_point_in(&scene, viewport, document, x, y)
+}
+
+/// The element at a viewport point in an already-built hit-test scene.
+///
+/// Spec: CSSOM View §5.
+///
+/// # Errors
+/// Returns a host error when the scene query or document root lookup fails.
+pub fn element_from_hit_scene(
+    scene: &HitTestScene,
+    viewport: (f64, f64),
+    document: &Document,
+    x: f64,
+    y: f64,
+) -> Result<Option<NodeSlot>, DomHostError> {
+    unretargeted_element_from_point_in(scene, viewport, document, x, y)
 }
 
 /// The elements under a viewport point, front-most first, ending with the root

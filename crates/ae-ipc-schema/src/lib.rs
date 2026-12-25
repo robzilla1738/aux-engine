@@ -24,9 +24,15 @@
 //!
 //! The version is therefore raised whenever the layout of an existing payload
 //! changes, so that builds that disagree on a layout refuse each other at the
-//! handshake instead of misreading one another. Version 6 changed the layouts
-//! of `LoadDocumentShm`, `DestroyView`, `DocumentState` and the answer lists,
-//! and added the bulk messages.
+//! handshake instead of misreading one another. Version 6 on main changed the
+//! layouts of `LoadDocumentShm`, `DestroyView`, `DocumentState` and the answer
+//! lists and added the bulk messages, while a parallel lane added the `Clicked`
+//! tag to `ActivationTarget` in `DomOp::Activate` under the same number. The
+//! merge keeps both payload changes and re-bumps the combined layout to version
+//! 7. Version numbers are global to the protocol: a branch that changes a
+//! payload layout takes the next unused number, and a merge joining two
+//! independently bumped layouts re-bumps the combined layout to the next number
+//! so a negotiated version never has two meanings.
 //!
 //! # Bounds
 //!
@@ -56,10 +62,10 @@ mod legacy_bridge;
 pub const PROTOCOL_LEGACY_VERSION: u16 = 1;
 
 /// Lowest protocol version this revision can speak.
-pub const PROTOCOL_MIN_VERSION: u16 = 6;
+pub const PROTOCOL_MIN_VERSION: u16 = 7;
 
 /// Highest protocol version this revision can speak.
-pub const PROTOCOL_MAX_VERSION: u16 = 6;
+pub const PROTOCOL_MAX_VERSION: u16 = 7;
 
 /// Version written into every outbound frame header.
 pub const PROTOCOL_VERSION: u16 = PROTOCOL_MAX_VERSION;
@@ -518,6 +524,8 @@ pub enum ActivationTarget {
     Handle(u64),
     /// Run implicit form submission for the focused element.
     FocusedForm,
+    /// Whatever the last pointer release's `click` landed on, if it fired one.
+    Clicked,
 }
 
 /// What activating a target produced inside the child.
@@ -2029,7 +2037,9 @@ mod tests {
 
     #[test]
     fn rejects_malformed_frames() {
-        let [low, high] = PROTOCOL_VERSION.to_le_bytes();
+        let [ver_lo, ver_hi] = PROTOCOL_VERSION.to_le_bytes();
+        let future = PROTOCOL_MAX_VERSION.saturating_add(1);
+        let [future_lo, future_hi] = future.to_le_bytes();
         assert_eq!(decode_kernel_message(&[]), Err(WireError::UnexpectedEof));
         assert_eq!(
             decode_kernel_message(&[99, 0, 11, 0]),
@@ -2038,36 +2048,36 @@ mod tests {
         // Current header with an unknown tag. A v1 header decodes only through
         // `decode_kernel_message_any`, which is the entry point peers use.
         assert_eq!(
-            decode_kernel_message(&[low, high, 250]),
+            decode_kernel_message(&[ver_lo, ver_hi, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
-            decode_kernel_message_any(&[low, high, 250]),
+            decode_kernel_message_any(&[ver_lo, ver_hi, 250]),
             Err(WireError::UnknownTag(250))
         );
         assert_eq!(
-            decode_kernel_message_any(&[7, 0, 4]),
-            Err(WireError::UnsupportedVersion(7))
+            decode_kernel_message_any(&[future_lo, future_hi, 4]),
+            Err(WireError::UnsupportedVersion(future))
         );
         assert_eq!(
-            decode_kernel_message(&[low, high, 11, 0, 0xFF]),
+            decode_kernel_message(&[ver_lo, ver_hi, 11, 0, 0xFF]),
             Err(WireError::TrailingBytes)
         );
         // Non-boolean byte for sandbox_enforced.
         assert_eq!(
-            decode_renderer_message(&[low, high, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
+            decode_renderer_message(&[ver_lo, ver_hi, 3, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
             Err(WireError::UnknownVariant(2))
         );
         // Zero view id.
         assert_eq!(
             decode_kernel_message(&[
-                low, high, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
+                ver_lo, ver_hi, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0
             ]),
             Err(WireError::InvalidDomainValue)
         );
         // An accessibility scan larger than the wire bound is refused before
         // any node is read.
-        let mut oversized = vec![low, high, 21];
+        let mut oversized = vec![ver_lo, ver_hi, 21];
         oversized.extend_from_slice(&9_u64.to_le_bytes());
         oversized.extend_from_slice(&1_u64.to_le_bytes());
         oversized.extend_from_slice(&7_u64.to_le_bytes());

@@ -72,138 +72,59 @@ pub(super) fn install_dom_nodes<'gc>(
 
     let node_proto = ordinary(scope)?;
     set_proto(scope, node_proto, object_proto)?;
-    // Web IDL §3.7.1: `Node` is an interface object. Its prototype is the
-    // existing wrapper prototype; only the host creates instances, so both
-    // `Node()` and `new Node()` throw "Illegal constructor".
-    def_brand(scope, node_proto, string_proto, "Node")?;
-    let node_ctor = def_interface(scope, "Node", node_proto, function_proto, None)?;
-    // The WebIDL constants live on both the interface object and its prototype
-    // (WHATWG DOM §4.4).
-    for (name, value) in [
-        ("ELEMENT_NODE", 1.0),
-        ("ATTRIBUTE_NODE", 2.0),
-        ("TEXT_NODE", 3.0),
-        ("CDATA_SECTION_NODE", 4.0),
-        ("ENTITY_REFERENCE_NODE", 5.0),
-        ("ENTITY_NODE", 6.0),
-        ("PROCESSING_INSTRUCTION_NODE", 7.0),
-        ("COMMENT_NODE", 8.0),
-        ("DOCUMENT_NODE", 9.0),
-        ("DOCUMENT_TYPE_NODE", 10.0),
-        ("DOCUMENT_FRAGMENT_NODE", 11.0),
-        ("NOTATION_NODE", 12.0),
-        ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
-        ("DOCUMENT_POSITION_PRECEDING", 2.0),
-        ("DOCUMENT_POSITION_FOLLOWING", 4.0),
-        ("DOCUMENT_POSITION_CONTAINS", 8.0),
-        ("DOCUMENT_POSITION_CONTAINED_BY", 16.0),
-        ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
-    ] {
-        let bits = value::float_bits(value);
-        def_num(scope, node_ctor, name, bits, false, true, false)?;
-        def_num(scope, node_proto, name, bits, false, true, false)?;
-    }
-    install_enumerable(
+    // Web IDL §3.7.1: `Node` is an interface object driven by `NODE_SPEC`.
+    crate::webidl_rt::install_interface_brand(
         scope,
         node_proto,
-        object_proto,
         string_proto,
+        &crate::bindings::dom::NODE_SPEC,
+    )?;
+    let node_ctor = crate::webidl_rt::install_interface_object(
+        scope,
+        &crate::bindings::dom::NODE_SPEC,
+        node_proto,
         function_proto,
+        None,
+        None,
+    )?;
+    crate::webidl_rt::install_interface_consts(
+        scope,
+        node_ctor,
+        node_proto,
+        &crate::bindings::dom::NODE_SPEC,
+    )?;
+    crate::webidl_rt::install_interface_ops(
+        scope,
+        node_proto,
+        function_proto,
+        &crate::bindings::dom::NODE_SPEC,
         &[
-            Method {
-                name: "appendChild",
-                id: N_DOM_APPEND_CHILD,
-                length: 1,
-            },
-            Method {
-                name: "removeChild",
-                id: N_DOM_REMOVE_CHILD,
-                length: 1,
-            },
-            Method {
-                name: "insertBefore",
-                id: N_DOM_INSERT_BEFORE,
-                length: 2,
-            },
-            Method {
-                name: "replaceChild",
-                id: N_DOM_REPLACE_CHILD,
-                length: 2,
-            },
-            Method {
-                name: "cloneNode",
-                id: N_DOM_CLONE_NODE,
-                length: 0,
-            },
-            // WHATWG DOM §4.4: `getRootNode(options)` walks to the tree root and,
-            // with `composed`, crosses shadow boundaries through the root's host.
-            Method {
-                name: "getRootNode",
-                id: N_DOM_GET_ROOT_NODE,
-                length: 0,
-            },
-            Method {
-                name: "contains",
-                id: N_DOM_CONTAINS,
-                length: 1,
-            },
-            Method {
-                name: "compareDocumentPosition",
-                id: N_DOM_COMPARE_DOCUMENT_POSITION,
-                length: 1,
-            },
-            Method {
-                name: "hasChildNodes",
-                id: N_DOM_HAS_CHILD_NODES,
-                length: 0,
-            },
-            Method {
-                name: "isSameNode",
-                id: N_DOM_IS_SAME_NODE,
-                length: 1,
-            },
-            Method {
-                name: "isEqualNode",
-                id: N_DOM_IS_EQUAL_NODE,
-                length: 1,
-            },
-            Method {
-                name: "lookupPrefix",
-                id: N_DOM_LOOKUP_PREFIX,
-                length: 1,
-            },
-            Method {
-                name: "lookupNamespaceURI",
-                id: N_DOM_LOOKUP_NAMESPACE_URI,
-                length: 1,
-            },
-            Method {
-                name: "isDefaultNamespace",
-                id: N_DOM_IS_DEFAULT_NAMESPACE,
-                length: 1,
-            },
-            Method {
-                name: "addEventListener",
-                id: N_DOM_ADD_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "removeEventListener",
-                id: N_DOM_REMOVE_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "dispatchEvent",
-                id: N_DOM_DISPATCH_EVENT,
-                length: 1,
-            },
-            // WHATWG DOM §4.4: `normalize()` merges contiguous `Text`
-            // descendants and drops the empty ones.
-            Method {
-                name: "normalize",
-                id: N_DOM_NORMALIZE,
-                length: 0,
-            },
+            ("appendChild", N_DOM_APPEND_CHILD),
+            ("removeChild", N_DOM_REMOVE_CHILD),
+            ("insertBefore", N_DOM_INSERT_BEFORE),
+            ("replaceChild", N_DOM_REPLACE_CHILD),
+            ("cloneNode", N_DOM_CLONE_NODE),
+            ("getRootNode", N_DOM_GET_ROOT_NODE),
+            ("contains", N_DOM_CONTAINS),
+            ("compareDocumentPosition", N_DOM_COMPARE_DOCUMENT_POSITION),
+            ("hasChildNodes", N_DOM_HAS_CHILD_NODES),
+            ("isSameNode", N_DOM_IS_SAME_NODE),
+            ("isEqualNode", N_DOM_IS_EQUAL_NODE),
+            ("lookupPrefix", N_DOM_LOOKUP_PREFIX),
+            ("lookupNamespaceURI", N_DOM_LOOKUP_NAMESPACE_URI),
+            ("isDefaultNamespace", N_DOM_IS_DEFAULT_NAMESPACE),
+            ("normalize", N_DOM_NORMALIZE),
+        ],
+    )?;
+    crate::webidl_rt::install_interface_ops(
+        scope,
+        node_proto,
+        function_proto,
+        &crate::bindings::dom::EVENT_TARGET_SPEC,
+        &[
+            ("addEventListener", N_DOM_ADD_LISTENER),
+            ("removeEventListener", N_DOM_REMOVE_LISTENER),
+            ("dispatchEvent", N_DOM_DISPATCH_EVENT),
         ],
     )?;
     for (key, id) in [
@@ -295,28 +216,15 @@ pub(super) fn install_dom_nodes<'gc>(
     // WHATWG HTML §6.5 (`click`) and §6.6.6 (`focus`, `blur`). These three are
     // the first `HTMLElement.prototype` members in this tier; every element
     // interface chains through them.
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         html_element_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::html_elements::HTML_ELEMENT_SPEC,
         &[
-            Method {
-                name: "click",
-                id: N_DOM_CLICK,
-                length: 0,
-            },
-            Method {
-                name: "focus",
-                id: N_DOM_FOCUS,
-                length: 0,
-            },
-            Method {
-                name: "blur",
-                id: N_DOM_BLUR,
-                length: 0,
-            },
+            ("click", N_DOM_CLICK),
+            ("focus", N_DOM_FOCUS),
+            ("blur", N_DOM_BLUR),
         ],
     )?;
     // The `HTMLElement` constructor is constructible: a registered custom
@@ -526,28 +434,15 @@ pub(super) fn install_dom_nodes<'gc>(
                 Some(N_DOM_SLOT_NAME_SET),
                 function_proto,
             )?;
-            install_enumerable(
+            crate::webidl_rt::install_interface_ops(
                 scope,
                 html_interface_protos[index],
-                object_proto,
-                string_proto,
                 function_proto,
+                &crate::bindings::html_elements::HTML_SLOT_ELEMENT_SPEC,
                 &[
-                    Method {
-                        name: "assign",
-                        id: N_DOM_SLOT_ASSIGN,
-                        length: 0,
-                    },
-                    Method {
-                        name: "assignedNodes",
-                        id: N_DOM_SLOT_ASSIGNED_NODES,
-                        length: 0,
-                    },
-                    Method {
-                        name: "assignedElements",
-                        id: N_DOM_SLOT_ASSIGNED_ELEMENTS,
-                        length: 0,
-                    },
+                    ("assign", N_DOM_SLOT_ASSIGN),
+                    ("assignedNodes", N_DOM_SLOT_ASSIGNED_NODES),
+                    ("assignedElements", N_DOM_SLOT_ASSIGNED_ELEMENTS),
                 ],
             )?;
         }
@@ -587,206 +482,48 @@ pub(super) fn install_dom_nodes<'gc>(
         }
         html_interfaces.push((interface.name, scope.root(html_interface_protos[index])?));
     }
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         element_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::ELEMENT_SPEC,
         &[
-            Method {
-                name: "setAttribute",
-                id: N_DOM_SET_ATTRIBUTE,
-                length: 2,
-            },
-            Method {
-                name: "setAttributeNS",
-                id: N_DOM_SET_ATTRIBUTE_NS,
-                length: 3,
-            },
-            Method {
-                name: "getAttribute",
-                id: N_DOM_GET_ATTRIBUTE,
-                length: 1,
-            },
-            Method {
-                name: "getAttributeNS",
-                id: N_DOM_GET_ATTRIBUTE_NS,
-                length: 2,
-            },
-            Method {
-                name: "removeAttributeNS",
-                id: N_DOM_REMOVE_ATTRIBUTE_NS,
-                length: 2,
-            },
-            Method {
-                name: "hasAttributeNS",
-                id: N_DOM_HAS_ATTRIBUTE_NS,
-                length: 2,
-            },
-            // WHATWG DOM §4.2.6 (`ParentNode` queries) and §4.6 (`matches`, `closest`).
-            Method {
-                name: "querySelector",
-                id: N_DOM_QUERY_SELECTOR,
-                length: 1,
-            },
-            Method {
-                name: "querySelectorAll",
-                id: N_DOM_QUERY_SELECTOR_ALL,
-                length: 1,
-            },
-            Method {
-                name: "getElementsByTagName",
-                id: N_DOM_GET_BY_TAG_NAME,
-                length: 1,
-            },
-            Method {
-                name: "getElementsByTagNameNS",
-                id: N_DOM_GET_BY_TAG_NAME_NS,
-                length: 2,
-            },
-            Method {
-                name: "getElementsByClassName",
-                id: N_DOM_GET_BY_CLASS_NAME,
-                length: 1,
-            },
-            Method {
-                name: "matches",
-                id: N_DOM_MATCHES,
-                length: 1,
-            },
-            Method {
-                name: "webkitMatchesSelector",
-                id: N_DOM_MATCHES,
-                length: 1,
-            },
-            Method {
-                name: "closest",
-                id: N_DOM_CLOSEST,
-                length: 1,
-            },
-            // WHATWG DOM §4.8: `attachShadow(init)` and `shadowRoot`. The host
-            // decides whether the element may host a tree; `shadowRoot` answers
-            // `null` for a closed root.
-            Method {
-                name: "attachShadow",
-                id: N_DOM_ATTACH_SHADOW,
-                length: 1,
-            },
-            Method {
-                name: "setHTMLUnsafe",
-                id: N_DOM_SET_HTML_UNSAFE,
-                length: 1,
-            },
-            // Engine extension: WHATWG DOM §4.5 scope-limits `getElementById` to
-            // `NonElementParentNode`, but element-scoped lookup through the bridge is
-            // requested by the selectors lane and behaves like a descendant-only search.
-            Method {
-                name: "getElementById",
-                id: N_DOM_GET_BY_ID_IN,
-                length: 1,
-            },
-            // WHATWG DOM §4.6 attributes.
-            Method {
-                name: "hasAttribute",
-                id: N_DOM_HAS_ATTRIBUTE,
-                length: 1,
-            },
-            Method {
-                name: "removeAttribute",
-                id: N_DOM_REMOVE_ATTRIBUTE,
-                length: 1,
-            },
-            Method {
-                name: "getAttributeNames",
-                id: N_DOM_GET_ATTRIBUTE_NAMES,
-                length: 0,
-            },
-            Method {
-                name: "toggleAttribute",
-                id: N_DOM_TOGGLE_ATTRIBUTE,
-                length: 1,
-            },
-            // WHATWG DOM §4.9 attribute nodes.
-            Method {
-                name: "getAttributeNode",
-                id: N_DOM_GET_ATTRIBUTE_NODE,
-                length: 1,
-            },
-            Method {
-                name: "getAttributeNodeNS",
-                id: N_DOM_GET_ATTRIBUTE_NODE_NS,
-                length: 2,
-            },
-            Method {
-                name: "setAttributeNode",
-                id: N_DOM_SET_ATTRIBUTE_NODE,
-                length: 1,
-            },
-            Method {
-                name: "setAttributeNodeNS",
-                id: N_DOM_SET_ATTRIBUTE_NODE_NS,
-                length: 1,
-            },
-            Method {
-                name: "removeAttributeNode",
-                id: N_DOM_REMOVE_ATTRIBUTE_NODE,
-                length: 1,
-            },
-            // WHATWG DOM §4.6.
-            Method {
-                name: "hasAttributes",
-                id: N_DOM_HAS_ATTRIBUTES,
-                length: 0,
-            },
-            Method {
-                name: "insertAdjacentElement",
-                id: N_DOM_INSERT_ADJACENT_ELEMENT,
-                length: 2,
-            },
-            Method {
-                name: "insertAdjacentText",
-                id: N_DOM_INSERT_ADJACENT_TEXT,
-                length: 2,
-            },
-            Method {
-                name: "insertAdjacentHTML",
-                id: N_DOM_INSERT_ADJACENT_HTML,
-                length: 2,
-            },
-            // WHATWG DOM §4.2.4, `ChildNode`.
-            Method {
-                name: "before",
-                id: N_DOM_BEFORE,
-                length: 0,
-            },
-            Method {
-                name: "after",
-                id: N_DOM_AFTER,
-                length: 0,
-            },
-            Method {
-                name: "replaceWith",
-                id: N_DOM_REPLACE_WITH,
-                length: 0,
-            },
-            // Web Animations: two endpoints for a background color or marker image.
-            Method {
-                name: "animate",
-                id: N_WAAPI_ANIMATE,
-                length: 2,
-            },
-            Method {
-                name: "getClientRects",
-                id: N_DOM_GET_CLIENT_RECTS,
-                length: 0,
-            },
-            // CSSOM View §6. The rect is the border box from layout, or empty.
-            Method {
-                name: "getBoundingClientRect",
-                id: N_DOM_GET_BOUNDING_CLIENT_RECT,
-                length: 0,
-            },
+            ("setAttribute", N_DOM_SET_ATTRIBUTE),
+            ("setAttributeNS", N_DOM_SET_ATTRIBUTE_NS),
+            ("getAttribute", N_DOM_GET_ATTRIBUTE),
+            ("getAttributeNS", N_DOM_GET_ATTRIBUTE_NS),
+            ("removeAttributeNS", N_DOM_REMOVE_ATTRIBUTE_NS),
+            ("hasAttributeNS", N_DOM_HAS_ATTRIBUTE_NS),
+            ("querySelector", N_DOM_QUERY_SELECTOR),
+            ("querySelectorAll", N_DOM_QUERY_SELECTOR_ALL),
+            ("getElementsByTagName", N_DOM_GET_BY_TAG_NAME),
+            ("getElementsByTagNameNS", N_DOM_GET_BY_TAG_NAME_NS),
+            ("getElementsByClassName", N_DOM_GET_BY_CLASS_NAME),
+            ("matches", N_DOM_MATCHES),
+            ("webkitMatchesSelector", N_DOM_MATCHES),
+            ("closest", N_DOM_CLOSEST),
+            ("attachShadow", N_DOM_ATTACH_SHADOW),
+            ("setHTMLUnsafe", N_DOM_SET_HTML_UNSAFE),
+            ("getElementById", N_DOM_GET_BY_ID_IN),
+            ("hasAttribute", N_DOM_HAS_ATTRIBUTE),
+            ("removeAttribute", N_DOM_REMOVE_ATTRIBUTE),
+            ("getAttributeNames", N_DOM_GET_ATTRIBUTE_NAMES),
+            ("toggleAttribute", N_DOM_TOGGLE_ATTRIBUTE),
+            ("getAttributeNode", N_DOM_GET_ATTRIBUTE_NODE),
+            ("getAttributeNodeNS", N_DOM_GET_ATTRIBUTE_NODE_NS),
+            ("setAttributeNode", N_DOM_SET_ATTRIBUTE_NODE),
+            ("setAttributeNodeNS", N_DOM_SET_ATTRIBUTE_NODE_NS),
+            ("removeAttributeNode", N_DOM_REMOVE_ATTRIBUTE_NODE),
+            ("hasAttributes", N_DOM_HAS_ATTRIBUTES),
+            ("insertAdjacentElement", N_DOM_INSERT_ADJACENT_ELEMENT),
+            ("insertAdjacentText", N_DOM_INSERT_ADJACENT_TEXT),
+            ("insertAdjacentHTML", N_DOM_INSERT_ADJACENT_HTML),
+            ("before", N_DOM_BEFORE),
+            ("after", N_DOM_AFTER),
+            ("replaceWith", N_DOM_REPLACE_WITH),
+            ("animate", N_WAAPI_ANIMATE),
+            ("getClientRects", N_DOM_GET_CLIENT_RECTS),
+            ("getBoundingClientRect", N_DOM_GET_BOUNDING_CLIENT_RECT),
         ],
     )?;
     // WHATWG DOM §4.2.4–§4.2.5: mixins included by `Element`.
@@ -1245,151 +982,41 @@ pub(super) fn install_dom_nodes<'gc>(
         true,
         true,
     )?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         document_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::DOCUMENT_SPEC,
         &[
-            Method {
-                name: "createElement",
-                id: N_DOM_CREATE_ELEMENT,
-                length: 1,
-            },
-            Method {
-                name: "createElementNS",
-                id: N_DOM_CREATE_ELEMENT_NS,
-                length: 2,
-            },
-            Method {
-                name: "createTextNode",
-                id: N_DOM_CREATE_TEXT,
-                length: 1,
-            },
-            Method {
-                name: "createDocumentFragment",
-                id: N_DOM_CREATE_FRAGMENT,
-                length: 0,
-            },
-            Method {
-                name: "createComment",
-                id: N_DOM_CREATE_COMMENT,
-                length: 1,
-            },
-            Method {
-                name: "createProcessingInstruction",
-                id: N_DOM_CREATE_PROCESSING_INSTRUCTION,
-                length: 2,
-            },
-            // WHATWG DOM §4.11: `Document.createCDATASection(data)`.
-            Method {
-                name: "createCDATASection",
-                id: N_DOM_CREATE_CDATA_SECTION,
-                length: 1,
-            },
-            Method {
-                name: "createDocumentType",
-                id: N_DOM_CREATE_DOCUMENT_TYPE,
-                length: 3,
-            },
-            // WHATWG DOM §5.6: `Document.createRange()`.
-            Method {
-                name: "createRange",
-                id: N_DOM_CREATE_RANGE,
-                length: 0,
-            },
-            // WHATWG DOM §4.5: `Document.importNode(node, options)`.
-            Method {
-                name: "importNode",
-                id: N_DOM_IMPORT_NODE,
-                length: 1,
-            },
-            Method {
-                name: "adoptNode",
-                id: N_DOM_ADOPT_NODE,
-                length: 1,
-            },
-            Method {
-                name: "createNodeIterator",
-                id: N_DOM_CREATE_NODE_ITERATOR,
-                length: 1,
-            },
-            // WHATWG DOM §4.9 attribute nodes.
-            Method {
-                name: "createAttribute",
-                id: N_DOM_CREATE_ATTRIBUTE,
-                length: 1,
-            },
-            Method {
-                name: "createAttributeNS",
-                id: N_DOM_CREATE_ATTRIBUTE_NS,
-                length: 2,
-            },
-            Method {
-                name: "createEvent",
-                id: N_DOM_CREATE_EVENT,
-                length: 1,
-            },
-            Method {
-                name: "getElementById",
-                id: N_DOM_GET_BY_ID,
-                length: 1,
-            },
-            // WHATWG DOM §4.2.6: `ParentNode` members Document shares with Element.
-            Method {
-                name: "querySelector",
-                id: N_DOM_QUERY_SELECTOR,
-                length: 1,
-            },
-            Method {
-                name: "querySelectorAll",
-                id: N_DOM_QUERY_SELECTOR_ALL,
-                length: 1,
-            },
-            Method {
-                name: "getElementsByTagName",
-                id: N_DOM_GET_BY_TAG_NAME,
-                length: 1,
-            },
-            Method {
-                name: "getElementsByTagNameNS",
-                id: N_DOM_GET_BY_TAG_NAME_NS,
-                length: 2,
-            },
-            Method {
-                name: "getElementsByClassName",
-                id: N_DOM_GET_BY_CLASS_NAME,
-                length: 1,
-            },
-            Method {
-                name: "getElementsByName",
-                id: N_DOM_GET_BY_NAME,
-                length: 1,
-            },
-            // WHATWG DOM §4.5, `createTreeWalker`.
-            Method {
-                name: "createTreeWalker",
-                id: N_DOM_CREATE_TREE_WALKER,
-                length: 1,
-            },
-            // Selection API §Extensions to `Document`.
-            Method {
-                name: "getSelection",
-                id: N_DOM_GET_SELECTION,
-                length: 0,
-            },
-            // CSSOM View §5. Viewport CSS pixels; null when nothing is hit.
-            Method {
-                name: "elementFromPoint",
-                id: N_DOM_ELEMENT_FROM_POINT,
-                length: 2,
-            },
-            Method {
-                name: "elementsFromPoint",
-                id: N_DOM_ELEMENTS_FROM_POINT,
-                length: 2,
-            },
+            ("createElement", N_DOM_CREATE_ELEMENT),
+            ("createElementNS", N_DOM_CREATE_ELEMENT_NS),
+            ("createTextNode", N_DOM_CREATE_TEXT),
+            ("createDocumentFragment", N_DOM_CREATE_FRAGMENT),
+            ("createComment", N_DOM_CREATE_COMMENT),
+            (
+                "createProcessingInstruction",
+                N_DOM_CREATE_PROCESSING_INSTRUCTION,
+            ),
+            ("createCDATASection", N_DOM_CREATE_CDATA_SECTION),
+            ("createDocumentType", N_DOM_CREATE_DOCUMENT_TYPE),
+            ("createRange", N_DOM_CREATE_RANGE),
+            ("importNode", N_DOM_IMPORT_NODE),
+            ("adoptNode", N_DOM_ADOPT_NODE),
+            ("createNodeIterator", N_DOM_CREATE_NODE_ITERATOR),
+            ("createAttribute", N_DOM_CREATE_ATTRIBUTE),
+            ("createAttributeNS", N_DOM_CREATE_ATTRIBUTE_NS),
+            ("createEvent", N_DOM_CREATE_EVENT),
+            ("getElementById", N_DOM_GET_BY_ID),
+            ("querySelector", N_DOM_QUERY_SELECTOR),
+            ("querySelectorAll", N_DOM_QUERY_SELECTOR_ALL),
+            ("getElementsByTagName", N_DOM_GET_BY_TAG_NAME),
+            ("getElementsByTagNameNS", N_DOM_GET_BY_TAG_NAME_NS),
+            ("getElementsByClassName", N_DOM_GET_BY_CLASS_NAME),
+            ("getElementsByName", N_DOM_GET_BY_NAME),
+            ("createTreeWalker", N_DOM_CREATE_TREE_WALKER),
+            ("getSelection", N_DOM_GET_SELECTION),
+            ("elementFromPoint", N_DOM_ELEMENT_FROM_POINT),
+            ("elementsFromPoint", N_DOM_ELEMENTS_FROM_POINT),
         ],
     )?;
     // WHATWG DOM §4.2.5: `ParentNode` included by `Document`.
@@ -1490,29 +1117,15 @@ pub(super) fn install_dom_nodes<'gc>(
         function_proto,
         Some(node_ctor),
     )?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         fragment_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::DOCUMENT_FRAGMENT_SPEC,
         &[
-            Method {
-                name: "querySelector",
-                id: N_DOM_QUERY_SELECTOR,
-                length: 1,
-            },
-            Method {
-                name: "querySelectorAll",
-                id: N_DOM_QUERY_SELECTOR_ALL,
-                length: 1,
-            },
-            // WHATWG DOM §4.2.5, `NonElementParentNode`.
-            Method {
-                name: "getElementById",
-                id: N_DOM_GET_BY_ID_IN,
-                length: 1,
-            },
+            ("querySelector", N_DOM_QUERY_SELECTOR),
+            ("querySelectorAll", N_DOM_QUERY_SELECTOR_ALL),
+            ("getElementById", N_DOM_GET_BY_ID_IN),
         ],
     )?;
 
@@ -1546,33 +1159,16 @@ pub(super) fn install_dom_nodes<'gc>(
         function_proto,
         Some(fragment_ctor),
     )?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         shadow_root_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::SHADOW_ROOT_SPEC,
         &[
-            Method {
-                name: "querySelector",
-                id: N_DOM_QUERY_SELECTOR,
-                length: 1,
-            },
-            Method {
-                name: "querySelectorAll",
-                id: N_DOM_QUERY_SELECTOR_ALL,
-                length: 1,
-            },
-            Method {
-                name: "getElementById",
-                id: N_DOM_GET_BY_ID_IN,
-                length: 1,
-            },
-            Method {
-                name: "setHTMLUnsafe",
-                id: N_DOM_SET_HTML_UNSAFE,
-                length: 1,
-            },
+            ("querySelector", N_DOM_QUERY_SELECTOR),
+            ("querySelectorAll", N_DOM_QUERY_SELECTOR_ALL),
+            ("getElementById", N_DOM_GET_BY_ID_IN),
+            ("setHTMLUnsafe", N_DOM_SET_HTML_UNSAFE),
         ],
     )?;
     for (key, id) in [
@@ -1617,54 +1213,20 @@ pub(super) fn install_dom_nodes<'gc>(
     let character_data_proto = ordinary(scope)?;
     set_proto(scope, character_data_proto, node_proto)?;
     def_brand(scope, character_data_proto, string_proto, "CharacterData")?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         character_data_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::CHARACTER_DATA_SPEC,
         &[
-            Method {
-                name: "appendData",
-                id: N_DOM_APPEND_DATA,
-                length: 1,
-            },
-            Method {
-                name: "insertData",
-                id: N_DOM_INSERT_DATA,
-                length: 2,
-            },
-            Method {
-                name: "deleteData",
-                id: N_DOM_DELETE_DATA,
-                length: 2,
-            },
-            Method {
-                name: "replaceData",
-                id: N_DOM_REPLACE_DATA,
-                length: 3,
-            },
-            Method {
-                name: "substringData",
-                id: N_DOM_SUBSTRING_DATA,
-                length: 2,
-            },
-            // WHATWG DOM §4.2.4, `ChildNode`.
-            Method {
-                name: "before",
-                id: N_DOM_BEFORE,
-                length: 0,
-            },
-            Method {
-                name: "after",
-                id: N_DOM_AFTER,
-                length: 0,
-            },
-            Method {
-                name: "replaceWith",
-                id: N_DOM_REPLACE_WITH,
-                length: 0,
-            },
+            ("appendData", N_DOM_APPEND_DATA),
+            ("insertData", N_DOM_INSERT_DATA),
+            ("deleteData", N_DOM_DELETE_DATA),
+            ("replaceData", N_DOM_REPLACE_DATA),
+            ("substringData", N_DOM_SUBSTRING_DATA),
+            ("before", N_DOM_BEFORE),
+            ("after", N_DOM_AFTER),
+            ("replaceWith", N_DOM_REPLACE_WITH),
         ],
     )?;
     // WHATWG DOM §4.2.5: `NonDocumentTypeChildNode` and `ChildNode` included
@@ -1708,19 +1270,12 @@ pub(super) fn install_dom_nodes<'gc>(
     let text_proto = ordinary(scope)?;
     set_proto(scope, text_proto, character_data_proto)?;
     def_brand(scope, text_proto, string_proto, "Text")?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         text_proto,
-        object_proto,
-        string_proto,
         function_proto,
-        // WHATWG DOM §4.11: `splitText(offset)` is declared by `Text`, not by
-        // `CharacterData`, so only a `Text` wrapper reaches it.
-        &[Method {
-            name: "splitText",
-            id: N_DOM_SPLIT_TEXT,
-            length: 1,
-        }],
+        &crate::bindings::dom::TEXT_SPEC,
+        &[("splitText", N_DOM_SPLIT_TEXT)],
     )?;
     // WHATWG DOM §4.11: `wholeText` is a `Text` member, so `CDATASection`
     // inherits it.
@@ -1776,48 +1331,19 @@ pub(super) fn install_dom_nodes<'gc>(
     def_dom_attribute(scope, pi_proto, "target", N_DOM_PI_TARGET, function_proto)?;
     // WICG declarative-partial-updates extends the attribute family to
     // `ProcessingInstruction`, whose pseudo-attributes live in its data.
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         pi_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::PROCESSING_INSTRUCTION_SPEC,
         &[
-            Method {
-                name: "setAttribute",
-                id: N_DOM_SET_ATTRIBUTE,
-                length: 2,
-            },
-            Method {
-                name: "getAttribute",
-                id: N_DOM_GET_ATTRIBUTE,
-                length: 1,
-            },
-            Method {
-                name: "hasAttribute",
-                id: N_DOM_HAS_ATTRIBUTE,
-                length: 1,
-            },
-            Method {
-                name: "removeAttribute",
-                id: N_DOM_REMOVE_ATTRIBUTE,
-                length: 1,
-            },
-            Method {
-                name: "getAttributeNames",
-                id: N_DOM_GET_ATTRIBUTE_NAMES,
-                length: 0,
-            },
-            Method {
-                name: "toggleAttribute",
-                id: N_DOM_TOGGLE_ATTRIBUTE,
-                length: 1,
-            },
-            Method {
-                name: "hasAttributes",
-                id: N_DOM_HAS_ATTRIBUTES,
-                length: 0,
-            },
+            ("setAttribute", N_DOM_SET_ATTRIBUTE),
+            ("getAttribute", N_DOM_GET_ATTRIBUTE),
+            ("hasAttribute", N_DOM_HAS_ATTRIBUTE),
+            ("removeAttribute", N_DOM_REMOVE_ATTRIBUTE),
+            ("getAttributeNames", N_DOM_GET_ATTRIBUTE_NAMES),
+            ("toggleAttribute", N_DOM_TOGGLE_ATTRIBUTE),
+            ("hasAttributes", N_DOM_HAS_ATTRIBUTES),
         ],
     )?;
     def_brand(scope, pi_proto, string_proto, "ProcessingInstruction")?;
@@ -1872,54 +1398,20 @@ pub(super) fn install_dom_nodes<'gc>(
     // wrapper holds only the element handle and every read is live.
     let token_list_proto = ordinary(scope)?;
     set_proto(scope, token_list_proto, object_proto)?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         token_list_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::DOM_TOKEN_LIST_SPEC,
         &[
-            Method {
-                name: "item",
-                id: N_DOM_TOKEN_LIST_ITEM,
-                length: 1,
-            },
-            Method {
-                name: "contains",
-                id: N_DOM_TOKEN_LIST_CONTAINS,
-                length: 1,
-            },
-            Method {
-                name: "add",
-                id: N_DOM_TOKEN_LIST_ADD,
-                length: 0,
-            },
-            Method {
-                name: "remove",
-                id: N_DOM_TOKEN_LIST_REMOVE,
-                length: 0,
-            },
-            Method {
-                name: "toggle",
-                id: N_DOM_TOKEN_LIST_TOGGLE,
-                length: 1,
-            },
-            Method {
-                name: "replace",
-                id: N_DOM_TOKEN_LIST_REPLACE,
-                length: 2,
-            },
-            Method {
-                name: "supports",
-                id: N_DOM_TOKEN_LIST_SUPPORTS,
-                length: 1,
-            },
-            // `stringifier` (WHATWG DOM §7.1) is `toString` over `value`.
-            Method {
-                name: "toString",
-                id: N_DOM_TOKEN_LIST_VALUE,
-                length: 0,
-            },
+            ("item", N_DOM_TOKEN_LIST_ITEM),
+            ("contains", N_DOM_TOKEN_LIST_CONTAINS),
+            ("add", N_DOM_TOKEN_LIST_ADD),
+            ("remove", N_DOM_TOKEN_LIST_REMOVE),
+            ("toggle", N_DOM_TOKEN_LIST_TOGGLE),
+            ("replace", N_DOM_TOKEN_LIST_REPLACE),
+            ("supports", N_DOM_TOKEN_LIST_SUPPORTS),
+            ("toString", N_DOM_TOKEN_LIST_VALUE),
         ],
     )?;
     def_dom_attribute(
@@ -1984,17 +1476,12 @@ pub(super) fn install_dom_nodes<'gc>(
     // provides @@iterator using the realm's Array.prototype.values.
     let rect_list_proto = ordinary(scope)?;
     set_proto(scope, rect_list_proto, object_proto)?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         rect_list_proto,
-        object_proto,
-        string_proto,
         function_proto,
-        &[Method {
-            name: "item",
-            id: N_DOM_RECT_LIST_ITEM,
-            length: 1,
-        }],
+        &crate::bindings::geometry::DOM_RECT_LIST_SPEC,
+        &[("item", N_DOM_RECT_LIST_ITEM)],
     )?;
     def_dom_attribute(
         scope,
@@ -2023,36 +1510,16 @@ pub(super) fn install_dom_nodes<'gc>(
     // not supported by this single-document bridge.
     let implementation_proto = ordinary(scope)?;
     set_proto(scope, implementation_proto, object_proto)?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         implementation_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::DOM_IMPLEMENTATION_SPEC,
         &[
-            Method {
-                name: "hasFeature",
-                id: N_DOM_HAS_FEATURE,
-                // Spec: WHATWG DOM §4.7: `hasFeature()` takes no arguments.
-                length: 0,
-            },
-            Method {
-                name: "createDocumentType",
-                id: N_DOM_IMPL_CREATE_DOCTYPE,
-                length: 3,
-            },
-            Method {
-                name: "createDocument",
-                id: N_DOM_IMPL_CREATE_DOCUMENT,
-                // Spec: WHATWG Web IDL §3.7.4: only namespace and qualifiedName
-                // are required; doctype is optional.
-                length: 2,
-            },
-            Method {
-                name: "createHTMLDocument",
-                id: N_DOM_IMPL_CREATE_HTML_DOCUMENT,
-                length: 0,
-            },
+            ("hasFeature", N_DOM_HAS_FEATURE),
+            ("createDocumentType", N_DOM_IMPL_CREATE_DOCTYPE),
+            ("createDocument", N_DOM_IMPL_CREATE_DOCUMENT),
+            ("createHTMLDocument", N_DOM_IMPL_CREATE_HTML_DOCUMENT),
         ],
     )?;
     def_brand(
@@ -2080,79 +1547,29 @@ pub(super) fn install_dom_nodes<'gc>(
     // the anchor, focus, and single range.
     let selection_proto = ordinary(scope)?;
     set_proto(scope, selection_proto, object_proto)?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         selection_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::selection::SELECTION_SPEC,
         &[
-            Method {
-                name: "getRangeAt",
-                id: N_DOM_SELECTION_GET_RANGE_AT,
-                length: 1,
-            },
-            Method {
-                name: "addRange",
-                id: N_DOM_SELECTION_ADD_RANGE,
-                length: 1,
-            },
-            Method {
-                name: "removeRange",
-                id: N_DOM_SELECTION_REMOVE_RANGE,
-                length: 1,
-            },
-            Method {
-                name: "removeAllRanges",
-                id: N_DOM_SELECTION_REMOVE_ALL_RANGES,
-                length: 0,
-            },
-            Method {
-                name: "empty",
-                id: N_DOM_SELECTION_REMOVE_ALL_RANGES,
-                length: 0,
-            },
-            Method {
-                name: "collapse",
-                id: N_DOM_SELECTION_COLLAPSE,
-                length: 1,
-            },
-            Method {
-                name: "setPosition",
-                id: N_DOM_SELECTION_COLLAPSE,
-                length: 1,
-            },
-            // Selection API §5.2: `extend(node, offset)`.
-            Method {
-                name: "extend",
-                id: N_DOM_SELECTION_EXTEND,
-                length: 1,
-            },
-            Method {
-                name: "collapseToStart",
-                id: N_DOM_SELECTION_COLLAPSE_TO_START,
-                length: 0,
-            },
-            Method {
-                name: "collapseToEnd",
-                id: N_DOM_SELECTION_COLLAPSE_TO_END,
-                length: 0,
-            },
-            Method {
-                name: "selectAllChildren",
-                id: N_DOM_SELECTION_SELECT_ALL_CHILDREN,
-                length: 1,
-            },
-            Method {
-                name: "deleteFromDocument",
-                id: N_DOM_SELECTION_DELETE_FROM_DOCUMENT,
-                length: 0,
-            },
-            Method {
-                name: "toString",
-                id: N_DOM_SELECTION_TO_STRING,
-                length: 0,
-            },
+            ("getRangeAt", N_DOM_SELECTION_GET_RANGE_AT),
+            ("addRange", N_DOM_SELECTION_ADD_RANGE),
+            ("removeRange", N_DOM_SELECTION_REMOVE_RANGE),
+            ("removeAllRanges", N_DOM_SELECTION_REMOVE_ALL_RANGES),
+            ("empty", N_DOM_SELECTION_REMOVE_ALL_RANGES),
+            ("collapse", N_DOM_SELECTION_COLLAPSE),
+            ("setPosition", N_DOM_SELECTION_COLLAPSE),
+            ("extend", N_DOM_SELECTION_EXTEND),
+            ("collapseToStart", N_DOM_SELECTION_COLLAPSE_TO_START),
+            ("collapseToEnd", N_DOM_SELECTION_COLLAPSE_TO_END),
+            ("selectAllChildren", N_DOM_SELECTION_SELECT_ALL_CHILDREN),
+            ("deleteFromDocument", N_DOM_SELECTION_DELETE_FROM_DOCUMENT),
+            ("toString", N_DOM_SELECTION_TO_STRING),
+            ("containsNode", N_DOM_SELECTION_CONTAINS_NODE),
+            ("setBaseAndExtent", N_DOM_SELECTION_SET_BASE_AND_EXTENT),
+            ("modify", N_DOM_SELECTION_MODIFY),
+            ("getComposedRanges", N_DOM_SELECTION_GET_COMPOSED_RANGES),
         ],
     )?;
     for (key, id) in [
@@ -2222,137 +1639,43 @@ pub(super) fn install_dom_nodes<'gc>(
         function_proto,
         Some(node_range_ctor),
     )?;
-    for (name, value) in [
-        ("START_TO_START", 0.0),
-        ("START_TO_END", 1.0),
-        ("END_TO_END", 2.0),
-        ("END_TO_START", 3.0),
-    ] {
-        let bits = value::float_bits(value);
-        // Spec: WHATWG Web IDL §3.7.1: interface constants are
-        // `{ [[Writable]]: false, [[Enumerable]]: true, [[Configurable]]: false }`
-        // on both the interface object and its prototype object.
-        def_num(scope, range_ctor, name, bits, false, true, false)?;
-        def_num(scope, range_proto, name, bits, false, true, false)?;
-    }
-    install_enumerable(
+    crate::webidl_rt::install_interface_consts(
+        scope,
+        range_ctor,
+        range_proto,
+        &crate::bindings::dom::RANGE_SPEC,
+    )?;
+    crate::webidl_rt::install_interface_ops(
         scope,
         range_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::RANGE_SPEC,
         &[
-            Method {
-                name: "setStart",
-                id: N_DOM_RANGE_SET_START,
-                length: 2,
-            },
-            Method {
-                name: "setEnd",
-                id: N_DOM_RANGE_SET_END,
-                length: 2,
-            },
-            Method {
-                name: "setStartBefore",
-                id: N_DOM_RANGE_SET_START_BEFORE,
-                length: 1,
-            },
-            Method {
-                name: "setStartAfter",
-                id: N_DOM_RANGE_SET_START_AFTER,
-                length: 1,
-            },
-            Method {
-                name: "setEndBefore",
-                id: N_DOM_RANGE_SET_END_BEFORE,
-                length: 1,
-            },
-            Method {
-                name: "setEndAfter",
-                id: N_DOM_RANGE_SET_END_AFTER,
-                length: 1,
-            },
-            Method {
-                name: "collapse",
-                id: N_DOM_RANGE_COLLAPSE,
-                length: 0,
-            },
-            Method {
-                name: "selectNode",
-                id: N_DOM_RANGE_SELECT_NODE,
-                length: 1,
-            },
-            Method {
-                name: "selectNodeContents",
-                id: N_DOM_RANGE_SELECT_NODE_CONTENTS,
-                length: 1,
-            },
-            Method {
-                name: "comparePoint",
-                id: N_DOM_RANGE_COMPARE_POINT,
-                length: 2,
-            },
-            Method {
-                name: "compareBoundaryPoints",
-                id: N_DOM_RANGE_COMPARE_BOUNDARY_POINTS,
-                length: 2,
-            },
-            Method {
-                name: "cloneContents",
-                id: N_DOM_RANGE_CLONE_CONTENTS,
-                length: 0,
-            },
-            Method {
-                name: "deleteContents",
-                id: N_DOM_RANGE_DELETE_CONTENTS,
-                length: 0,
-            },
-            Method {
-                name: "extractContents",
-                id: N_DOM_RANGE_EXTRACT_CONTENTS,
-                length: 0,
-            },
-            Method {
-                name: "createContextualFragment",
-                id: N_DOM_RANGE_CREATE_CONTEXTUAL_FRAGMENT,
-                length: 1,
-            },
-            Method {
-                name: "insertNode",
-                id: N_DOM_RANGE_INSERT_NODE,
-                length: 1,
-            },
-            Method {
-                name: "surroundContents",
-                id: N_DOM_RANGE_SURROUND_CONTENTS,
-                length: 1,
-            },
-            Method {
-                name: "cloneRange",
-                id: N_DOM_RANGE_CLONE_RANGE,
-                length: 0,
-            },
-            Method {
-                name: "detach",
-                id: N_DOM_RANGE_DETACH,
-                length: 0,
-            },
-            Method {
-                name: "isPointInRange",
-                id: N_DOM_RANGE_IS_POINT_IN_RANGE,
-                length: 2,
-            },
-            Method {
-                name: "intersectsNode",
-                id: N_DOM_RANGE_INTERSECTS_NODE,
-                length: 1,
-            },
-            // §5.6 `stringifier` is `toString` over the selected string.
-            Method {
-                name: "toString",
-                id: N_DOM_RANGE_TO_STRING,
-                length: 0,
-            },
+            ("setStart", N_DOM_RANGE_SET_START),
+            ("setEnd", N_DOM_RANGE_SET_END),
+            ("setStartBefore", N_DOM_RANGE_SET_START_BEFORE),
+            ("setStartAfter", N_DOM_RANGE_SET_START_AFTER),
+            ("setEndBefore", N_DOM_RANGE_SET_END_BEFORE),
+            ("setEndAfter", N_DOM_RANGE_SET_END_AFTER),
+            ("collapse", N_DOM_RANGE_COLLAPSE),
+            ("selectNode", N_DOM_RANGE_SELECT_NODE),
+            ("selectNodeContents", N_DOM_RANGE_SELECT_NODE_CONTENTS),
+            ("comparePoint", N_DOM_RANGE_COMPARE_POINT),
+            ("compareBoundaryPoints", N_DOM_RANGE_COMPARE_BOUNDARY_POINTS),
+            ("cloneContents", N_DOM_RANGE_CLONE_CONTENTS),
+            ("deleteContents", N_DOM_RANGE_DELETE_CONTENTS),
+            ("extractContents", N_DOM_RANGE_EXTRACT_CONTENTS),
+            (
+                "createContextualFragment",
+                N_DOM_RANGE_CREATE_CONTEXTUAL_FRAGMENT,
+            ),
+            ("insertNode", N_DOM_RANGE_INSERT_NODE),
+            ("surroundContents", N_DOM_RANGE_SURROUND_CONTENTS),
+            ("cloneRange", N_DOM_RANGE_CLONE_RANGE),
+            ("detach", N_DOM_RANGE_DETACH),
+            ("isPointInRange", N_DOM_RANGE_IS_POINT_IN_RANGE),
+            ("intersectsNode", N_DOM_RANGE_INTERSECTS_NODE),
+            ("toString", N_DOM_RANGE_TO_STRING),
         ],
     )?;
     def_dom_attribute(
@@ -2385,28 +1708,15 @@ pub(super) fn install_dom_nodes<'gc>(
     // `previousNode` walk the live host tree.
     let node_iterator_proto = ordinary(scope)?;
     set_proto(scope, node_iterator_proto, object_proto)?;
-    install_enumerable(
+    crate::webidl_rt::install_interface_ops(
         scope,
         node_iterator_proto,
-        object_proto,
-        string_proto,
         function_proto,
+        &crate::bindings::dom::NODE_ITERATOR_SPEC,
         &[
-            Method {
-                name: "nextNode",
-                id: N_DOM_NODE_ITERATOR_NEXT,
-                length: 0,
-            },
-            Method {
-                name: "previousNode",
-                id: N_DOM_NODE_ITERATOR_PREVIOUS,
-                length: 0,
-            },
-            Method {
-                name: "detach",
-                id: N_DOM_NODE_ITERATOR_DETACH,
-                length: 0,
-            },
+            ("nextNode", N_DOM_NODE_ITERATOR_NEXT),
+            ("previousNode", N_DOM_NODE_ITERATOR_PREVIOUS),
+            ("detach", N_DOM_NODE_ITERATOR_DETACH),
         ],
     )?;
     for (key, id) in [

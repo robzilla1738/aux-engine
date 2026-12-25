@@ -66,7 +66,11 @@ use std::rc::Rc;
 
 use ae_a11y::{AccessibleNode, Snapshot, SnapshotNode, Toggle, accessibility_tree};
 pub use ae_gc::{GcConfig, GcHeapStats};
-use ae_js_vm::{DomHost, DomHostError, EvalOutcome, HostMouseEvent, Realm, VmError};
+use ae_js_vm::{
+    DomHost, DomHostError, EvalOutcome, HostCompositionData, HostFocusData, HostInputEventData,
+    HostKeyData, HostMouseData, HostMouseEvent, HostPointerData, HostTouchData, HostWheelData,
+    Realm, VmError,
+};
 pub use ae_js_vm::{
     FetchHost, HostFetchRequest, HostFetchResponse, PendingLocationNavigation, WebStorageHost,
 };
@@ -659,6 +663,22 @@ impl Session {
         self.realm.take_pending_navigation()
     }
 
+    /// The form last submitted with its `submit` event not canceled, if any.
+    #[must_use]
+    pub fn take_accepted_submission(&mut self) -> Option<u64> {
+        self.realm.take_accepted_submission()
+    }
+
+    /// Requests submission of the form `handle` with no submitter.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot run it.
+    pub fn request_form_submit(&mut self, handle: u64) -> Result<(), SessionError> {
+        self.realm
+            .request_form_submit(handle)
+            .map_err(SessionError::Realm)
+    }
+
     /// Resets `document.readyState` back to `"loading"` and clears any stale
     /// pending navigation when a new document is loaded (WHATWG HTML §13.2.7).
     pub fn reset_document_ready_state(&mut self) {
@@ -811,6 +831,158 @@ impl Session {
     ) -> Result<bool, SessionError> {
         self.realm
             .fire_dom_mouse_event(handle, kind, client_x, client_y, button)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `MouseEvent` with full modifiers, buttons, and related target.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_mouse_event_with(
+        &mut self,
+        handle: u64,
+        data: HostMouseData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_mouse_event_with(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `PointerEvent` including coalesced and predicted samples.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_pointer_event(
+        &mut self,
+        handle: u64,
+        data: HostPointerData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_pointer_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `WheelEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_wheel_event(
+        &mut self,
+        handle: u64,
+        data: HostWheelData,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_wheel_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `KeyboardEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_key_event(
+        &mut self,
+        handle: u64,
+        data: HostKeyData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_key_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `CompositionEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_composition_event(
+        &mut self,
+        handle: u64,
+        data: HostCompositionData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_composition_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `InputEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_input_event(
+        &mut self,
+        handle: u64,
+        data: HostInputEventData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_input_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// The node handle native input at `(x, y)` goes to, if any.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot be entered.
+    pub fn input_target_at(&mut self, x: f64, y: f64) -> Result<Option<u64>, SessionError> {
+        self.realm
+            .dom_input_target_at(x, y)
+            .map_err(SessionError::Realm)
+    }
+
+    /// A text control's selection in UTF-16 units and whether it runs
+    /// backward, if one was recorded.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot be entered.
+    pub fn text_selection(
+        &mut self,
+        handle: u64,
+    ) -> Result<Option<(u32, u32, bool)>, SessionError> {
+        self.realm
+            .dom_text_selection(handle)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Moves a text control's selection after a user edit or caret key.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot be entered.
+    pub fn set_text_selection(
+        &mut self,
+        handle: u64,
+        start: u32,
+        end: u32,
+        backward: bool,
+    ) -> Result<(), SessionError> {
+        self.realm
+            .set_dom_text_selection(handle, start, end, backward)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `FocusEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_focus_event(
+        &mut self,
+        handle: u64,
+        data: HostFocusData<'_>,
+    ) -> Result<(), SessionError> {
+        self.realm
+            .fire_dom_focus_event(handle, data)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires a trusted host `TouchEvent`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_touch_event(
+        &mut self,
+        handle: u64,
+        data: HostTouchData<'_>,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_touch_event(handle, data)
             .map_err(SessionError::Realm)
     }
 

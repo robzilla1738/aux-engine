@@ -591,17 +591,20 @@ impl RuntimeDomHost {
             return 0;
         };
         shared.sync_deltas();
-        let scroll = shared
+        let (scroll, state_version) = shared
             .documents
             .first()
             .and_then(|doc| doc.try_borrow().ok())
-            .map_or((0, 0), |doc| doc.scroll_offset());
+            .map_or(((0, 0), 0), |doc| {
+                (doc.scroll_offset(), doc.state_version())
+            });
         mix_revision(&[
             shared.delta_seq,
             shared.paint_epoch,
             self.style.epoch(),
             self.mutation_serial.get(),
             (u64::from(scroll.0.cast_unsigned()) << 32) | u64::from(scroll.1.cast_unsigned()),
+            state_version,
         ])
     }
     pub(super) fn dh_layout_revision(&self) -> Option<u64> {
@@ -611,6 +614,7 @@ impl RuntimeDomHost {
         let view = self.view();
         let (vw, vh) = view.viewport();
         let scroll = doc.scroll_offset();
+        let state_version = doc.state_version();
         // Spec: CSS Animations 1 §3 / Intersection Observer §2.4 / Resize
         // Observer §3.4. Only advance the observer layout revision with the
         // document timeline when a geometry-affecting transition is running or
@@ -619,7 +623,7 @@ impl RuntimeDomHost {
             || (view.samples_live_animation_clock()
                 && doc.has_active_css_animations()
                 && !matches!(
-                    self.cached_anim_impact(&shared),
+                    self.cached_anim_impact(&shared, state_version),
                     Some(AnimationLayoutImpact::None)
                 ));
         let transition_clock = if has_geometry_anims {
@@ -634,6 +638,7 @@ impl RuntimeDomHost {
             vw.to_bits(),
             vh.to_bits(),
             (u64::from(scroll.0.cast_unsigned()) << 32) | u64::from(scroll.1.cast_unsigned()),
+            state_version,
             active_flag,
             transition_clock,
         ]))
@@ -833,6 +838,19 @@ impl RuntimeDomHost {
                 .copied()
                 .ok_or_else(|| DomHostError::IndexSize("charnum is out of bounds".to_owned()))
         })
+    }
+    pub(super) fn dh_input_target_at(
+        &mut self,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<u64>, DomHostError> {
+        let (overrides, adopted) = self.cssom_state_for_doc(0)?;
+        let viewport = self.view().viewport();
+        let hit = self.read_host_at(0, |doc| {
+            let scene = self.cached_hit_scene(doc, &overrides, &adopted)?;
+            hit_test::unretargeted_element_from_point_in(&scene, viewport, doc, x, y)
+        })?;
+        Ok(hit.map(|slot| pack_in(0, slot)))
     }
     pub(super) fn dh_set_pointer_position(
         &mut self,

@@ -297,7 +297,10 @@ impl Document {
 
     /// Records the modality of the current focus.
     pub fn set_focus_visible(&mut self, visible: bool) {
-        self.focus_visible = visible;
+        if self.focus_visible != visible {
+            self.focus_visible = visible;
+            self.touch_state();
+        }
     }
 
     /// Runs the focusing steps for `element`.
@@ -314,17 +317,24 @@ impl Document {
         if !self.is_connected(element)? || !self.is_focusable(element)? {
             return Ok(());
         }
+        let changed = self.focused_element != Some(element) || self.focus_visible;
         self.focused_element = Some(element);
         // A focusing step does not itself establish a keyboard modality; the
         // embedder raises the flag when the focus came from a keyboard event.
         self.focus_visible = false;
+        if changed {
+            self.touch_state();
+        }
         Ok(())
     }
 
     /// Directly sets or clears the focused element (used by the DOM host).
     pub fn set_focused_element(&mut self, element: Option<NodeSlot>) {
-        self.focused_element = element;
-        self.focus_visible = false;
+        if self.focused_element != element || self.focus_visible {
+            self.focused_element = element;
+            self.focus_visible = false;
+            self.touch_state();
+        }
     }
 
     /// Runs queued dialog `toggle` and `close` tasks, in queue order.
@@ -876,10 +886,35 @@ impl Document {
     }
 
     pub(crate) fn is_focusable(&self, element: NodeSlot) -> Result<bool, DomError> {
+        if self.in_inert_subtree(element)? {
+            return Ok(false);
+        }
         if self.is_html_dialog(element)? {
             return Ok(!self.has_attribute(element, "disabled")?);
         }
         self.is_sequentially_focusable(element)
+    }
+
+    /// Whether `element` or an ancestor carries `inert`.
+    ///
+    /// Spec: WHATWG HTML §6.4: an inert node is not a focusable area.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale node.
+    pub fn in_inert_subtree(&self, element: NodeSlot) -> Result<bool, DomError> {
+        let mut current = Some(element);
+        while let Some(node) = current {
+            if self.columns.kind[self.must(node)?] == NodeKind::Element
+                && self.has_attribute(node, "inert")?
+            {
+                return Ok(true);
+            }
+            current = match self.parent(node)? {
+                Some(parent) => Some(parent),
+                None => self.shadow_host(node)?,
+            };
+        }
+        Ok(false)
     }
 
     fn is_sequentially_focusable(&self, element: NodeSlot) -> Result<bool, DomError> {

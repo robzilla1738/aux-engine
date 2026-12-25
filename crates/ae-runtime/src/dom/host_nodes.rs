@@ -1130,7 +1130,10 @@ impl DomHost for RuntimeDomHost {
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
     fn focused_element(&mut self) -> Result<Option<u64>, DomHostError> {
-        let Some(slot) = self.focused else {
+        // The live document owns focus: trusted native input moves it through
+        // the document directly, so the host reads it back rather than keeping
+        // a shadow copy that could go stale.
+        let Some(slot) = self.read(|document| Ok(document.focused_element()))? else {
             return Ok(None);
         };
         // Focus never survives the focused node leaving the tree (WHATWG HTML
@@ -1142,7 +1145,10 @@ impl DomHost for RuntimeDomHost {
         if connected {
             return Ok(Some(pack(slot)));
         }
-        self.focused = None;
+        self.with(|document| {
+            document.set_focused_element(None);
+            Ok(())
+        })?;
         Ok(None)
     }
     fn is_focusable(&mut self, handle: u64) -> Result<bool, DomHostError> {
@@ -1151,10 +1157,9 @@ impl DomHost for RuntimeDomHost {
     }
     fn set_focused_element(&mut self, handle: Option<u64>) -> Result<(), DomHostError> {
         let slot = handle.map(slot_of);
-        if self.focused == slot {
+        if self.read(|document| Ok(document.focused_element()))? == slot {
             return Ok(());
         }
-        self.focused = slot;
         self.with(|document| {
             document.set_focused_element(slot);
             Ok(())
@@ -1168,6 +1173,29 @@ impl DomHost for RuntimeDomHost {
         let (index, slot) = unpack(handle);
         self.read_at(index, |document| document.parent(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
+    }
+    fn input_target_at(&mut self, x: f64, y: f64) -> Result<Option<u64>, DomHostError> {
+        self.dh_input_target_at(x, y)
+    }
+    fn accept_submission(&mut self, form: u64) {
+        self.accepted_submission = Some(form);
+    }
+    fn take_accepted_submission(&mut self) -> Option<u64> {
+        self.accepted_submission.take()
+    }
+    fn user_activation(&self) -> (bool, bool) {
+        self.read_at(0, |document| {
+            Ok((
+                document.has_been_activated(),
+                document.has_user_activation(),
+            ))
+        })
+        .unwrap_or_default()
+    }
+    fn dom_tree_version(&self, scope: u64) -> u64 {
+        let (index, _) = unpack(scope);
+        self.read_at(index, |document| Ok(document.tree_version()))
+            .unwrap_or(0)
     }
     fn child_nodes(&mut self, handle: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, parent) = unpack(handle);
@@ -1235,6 +1263,10 @@ impl DomHost for RuntimeDomHost {
         let index = unpack(handle).0;
         self.with_at_no_layout(index, |document| document.control_value(slot_of(handle)))
     }
+    fn sanitized_control_value(&mut self, handle: u64) -> Result<String, DomHostError> {
+        let index = unpack(handle).0;
+        self.with_at_no_layout(index, |document| document.sanitized_value(slot_of(handle)))
+    }
     fn set_control_value(&mut self, handle: u64, value: &str) -> Result<(), DomHostError> {
         let index = unpack(handle).0;
         self.with_at(index, |document| {
@@ -1273,6 +1305,12 @@ impl DomHost for RuntimeDomHost {
             document
                 .attribute(slot_of(handle), "disabled")
                 .map(|v| v.is_some())
+        })
+    }
+    fn disabled_control(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        let index = unpack(handle).0;
+        self.read_at(index, |document| {
+            document.is_disabled_control(slot_of(handle))
         })
     }
     fn set_control_disabled(&mut self, handle: u64, disabled: bool) -> Result<(), DomHostError> {
@@ -1406,7 +1444,7 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_caption(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_caption(slot))
+        self.read_at(index, |document| document.table_caption(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
     fn set_table_caption(&mut self, table: u64, caption: Option<u64>) -> Result<(), DomHostError> {
@@ -1438,7 +1476,7 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_head(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_head(slot))
+        self.read_at(index, |document| document.table_head(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
     fn set_table_head(&mut self, table: u64, head: Option<u64>) -> Result<(), DomHostError> {
@@ -1468,7 +1506,7 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_foot(&mut self, table: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_foot(slot))
+        self.read_at(index, |document| document.table_foot(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
     fn set_table_foot(&mut self, table: u64, foot: Option<u64>) -> Result<(), DomHostError> {
@@ -1503,22 +1541,22 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_bodies(&mut self, table: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_bodies(slot))
+        self.read_at(index, |document| document.table_bodies(slot))
             .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
     fn table_rows(&mut self, table: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, slot) = unpack(table);
-        self.with_at_no_layout(index, |document| document.table_rows(slot))
+        self.read_at(index, |document| document.table_rows(slot))
             .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
     fn table_section_rows(&mut self, section: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, slot) = unpack(section);
-        self.with_at_no_layout(index, |document| document.table_section_rows(slot))
+        self.read_at(index, |document| document.table_section_rows(slot))
             .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
     fn table_row_cells(&mut self, row: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, slot) = unpack(row);
-        self.with_at_no_layout(index, |document| document.table_row_cells(slot))
+        self.read_at(index, |document| document.table_row_cells(slot))
             .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
     fn table_insert_row(&mut self, table: u64, row_index: i32) -> Result<u64, DomHostError> {
@@ -1566,15 +1604,15 @@ impl DomHost for RuntimeDomHost {
     }
     fn table_row_index(&mut self, row: u64) -> Result<i32, DomHostError> {
         let (index, slot) = unpack(row);
-        self.with_at_no_layout(index, |document| document.table_row_index(slot))
+        self.read_at(index, |document| document.table_row_index(slot))
     }
     fn table_row_section_index(&mut self, row: u64) -> Result<i32, DomHostError> {
         let (index, slot) = unpack(row);
-        self.with_at_no_layout(index, |document| document.table_row_section_index(slot))
+        self.read_at(index, |document| document.table_row_section_index(slot))
     }
     fn table_cell_index(&mut self, cell: u64) -> Result<i32, DomHostError> {
         let (index, slot) = unpack(cell);
-        self.with_at_no_layout(index, |document| document.table_cell_index(slot))
+        self.read_at(index, |document| document.table_cell_index(slot))
     }
     fn dialog_show(&mut self, dialog: u64) -> Result<(), DomHostError> {
         let (index, slot) = unpack(dialog);
@@ -1821,6 +1859,9 @@ impl DomHost for RuntimeDomHost {
         let (doc_index, live_id) = self.lookup_range(range)?;
         let (node_doc, slot) = unpack(node);
         if doc_index != node_doc {
+            // The binding adopts the node into the range's document first
+            // (after `range_insert_node_pre_check`), so a foreign handle here
+            // is a caller bug rather than a conformance outcome.
             return Err(dom_host_error(DomError::WrongDocument));
         }
         self.with_at(doc_index, |tree| tree.range_insert_node(live_id, slot))?;
@@ -1828,6 +1869,47 @@ impl DomHost for RuntimeDomHost {
             self.style.mark_dirty();
         }
         Ok(())
+    }
+    fn range_insert_node_pre_check(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (node_doc, node_slot) = unpack(node);
+        if doc_index == node_doc {
+            // Same document: `range_insert_node` runs the full validation
+            // itself, and no adoption precedes it.
+            return Ok(());
+        }
+        let dest_ref = self.document_at(doc_index)?;
+        let src_ref = self.document_at(node_doc)?;
+        let dest = dest_ref
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        let src = src_ref
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("source document is busy".to_owned()))?;
+        let (parent, reference) = dest.range_insert_target(live_id).map_err(dom_host_error)?;
+        dest.ensure_pre_insert_from(parent, reference, &src, node_slot)
+            .map_err(dom_host_error)
+    }
+    fn range_surround_contents_pre_check(
+        &mut self,
+        range: u64,
+        new_parent: u64,
+    ) -> Result<(), DomHostError> {
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (node_doc, node_slot) = unpack(new_parent);
+        if doc_index == node_doc {
+            return Ok(());
+        }
+        let dest_ref = self.document_at(doc_index)?;
+        let src_ref = self.document_at(node_doc)?;
+        let dest = dest_ref
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        let src = src_ref
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("source document is busy".to_owned()))?;
+        dest.range_surround_pre_check_from(live_id, &src, node_slot)
+            .map_err(dom_host_error)
     }
     fn range_surround_contents(&mut self, range: u64, new_parent: u64) -> Result<(), DomHostError> {
         let (doc_index, live_id) = self.lookup_range(range)?;

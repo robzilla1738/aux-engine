@@ -626,6 +626,17 @@ impl<'gc> Interp<'gc> {
             ));
         }
         let node = self.dom_node_argument(node)?;
+        let start = self.dom_host_call(|host| host.range_start_container(range))?;
+        let node = if self.dom_document_of(node)? == self.dom_document_of(start)? {
+            node
+        } else {
+            // Spec: WHATWG DOM §5.6, insert node into range: the validity
+            // steps run before pre-insert's adopt, so a failing insert leaves
+            // the node in its original document; a passing one adopts it into
+            // the range's document and inserts there.
+            self.dom_host_call(|host| host.range_insert_node_pre_check(range, node))?;
+            self.dom_adopt_into_parent(start, node)?
+        };
         self.dom_host_call(|host| host.range_insert_node(range, node))?;
         Ok(Val::undef())
     }
@@ -645,7 +656,29 @@ impl<'gc> Interp<'gc> {
             ));
         }
         let new_parent = self.dom_node_argument(new_parent)?;
-        self.dom_host_call(|host| host.range_surround_contents(range, new_parent))?;
+        let start = self.dom_host_call(|host| host.range_start_container(range))?;
+        if self.dom_document_of(new_parent)? == self.dom_document_of(start)? {
+            self.dom_host_call(|host| host.range_surround_contents(range, new_parent))?;
+            return Ok(Val::undef());
+        }
+        // Spec: WHATWG DOM §5.6, `surroundContents`, composed from the host's
+        // own primitives because `new_parent` lives in another document: the
+        // checks (steps 1–2) run before anything is extracted, `new_parent` is
+        // emptied while still in its own document (step 4), and only then
+        // adopted for the insert (pre-insert's adopt, step 5).
+        self.dom_host_call(|host| host.range_surround_contents_pre_check(range, new_parent))?;
+        let fragment = self.dom_host_call(|host| host.range_extract_contents(range))?;
+        while let Some(child) = self.dom_host_call(|host| host.first_child(new_parent))? {
+            self.dom_host_call(|host| host.remove_child(new_parent, child))?;
+        }
+        // Step 5 is `insertNode(newParent)`, whose validity steps run before
+        // pre-insert's adopt: a failing insert leaves the emptied `newParent`
+        // in its own document.
+        self.dom_host_call(|host| host.range_insert_node_pre_check(range, new_parent))?;
+        let new_parent = self.dom_adopt_into_parent(start, new_parent)?;
+        self.dom_host_call(|host| host.range_insert_node(range, new_parent))?;
+        self.dom_host_call(|host| host.append_child(new_parent, fragment))?;
+        self.dom_host_call(|host| host.range_select_node(range, new_parent))?;
         Ok(Val::undef())
     }
 

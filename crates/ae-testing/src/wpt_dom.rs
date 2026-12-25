@@ -512,13 +512,14 @@ pub struct ExtractedScripts {
 
 /// Extracts the runnable scripts of `path` from `source`.
 ///
-/// `.any.js` files are one script block plus their `// META: script=` includes.
+/// `.any.js` and `.window.js` files are one script block plus their
+/// `// META: script=` includes.
 /// `.html` files contribute inline `<script>` blocks without `src` and their
 /// external includes; module scripts and non-JavaScript `type` values are
 /// recorded as skipped instead of being executed as classic scripts.
 #[must_use]
 pub fn extract_test_source(path: &Path, source: &str) -> ExtractedScripts {
-    if is_any_js(path) {
+    if is_single_script_test(path) {
         return ExtractedScripts {
             blocks: vec![ScriptBlock {
                 ordinal: 1,
@@ -535,10 +536,17 @@ pub fn extract_test_source(path: &Path, source: &str) -> ExtractedScripts {
     extract_html_scripts(source)
 }
 
-fn is_any_js(path: &Path) -> bool {
+fn is_single_script_test(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".any.js"))
+        .is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            // `.window.js` is the window-only variant of the same WPT shape:
+            // the file is one testharness script served inside a generated
+            // document (WPT "multi-global tests"); this runner executes the
+            // window scope, which is the only scope a `.window.js` test has.
+            name.ends_with(".any.js") || name.ends_with(".window.js")
+        })
 }
 
 /// One `<script>` element located in an HTML test file.
@@ -1069,10 +1077,10 @@ fn resolve_corpus_root(tests: &Path, explicit: Option<&Path>) -> Result<PathBuf,
     Ok(root)
 }
 
-/// Whether `path` is a runnable `testharness.js` test file (`.any.js`, or an
-/// HTML document that includes `testharness.js`).
+/// Whether `path` is a runnable `testharness.js` test file (`.any.js`,
+/// `.window.js`, or an HTML document that includes `testharness.js`).
 fn is_testharness_candidate(path: &Path) -> bool {
-    if is_any_js(path) {
+    if is_single_script_test(path) {
         return true;
     }
     let Ok(bytes) = fs::read(path) else {
@@ -1265,10 +1273,10 @@ pub fn run_wptserve(options: &WptServeRunOptions) -> Result<RunReport, WptDomErr
         })
     });
 
-    if !is_any_js(Path::new(&doc_path)) {
+    if !is_single_script_test(Path::new(&doc_path)) {
         load_document(&mut window, &source, &mut result);
     }
-    let uses_testharness = is_any_js(Path::new(&doc_path))
+    let uses_testharness = is_single_script_test(Path::new(&doc_path))
         || includes
             .iter()
             .any(|inc| inc.status() == ExternalStatus::HarnessProvided);
@@ -1585,7 +1593,7 @@ fn collect_test_files(
 }
 
 fn is_supported_test(path: &Path) -> bool {
-    if is_any_js(path) {
+    if is_single_script_test(path) {
         return true;
     }
     path.extension()
@@ -1676,10 +1684,10 @@ fn run_once(path: &Path, label: &str, root: &Path, fuel: u64, suffix: Option<&st
     let Some(mut window) = open_window(&mut result, path, root, fuel) else {
         return result;
     };
-    if !is_any_js(path) {
+    if !is_single_script_test(path) {
         load_document(&mut window, &source, &mut result);
     }
-    let uses_testharness = is_any_js(path)
+    let uses_testharness = is_single_script_test(path)
         || includes
             .iter()
             .any(|inc| inc.status() == ExternalStatus::HarnessProvided);
@@ -2060,6 +2068,47 @@ const MAX_NESTED_FRAMES: usize = 32;
 /// (WHATWG HTML §4.8.5, `about:blank` / `about:srcdoc`).
 const EMPTY_FRAME_DOCUMENT: &str = "<!doctype html><html><head></head><body></body></html>";
 
+/// One nested document attached during a frame sync, with the classic scripts
+/// its markup names, already resolved and read in document order.
+pub(crate) struct LoadedFrame {
+    /// The frame element's slot in the parent document.
+    slot: ae_base::NodeSlot,
+    /// The child document's runnable classic scripts, `(label, source)`.
+    scripts: Vec<(String, String)>,
+}
+
+/// Collects the runnable classic scripts of a nested frame document.
+///
+/// Spec: WHATWG HTML §4.8.5: a frame's document runs its own scripts before its
+/// `load` event fires. The bridge is one realm, so the runner evaluates these
+/// through the prelude's frame scope (`__wpt.runFrameScripts`), which resolves
+/// `window`/`document`/`self` to the frame's view and nested document. External
+/// includes resolve against the child document's own directory; harness,
+/// remote, and missing includes are skipped exactly as they are for a test
+/// file's own includes.
+fn frame_document_scripts(root: &Path, child_dir: &Path, html: &str) -> Vec<(String, String)> {
+    let extracted = extract_test_source(Path::new("frame.html"), html);
+    if extracted.blocks.is_empty() && extracted.externals.is_empty() {
+        return Vec::new();
+    }
+    let includes = resolve_includes(root, child_dir, &extracted.externals);
+    execution_plan(&extracted.blocks, &includes)
+        .into_iter()
+        .filter_map(|step| match step {
+            Step::Inline(block) => Some((script_label(block), block.source.clone())),
+            Step::External(include) => {
+                let ResolvedOutcome::Loaded { source, .. } = &include.outcome else {
+                    return None;
+                };
+                Some((
+                    format!("<script src={}>", include.reference.url),
+                    source.clone(),
+                ))
+            }
+        })
+        .collect()
+}
+
 /// Attaches a nested document to every newly connected frame element.
 ///
 /// Spec: WHATWG HTML §4.8.5 (`iframe`) and §4.8.7 (`object`): a frame navigates
@@ -2077,7 +2126,7 @@ fn attach_nested_frames(
     window: &mut WindowProxy,
     root: &Path,
     test_dir: &Path,
-) -> Vec<ae_base::NodeSlot> {
+) -> Vec<LoadedFrame> {
     let mut candidates = Vec::new();
     {
         // The document borrow must end before `attach_nested_document` takes the
@@ -2099,7 +2148,7 @@ fn attach_nested_frames(
         }
     }
     let mut loaded = Vec::new();
-    for (slot, source, html) in candidates {
+    for (slot, source, html, child_dir) in candidates {
         if loaded.len() >= MAX_NESTED_FRAMES || window.has_nested_source(slot, &source) {
             continue;
         }
@@ -2114,7 +2163,10 @@ fn attach_nested_frames(
             .attach_nested_document(slot, &source, child)
             .is_ok_and(|(_, newly_loaded)| newly_loaded)
         {
-            loaded.push(slot);
+            loaded.push(LoadedFrame {
+                slot,
+                scripts: frame_document_scripts(root, &child_dir, &html),
+            });
         }
     }
     loaded
@@ -2127,25 +2179,34 @@ fn frame_candidate(
     slot: ae_base::NodeSlot,
     root: &Path,
     test_dir: &Path,
-) -> Result<Option<(ae_base::NodeSlot, String, String)>, ae_dom::DomError> {
+) -> Result<Option<(ae_base::NodeSlot, String, String, PathBuf)>, ae_dom::DomError> {
     let html_for = |source: &str| frame_source_html(root, test_dir, source);
     match document.element_local_name(slot)? {
         "iframe" => {
             if let Some(srcdoc) = document.attribute(slot, "srcdoc")? {
-                return Ok(Some((slot, format!("srcdoc\0{srcdoc}"), srcdoc.to_owned())));
+                return Ok(Some((
+                    slot,
+                    format!("srcdoc\0{srcdoc}"),
+                    srcdoc.to_owned(),
+                    test_dir.to_path_buf(),
+                )));
             }
             let src = document
                 .attribute(slot, "src")?
                 .map(str::trim)
                 .filter(|source| !source.is_empty());
             match src {
-                Some(src) => Ok(Some((slot, src.to_owned(), html_for(src)))),
+                Some(src) => {
+                    let (html, child_dir) = html_for(src);
+                    Ok(Some((slot, src.to_owned(), html, child_dir)))
+                }
                 // Spec: a frame with no source still navigates its nested
                 // browsing context, to the initial `about:blank` document.
                 None => Ok(Some((
                     slot,
                     "about:blank".to_owned(),
                     EMPTY_FRAME_DOCUMENT.to_owned(),
+                    test_dir.to_path_buf(),
                 ))),
             }
         }
@@ -2157,18 +2218,20 @@ fn frame_candidate(
             else {
                 return Ok(None);
             };
-            Ok(Some((slot, data.to_owned(), html_for(data))))
+            let (html, child_dir) = html_for(data);
+            Ok(Some((slot, data.to_owned(), html, child_dir)))
         }
         _ => Ok(None),
     }
 }
 
-/// Markup for a frame source URL.
+/// Markup for a frame source URL, with the loaded document's own directory
+/// (the base its relative script includes resolve against).
 ///
 /// There is no network here, so `about:blank`/`about:srcdoc` and every remote URL
 /// get the built-in empty document, while a corpus-relative path is read from
 /// disk: the common `src="resources/frame.html"` shape stays real.
-fn frame_source_html(root: &Path, test_dir: &Path, source: &str) -> String {
+fn frame_source_html(root: &Path, test_dir: &Path, source: &str) -> (String, PathBuf) {
     let base = source.split(['?', '#']).next().unwrap_or("").trim();
     if base.is_empty()
         || base.eq_ignore_ascii_case("about:blank")
@@ -2176,7 +2239,7 @@ fn frame_source_html(root: &Path, test_dir: &Path, source: &str) -> String {
         || base.contains("://")
         || base.starts_with("//")
     {
-        return EMPTY_FRAME_DOCUMENT.to_owned();
+        return (EMPTY_FRAME_DOCUMENT.to_owned(), test_dir.to_path_buf());
     }
     let joined = if let Some(absolute) = base.strip_prefix('/') {
         root.join(absolute)
@@ -2184,12 +2247,27 @@ fn frame_source_html(root: &Path, test_dir: &Path, source: &str) -> String {
         test_dir.join(base)
     };
     normalize_under(root, &joined)
-        .and_then(|path| fs::read_to_string(path).ok())
-        .unwrap_or_else(|| EMPTY_FRAME_DOCUMENT.to_owned())
+        .and_then(|path| {
+            let html = fs::read_to_string(&path).ok()?;
+            let child_dir = path
+                .parent()
+                .map_or_else(|| test_dir.to_path_buf(), Path::to_path_buf);
+            Some((html, child_dir))
+        })
+        .unwrap_or_else(|| (EMPTY_FRAME_DOCUMENT.to_owned(), test_dir.to_path_buf()))
 }
 
-/// Fires each new frame's `load` event and refreshes the prelude's frame view.
-fn finish_frame_navigation(window: &mut WindowProxy, loaded: &[ae_base::NodeSlot]) {
+/// Runs each new frame document's scripts, then fires the frame's `load` event
+/// and refreshes the prelude's frame view.
+///
+/// Spec: WHATWG HTML §4.8.5: a frame's document executes its classic scripts
+/// before the frame's `load` event fires. The scripts run through the
+/// prelude's frame scope (`__wpt.runFrameScripts`), so `window`, `document`,
+/// and `self` resolve to the frame's own view and nested document, and the
+/// declarations they make appear on `contentWindow` rather than on the parent
+/// global. A script failure is the child page's own error (real pages report
+/// it to the child's console); the parent's rows are unaffected.
+fn finish_frame_navigation(window: &mut WindowProxy, loaded: &[LoadedFrame]) {
     if loaded.is_empty() {
         return;
     }
@@ -2198,9 +2276,72 @@ fn finish_frame_navigation(window: &mut WindowProxy, loaded: &[ae_base::NodeSlot
     // its `contentWindow`, so the window object must already carry `eval` and the
     // intrinsics by then.
     let _ = evaluate(window, "__wpt.syncFrames()");
-    for slot in loaded {
-        let _ = window.fire_element_load(*slot);
+    let ordinals: Vec<Option<usize>> = {
+        let Some(document) = window.document() else {
+            return;
+        };
+        loaded
+            .iter()
+            .map(|frame| frame_ordinal(&document, frame.slot))
+            .collect()
+    };
+    for (frame, ordinal) in loaded.iter().zip(ordinals) {
+        if let Some(ordinal) = ordinal {
+            if !frame.scripts.is_empty() {
+                let entries = frame
+                    .scripts
+                    .iter()
+                    .map(|(label, source)| {
+                        format!(
+                            "{{label:{},source:{}}}",
+                            js_string_literal(label),
+                            js_string_literal(source)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let call = format!("__wpt.runFrameScripts({ordinal},[{entries}])");
+                let _ = evaluate(window, &call);
+            }
+            // The child body's `onload` content attribute runs in the frame's
+            // scope once its scripts have (WHATWG HTML §8.1.8.1).
+            let _ = evaluate(window, &format!("__wpt.runFrameBodyLoad({ordinal})"));
+        }
+        let _ = window.fire_element_load(frame.slot);
     }
+}
+
+/// The position of `slot` among the parent document's `iframe`/`object`/`embed`
+/// elements in tree order, matching the order the prelude's
+/// `document.querySelectorAll("iframe, object, embed")` yields (the light tree:
+/// `querySelectorAll` does not pierce shadow roots).
+fn frame_ordinal(document: &ae_dom::Document, slot: ae_base::NodeSlot) -> Option<usize> {
+    let mut ordinal = 0usize;
+    let mut stack = vec![document.root()];
+    while let Some(node) = stack.pop() {
+        if document.node_type(node).ok() == Some(1)
+            && matches!(
+                document.element_local_name(node).ok()?,
+                "iframe" | "object" | "embed"
+            )
+        {
+            if node == slot {
+                return Some(ordinal);
+            }
+            ordinal += 1;
+        }
+        // Push children in reverse so the stack pops them in document order.
+        let mut children = Vec::new();
+        let mut child = document.first_child(node).ok().flatten();
+        while let Some(next) = child {
+            children.push(next);
+            child = document.next_sibling(next).ok().flatten();
+        }
+        while let Some(next) = children.pop() {
+            stack.push(next);
+        }
+    }
+    None
 }
 
 /// Fires a `load` event on the window after the test scripts run (WHATWG HTML

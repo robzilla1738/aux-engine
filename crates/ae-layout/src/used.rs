@@ -1837,7 +1837,7 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         ("font-variation-settings", &["normal"]),
         (
             "text-transform",
-            &["none", "capitalize", "uppercase", "lowercase"],
+            &["none", "capitalize", "uppercase", "lowercase", "full-width"],
         ),
         ("hanging-punctuation", &["none"]),
         (
@@ -2131,11 +2131,11 @@ fn line_height_of(
     }))
 }
 
-/// Parses the case-changing `text-transform` keywords.
+/// Parses the single-keyword `text-transform` transformations.
 ///
 /// Spec: CSS Text 3 §2.1. `full-width` and `full-size-kana` are additional
-/// transformations, not case mappings, and remain unsupported here rather than
-/// being silently dropped.
+/// transformations, not case mappings; `full-size-kana` and multi-keyword
+/// combinations remain unsupported here rather than being silently dropped.
 fn text_transform_of(style: &ComputedStyle) -> Result<Option<CaseTransform>, LayoutError> {
     let value = keyword_or(style, "text-transform", "none")?;
     match value.as_str() {
@@ -2143,6 +2143,7 @@ fn text_transform_of(style: &ComputedStyle) -> Result<Option<CaseTransform>, Lay
         "capitalize" => Ok(Some(CaseTransform::Capitalize)),
         "uppercase" => Ok(Some(CaseTransform::Uppercase)),
         "lowercase" => Ok(Some(CaseTransform::Lowercase)),
+        "full-width" => Ok(Some(CaseTransform::FullWidth)),
         other => Err(LayoutError::unsupported("text-transform", other)),
     }
 }

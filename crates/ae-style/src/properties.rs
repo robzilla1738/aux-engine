@@ -603,8 +603,17 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             Keywords(&["left", "right", "center", "justify", "start", "end", "auto"]),
             full,
         ),
+        // Spec: CSS Text 3 §2.1 — `none | [capitalize | uppercase | lowercase ] ||
+        // full-width || full-size-kana | math-auto`.
         "text-transform" => (
-            Keywords(&["none", "capitalize", "uppercase", "lowercase"]),
+            Grammar::Combination {
+                alone: &["none", "math-auto"],
+                groups: &[
+                    &["capitalize", "uppercase", "lowercase"],
+                    &["full-width"],
+                    &["full-size-kana"],
+                ],
+            },
             full,
         ),
         "text-decoration-line" => (

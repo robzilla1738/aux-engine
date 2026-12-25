@@ -208,3 +208,90 @@ fn a_very_long_line_is_the_same_from_every_tile() -> Result<(), RasterError> {
     }
     Ok(())
 }
+
+/// Spec: CSS Text Decoration 4 §2.2. A double line is two separated strokes;
+/// transformed bounds and culling must include both, including overlines.
+#[test]
+fn double_decoration_bounds_and_culling_cover_both_strokes() -> Result<(), RasterError> {
+    let color = LinearColor::new(0.1, 0.4, 0.8, 1.0)?;
+    let transform = AffineTransform {
+        a: 1.2,
+        b: 1.6,
+        c: -1.6,
+        d: 1.2,
+        e: 12.0,
+        f: 18.0,
+    };
+    for above in [false, true] {
+        let stroke = LineStroke {
+            position: LinePosition::At(4.0),
+            thickness: 4.0,
+            style: LineStyle::Double,
+            color,
+            above,
+        };
+        let set = LineSet::new([stroke])?;
+        let span = LineSpan {
+            x0: 2.0,
+            x1: 26.0,
+            origin: 30.0,
+            transform,
+            vertical: false,
+            offset: (0.0, 0.0),
+        };
+        let Some(bounds) = set.bounds(&span) else {
+            return Err(RasterError::Validation(
+                "double line has no bounds".to_owned(),
+            ));
+        };
+        let first = transform.transform_rect_bounds(Rect {
+            x0: 2.0,
+            x1: 26.0,
+            y0: 34.0,
+            y1: 38.0,
+        });
+        let step = if above { -5.0 } else { 5.0 };
+        let second_local = Rect {
+            x0: 2.0,
+            x1: 26.0,
+            y0: 34.0 + step,
+            y1: 38.0 + step,
+        };
+        let second = transform.transform_rect_bounds(second_local);
+        let expected = Rect {
+            x0: first.x0.min(second.x0),
+            y0: first.y0.min(second.y0),
+            x1: first.x1.max(second.x1),
+            y1: first.y1.max(second.y1),
+        };
+        let close = |a: f32, b: f32| (a - b).abs() <= 0.01;
+        assert!(
+            close(bounds.x0, expected.x0)
+                && close(bounds.y0, expected.y0)
+                && close(bounds.x1, expected.x1)
+                && close(bounds.y1, expected.y1),
+            "above={above}: bounds {bounds:?} != expected {expected:?}"
+        );
+
+        // Culling with a viewport that only reaches the second stroke must
+        // still draw the line (and its geometry still carries both strokes).
+        let visible = Rect {
+            x0: second.x0 - 0.25,
+            y0: second.y0 - 0.25,
+            x1: second.x0 + 0.25,
+            y1: second.y0 + 0.25,
+        };
+        let mut calls = 0_usize;
+        let mut paths = Vec::new();
+        set.draw(&span, None, visible, |geometry, _| {
+            calls += 1;
+            if let LineGeometry::Paths(parts) = geometry {
+                paths = parts.clone();
+            }
+            Ok::<(), RasterError>(())
+        })?;
+        assert_eq!(calls, 1, "second stroke was culled: above={above}");
+        assert_eq!(paths.len(), 2, "both strokes keep geometry");
+    }
+    Ok(())
+}

@@ -577,6 +577,19 @@ impl Frame {
                     .map(Rect::pixel_snap)
                     .reduce(union)?
             }
+            LineStyle::Double => {
+                // Rotated or skewed strokes are quads rather than device
+                // rectangles; both separated strokes still reach `visible`.
+                if local.x1 <= local.x0 {
+                    return None;
+                }
+                Self::strokes(shape, local)
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part.x1 > part.x0 && part.y1 > part.y0)
+                    .map(|part| self.moved(self.transform.transform_rect_bounds(part)))
+                    .reduce(union)?
+            }
             LineStyle::Dotted | LineStyle::Dashed if !self.quads => {
                 let (device, ..) = self.dash_line(local, 1.0);
                 if device.x1 <= device.x0 {
@@ -587,7 +600,7 @@ impl Frame {
                 bounds.x1 += 1.0;
                 bounds
             }
-            LineStyle::Solid | LineStyle::Double | LineStyle::Dotted | LineStyle::Dashed => {
+            LineStyle::Solid | LineStyle::Dotted | LineStyle::Dashed => {
                 if local.x1 <= local.x0 {
                     return None;
                 }

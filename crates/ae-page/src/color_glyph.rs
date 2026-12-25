@@ -193,7 +193,9 @@ pub(crate) fn lower_color_glyph(
     let scale = transform.a.hypot(transform.b).max(1.0e-6);
 
     // 1. OpenType SVG glyph (uses the engine's existing SVG layout + rasterizer).
-    if let Some((rect, image)) = svg_glyph(face, glyph_id, size_px * scale, origin, fg_srgba)? {
+    if let Some((rect, image)) =
+        svg_glyph(face, glyph_id, size_px * scale, origin, fg_srgba, palette)?
+    {
         out.push(DisplayCommand::Image {
             rect,
             image: Arc::new(image),
@@ -254,6 +256,7 @@ fn svg_glyph(
     em_px: f32,
     origin: Point,
     current_color: [u8; 4],
+    palette: &FontPaletteSelection,
 ) -> Result<Option<(Rect, Image)>, PaintError> {
     let Ok(Some(document)) = face.resolve_svg_glyph_with(glyph_id, |gz| {
         ae_codec::inflate_gzip(gz, MAX_SVG_BYTES).map_err(|_| ae_text::TextError::InvalidFont)
@@ -279,12 +282,14 @@ fn svg_glyph(
     };
     let [red, green, blue, alpha] = current_color;
     let color = Rgba::from_u8(red, green, blue, alpha);
+    let palette_colors = ae_text::resolve_palette_colors(&face.color_palettes(), palette);
     let Some(draws) = svg_glyph_draws(
         document.as_bytes(),
         glyph_id,
         face.units_per_em(),
         region,
         color,
+        &palette_colors,
     ) else {
         return Ok(None);
     };
@@ -482,6 +487,41 @@ fn push_clip_path(
     clip_stack.push(path);
 }
 
+/// Applies an OpenType COLR `Extend` mode to a gradient's stops.
+///
+/// Spec: OpenType `COLR` v1 — `Pad` holds the endpoint colors, `Repeat`
+/// repeats the stop interval, and `Reflect` alternates it forward and
+/// backward. Both repeating modes are expressed as one repeating stop period;
+/// `Reflect` doubles the stops with mirrored offsets.
+fn extend_stops(
+    stops: Vec<ae_raster::GradientStop>,
+    extend: ColorExtend,
+) -> (Vec<ae_raster::GradientStop>, bool) {
+    match extend {
+        ColorExtend::Pad => (stops, false),
+        ColorExtend::Repeat => (stops, true),
+        ColorExtend::Reflect => {
+            let Some(last) = stops.last().map(|stop| stop.offset) else {
+                return (stops, false);
+            };
+            let Some(first) = stops.first().map(|stop| stop.offset) else {
+                return (stops, false);
+            };
+            if stops.len() < 2 || last <= first {
+                return (stops, false);
+            }
+            let mut mirrored = stops.clone();
+            for stop in stops.iter().rev().skip(1) {
+                mirrored.push(ae_raster::GradientStop {
+                    offset: 2.0 * last - stop.offset,
+                    color: stop.color,
+                });
+            }
+            (mirrored, true)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_colr_linear(
     path: &Path,
@@ -502,6 +542,7 @@ fn push_colr_linear(
         y: narrow(p1[1]),
     });
     if let Some(raster_stops) = convert_stops(stops) {
+        let (raster_stops, repeating) = extend_stops(raster_stops, extend);
         out.push(DisplayCommand::FillGradient {
             path: path.clone(),
             fill_rule: FillRule::NonZero,
@@ -512,7 +553,7 @@ fn push_colr_linear(
                 y1: b.y,
             },
             stops: raster_stops,
-            repeating: extend == ColorExtend::Repeat,
+            repeating,
             space: GradientSpace::Srgb,
             clip,
         });
@@ -531,12 +572,13 @@ fn push_colr_radial(
     out: &mut Vec<DisplayCommand>,
 ) {
     if let Some(raster_stops) = convert_stops(stops) {
+        let (raster_stops, repeating) = extend_stops(raster_stops, extend);
         out.push(DisplayCommand::FillGradient {
             path: path.clone(),
             fill_rule: FillRule::NonZero,
             kind: radial_kind(tx, centers, radii),
             stops: raster_stops,
-            repeating: extend == ColorExtend::Repeat,
+            repeating,
             space: GradientSpace::Srgb,
             clip,
         });
@@ -584,6 +626,7 @@ fn push_colr_sweep(
         y: narrow(center[1]),
     });
     if let Some(raster_stops) = convert_stops(stops) {
+        let (raster_stops, repeating) = extend_stops(raster_stops, extend);
         out.push(DisplayCommand::FillGradient {
             path: path.clone(),
             fill_rule: FillRule::NonZero,
@@ -593,7 +636,7 @@ fn push_colr_sweep(
                 angle_rad: narrow(start_angle_deg.to_radians()),
             },
             stops: raster_stops,
-            repeating: extend == ColorExtend::Repeat,
+            repeating,
             space: GradientSpace::Srgb,
             clip,
         });
@@ -1159,6 +1202,54 @@ mod colr_tests {
                 "{mode:?}"
             );
         }
+        Ok(())
+    }
+
+    /// Spec: OpenType `COLR` `PaintLinearGradient` `Extend::Reflect` — past
+    /// the end of the color line the colors mirror back instead of holding the
+    /// last stop.
+    #[test]
+    fn colr_reflect_extend_mirrors_the_color_line() -> TestResult {
+        let gradient = Command::FillLinearGradient {
+            p0: [20.0, 0.0],
+            p1: [40.0, 0.0],
+            stops: vec![
+                ResolvedColorStop {
+                    offset: 0.0,
+                    rgba: RED,
+                },
+                ResolvedColorStop {
+                    offset: 1.0,
+                    rgba: BLUE,
+                },
+            ],
+            extend: ColorExtend::Reflect,
+        };
+        let commands = [
+            Command::PushClipRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 80.0,
+                y1: 1.0,
+            },
+            gradient,
+            Command::PopClip,
+        ];
+        let [before, inner_before, inner_after, after] =
+            paint(&commands, [(0, 0), (15, 0), (24, 0), (39, 0)])?;
+        assert!(
+            before[2] > 200 && before[0] < 55,
+            "reflect mirrors the last stop before p0: {before:?}"
+        );
+        assert_eq!(inner_before, inner_after, "colors mirror around p0");
+        assert!(
+            inner_before[0] > inner_before[2] && inner_before[2] > 0 && inner_before[0] < 255,
+            "mirrored interior is the interpolated color: {inner_before:?}"
+        );
+        assert!(
+            after[2] > 200 && after[0] < 55,
+            "reflect mirrors the last stop past p1: {after:?}"
+        );
         Ok(())
     }
 

@@ -373,6 +373,18 @@ impl<'gc> Interp<'gc> {
         &mut self,
         values: &[String],
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        let units: Vec<Vec<u16>> = values
+            .iter()
+            .map(|value| value.encode_utf16().collect())
+            .collect();
+        self.collections_string_list_units(&units)
+    }
+
+    /// [`Self::collections_string_list`] from exact code units.
+    pub(crate) fn collections_string_list_units(
+        &mut self,
+        values: &[Vec<u16>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let proto = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_STRING_LIST_PROTO_ROOT)
@@ -380,7 +392,7 @@ impl<'gc> Interp<'gc> {
         let items = self.new_array()?;
         let mut strings = Vec::with_capacity(values.len());
         for (index, text) in values.iter().enumerate() {
-            let string = self.new_string(text)?;
+            let string = self.new_string_units(text)?;
             self.set_str(items, &index.to_string(), string, false)?;
             strings.push(string);
         }

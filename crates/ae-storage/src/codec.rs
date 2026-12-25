@@ -8,10 +8,6 @@ use ae_storage_kv::{Bound, KeyRange, Scan};
 
 use crate::error::StorageError;
 
-pub(crate) const TAG_DATABASE: u8 = 1;
-pub(crate) const TAG_STORE: u8 = 2;
-pub(crate) const TAG_RECORD: u8 = 3;
-pub(crate) const TAG_INDEX: u8 = 4;
 pub(crate) const TAG_OPFS: u8 = 5;
 pub(crate) const TAG_CACHE: u8 = 6;
 pub(crate) const TAG_WEB_STORAGE: u8 = 7;
@@ -74,7 +70,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.as_bytes().contains(&0)
 }
 
-fn push_part(out: &mut Vec<u8>, part: &[u8]) {
+pub(crate) fn push_part(out: &mut Vec<u8>, part: &[u8]) {
     for &byte in part {
         if byte == 0 {
             out.extend_from_slice(&[0, 0xFF]);
@@ -85,7 +81,7 @@ fn push_part(out: &mut Vec<u8>, part: &[u8]) {
     out.extend_from_slice(&[0, 0]);
 }
 
-fn read_part(input: &[u8]) -> Option<(Vec<u8>, usize)> {
+pub(crate) fn read_part(input: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut out = Vec::new();
     let mut index = 0;
     while index < input.len() {
@@ -108,7 +104,7 @@ fn read_part(input: &[u8]) -> Option<(Vec<u8>, usize)> {
     None
 }
 
-fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut upper = prefix.to_vec();
     while let Some(last) = upper.pop() {
         if let Some(next) = last.checked_add(1) {

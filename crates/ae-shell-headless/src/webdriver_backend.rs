@@ -8,15 +8,18 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ae_devtools::webdriver::{
     CookieRecord, ElementRect, WebDriverBackend, WebDriverError, WebDriverServerState, WindowRect,
     server::serve_blocking,
 };
 use ae_embed::Embed;
+use ae_embed::sdk::{Engine, EngineConfig, PartitionSpec, StoragePartition};
 use ae_page::load::net_loader::{fetch_document, fetch_script};
 use ae_page::render::{RenderOptions, render_html};
 
@@ -29,7 +32,12 @@ enum Cmd {
     Forward(Sender<Result<(), WebDriverError>>),
     Refresh(Sender<Result<(), WebDriverError>>),
     ExecuteScript(String, String, Sender<Result<String, WebDriverError>>),
-    ExecuteAsyncScript(String, String, Sender<Result<String, WebDriverError>>),
+    ExecuteAsyncScript(
+        String,
+        String,
+        Option<u64>,
+        Sender<Result<String, WebDriverError>>,
+    ),
     FindElement(
         String,
         String,
@@ -91,6 +99,16 @@ impl HeadlessWebDriverBackend {
     /// # Errors
     /// Returns [`WebDriverError`] when the worker thread or embedded session fails to start.
     pub fn spawn() -> Result<Self, WebDriverError> {
+        Self::spawn_in(None)
+    }
+
+    /// Spawns a session whose storage persists under `profile_dir`; `None`
+    /// keeps it in memory for the life of the session.
+    ///
+    /// # Errors
+    /// Returns [`WebDriverError`] when the worker thread, the storage
+    /// partition, or the embedded session fails to start.
+    pub fn spawn_in(profile_dir: Option<PathBuf>) -> Result<Self, WebDriverError> {
         let (tx, rx) = mpsc::channel::<Cmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), WebDriverError>>();
         let join = thread::Builder::new()
@@ -98,7 +116,7 @@ impl HeadlessWebDriverBackend {
             .stack_size(ae_base::stack::PAGE_THREAD_BYTES)
             .spawn(move || {
                 ae_base::stack::declare_thread(ae_base::stack::PAGE_THREAD_BYTES);
-                match SessionWorker::new() {
+                match SessionWorker::new(profile_dir) {
                     Ok(mut worker) => {
                         let _ = ready_tx.send(Ok(()));
                         worker.run(rx);
@@ -177,9 +195,11 @@ impl WebDriverBackend for HeadlessWebDriverBackend {
         &mut self,
         script: &str,
         args_json: &str,
-        _timeout_ms: Option<u64>,
+        timeout_ms: Option<u64>,
     ) -> Result<String, WebDriverError> {
-        self.call(|r| Cmd::ExecuteAsyncScript(script.to_owned(), args_json.to_owned(), r))?
+        self.call(|r| {
+            Cmd::ExecuteAsyncScript(script.to_owned(), args_json.to_owned(), timeout_ms, r)
+        })?
     }
     fn find_element(
         &mut self,
@@ -281,6 +301,10 @@ impl WebDriverBackend for HeadlessWebDriverBackend {
 
 struct SessionWorker {
     embed: Embed,
+    /// The session's storage, shared by every document it loads.
+    partition: StoragePartition,
+    started_at: Instant,
+    next_async_id: u64,
     url: String,
     html: String,
     history: Vec<String>,
@@ -292,11 +316,20 @@ struct SessionWorker {
 }
 
 impl SessionWorker {
-    fn new() -> Result<Self, WebDriverError> {
-        let embed =
-            Embed::empty().map_err(|e| WebDriverError::session_not_created(e.to_string()))?;
+    fn new(profile_dir: Option<PathBuf>) -> Result<Self, WebDriverError> {
+        let spec = match profile_dir {
+            Some(dir) => PartitionSpec::persistent_at("webdriver", dir),
+            None => PartitionSpec::ephemeral("webdriver"),
+        };
+        let partition = Engine::new(EngineConfig::default())
+            .and_then(|mut engine| engine.open_partition(spec))
+            .map_err(|e| WebDriverError::session_not_created(e.to_string()))?;
+        let embed = new_document(&partition)?;
         Ok(Self {
             embed,
+            partition,
+            started_at: Instant::now(),
+            next_async_id: 1,
             url: "about:blank".to_owned(),
             html: String::new(),
             history: vec!["about:blank".to_owned()],
@@ -359,8 +392,8 @@ impl SessionWorker {
                 Cmd::ExecuteScript(script, args_json, r) => {
                     let _ = r.send(self.execute_script(&script, &args_json));
                 }
-                Cmd::ExecuteAsyncScript(script, args_json, r) => {
-                    let _ = r.send(self.execute_async_script(&script, &args_json));
+                Cmd::ExecuteAsyncScript(script, args_json, timeout_ms, r) => {
+                    let _ = r.send(self.execute_async_script(&script, &args_json, timeout_ms));
                 }
                 Cmd::FindElement(using, value, root, r) => {
                     let _ = r.send(
@@ -552,9 +585,11 @@ impl SessionWorker {
             )));
         };
 
-        self.embed =
-            Embed::empty().map_err(|e| WebDriverError::session_not_created(e.to_string()))?;
+        // The old document goes first: its connections close before the new
+        // one opens.
+        self.embed = new_document(&self.partition)?;
         self.elements.clear();
+        self.started_at = Instant::now();
         if final_url != "about:blank" && !final_url.starts_with("data:") {
             let _ = self.embed.set_url_base(&final_url);
         }
@@ -583,17 +618,79 @@ impl SessionWorker {
             .map_err(|e| WebDriverError::javascript_error(e.to_string()))
     }
 
+    fn elapsed_ms(&self) -> i64 {
+        i64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(i64::MAX)
+    }
+
     fn execute_async_script(
         &mut self,
         script: &str,
         args_json: &str,
+        timeout_ms: Option<u64>,
     ) -> Result<String, WebDriverError> {
-        let wrapped = format!(
-            "(function(){{ var __done = undefined; var __cb = function(v){{ __done = v; }}; var __args = ({args_json}).slice(); __args.push(__cb); (function(){{ {script}\n }}).apply(null, __args); return __done === undefined ? 'null' : JSON.stringify(__done); }})()"
+        // Bring timer queue clock up to real elapsed time before script schedules timers.
+        let _ = self.embed.tick_detailed(self.elapsed_ms());
+        let slot = format!("__aux_wd_async_{}", self.next_async_id);
+        self.next_async_id = self.next_async_id.saturating_add(1);
+        let slot_lit = js_str_literal(&slot);
+        let setup = format!(
+            "(function(){{ var __st = {{ done: false, value: undefined }}; globalThis[{slot_lit}] = __st; var __cb = function(v){{ if (!__st.done) {{ __st.done = true; __st.value = v; }} }}; var __args = ({args_json}).slice(); __args.push(__cb); (function(){{ {script}\n }}).apply(null, __args); return 'ok'; }})()"
         );
-        self.embed
-            .eval_js(&wrapped)
-            .map_err(|e| WebDriverError::javascript_error(e.to_string()))
+        if let Err(err) = self.embed.eval_js(&setup) {
+            let _ = self
+                .embed
+                .eval_js(&format!("delete globalThis[{slot_lit}];"));
+            return Err(WebDriverError::javascript_error(err.to_string()));
+        }
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let check_done =
+            format!("(function(s){{ return s && s.done ? '1' : '0'; }})(globalThis[{slot_lit}])");
+        let take_value = format!(
+            "(function(s){{ delete globalThis[{slot_lit}]; return (!s || s.value === undefined) ? 'null' : JSON.stringify(s.value); }})(globalThis[{slot_lit}])"
+        );
+        loop {
+            match self.eval_str(&check_done) {
+                Ok(flag) if flag.trim() == "1" => return self.eval_str(&take_value),
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = self
+                        .embed
+                        .eval_js(&format!("delete globalThis[{slot_lit}];"));
+                    return Err(err);
+                }
+            }
+            if let Some(end) = deadline
+                && Instant::now() >= end
+            {
+                let _ = self
+                    .embed
+                    .eval_js(&format!("delete globalThis[{slot_lit}];"));
+                return Err(WebDriverError::new(
+                    500,
+                    "script timeout",
+                    format!("async script timed out after {}ms", timeout_ms.unwrap_or(0)),
+                ));
+            }
+            let report = match self.embed.tick_detailed(self.elapsed_ms()) {
+                Ok(report) => report,
+                Err(err) => {
+                    let _ = self
+                        .embed
+                        .eval_js(&format!("delete globalThis[{slot_lit}];"));
+                    return Err(WebDriverError::javascript_error(err.to_string()));
+                }
+            };
+            if report.ran_callbacks {
+                continue;
+            }
+            let sleep_for = deadline.map_or(Duration::from_millis(5), |end| {
+                end.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(5))
+            });
+            if !sleep_for.is_zero() {
+                thread::sleep(sleep_for);
+            }
+        }
     }
 
     fn find_elements(
@@ -747,6 +844,13 @@ impl SessionWorker {
     }
 }
 
+fn new_document(partition: &StoragePartition) -> Result<Embed, WebDriverError> {
+    let mut embed =
+        Embed::empty().map_err(|e| WebDriverError::session_not_created(e.to_string()))?;
+    embed.set_storage_runtime(partition.storage_runtime().clone());
+    Ok(embed)
+}
+
 fn path_resolver_js(path: &[usize]) -> String {
     let items = path
         .iter()
@@ -833,6 +937,7 @@ pub fn run_webdriver_cli(
     use std::io::Write as _;
     let mut host = "127.0.0.1".to_owned();
     let mut port: u16 = 4444;
+    let mut profile_dir: Option<PathBuf> = None;
     let mut iter = args.into_iter();
     while let Some(raw) = iter.next() {
         let arg = raw
@@ -856,6 +961,12 @@ pub fn run_webdriver_cli(
                     .parse::<u16>()
                     .map_err(|_| format!("invalid --port {raw_port}"))?;
             }
+            "--profile-dir" => {
+                profile_dir = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| "--profile-dir needs a value".to_owned())?,
+                ));
+            }
             other => return Err(format!("unknown webdriver flag {other}")),
         }
     }
@@ -863,8 +974,8 @@ pub fn run_webdriver_cli(
         .parse()
         .map_err(|e| format!("invalid bind address {host}:{port}: {e}"))?;
     let state = WebDriverServerState::new(
-        Box::new(|| {
-            let backend = HeadlessWebDriverBackend::spawn()?;
+        Box::new(move || {
+            let backend = HeadlessWebDriverBackend::spawn_in(profile_dir.clone())?;
             Ok(Box::new(backend))
         }),
         browser_name,

@@ -40,11 +40,6 @@ pub enum StorageError {
     InvalidMode,
     /// An `IndexedDB` cursor advance count was zero.
     InvalidAdvance,
-    /// A versionchange or delete request is blocked by open connections.
-    UpgradeBlocked {
-        /// Connections still open on the database.
-        open: u32,
-    },
     /// The storage manager does not know that origin.
     UnknownOrigin,
     /// An `IndexedDB` version was 0.
@@ -112,12 +107,6 @@ impl fmt::Display for StorageError {
             }
             Self::InvalidAdvance => {
                 formatter.write_str("IndexedDB cursor advance count must be positive")
-            }
-            Self::UpgradeBlocked { open } => {
-                write!(
-                    formatter,
-                    "IndexedDB upgrade is blocked by {open} open connection(s)"
-                )
             }
             Self::UnknownOrigin => formatter.write_str("unknown storage origin"),
             Self::InvalidVersion => formatter.write_str("IndexedDB version must be at least 1"),

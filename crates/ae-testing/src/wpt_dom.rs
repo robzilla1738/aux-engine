@@ -1211,7 +1211,11 @@ pub fn run_wptserve(options: &WptServeRunOptions) -> Result<RunReport, WptDomErr
         ));
         return Ok(single_file_report(options.url.clone(), result));
     }
-    if let Err(error) = window.set_url_base(&final_url.href()) {
+    if let Err(error) = window
+        .set_url_base(&final_url.href())
+        .map_err(|error| error.to_string())
+        .and_then(|()| install_storage(&mut window, &final_url.href()))
+    {
         result.subtests.push(harness_row(
             "<realm>",
             SubtestStatus::Error,
@@ -1830,6 +1834,22 @@ fn load_document(window: &mut WindowProxy, source: &str, result: &mut FileResult
     }
 }
 
+/// Gives the document its storage, as an embedder does: an empty ephemeral
+/// partition per test file, behind `localStorage` and `indexedDB`.
+fn install_storage(window: &mut WindowProxy, url: &str) -> Result<(), String> {
+    let storage = ae_runtime::WebStorageRuntime::in_memory(
+        ae_base::StoragePartitionId::new(1),
+        ae_runtime::DEFAULT_STORAGE_QUOTA,
+        ae_runtime::WEB_STORAGE_BOTTLE_QUOTA,
+    );
+    let context = storage
+        .create_top_level_context(url)
+        .map_err(|error| error.to_string())?;
+    window
+        .install_web_storage(&context)
+        .map_err(|error| error.to_string())
+}
+
 /// Give each test a document URL and serve static resources through the real
 /// Fetch bindings. Only regular files within the canonical corpus are readable.
 fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> Result<(), String> {
@@ -1851,6 +1871,7 @@ fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> R
     window
         .set_url_base(&base.href())
         .map_err(|e| e.to_string())?;
+    install_storage(window, &base.href())?;
     let root = root.to_path_buf();
     window.set_fetch_handler(move |request| {
         let url = ae_url::Url::parse(&request.url).map_err(|e| e.to_string())?;

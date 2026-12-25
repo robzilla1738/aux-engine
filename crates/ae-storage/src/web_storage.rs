@@ -254,22 +254,47 @@ impl StorageTx {
             }
             let encoded_value =
                 encode_record_value(existing.as_ref().map_or(0, |(ordinal, _)| *ordinal), value);
-            if let Some(quota) = area_quota {
-                let used = web_storage_usage(tx, area)?;
-                let projected = projected_usage_after_set(
-                    tx,
-                    area,
-                    used,
-                    &record_key,
-                    existing_raw.as_deref(),
-                    encoded_value.len(),
-                )?;
-                if projected > quota {
-                    return Err(StorageError::QuotaExceeded {
-                        used: projected,
-                        quota,
-                    });
-                }
+            let usage_key = usage_key(area);
+            let usage_len = contribution(&usage_key, 8)?;
+            let meta_key = meta_key(area);
+            let old_meta_contrib = tx
+                .get(&meta_key)
+                .as_deref()
+                .map_or(Ok(0), |bytes| contribution(&meta_key, bytes.len()))?;
+            let (old_total, usage_present) = current_usage(tx, area)?;
+            let old_base = if usage_present {
+                old_total
+                    .checked_sub(usage_len)
+                    .ok_or(StorageError::Corrupt)?
+            } else {
+                old_total
+            };
+            let old_record = match &existing_raw {
+                Some(bytes) => contribution(&record_key, bytes.len())?,
+                None => 0,
+            };
+            let new_record = contribution(&record_key, encoded_value.len())?;
+            let new_meta_contrib = if existing.is_some() {
+                old_meta_contrib
+            } else {
+                contribution(&meta_key, 8)?
+            };
+            let new_base = old_base
+                .checked_sub(old_record)
+                .and_then(|base| base.checked_add(new_record))
+                .and_then(|base| base.checked_sub(old_meta_contrib))
+                .and_then(|base| base.checked_add(new_meta_contrib))
+                .ok_or(StorageError::TooLarge)?;
+            let projected = new_base
+                .checked_add(usage_len)
+                .ok_or(StorageError::TooLarge)?;
+            if let Some(quota) = area_quota
+                && projected > quota
+            {
+                return Err(StorageError::QuotaExceeded {
+                    used: projected,
+                    quota,
+                });
             }
             let (ordinal, result) = if let Some((ordinal, _)) = existing {
                 (ordinal, WebStorageSet::Updated)
@@ -284,6 +309,7 @@ impl StorageTx {
             };
             let encoded_value = encode_record_value(ordinal, value);
             tx.insert(&record_key, &encoded_value)?;
+            tx.insert(&usage_key, &projected.to_be_bytes())?;
             Ok(result)
         })
     }
@@ -297,7 +323,31 @@ impl StorageTx {
         area: &WebStorageArea,
         key: &[u16],
     ) -> Result<bool, StorageError> {
-        self.mutate(|tx| Ok(tx.remove(&record_key(area, key))?))
+        self.mutate(|tx| {
+            let record_key = record_key(area, key);
+            let Some(old_raw) = tx.get(&record_key) else {
+                return Ok(false);
+            };
+            let usage_key = usage_key(area);
+            let usage_len = contribution(&usage_key, 8)?;
+            let (old_total, usage_present) = current_usage(tx, area)?;
+            let old_base = if usage_present {
+                old_total
+                    .checked_sub(usage_len)
+                    .ok_or(StorageError::Corrupt)?
+            } else {
+                old_total
+            };
+            let new_base = old_base
+                .checked_sub(contribution(&record_key, old_raw.len())?)
+                .ok_or(StorageError::Corrupt)?;
+            let total = new_base
+                .checked_add(usage_len)
+                .ok_or(StorageError::TooLarge)?;
+            tx.remove(&record_key)?;
+            tx.insert(&usage_key, &total.to_be_bytes())?;
+            Ok(true)
+        })
     }
 
     /// Removes every key in `area` (`Storage.clear`). Returns the number removed.
@@ -310,11 +360,24 @@ impl StorageTx {
     pub fn web_storage_clear(&mut self, area: &WebStorageArea) -> Result<usize, StorageError> {
         self.mutate(|tx| {
             let entries = raw_entries(tx, area);
+            let usage_key = usage_key(area);
+            let had_usage = tx.get(&usage_key).is_some();
             let mut removed = 0usize;
             for (key, _) in entries {
                 if tx.remove(&key)? {
                     removed = removed.checked_add(1).ok_or(StorageError::TooLarge)?;
                 }
+            }
+            if removed > 0 || had_usage {
+                let meta_key = meta_key(area);
+                let meta_contrib = tx
+                    .get(&meta_key)
+                    .as_deref()
+                    .map_or(Ok(0), |bytes| contribution(&meta_key, bytes.len()))?;
+                let total = meta_contrib
+                    .checked_add(contribution(&usage_key, 8)?)
+                    .ok_or(StorageError::TooLarge)?;
+                tx.insert(&usage_key, &total.to_be_bytes())?;
             }
             Ok(removed)
         })
@@ -339,6 +402,9 @@ impl StorageTx {
         self.mutate(|tx| {
             let source_entries = raw_entries(tx, source);
             let source_order = tx.get(&meta_key(source));
+            let target_usage_key = usage_key(target);
+            let had_usage = tx.get(&target_usage_key).is_some();
+            let removed = raw_entries(tx, target).len();
             for (key, _) in raw_entries(tx, target) {
                 tx.remove(&key)?;
             }
@@ -351,6 +417,14 @@ impl StorageTx {
                 tx.insert(&meta_key(target), &order)?;
             } else {
                 tx.remove(&meta_key(target))?;
+            }
+            tx.remove(&target_usage_key)?;
+            if copied > 0 || removed > 0 || had_usage {
+                let base = scan_usage(tx, target)?;
+                let total = base
+                    .checked_add(contribution(&target_usage_key, 8)?)
+                    .ok_or(StorageError::TooLarge)?;
+                tx.insert(&target_usage_key, &total.to_be_bytes())?;
             }
             Ok(copied)
         })
@@ -448,6 +522,15 @@ fn web_storage_items(
 }
 
 fn web_storage_usage(read: &impl KvRead, area: &WebStorageArea) -> Result<u64, StorageError> {
+    if let Some(bytes) = read.load(&usage_key(area)) {
+        return decode_usage(&bytes);
+    }
+    scan_usage(read, area)
+}
+
+/// Sums the area's records and ordering metadata without the cached usage
+/// record. Used when a store predates the cache or it was not written yet.
+fn scan_usage(read: &impl KvRead, area: &WebStorageArea) -> Result<u64, StorageError> {
     let mut used = 0_u64;
     for (key, value) in raw_entries(read, area) {
         used = add_encoded_len(used, key.len())?;
@@ -461,48 +544,24 @@ fn web_storage_usage(read: &impl KvRead, area: &WebStorageArea) -> Result<u64, S
     Ok(used)
 }
 
-fn projected_usage_after_set(
-    tx: &Transaction,
-    area: &WebStorageArea,
-    used: u64,
-    record_key: &[u8],
-    existing_value: Option<&[u8]>,
-    new_value_len: usize,
-) -> Result<u64, StorageError> {
-    let record_key_len = u64::try_from(record_key.len()).map_err(|_| StorageError::TooLarge)?;
-    let new_value_len = u64::try_from(new_value_len).map_err(|_| StorageError::TooLarge)?;
-    let mut projected = used;
-    if let Some(existing_value) = existing_value {
-        let old_value_len =
-            u64::try_from(existing_value.len()).map_err(|_| StorageError::TooLarge)?;
-        let old_contribution = record_key_len
-            .checked_add(old_value_len)
-            .ok_or(StorageError::TooLarge)?;
-        projected = projected
-            .checked_sub(old_contribution)
-            .ok_or(StorageError::Corrupt)?;
+fn current_usage(tx: &Transaction, area: &WebStorageArea) -> Result<(u64, bool), StorageError> {
+    if let Some(bytes) = tx.get(&usage_key(area)) {
+        Ok((decode_usage(&bytes)?, true))
     } else {
-        let meta = meta_key(area);
-        let meta_key_len = u64::try_from(meta.len()).map_err(|_| StorageError::TooLarge)?;
-        if let Some(existing_meta) = tx.get(&meta) {
-            let meta_len =
-                u64::try_from(existing_meta.len()).map_err(|_| StorageError::TooLarge)?;
-            let old_contribution = meta_key_len
-                .checked_add(meta_len)
-                .ok_or(StorageError::TooLarge)?;
-            projected = projected
-                .checked_sub(old_contribution)
-                .ok_or(StorageError::Corrupt)?;
-        }
-        projected = projected
-            .checked_add(meta_key_len)
-            .and_then(|total| total.checked_add(8))
-            .ok_or(StorageError::TooLarge)?;
+        Ok((scan_usage(tx, area)?, false))
     }
-    projected
-        .checked_add(record_key_len)
-        .and_then(|total| total.checked_add(new_value_len))
-        .ok_or(StorageError::TooLarge)
+}
+
+fn contribution(key: &[u8], value_len: usize) -> Result<u64, StorageError> {
+    add_encoded_len(
+        u64::try_from(key.len()).map_err(|_| StorageError::TooLarge)?,
+        value_len,
+    )
+}
+
+fn decode_usage(bytes: &[u8]) -> Result<u64, StorageError> {
+    let bytes: [u8; 8] = bytes.try_into().map_err(|_| StorageError::Corrupt)?;
+    Ok(u64::from_be_bytes(bytes))
 }
 
 fn add_encoded_len(total: u64, len: usize) -> Result<u64, StorageError> {
@@ -562,6 +621,13 @@ fn meta_key(area: &WebStorageArea) -> Vec<u8> {
     key_with(
         TAG_WEB_STORAGE_META,
         &[&[area.kind.byte()], area.id.as_slice()],
+    )
+}
+
+fn usage_key(area: &WebStorageArea) -> Vec<u8> {
+    key_with(
+        TAG_WEB_STORAGE_META,
+        &[&[area.kind.byte()], area.id.as_slice(), b"usage"],
     )
 }
 
@@ -826,6 +892,37 @@ mod tests {
         assert_eq!(
             tx.web_storage_set_with_quota(&other, &units("key"), &[0x20], initial_usage)?,
             WebStorageSet::Added
+        );
+        Ok(())
+    }
+    #[test]
+    fn cached_usage_stays_equal_to_the_encoded_area_bytes() -> Result<(), StorageError> {
+        let mut partition = Partition::new(StoragePartitionId::new(1), 1_000_000);
+        let area = area()?;
+        let mut tx = partition.begin(TxMode::ReadWrite);
+        tx.web_storage_set_with_quota(&area, &units("a"), &units("one"), 1_000_000)?;
+        tx.web_storage_set_with_quota(&area, &units("b"), &units("two"), 1_000_000)?;
+        tx.web_storage_set_with_quota(&area, &units("a"), &units("changed"), 1_000_000)?;
+        assert_eq!(
+            tx.web_storage_usage(&area)?,
+            scan_usage(tx.read(), &area)? + contribution(&usage_key(&area), 8)?
+        );
+        tx.web_storage_remove(&area, &units("b"))?;
+        assert_eq!(
+            tx.web_storage_usage(&area)?,
+            scan_usage(tx.read(), &area)? + contribution(&usage_key(&area), 8)?
+        );
+        commit(&mut partition, tx)?;
+        let snapshot = partition.snapshot();
+        assert_eq!(
+            snapshot.web_storage_usage(&area)?,
+            scan_usage(snapshot.read(), &area)? + contribution(&usage_key(&area), 8)?
+        );
+        let mut tx = partition.begin(TxMode::ReadWrite);
+        tx.web_storage_clear(&area)?;
+        assert_eq!(
+            tx.web_storage_usage(&area)?,
+            scan_usage(tx.read(), &area)? + contribution(&usage_key(&area), 8)?
         );
         Ok(())
     }

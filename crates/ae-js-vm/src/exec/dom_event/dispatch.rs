@@ -2011,6 +2011,10 @@ impl<'gc> Interp<'gc> {
     /// choice `ae_dom::DispatchOutcome` makes for listener effects: an
     /// invocation is recorded, not rethrown into the dispatcher.
     pub(super) fn dom_record_listener_error(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        self.listener_errors += 1;
+        if self.is_stack_overflow_value(value) {
+            self.idb.cut = true;
+        }
         let _ = self.dom_report_error(value)?;
         Ok(())
     }

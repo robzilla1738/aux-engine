@@ -10,7 +10,7 @@
 
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,10 +20,12 @@ use ae_ipc_schema::{
     KernelToRenderer, NavId, PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, RendererToKernel, TaskId,
     ViewId,
 };
+use ae_storage::IdbLimits;
 use ae_url::Url;
 
 use crate::assign::{AgentClusterKey, IsolationMode};
 use crate::bulk::{MAX_QUEUED_ANSWER_BYTES, queued_charge};
+use crate::idb_broker::DatabaseBroker;
 use crate::inbound::InboundFrame;
 use crate::partition::PartitionRegistry;
 use crate::{KernelError, PoolBackend, RendererHandle, RendererPool};
@@ -269,6 +271,11 @@ impl SharedRenderer {
     pub(crate) fn send(&mut self, msg: &KernelToRenderer) -> Result<(), KernelError> {
         self.record_route(msg);
         self.handle.send(msg)
+    }
+
+    /// See [`RendererHandle::bind_document`].
+    pub(crate) fn bind_document(&self, view: ViewId, url: &str, top_url: &str) {
+        self.handle.bind_document(view, url, top_url);
     }
 
     /// Delivers a host-brokered `AEFB` font bundle over read-only sealed SHM (`R03`).
@@ -757,8 +764,17 @@ pub struct BrowserKernel {
     handles: HashMap<ProcessId, Arc<Mutex<SharedRenderer>>>,
     services: KernelServices,
     spare_pool: AsyncSparePool,
+    /// The profile's `IndexedDB` server, shared by every renderer.
+    databases: Arc<DatabaseBroker>,
     /// What the embedder keeps once per storage partition, by type.
     partition_services: HashMap<(StoragePartitionId, TypeId), Arc<dyn Any + Send + Sync>>,
+}
+
+impl Drop for BrowserKernel {
+    fn drop(&mut self) {
+        // The profile is free for the next browser as soon as this one is gone.
+        self.databases.close();
+    }
 }
 
 impl BrowserKernel {
@@ -786,8 +802,34 @@ impl BrowserKernel {
             handles: HashMap::new(),
             services: KernelServices::new(spare_policy),
             spare_pool: AsyncSparePool::start(backend, target),
+            databases: DatabaseBroker::in_memory(),
             partition_services: HashMap::new(),
         }
+    }
+
+    /// Bounds what one renderer's pages can make the database server hold, for
+    /// the databases this process keeps in memory. A profile's storage process
+    /// applies the defaults.
+    pub fn limit_databases(&mut self, limits: IdbLimits) {
+        self.databases.limit(limits);
+    }
+
+    /// Keeps the databases of every renderer assigned from now on under
+    /// `profile_dir`, in a sandboxed storage process. Call it before the first
+    /// tab opens.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the storage process cannot start.
+    pub fn use_profile(
+        &mut self,
+        storage_binary: &Path,
+        profile_dir: &Path,
+        total_quota: u64,
+        bottle_quota: u64,
+    ) -> Result<(), KernelError> {
+        self.databases =
+            DatabaseBroker::persistent(storage_binary, profile_dir, total_quota, bottle_quota)?;
+        Ok(())
     }
 
     /// The embedder's `T` for `partition`, made by `create` the first time it is
@@ -906,7 +948,7 @@ impl BrowserKernel {
             self.spare_pool.spawn_sync()?
         };
         let token = self.spare_pool.mint_capability_token();
-        handle.assign_site(partition, site, token)?;
+        handle.assign_site_with_databases(partition, site, token, &self.databases)?;
         let pid = handle.process_id();
         let shared = Arc::new(Mutex::new(SharedRenderer::new(handle)));
         self.handles.insert(pid, Arc::clone(&shared));
@@ -998,7 +1040,7 @@ impl BrowserKernel {
             self.spare_pool.spawn_sync()?
         };
         let token = self.spare_pool.mint_capability_token();
-        handle.assign_site(partition, site, token)?;
+        handle.assign_site_with_databases(partition, site, token, &self.databases)?;
         let new_pid = handle.process_id();
         if new_pid == crashed_pid {
             let _ = handle.shutdown();

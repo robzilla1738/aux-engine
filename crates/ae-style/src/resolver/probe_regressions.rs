@@ -1403,9 +1403,6 @@ fn math_depth_and_font_size_math_scale_by_the_script_level() {
     let html = tree.add("html", None);
     let compact = tree.add("div", Some(html));
     let inline = tree.add("span", Some(compact));
-    let outer = tree.add("div", Some(html));
-    let normal = tree.add("div", Some(outer));
-    let display = tree.add("span", Some(normal));
     let sheet = Stylesheet::parse(
         "html { font-size: 500px } \
          div { math-style: compact } \

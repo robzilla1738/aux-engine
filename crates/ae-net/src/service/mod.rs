@@ -24,13 +24,14 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::ThreadId;
 
 use ae_base::phase_trace::{self, RequestTrace};
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_url::Origin;
 
+use crate::address::AddressSpace;
 use crate::client::{ClientError, NegotiatedProtocol, RedirectMode, Timeouts, shared_tls_config};
 use crate::cookies::{Cookie, CookieStore};
 use crate::dns::{ConnectionCandidate, ResolverConfig};
@@ -54,6 +55,12 @@ pub const DEFAULT_INITIAL_CREDIT: usize = 256 * 1024;
 pub struct LoadId(u64);
 
 impl LoadId {
+    /// Identifier minted by a [`LoadTransport`] other than [`NetworkService`].
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
     /// Raw numeric identifier.
     #[must_use]
     pub const fn raw(self) -> u64 {
@@ -90,6 +97,50 @@ impl RequestPriority {
     }
 }
 
+/// Fetch request mode. A transport that runs the Fetch protocol itself, such as
+/// a renderer's loader endpoint, decides by it what the requester may be handed.
+///
+/// Spec: WHATWG Fetch §2.2.5 (request mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestMode {
+    /// The CORS protocol.
+    Cors,
+    /// An opaque response for an element that may use one.
+    #[default]
+    NoCors,
+    /// Nothing from another origin.
+    SameOrigin,
+    /// A document.
+    Navigate,
+}
+
+/// Who asked for a request, as far as a transport that runs the Fetch protocol
+/// treats them differently.
+///
+/// Spec: WHATWG Fetch §2.2.5 (request destination).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestDestination {
+    /// The document loader, or an element whose kind is not said. Like the
+    /// kinds below, it fails on a blocked response.
+    #[default]
+    Element,
+    /// A classic or module script.
+    Script,
+    /// A style sheet.
+    Style,
+    /// An image.
+    Image,
+    /// A web font.
+    Font,
+    /// A frame's document.
+    Frame,
+    /// An `object` or `embed` resource.
+    Object,
+    /// A script's `fetch()`, `XMLHttpRequest` or beacon, whose destination is
+    /// the empty string.
+    Fetch,
+}
+
 /// Description of one request submitted to [`NetworkService::start`].
 #[derive(Debug, Clone)]
 pub struct RequestDescriptor {
@@ -105,6 +156,16 @@ pub struct RequestDescriptor {
     pub partition: NetworkPartitionKey,
     /// Whether credentials (cookies) are included and stored.
     pub include_credentials: bool,
+    /// Narrows [`Self::include_credentials`] to requests that stay on the
+    /// client's origin, for a transport that runs the Fetch protocol.
+    pub same_origin_credentials: bool,
+    /// Fetch mode, for a transport that runs the Fetch protocol.
+    pub mode: RequestMode,
+    /// Who asked, for a transport that runs the Fetch protocol.
+    pub destination: RequestDestination,
+    /// The least public address space the request may connect to; `None` is
+    /// no limit, as for a navigation the user asked for.
+    pub address_space_limit: Option<AddressSpace>,
     /// Top-level-navigation flag for `SameSite=Lax`.
     pub is_top_level_navigation: bool,
     /// Initiating client origin for RFC 6265bis §5.2 same-site evaluation.
@@ -137,6 +198,10 @@ impl RequestDescriptor {
             body: Vec::new(),
             partition,
             include_credentials: true,
+            same_origin_credentials: false,
+            mode: RequestMode::NoCors,
+            destination: RequestDestination::Element,
+            address_space_limit: None,
             is_top_level_navigation: false,
             client_origin: None,
             ancestor_frame_sites: Vec::new(),
@@ -166,6 +231,11 @@ pub struct ResponseHead {
     pub protocol: NegotiatedProtocol,
     /// Whether this response came from the partitioned HTTP cache.
     pub from_cache: bool,
+    /// Address space of the peer that sent it; `None` when no connection did.
+    pub address_space: Option<AddressSpace>,
+    /// What a loader endpoint, which runs the Fetch protocol, handed over.
+    /// The network service itself filters nothing and leaves it `None`.
+    pub response_type: Option<ae_fetch::ResponseType>,
 }
 
 /// Terminal error for a load managed by [`NetworkService`].
@@ -225,6 +295,45 @@ pub enum LoadCommand {
     Credit(LoadId, usize),
     /// Stop delivering body bytes and reading from the socket without discarding credit.
     Pause(LoadId),
+}
+
+/// Something that runs loads: the [`NetworkService`] itself, or a sandboxed
+/// client that forwards them to the process that owns one.
+///
+/// A renderer has no socket. It holds a transport whose requests travel over an
+/// endpoint the browser minted, so page code uses one loader everywhere.
+pub trait LoadTransport: Send + Sync + fmt::Debug {
+    /// Starts one request; its events arrive on the returned receiver.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the request cannot be submitted.
+    fn start(&self, desc: RequestDescriptor) -> Result<(LoadId, Receiver<LoadEvent>), ClientError>;
+
+    /// Cancels `id`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the transport is gone.
+    fn cancel(&self, id: LoadId) -> Result<(), ClientError>;
+
+    /// Grants `bytes` of body delivery credit to `id`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the transport is gone.
+    fn credit(&self, id: LoadId, bytes: usize) -> Result<(), ClientError>;
+}
+
+impl LoadTransport for NetworkService {
+    fn start(&self, desc: RequestDescriptor) -> Result<(LoadId, Receiver<LoadEvent>), ClientError> {
+        Self::start(self, desc)
+    }
+
+    fn cancel(&self, id: LoadId) -> Result<(), ClientError> {
+        Self::cancel(self, id)
+    }
+
+    fn credit(&self, id: LoadId, bytes: usize) -> Result<(), ClientError> {
+        Self::credit(self, id, bytes)
+    }
 }
 
 /// Shared state owned by the reactor for one [`StoragePartitionId`].
@@ -385,15 +494,27 @@ impl NetworkService {
         &self,
         desc: RequestDescriptor,
     ) -> Result<(LoadId, Receiver<LoadEvent>), ClientError> {
-        let id = LoadId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (event_tx, event_rx) = mpsc::channel();
+        Ok((self.start_into(desc, event_tx)?, event_rx))
+    }
+
+    /// [`Self::start`] sending this load's events on the caller's channel.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the reactor has stopped.
+    pub fn start_into(
+        &self,
+        desc: RequestDescriptor,
+        event_tx: Sender<LoadEvent>,
+    ) -> Result<LoadId, ClientError> {
+        let id = LoadId(self.next_id.fetch_add(1, Ordering::Relaxed));
         self.reactor.send_msg(ReactorMsg::Start {
             id,
             desc,
             event_tx,
             trace: phase_trace::current_session().map(RequestTrace::new),
         })?;
-        Ok((id, event_rx))
+        Ok(id)
     }
 
     /// Sends a control command (`Cancel`, `SetPriority`, `Credit`, `Pause`).
@@ -463,6 +584,28 @@ impl NetworkService {
         })?;
         rx.recv()
             .map_err(|_| ClientError::Transport("reactor stopped before cookie reply".to_owned()))
+    }
+
+    /// Clears every cookie, every cache entry, or both, of one storage
+    /// partition.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the reactor has stopped.
+    pub fn clear_storage_partition(
+        &self,
+        partition: StoragePartitionId,
+        cookies: bool,
+        cache: bool,
+    ) -> Result<(), ClientError> {
+        let (reply, rx) = mpsc::channel();
+        self.reactor.send_msg(ReactorMsg::ClearStorage {
+            partition,
+            cookies,
+            cache,
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| ClientError::Transport("reactor stopped before clearing".to_owned()))
     }
 
     /// Clears cookie and cache state for `partition`.

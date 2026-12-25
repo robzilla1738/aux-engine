@@ -18,6 +18,7 @@
 //! at [`MAX_PENDING_COMMANDS`] per view; beyond that the newest command is
 //! dropped and reported as `Error { code: QueueFull }` naming its request.
 
+mod loader;
 mod page;
 
 use std::collections::{HashMap, VecDeque};
@@ -36,7 +37,8 @@ use ae_ipc_schema::{
     ShutdownReason, TaskId, ViewId, WireError, negotiate_version,
 };
 use ae_sandbox::{SandboxProfile, apply_current_process_sandbox, run_sandbox_self_test};
-use page::{FRAME_FORMAT, Page, stride};
+use loader::LoaderClient;
+use page::{DocumentNetwork, FRAME_FORMAT, Page, stride};
 
 /// Exit code for a renderer that broke the protocol or lost its site lock.
 const EXIT_PROTOCOL_VIOLATION: u8 = 4;
@@ -212,7 +214,22 @@ fn command_request(cmd: &KernelToRenderer) -> u64 {
 struct ActiveTask {
     task: TaskId,
     interrupt: Option<Arc<AtomicBool>>,
+    /// Loader the task may be waiting on.
+    loader: Option<Arc<LoaderClient>>,
     cancelled: bool,
+}
+
+impl ActiveTask {
+    /// Interrupts the task's script and whatever load it waits for.
+    fn stop(&mut self) {
+        self.cancelled = true;
+        if let Some(flag) = &self.interrupt {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(loader) = &self.loader {
+            loader.stop();
+        }
+    }
 }
 
 enum QueuedCommand {
@@ -301,6 +318,7 @@ impl ControlState {
                     *active = Some(ActiveTask {
                         task,
                         interrupt: None,
+                        loader: None,
                         cancelled: false,
                     });
                 }
@@ -322,14 +340,18 @@ impl ControlState {
         }
     }
 
-    fn attach_interrupt(&self, flag: Arc<AtomicBool>) {
+    fn attach_interrupt(&self, flag: Arc<AtomicBool>, loader: Option<Arc<LoaderClient>>) {
         if let Ok(mut guard) = self.active.lock()
             && let Some(active) = guard.as_mut()
         {
             if active.cancelled {
                 flag.store(true, Ordering::Release);
+                if let Some(loader) = &loader {
+                    loader.stop();
+                }
             }
             active.interrupt = Some(flag);
+            active.loader = loader;
         }
     }
 
@@ -343,6 +365,9 @@ impl ControlState {
         if let Some(flag) = active.interrupt {
             flag.store(false, Ordering::Release);
         }
+        if let Some(loader) = active.loader {
+            loader.resume();
+        }
         active.cancelled
     }
 
@@ -354,10 +379,7 @@ impl ControlState {
             && let Some(active) = active_guard.as_mut()
             && active.task == task
         {
-            active.cancelled = true;
-            if let Some(flag) = active.interrupt.as_ref() {
-                flag.store(true, Ordering::Release);
-            }
+            active.stop();
             return;
         }
         for slot in &mut queue.items {
@@ -383,10 +405,7 @@ impl ControlState {
         if let Ok(mut active_guard) = self.active.lock()
             && let Some(active) = active_guard.as_mut()
         {
-            active.cancelled = true;
-            if let Some(flag) = active.interrupt.as_ref() {
-                flag.store(true, Ordering::Release);
-            }
+            active.stop();
         }
         queue
             .items
@@ -442,6 +461,7 @@ const fn command_carries_fd(cmd: &KernelToRenderer) -> bool {
             | KernelToRenderer::AttachRing { .. }
             | KernelToRenderer::LoadDocumentShm { .. }
             | KernelToRenderer::AttachFonts { .. }
+            | KernelToRenderer::AttachLoader { .. }
             | KernelToRenderer::BulkCommand { .. }
     )
 }
@@ -788,6 +808,8 @@ struct State {
     rings: HashMap<ViewId, ae_ipc::shm::Ring>,
     /// Host-brokered read-only system font set shared across views (`R03`).
     brokered_fonts: Option<std::sync::Arc<ae_text::FontSet>>,
+    /// Loader endpoints handed over for documents that have not loaded yet.
+    loaders: HashMap<ViewId, DocumentNetwork>,
     /// The browser's databases, passed with the site assignment.
     databases: Option<ae_embed::BrokeredDatabases>,
     running: Option<(TaskId, u64)>,
@@ -911,6 +933,23 @@ impl State {
                     first_frame,
                 )?;
             }
+            KernelToRenderer::AttachLoader { view, policy } => {
+                let connected = fd.map(LoaderClient::connect).transpose()?;
+                let Some(client) = connected else {
+                    send(
+                        channel,
+                        wire,
+                        &RendererToKernel::Error {
+                            code: ErrorCode::UnexpectedMessage,
+                            request: 0,
+                            detail: "AttachLoader missing its endpoint".to_owned(),
+                        },
+                    )?;
+                    return Ok(None);
+                };
+                self.loaders
+                    .insert(view, DocumentNetwork { client, policy });
+            }
             KernelToRenderer::AttachFonts { bytes } => {
                 let Some(fd) = fd else {
                     send(
@@ -1014,7 +1053,7 @@ impl State {
                     return Ok(None);
                 }
                 self.running = Some((task, request));
-                control.attach_interrupt(page.interrupt_handle());
+                control.attach_interrupt(page.interrupt_handle(), page.loader());
                 let result = page.tick(now_ms);
                 let cancelled = control.finish_active();
                 self.running = None;
@@ -1141,7 +1180,7 @@ impl State {
                 let Some(page) = self.page_at(channel, wire, view, nav, request)? else {
                     return Ok(None);
                 };
-                control.attach_interrupt(page.interrupt_handle());
+                control.attach_interrupt(page.interrupt_handle(), page.loader());
                 let result = page.mutate(&expr);
                 let cancelled = control.finish_active();
                 if cancelled {
@@ -1524,6 +1563,7 @@ impl State {
             KernelToRenderer::DestroyView { view, keep_ring } => {
                 // The document goes; the ring is carried to the next one,
                 // unless the view is closing.
+                self.loaders.remove(&view);
                 let ring = self
                     .views
                     .remove(&view)
@@ -1605,6 +1645,8 @@ impl State {
         };
         let (width, height, scale) = blank.geometry();
         self.running = Some((task, request));
+        let network = self.loaders.remove(&view);
+        let loader = network.as_ref().map(|network| Arc::clone(&network.client));
         let trace = RendererPageTrace::start();
         let started = Instant::now();
         let parsed = Page::load(
@@ -1618,10 +1660,11 @@ impl State {
             scroll,
             first_frame,
             self.brokered_fonts.clone(),
+            network,
             self.databases
                 .as_ref()
                 .map(|databases| databases.runtime_for(view.raw())),
-            |flag| control.attach_interrupt(flag),
+            |flag| control.attach_interrupt(flag, loader),
         );
         let cancelled = control.finish_active();
         self.running = None;

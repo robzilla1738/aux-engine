@@ -1,6 +1,6 @@
 //! A renderer that answers as it pleases, against the kernel's accounting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ pub(crate) fn scripted(
         accepted_version: PROTOCOL_MAX_VERSION,
         pending_reply: false,
         rings: HashMap::new(),
+        early: VecDeque::new(),
         documents: None,
         bulk: bulk::BulkLedger::default(),
     };
@@ -61,6 +62,7 @@ fn navigation(view_id: u64, length: usize) -> Result<RendererToKernel, KernelErr
                 url: "x".repeat(length),
                 replace: false,
                 reload: false,
+                history_delta: 0,
             }),
         },
     })

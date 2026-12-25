@@ -15,6 +15,7 @@ const MAX_A11Y_TEXT_BYTES: u32 = 1048576;
 const MAX_FIND_MATCHES: u32 = 1048576;
 const MAX_CHUNK_BYTES: u32 = 65536;
 const MAX_RING_DAMAGE: u32 = 8;
+const MAX_POLICY_BYTES: u32 = 65536;
 
 legacy_shutdown_reason = {
     tag: u8,
@@ -127,6 +128,8 @@ legacy_document_state = {
     pending_animation_events: u8 | { 0..=1 },
     next_wake_deadline_ms: { present: u8, val: choose(present) { 0 => empty, 1 => u64le } },
     title: utf8_bytes<len: u32le | { 0..=MAX_STRING_BYTES }>,
+    history_index: u32le,
+    history_length: u32le,
 }
 
 legacy_focus_req = {
@@ -189,6 +192,7 @@ legacy_pending_navigation = {
     url: utf8_bytes<len: u32le | { 0..=MAX_URL_BYTES }>,
     replace: u8 | { 0..=1 },
     reload: u8 | { 0..=1 },
+    history_delta: u32le,
 }
 
 legacy_focus_action = {
@@ -319,6 +323,7 @@ legacy_kernel_frame = {
         24 => { bytes: u32le }, // AttachFonts
         25 => { view: view_id, nav: nav_id, task: task_id, request: u64le, url_bytes: u32le, html_bytes: u32le, scroll_x: u32le, scroll_y: u32le, first_frame: u64le }, // LoadDocumentShm
         26 => { bytes: u32le }, // BulkCommand
+        27 => { view: view_id, policy: utf8_bytes<len: u32le | { 0..=MAX_POLICY_BYTES }> }, // AttachLoader
     },
 }
 

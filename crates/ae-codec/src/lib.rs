@@ -37,7 +37,7 @@ pub use brotli::decompress_brotli;
 pub use error::CodecError;
 pub use gainmap::{DecodedGainMap, GainMapMetadata, apply_gain_map, extract_gain_map};
 pub use icc::{IccMatrixProfile, MAX_PROFILE_BYTES, extract_icc_profile, parse_icc_profile};
-pub use image::{applied_orientation, decode_image, stored_arrangement};
+pub use image::{applied_orientation, decode_image, is_image_signature, stored_arrangement};
 pub use inflate::{inflate_gzip, inflate_http_deflate, inflate_raw, inflate_zlib};
 pub use png::{Image, MAX_CHUNK_BYTES, MAX_IMAGE_BYTES, decode_png};
 pub use scale::{downscale_image, fit_within};

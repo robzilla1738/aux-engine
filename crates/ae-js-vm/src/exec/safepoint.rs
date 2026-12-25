@@ -205,6 +205,7 @@ impl<'gc> Interp<'gc> {
                 module_loader module_byte_loader script_referrer import_map
                 prefix_stop jit script_telemetry module_this module_graph
                 module_mains module_eval_pcs module_async_counter module_entry fuel
+                code_policy
                 interrupt deadline_tick gc_epoch task_deadline eval_deadline
                 last_observer_layout_rev has_animation_event_listeners
                 document_ready_state allow_cross_origin_navigation

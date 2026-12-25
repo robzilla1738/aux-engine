@@ -16,7 +16,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ae_ipc_schema::{
     KernelToRenderer, MAX_MESSAGE_BYTES, RendererToKernel, WireError, decode_kernel_message,
@@ -31,6 +31,54 @@ pub const INHERITED_IPC_ENV: &str = "AE_IPC_FD";
 
 /// Fixed file descriptor index reserved for the child side of the kernel IPC channel.
 pub const INHERITED_IPC_FD: i32 = 3;
+
+/// Descriptor a Chromium-convention `--remote-debugging-pipe` launcher leaves
+/// open for the browser to read protocol frames from.
+pub const DEVTOOLS_PIPE_READ_FD: std::os::fd::RawFd = 3;
+
+/// Descriptor such a launcher reads the browser's protocol frames from.
+pub const DEVTOOLS_PIPE_WRITE_FD: std::os::fd::RawFd = 4;
+
+/// Takes sole ownership of an inherited descriptor this process has not
+/// adopted anywhere else.
+///
+/// Callers assert that `fd` is open, was inherited across `exec` for exactly
+/// this purpose, and that no other owner exists or will be created: the same
+/// contract [`RendererChannel::from_inherited_env`] has always relied on.
+fn adopt_inherited_fd(fd: std::os::fd::RawFd) -> OwnedFd {
+    // SAFETY: Per this function's contract the descriptor is open, inherited,
+    // and unowned elsewhere in the process, so the returned `OwnedFd` is its
+    // single owner.
+    #[allow(unsafe_code)]
+    unsafe {
+        OwnedFd::from_raw_fd(fd)
+    }
+}
+
+/// Adopts the two inherited Chromium-convention `DevTools` pipe descriptors:
+/// `(read fd 3, write fd 4)`.
+///
+/// Launchers such as Puppeteer and Playwright pass these as pipes or socket
+/// pairs, which Linux refuses to reopen through `/dev/fd`, so the descriptors
+/// themselves are adopted. Call it at most once, only in a process started
+/// with `--remote-debugging-pipe`, before anything else could have adopted or
+/// closed descriptors 3 and 4.
+///
+/// # Errors
+/// Returns [`IpcError::InvalidInheritedFd`] when either descriptor is not
+/// open.
+pub fn inherited_devtools_pipe() -> Result<(OwnedFd, OwnedFd), IpcError> {
+    for fd in [DEVTOOLS_PIPE_READ_FD, DEVTOOLS_PIPE_WRITE_FD] {
+        let probe = std::path::PathBuf::from(format!("/dev/fd/{fd}"));
+        if std::fs::symlink_metadata(&probe).is_err() {
+            return Err(IpcError::InvalidInheritedFd);
+        }
+    }
+    Ok((
+        adopt_inherited_fd(DEVTOOLS_PIPE_READ_FD),
+        adopt_inherited_fd(DEVTOOLS_PIPE_WRITE_FD),
+    ))
+}
 
 /// Bytes read from the socket per `read` call while accumulating a frame.
 const READ_CHUNK: usize = 64 * 1024;
@@ -135,7 +183,8 @@ impl ReadTimeout {
 /// Framed byte transport with a retained partial frame.
 #[derive(Debug)]
 struct Wire {
-    stream: UnixStream,
+    /// Shared so that one descriptor can serve a reader and a writer.
+    stream: std::sync::Arc<UnixStream>,
     /// Descriptors received with the last frames, oldest first.
     fds: VecDeque<std::os::fd::OwnedFd>,
     /// Whether the peer may send any. The kernel end takes none, so a sandboxed
@@ -151,6 +200,10 @@ struct Wire {
 
 impl Wire {
     fn new(stream: UnixStream, keeps_fds: bool) -> Self {
+        Self::shared(std::sync::Arc::new(stream), keeps_fds)
+    }
+
+    fn shared(stream: std::sync::Arc<UnixStream>, keeps_fds: bool) -> Self {
         Self {
             stream,
             fds: VecDeque::new(),
@@ -204,14 +257,65 @@ impl Wire {
         }
     }
 
+    /// Reads and discards bytes until the peer closes or `deadline` passes.
+    /// Returns `true` on end of file or a connection error, both of which
+    /// mean no peer process can still write; `false` when time ran out.
+    fn wait_peer_closed(&mut self, deadline: Duration) -> bool {
+        use std::io::Read as _;
+        const STEP: Duration = Duration::from_millis(100);
+        let started = Instant::now();
+        let mut sink = [0_u8; 4096];
+        loop {
+            let Some(remaining) = deadline.checked_sub(started.elapsed()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            if self
+                .stream
+                .set_read_timeout(Some(remaining.min(STEP)))
+                .is_err()
+            {
+                // The socket no longer accepts options; treat it as gone.
+                return true;
+            }
+            match (&*self.stream).read(&mut sink) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+
+    /// Most descriptors a peer may leave queued before being read. One frame
+    /// carries at most one descriptor on the send side; a peer that streams
+    /// descriptor-bearing fragments faster than they are consumed is hostile
+    /// or broken, and must not exhaust this process's descriptor table.
+    const MAX_QUEUED_FDS: usize = 16;
+
     fn push_fd(&mut self, raw: std::os::fd::RawFd) {
         // SAFETY: `recvmsg` returned `raw` as a fresh descriptor owned by us, and
         // nothing else in this process holds it.
         #[allow(unsafe_code)]
         let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-        if self.keeps_fds {
-            self.fds.push_back(owned);
+        if !self.keeps_fds {
+            return;
         }
+        if self.fds.len() >= Self::MAX_QUEUED_FDS {
+            // Rejecting means closing: dropping the newest arrival caps the
+            // queue without disturbing descriptors a reader already expects.
+            drop(owned);
+            return;
+        }
+        self.fds.push_back(owned);
     }
 
     fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
@@ -236,7 +340,7 @@ impl Wire {
     }
 
     fn write_frame(&mut self, payload: &[u8]) -> Result<(), IpcError> {
-        write_frame_to(&mut self.stream, payload)
+        write_frame_to(&self.stream, payload)
     }
 
     fn send_long(&mut self, payload: &[u8], limit: usize) -> Result<(), IpcError> {
@@ -308,8 +412,10 @@ impl Wire {
         }
     }
 
-    /// Reads one frame, accumulating across calls. `deadline` of `None` blocks.
+    /// Reads one frame, accumulating across calls. `deadline` bounds the wait
+    /// for the whole frame; `None` blocks.
     fn read_frame(&mut self, deadline: Option<Duration>) -> Result<Vec<u8>, IpcError> {
+        let until = deadline.and_then(|limit| Instant::now().checked_add(limit));
         let mut deadline_applied = false;
         loop {
             if self.has_complete_frame() {
@@ -359,6 +465,16 @@ impl Wire {
                         }
                         None => return Err(IpcError::Closed),
                     }
+                    // A peer that trickles bytes must not restart the clock.
+                    if let Some(until) = until
+                        && !self.has_complete_frame()
+                    {
+                        let left = until.saturating_duration_since(Instant::now());
+                        // Once the frame's deadline is spent, probe for already
+                        // buffered bytes or closure instead of abandoning them;
+                        // a blocking read then still expires on the next call.
+                        self.set_read_deadline(Some(left.max(PROBE_DEADLINE)))?;
+                    }
                 }
                 Err(err) => return Err(err),
             }
@@ -386,7 +502,7 @@ pub struct RendererWriter {
     stream: UnixStream,
 }
 
-fn write_frame_to(stream: &mut UnixStream, payload: &[u8]) -> Result<(), IpcError> {
+fn write_frame_to(mut stream: &UnixStream, payload: &[u8]) -> Result<(), IpcError> {
     if payload.len() > MAX_MESSAGE_BYTES {
         return Err(IpcError::Wire(WireError::FrameTooLarge));
     }
@@ -403,7 +519,7 @@ impl RendererWriter {
     /// # Errors
     /// Returns [`IpcError`] on socket write failure or an oversized payload.
     pub fn send_raw(&mut self, payload: &[u8]) -> Result<(), IpcError> {
-        write_frame_to(&mut self.stream, payload)
+        write_frame_to(&self.stream, payload)
     }
 }
 
@@ -424,6 +540,24 @@ pub fn channel_pair() -> Result<(KernelChannel, RendererChannel), IpcError> {
 }
 
 impl KernelChannel {
+    /// [`Self::from_stream`] on a socket a second channel of this process also
+    /// uses, so that the two cost one descriptor.
+    #[must_use]
+    pub fn from_shared(stream: std::sync::Arc<UnixStream>) -> Self {
+        Self {
+            wire: Wire::shared(stream, false),
+        }
+    }
+
+    /// [`Self::from_shared`] for a loader endpoint whose renderer sends request
+    /// body descriptors with its messages.
+    #[must_use]
+    pub fn from_shared_keeping_fds(stream: std::sync::Arc<UnixStream>) -> Self {
+        Self {
+            wire: Wire::shared(stream, true),
+        }
+    }
+
     /// Sends one message of up to `limit` bytes in as many frames as it takes.
     /// The first frame starts with the total length, as four little-endian bytes.
     ///
@@ -468,6 +602,13 @@ impl KernelChannel {
     /// socket option.
     pub fn set_deadline(&self, deadline: Option<Duration>) -> Result<(), IpcError> {
         self.wire.set_deadline(deadline)
+    }
+
+    /// Takes the oldest descriptor received with a frame on a channel that
+    /// keeps descriptors (a loader endpoint). Ordinary kernel channels drop
+    /// descriptors as they arrive, so this returns `None` for them.
+    pub fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.wire.take_fd()
     }
 
     /// Sends a typed [`KernelToRenderer`] message with `fd` attached.
@@ -572,6 +713,18 @@ impl KernelChannel {
         let payload = self.wire.read_frame(Some(deadline))?;
         Ok(decode_renderer_message(&payload)?)
     }
+
+    /// Waits until the peer side of this socket is closed, bounded by
+    /// `deadline`.
+    ///
+    /// The kernel reports end of file only once every process that holds the
+    /// peer end has exited or closed it, so `true` proves no such process is
+    /// left. Incoming bytes are read and discarded while waiting; the channel
+    /// is not usable for framed messages afterwards.
+    #[must_use]
+    pub fn wait_peer_closed(&mut self, deadline: Duration) -> bool {
+        self.wire.wait_peer_closed(deadline)
+    }
 }
 
 /// Encodes `msg` into sealed shared memory and returns the command announcing it.
@@ -609,6 +762,14 @@ pub fn open_bulk_command(fd: OwnedFd, bytes: u32) -> Result<KernelToRenderer, Ip
 }
 
 impl RendererChannel {
+    /// Wraps an already-connected Unix stream as the renderer side.
+    #[must_use]
+    pub fn from_stream(stream: UnixStream) -> Self {
+        Self {
+            wire: Wire::new(stream, true),
+        }
+    }
+
     /// Sends one message of up to `limit` bytes in as many frames as it takes.
     /// The first frame starts with the total length, as four little-endian bytes.
     ///
@@ -647,12 +808,7 @@ impl RendererChannel {
             return Err(IpcError::InvalidInheritedFd);
         }
 
-        // SAFETY: `ae-sandbox::spawn_sandboxed_child` duplicates the child end of the
-        // `UnixStream::pair` onto `INHERITED_IPC_FD` (`3`) via `dup2` before `exec`, and
-        // `from_inherited_env` is called once at renderer startup so this `OwnedFd` takes
-        // sole ownership of that open socket descriptor.
-        #[allow(unsafe_code)]
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let owned = adopt_inherited_fd(fd);
 
         Ok(Self {
             wire: Wire::new(UnixStream::from(owned), true),
@@ -773,6 +929,100 @@ pub type PendingCommands = VecDeque<KernelToRenderer>;
 mod tests {
     use super::*;
     use ae_ipc_schema::{PROTOCOL_VERSION, ViewId};
+
+    fn assert_peer_closed(stream: &mut UnixStream) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read as _;
+        match stream.read(&mut [0; 1]) {
+            Ok(0) => Ok(()),
+            // macOS reports EINVAL from read on an AF_UNIX stream once the
+            // peer is gone and a read timeout is set.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Ok(_) => Err("a received descriptor was left open".into()),
+            Err(err) => Err(format!("a received descriptor was left open: {err}").into()),
+        }
+    }
+
+    #[test]
+    fn every_descriptor_a_message_brings_is_adopted_or_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::AsRawFd as _;
+        let (sender, receiver) = UnixStream::pair()?;
+        let (mut kept, passed) = UnixStream::pair()?;
+        kept.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let frame = [&3_u32.to_le_bytes()[..], b"two"].concat();
+        crate::shm::send_fds(&sender, &frame, &[passed.as_raw_fd(), passed.as_raw_fd()])?;
+        drop(passed);
+        let mut channel = KernelChannel::from_stream(receiver);
+        assert_eq!(channel.recv_raw()?, b"two");
+        drop(channel);
+        // The other end is closed once nothing holds what was sent.
+        assert_peer_closed(&mut kept)
+    }
+
+    #[test]
+    fn several_descriptors_arrive_with_their_payload_and_are_all_adopted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::AsRawFd as _;
+        let (sender, receiver) = UnixStream::pair()?;
+        let mut pairs = Vec::new();
+        for _ in 0..3 {
+            let (kept, passed) = UnixStream::pair()?;
+            kept.set_read_timeout(Some(Duration::from_secs(5)))?;
+            pairs.push((kept, passed));
+        }
+        let passed: Vec<_> = pairs.iter().map(|(_, fd)| fd.as_raw_fd()).collect();
+        let frame = [&5_u32.to_le_bytes()[..], b"three"].concat();
+        crate::shm::send_fds(&sender, &frame, &passed)?;
+        let mut kept = Vec::new();
+        for (peer, passed) in pairs {
+            kept.push(peer);
+            drop(passed);
+        }
+        let mut channel = KernelChannel::from_stream(receiver);
+        assert_eq!(channel.recv_raw()?, b"three");
+        drop(channel);
+        for mut peer in kept {
+            assert_peer_closed(&mut peer)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_with_no_descriptors_still_carries_its_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let frame = [&5_u32.to_le_bytes()[..], b"plain"].concat();
+        crate::shm::send_fds(&sender, &frame, &[])?;
+        let mut channel = KernelChannel::from_stream(receiver);
+        assert_eq!(channel.recv_raw()?, b"plain");
+        Ok(())
+    }
+
+    #[test]
+    fn a_receive_deadline_covers_the_whole_frame() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        let (ours, mut theirs) = UnixStream::pair()?;
+        // A peer that keeps each read short of the deadline while the frame as
+        // a whole never completes.
+        let drip = std::thread::spawn(move || {
+            let _ = theirs.write_all(&1000_u32.to_le_bytes());
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(100));
+                if theirs.write_all(&[0]).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut channel = KernelChannel::from_stream(ours);
+        let started = Instant::now();
+        let outcome = channel.recv_raw_within(Duration::from_millis(500));
+        let waited = started.elapsed();
+        assert!(matches!(outcome, Err(IpcError::Timeout)), "{outcome:?}");
+        assert!(waited < Duration::from_secs(2), "waited {waited:?}");
+        drop(channel);
+        drip.join().map_err(|_| "drip thread")?;
+        Ok(())
+    }
 
     #[test]
     fn passes_a_descriptor_with_a_frame() -> Result<(), Box<dyn std::error::Error>> {

@@ -40,6 +40,9 @@ pub const INTERFACE_VERSION: u16 = 1;
 /// Maximum UTF-8 bytes in a request or redirect URL.
 pub const MAX_URL_BYTES: usize = 65536;
 
+/// Maximum UTF-8 bytes in an HTTP method token.
+pub const MAX_METHOD_BYTES: usize = 256;
+
 /// Maximum UTF-8 bytes in a single HTTP header name.
 pub const MAX_HEADER_NAME_BYTES: usize = 256;
 
@@ -100,7 +103,7 @@ impl BodyPipeHandle {
 }
 
 /// HTTP request method.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpMethod {
     /// `GET`.
     Get,
@@ -116,6 +119,8 @@ pub enum HttpMethod {
     Options,
     /// `PATCH`.
     Patch,
+    /// Any other valid HTTP method token.
+    Custom(String),
 }
 
 impl HttpMethod {
@@ -142,6 +147,10 @@ impl HttpMethod {
             Self::Patch => {
                 w.write_u8(6);
             }
+            Self::Custom(v) => {
+                w.write_u8(7);
+                w.write_str(v, MAX_METHOD_BYTES)?;
+            }
         }
         Ok(())
     }
@@ -154,6 +163,7 @@ impl HttpMethod {
             4 => Ok(Self::Delete),
             5 => Ok(Self::Options),
             6 => Ok(Self::Patch),
+            7 => Ok(Self::Custom(r.read_str(MAX_METHOD_BYTES)?.to_owned())),
             other => Err(WireError::UnknownVariant(other)),
         }
     }
@@ -166,6 +176,7 @@ impl HttpMethod {
             Self::Delete => "Delete".to_owned(),
             Self::Options => "Options".to_owned(),
             Self::Patch => "Patch".to_owned(),
+            Self::Custom(v) => format!("Custom({})", trace_str(v)),
         }
     }
 }

@@ -15,7 +15,7 @@ use ae_net::headers::Headers;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::service::{
     DEFAULT_INITIAL_CREDIT, LoadCommand, LoadEvent, LoadId, NetworkService, RequestDescriptor,
-    RequestPriority,
+    RequestDestination, RequestMode, RequestPriority,
 };
 use ae_net::ua::UserAgent;
 use ae_runtime::{
@@ -105,6 +105,10 @@ impl NetworkServiceFetchHost {
             body: request.body.clone(),
             partition: self.partition.clone(),
             include_credentials,
+            same_origin_credentials: false,
+            mode: RequestMode::NoCors,
+            destination: RequestDestination::Fetch,
+            address_space_limit: None,
             is_top_level_navigation: false,
             client_origin: self.client_origin.clone(),
             ancestor_frame_sites: Vec::new(),
@@ -130,6 +134,7 @@ impl FetchHost for NetworkServiceFetchHost {
         let mut headers = Vec::new();
         let mut body = Vec::new();
         let mut saw_head = false;
+        let mut response_type = None;
         while let Ok(event) = rx.recv() {
             match event {
                 LoadEvent::Redirect { .. } => {}
@@ -142,6 +147,7 @@ impl FetchHost for NetworkServiceFetchHost {
                         .iter()
                         .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.as_str()?.to_owned())))
                         .collect();
+                    response_type = head.response_type;
                     saw_head = true;
                 }
                 LoadEvent::Data { chunk, .. } => {
@@ -162,6 +168,7 @@ impl FetchHost for NetworkServiceFetchHost {
                         headers,
                         body,
                         redirected: false,
+                        response_type,
                     });
                 }
                 LoadEvent::Failed { error, .. } => {
@@ -216,6 +223,7 @@ impl FetchHost for NetworkServiceFetchHost {
                                 status_text: head.status_text,
                                 headers,
                                 redirected: false,
+                                response_type: head.response_type,
                             }),
                         ));
                     }

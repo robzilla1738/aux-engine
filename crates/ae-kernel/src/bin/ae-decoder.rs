@@ -39,8 +39,16 @@ fn handle_decode(
         DecoderRole::Image => {
             let image = ae_codec::decode_image(input)
                 .map_err(|err| (DecoderErrorCode::InvalidInput, err.to_string()))?;
+            let mut rgba = image.rgba().to_vec();
+            // Colour management parses more untrusted bytes (the embedded
+            // ICC profile), so it belongs in this sandbox, not the caller.
+            if let Ok(Some(profile)) = ae_codec::extract_icc_profile(input)
+                && let Ok(matrix) = ae_codec::parse_icc_profile(&profile)
+            {
+                matrix.apply_rgba(&mut rgba);
+            }
             Ok(DecodedOutput {
-                bytes: image.rgba().to_vec(),
+                bytes: rgba,
                 width: image.width(),
                 height: image.height(),
             })

@@ -118,7 +118,7 @@ fuzz_target!(|data: &[u8]| {
         let mut_op = cur.byte();
         let mut_arg = cur.byte();
         credit_balance = credit_balance.saturating_add(u64::from(mut_arg));
-        let msg = match usize::from(cur.byte()) % 26 {
+        let msg = match usize::from(cur.byte()) % 27 {
         0 => legacy_v5::LegacyKernel::Hello { min_version: cur.u16(), max_version: cur.u16() },
         1 => legacy_v5::LegacyKernel::InitRenderer { process_id: cur.u64(), protocol_version: cur.u16() },
         2 => legacy_v5::LegacyKernel::AssignSite { partition_id: cur.u64(), scheme: cur.string(4096), host: cur.string(4096), capability_token: cur.u64() },
@@ -144,7 +144,8 @@ fuzz_target!(|data: &[u8]| {
         22 => legacy_v5::LegacyKernel::Dom { view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) { Some(v) => v, None => return }, nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()), request: cur.u64(), op: match usize::from(cur.byte()) % 10 { 0 => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::State(cur.u64().cast_signed()), 1 => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::Focus(match usize::from(cur.byte()) % 4 { 0 => ae_ipc_schema::generated::legacy_v5::LegacyFocusAction::None, 1 => ae_ipc_schema::generated::legacy_v5::LegacyFocusAction::Handle(cur.u64()), 2 => ae_ipc_schema::generated::legacy_v5::LegacyFocusAction::ElementId(cur.string(4096)), _ => ae_ipc_schema::generated::legacy_v5::LegacyFocusAction::SetVisible((cur.byte() & 1) != 0) }), 2 => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::Geometry(match usize::from(cur.byte()) % 3 { 0 => ae_ipc_schema::generated::legacy_v5::LegacyGeometryQuery::Handle(cur.u64()), 1 => ae_ipc_schema::generated::legacy_v5::LegacyGeometryQuery::ElementId(cur.string(4096)), _ => ae_ipc_schema::generated::legacy_v5::LegacyGeometryQuery::FragmentTarget(cur.string(4096)) }), 3 => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::Selection(match usize::from(cur.byte()) % 7 { 0 => ae_ipc_schema::generated::legacy_v5::LegacySelectionOp::Clear, 1 => ae_ipc_schema::generated::legacy_v5::LegacySelectionOp::SelectAllText, 2 => ae_ipc_schema::generated::legacy_v5::LegacySelectionOp::SelectTextById(ae_ipc_schema::generated::legacy_v5::LegacySelectTextById { element_id: cur.string(4096), start: cur.u32(), end: cur.u32() }), 3 => ae_ipc_schema::generated::legacy_v5::LegacySelectionOp::SetRange(ae_ipc_schema::generated::legacy_v5::LegacySetRange { handle: cur.u64(), start: cur.u32(), end: cur.u32() }), 4 => ae_ipc_schema::generated::legacy_v5::LegacySelectionOp::DragRange(ae_ipc_schema::generated::legacy_v5::LegacyDragRange { start_handle: cur.u64(), end_handle: cur.u64() }), 5 => ae_ipc_schema::generated::legacy_v5::LegacySelectionOp::SelectElementText(cur.u64()), _ => ae_ipc_schema::generated::legacy_v5::LegacySelectionOp::Extract }), 4 => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::FindText(cur.string(4096)), 5 => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::Activate(match usize::from(cur.byte()) % 2 { 0 => ae_ipc_schema::generated::legacy_v5::LegacyActivationTarget::Handle(cur.u64()), _ => ae_ipc_schema::generated::legacy_v5::LegacyActivationTarget::FocusedForm }), 6 => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::ControlWrite(ae_ipc_schema::generated::legacy_v5::LegacyControlWrite { handle: if (cur.byte() & 1) == 0 { None } else { Some(cur.u64()) }, value: cur.bytes(536870912), reflect_attribute: (cur.byte() & 1) != 0 }), 7 => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::Editable(match usize::from(cur.byte()) % 2 { 0 => ae_ipc_schema::generated::legacy_v5::LegacyEditableOp::InsertText(cur.bytes(536870912)), _ => ae_ipc_schema::generated::legacy_v5::LegacyEditableOp::Backspace }), 8 => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::TakeNavigation, _ => ae_ipc_schema::generated::legacy_v5::LegacyDomOp::ReadText(match usize::from(cur.byte()) % 3 { 0 => ae_ipc_schema::generated::legacy_v5::LegacyTextSource::FocusedValue, 1 => ae_ipc_schema::generated::legacy_v5::LegacyTextSource::Selection, _ => ae_ipc_schema::generated::legacy_v5::LegacyTextSource::Document }) } },
         23 => legacy_v5::LegacyKernel::AttachFonts { bytes: cur.u32() },
         24 => legacy_v5::LegacyKernel::LoadDocumentShm { view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) { Some(v) => v, None => return }, nav: ae_ipc_schema::generated::types::NavId::new(cur.u64()), task: match ae_ipc_schema::generated::types::TaskId::new(cur.u64().max(1)) { Some(v) => v, None => return }, request: cur.u64(), url_bytes: cur.u32(), html_bytes: cur.u32(), scroll_x: cur.u32().cast_signed(), scroll_y: cur.u32().cast_signed(), first_frame: cur.u64() },
-        _ => legacy_v5::LegacyKernel::BulkCommand { bytes: cur.u32() },
+        25 => legacy_v5::LegacyKernel::BulkCommand { bytes: cur.u32() },
+        _ => legacy_v5::LegacyKernel::AttachLoader { view: match ae_ipc_schema::generated::types::ViewId::new(cur.u64().max(1)) { Some(v) => v, None => return }, policy: cur.string(65536) },
     };
         if let Ok(mut enc) = legacy_v5::encode_legacy_kernel(&msg) {
             for h in &enc.handles {
@@ -462,6 +463,8 @@ fuzz_target!(|data: &[u8]| {
                                 Some(cur.u64().cast_signed())
                             },
                             title: cur.string(4096),
+                            history_index: cur.u32(),
+                            history_length: cur.u32(),
                         },
                     ),
                     1 => ae_ipc_schema::generated::legacy_v5::LegacyDomResult::Focus(
@@ -549,6 +552,7 @@ fuzz_target!(|data: &[u8]| {
                                     url: cur.string(2097152),
                                     replace: (cur.byte() & 1) != 0,
                                     reload: (cur.byte() & 1) != 0,
+                                    history_delta: cur.u32().cast_signed(),
                                 },
                             )
                         },

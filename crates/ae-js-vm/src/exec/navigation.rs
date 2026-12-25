@@ -139,6 +139,7 @@ pub(crate) fn call<'gc>(
                 url: current.href(),
                 replace: true,
                 reload: true,
+                history_delta: 0,
             });
             Ok(Val::undef())
         }
@@ -644,6 +645,12 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)
     }
 
+    /// Current same-document history position and length.
+    pub(crate) fn history_position_inner(&mut self) -> Result<(usize, usize), Fail<'gc>> {
+        let (_, index, length) = self.nav_ensure_history()?;
+        Ok((index, length))
+    }
+
     /// Ensures the session history array is initialized and stays synchronized
     /// when `Realm::set_url_base` changes the base URL externally.
     fn nav_ensure_history(&mut self) -> Result<(Val<'gc>, usize, usize), Fail<'gc>> {
@@ -825,6 +832,7 @@ impl<'gc> Interp<'gc> {
                 url: new_href.to_owned(),
                 replace,
                 reload: false,
+                history_delta: 0,
             });
             return Ok(Val::undef());
         }
@@ -855,6 +863,7 @@ impl<'gc> Interp<'gc> {
                 url: new_href.to_owned(),
                 replace,
                 reload: false,
+                history_delta: 0,
             });
         }
         Ok(Val::undef())
@@ -966,6 +975,18 @@ impl<'gc> Interp<'gc> {
         let (entries, idx, len) = self.nav_ensure_history()?;
         let target = (idx as i64) + i64::from(delta);
         if target < 0 || target >= (len as i64) {
+            // Spec: WHATWG HTML §7.2.2.1 (traverse the history by a delta):
+            // a traversal past this document's same-document entries asks the
+            // browsing context to move through its document history.
+            if (target < 0 && idx == 0) || (target >= len as i64 && idx + 1 == len) {
+                let current = self.nav_current_url()?.href();
+                self.pending_navigation = Some(crate::PendingLocationNavigation {
+                    url: current,
+                    replace: false,
+                    reload: false,
+                    history_delta: delta,
+                });
+            }
             return Ok(Val::undef());
         }
         let target_idx = target as usize;

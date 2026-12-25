@@ -151,6 +151,10 @@ impl<'gc> Interp<'gc> {
         }
         let callback = if self.is_callable(callback)? {
             callback
+        } else if !self.code_policy.eval {
+            // Spec: WHATWG HTML §8.6.2 step 9.6: a blocked string handler
+            // schedules nothing and does not throw.
+            return Ok(Val::number(0.0));
         } else {
             // TimerHandler is `(DOMString or Function)`: a string is compiled
             // as a classic script body (WHATWG HTML §8.6.2).

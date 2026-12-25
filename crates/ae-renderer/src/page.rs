@@ -3,10 +3,9 @@
 //! One untrusted document, owned by the renderer child.
 //!
 //! The child parses, scripts, styles, lays out and rasterizes; the kernel only
-//! receives damage-bounded pixels. Nothing here touches the filesystem or the
-//! network: documents arrive inline over IPC and render options are pinned to
-//! inert resource lookups with deterministic builtin fonts, because the
-//! Seatbelt profile allows `sysctl-read` and nothing else.
+//! receives damage-bounded pixels. Nothing here touches the filesystem or a
+//! socket of its own: documents arrive inline over IPC, and a document that may
+//! load subresources asks the browser for them over its [`LoaderClient`].
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,6 +26,10 @@ use ae_ipc_schema::{
     SelectionOp, SelectionReport, TextSource, ViewId,
 };
 use ae_js_vm::DomHostError;
+use ae_net::document_policy::DocumentPolicy;
+use ae_page::load::live::PageResources;
+use ae_page::load::net_loader::{NetworkProfile, SharedSubresourceCache};
+use ae_page::load::policy::{document_policy, script_policy};
 use ae_page::render::{
     LiveRenderCache, RenderOptions, layout_live_document_with_cssom,
     render_live_document_view_cached, resolve_live_document_styles_with_cssom,
@@ -34,6 +37,15 @@ use ae_page::render::{
 use ae_raster::LinearColor;
 use ae_render_tree::StyleMap;
 use ae_runtime::dom::{AdoptedSheetMap, StyleElement, node_handle, node_slot};
+use ae_runtime::{FetchHost, HostFetchRequest, HostFetchResponse};
+
+use crate::loader::LoaderClient;
+
+/// How many times one render pass repaints after load/error handlers mutate
+/// the document before settling for a single final frame.
+const MAX_LOAD_EVENT_ROUNDS: usize = 8;
+/// Each `<img>` slot's selected source key and whether it loaded.
+type ImageLoads = Vec<(NodeSlot, String, bool)>;
 
 /// A viewport and cascade for style/layout queries issued by page scripts.
 ///
@@ -84,6 +96,15 @@ impl DocumentView for LiveView {
         .map_err(host_error)
     }
 
+    fn load_linked_stylesheet(
+        &self,
+        document: &Document,
+        owner: NodeSlot,
+    ) -> Result<Option<bool>, DomHostError> {
+        let mut cache = self.cache.borrow_mut();
+        cache.load_linked_stylesheet(&self.options, document, owner)
+    }
+
     fn layout(&self, document: &Document) -> Result<(StyleMap, ae_layout::Fragment), DomHostError> {
         self.layout_with_cssom(document, &HashMap::new(), &AdoptedSheetMap::new())
     }
@@ -122,6 +143,124 @@ impl DocumentView for LiveView {
             &mut cache,
         )
         .map_err(host_error)
+    }
+}
+
+/// The loader endpoint a network document arrives with, and the policy it
+/// was served with.
+#[derive(Debug, Clone)]
+pub(crate) struct DocumentNetwork {
+    pub(crate) client: Arc<LoaderClient>,
+    /// `Content-Security-Policy` header values joined with commas.
+    pub(crate) policy: String,
+}
+
+/// Where one document's subresources come from.
+#[derive(Debug, Clone, Default)]
+struct ResourceSource {
+    /// Directory of a `file:` document.
+    directory: Option<std::path::PathBuf>,
+    /// Loader endpoint of a network document.
+    network: Option<NetworkSource>,
+}
+
+#[derive(Debug, Clone)]
+struct NetworkSource {
+    document_url: String,
+    profile: NetworkProfile,
+    /// Bytes already fetched, shared by scripts, style, layout and paint.
+    cache: SharedSubresourceCache,
+    client: Arc<LoaderClient>,
+    policy: Option<Arc<DocumentPolicy>>,
+}
+
+impl ResourceSource {
+    fn new(url: &str, loader: Option<DocumentNetwork>) -> Self {
+        let on_network =
+            ae_url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+        Self {
+            directory: file_document_dir(url),
+            network: loader
+                .filter(|_| on_network)
+                .map(|DocumentNetwork { client, policy }| NetworkSource {
+                    document_url: url.to_owned(),
+                    profile: NetworkProfile::from_transport(client.clone()),
+                    cache: SharedSubresourceCache::new(),
+                    client,
+                    policy: document_policy(&policy, url),
+                }),
+        }
+    }
+
+    /// Render options for a viewport, with this document's resources.
+    fn options(&self, width: u32, height: u32, scale_milli: u32) -> RenderOptions {
+        let mut options = render_options(width, height, scale_milli);
+        options.document_dir.clone_from(&self.directory);
+        if let Some(network) = &self.network {
+            options.document_url = Some(network.document_url.clone());
+            options.network_profile = Some(network.profile.clone());
+            options.subresource_cache = Some(network.cache.clone());
+            options.content_security_policy.clone_from(&network.policy);
+        }
+        options
+    }
+}
+
+/// Says where the document's scripts, modules and `fetch()` come from.
+fn connect_resources(
+    embed: &mut Embed,
+    directory: Option<&std::path::Path>,
+    resources: Option<&Rc<PageResources>>,
+    policy: Option<Arc<DocumentPolicy>>,
+) {
+    // A `data:` source is decoded here, without a loader, so the document's
+    // policy is asked here too.
+    let data_source = move |src: &str| {
+        policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows_script_fetch(src))
+            .then(|| decode_data_module(src))
+            .flatten()
+    };
+    // Classic scripts the host did not inline resolve only from the same
+    // `data:` map; an unknown one fails immediately instead of waiting.
+    let script_resources = resources.cloned();
+    let script_data = data_source.clone();
+    embed.set_script_loader(move |src: &str| {
+        script_data(src).or_else(|| script_resources.as_ref()?.script(src))
+    });
+    // Module graphs resolve from the host-brokered `data:` map first; a
+    // file document falls back to its own directory when it has one.
+    let file_dir = directory.map(std::path::Path::to_path_buf);
+    let module_resources = resources.cloned();
+    embed.set_module_loader(move |spec| {
+        if let Some(text) = data_source(spec) {
+            return Ok(text);
+        }
+        if let Some(resources) = &module_resources {
+            return resources.module(spec);
+        }
+        file_dir
+            .as_deref()
+            .and_then(|dir| read_relative(dir, spec))
+            .ok_or_else(|| format!("cannot read module {spec}"))
+    });
+    if let Some(resources) = resources.cloned() {
+        embed.install_fetch_host(Box::new(BrokeredFetch(resources)));
+    }
+}
+
+/// Page `fetch()` over the document's loader endpoint. The browser at its other
+/// end runs the Fetch protocol, so this process only says what was asked.
+struct BrokeredFetch(Rc<PageResources>);
+
+impl FetchHost for BrokeredFetch {
+    fn fetch(&mut self, request: &HostFetchRequest) -> Result<HostFetchResponse, String> {
+        self.0.fetch(request)
+    }
+
+    fn runs_fetch_protocol(&self) -> bool {
+        true
     }
 }
 
@@ -167,6 +306,12 @@ pub(crate) struct Page {
     ring: Option<ae_ipc::shm::Ring>,
     /// Previous raster, for damage diffing.
     previous: Option<Vec<u8>>,
+    /// Where scripts, styles, images and fonts come from.
+    source: ResourceSource,
+    /// Whether the last frame showed a running CSS animation.
+    animating: bool,
+    /// Last reported load state of each `<img>`: its URL key and success.
+    image_states: HashMap<NodeSlot, (String, bool)>,
 }
 
 impl Page {
@@ -196,6 +341,9 @@ impl Page {
             render_cache: Rc::new(RefCell::new(LiveRenderCache::new())),
             ring: None,
             previous: None,
+            source: ResourceSource::default(),
+            animating: false,
+            image_states: HashMap::new(),
         })
     }
 
@@ -209,6 +357,12 @@ impl Page {
     #[must_use]
     pub(crate) fn interrupt_handle(&self) -> Arc<AtomicBool> {
         self.embed.interrupt_handle()
+    }
+
+    /// Loader endpoint this document's scripts may be waiting on.
+    #[must_use]
+    pub(crate) fn loader(&self) -> Option<Arc<LoaderClient>> {
+        Some(Arc::clone(&self.source.network.as_ref()?.client))
     }
 
     /// Parses `url`/`html` into a fresh realm, runs the page's scripts, and
@@ -229,22 +383,25 @@ impl Page {
         scroll: (i32, i32),
         first_frame: u64,
         brokered_fonts: Option<Arc<ae_text::FontSet>>,
+        loader: Option<DocumentNetwork>,
         storage: Option<ae_runtime::WebStorageRuntime>,
         on_interrupt_handle: impl FnOnce(Arc<AtomicBool>),
     ) -> Result<(Self, LoadReport), PageError> {
         let started = Instant::now();
-        let mut options = render_options(width, height, scale_milli);
+        // Without a loader endpoint only `file:` documents have a resolver.
+        // Layout must never open a network loader of its own: the sandbox gives
+        // this process no socket.
+        let source = ResourceSource::new(url, loader);
+        let mut options = source.options(width, height, scale_milli);
         options.scroll = Some(scroll);
-        // A child reads its own `file:` subresources; there is no network
-        // loader in a renderer, so only file documents get a resolver. The
-        // document URL still drives DOM URL resolution through the realm's
-        // base URL; renderer layout must never open a `NetLoader` because
-        // synchronous layout would block on network I/O (and the sandboxed
-        // child has no network permission to begin with).
-        let document_dir = file_document_dir(url);
-        options.document_dir.clone_from(&document_dir);
+        let resources = PageResources::open(&options)
+            .map_err(|err| PageError::new(err.to_string()))?
+            .map(Rc::new);
 
         let mut embed = Embed::empty().map_err(|err| PageError::new(err.to_string()))?;
+        if let Some(policy) = &options.content_security_policy {
+            embed.set_script_policy(script_policy(Arc::clone(policy)));
+        }
         if let Some(storage) = storage {
             embed.set_storage_runtime(storage);
         }
@@ -263,21 +420,17 @@ impl Page {
                 .map_err(|err| PageError::new(err.to_string()))?;
             let _ = embed.set_url_base(url);
         }
-        // Classic scripts the host did not inline resolve only from the same
-        // `data:` map; an unknown one fails immediately instead of waiting.
-        embed.set_script_loader(|src: &str| decode_data_module(src));
-        // Module graphs resolve from the host-brokered `data:` map first; a
-        // file document falls back to its own directory when it has one.
-        let file_dir = document_dir.clone();
-        embed.set_module_loader(move |spec| {
-            if let Some(text) = decode_data_module(spec) {
-                return Ok(text);
-            }
-            file_dir
-                .as_deref()
-                .and_then(|dir| read_relative(dir, spec))
-                .ok_or_else(|| format!("cannot read module {spec}"))
-        });
+        connect_resources(
+            &mut embed,
+            source.directory.as_deref(),
+            resources.as_ref(),
+            options.content_security_policy.clone(),
+        );
+        let initial_links = match embed.document() {
+            Some(document) => initial_stylesheet_links(&document)
+                .map_err(|err| PageError::new(err.to_string()))?,
+            None => Vec::new(),
+        };
         let render_cache = Rc::new(RefCell::new(LiveRenderCache::new()));
         if brokered_fonts.is_some() {
             render_cache.borrow_mut().set_brokered_fonts(brokered_fonts);
@@ -288,13 +441,24 @@ impl Page {
         }));
 
         let before_epoch = embed.dom_mutation_epoch();
+        let interrupt = embed.interrupt_handle();
+        on_interrupt_handle(Arc::clone(&interrupt));
+        if let Some(resources) = &resources
+            && let Some(document) = embed.document()
+        {
+            resources
+                .prefetch(&document, &options)
+                .map_err(|err| PageError::new(err.to_string()))?;
+        }
         let mut resolve_external = |src: &str| {
-            document_dir
+            if let Some(resources) = &resources {
+                return resources.script(src);
+            }
+            source
+                .directory
                 .as_deref()
                 .and_then(|dir| read_relative(dir, src))
         };
-        let interrupt = embed.interrupt_handle();
-        on_interrupt_handle(Arc::clone(&interrupt));
         let report = embed
             .run_document_scripts(&mut resolve_external)
             .map_err(|err| PageError::new(err.to_string()))?;
@@ -303,7 +467,6 @@ impl Page {
         if interrupt.load(Ordering::Acquire) {
             return Err(PageError::new("load cancelled"));
         }
-        let mutated = embed.dom_mutation_epoch() != before_epoch;
 
         let mut page = Self {
             view,
@@ -317,8 +480,12 @@ impl Page {
             render_cache,
             ring: None,
             previous: None,
+            source,
+            animating: false,
+            image_states: HashMap::new(),
         };
-        let image = page.render()?;
+        let image = page.render_and_settle_initial_links(&initial_links)?;
+        let mutated = page.embed.dom_mutation_epoch() != before_epoch;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok((
             page,
@@ -473,6 +640,15 @@ impl Page {
         self.width = width;
         self.height = height;
         self.scale_milli = scale_milli;
+        let options = self.source.options(width, height, scale_milli);
+        self.embed.set_document_view(Rc::new(LiveView {
+            options,
+            cache: Rc::clone(&self.render_cache),
+        }));
+        // Spec: CSSOM View §13.1 (resize steps).
+        if let Err(err) = self.embed.eval_js("dispatchEvent(new Event('resize'))") {
+            self.script_errors.push(err.to_string());
+        }
         self.render()
     }
 
@@ -481,13 +657,24 @@ impl Page {
     /// # Errors
     /// Returns [`PageError`] when the document cannot be mutated or painted.
     pub(crate) fn scroll(&mut self, x: i32, y: i32) -> Result<Image, PageError> {
-        let embed = &mut self.embed;
-        embed
+        let mut moved = false;
+        self.embed
             .with_document_mut(|document| {
+                let before = document.scroll_offset();
                 document.set_scroll_offset(x, y);
+                moved = document.scroll_offset() != before;
                 Ok(())
             })
             .map_err(|err| PageError::new(err.to_string()))?;
+        // Spec: CSSOM View §13.2 (scroll steps): a scrolled viewport tells the
+        // document, and through it the window.
+        if moved
+            && let Err(err) = self
+                .embed
+                .eval_js("document.dispatchEvent(new Event('scroll',{bubbles:true}))")
+        {
+            self.script_errors.push(err.to_string());
+        }
         self.render()
     }
 
@@ -498,21 +685,27 @@ impl Page {
     /// Returns [`PageError`] when the tick or the subsequent paint fails.
     pub(crate) fn tick(&mut self, now_ms: u64) -> Result<TickReport, PageError> {
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        // Whether anything was running before the clock advanced decides
+        // whether this tick still owes a frame: a transition or animation that
+        // ends exactly on this tick must paint its final state once.
+        let was_running = self.animating || self.active_dom_animations();
         let report = self
             .embed
             .tick_detailed(now)
             .map_err(|err| PageError::new(err.to_string()))?;
         let callbacks_ran = report.ran_callbacks;
         let dom_mutations = u32::from(report.dom_or_style_mutated);
-        let active_dom_animations = self.active_dom_animations();
-        // A callback that touched no observable document/style/scroll/canvas
-        // state and left no running transition or animation cannot change the
-        // frame, so skip the raster and full present for it.
-        let image = if dom_mutations > 0 || (callbacks_ran && active_dom_animations) {
+        // CSS transitions and animations advance with the clock alone, so a
+        // running one is reason enough for the next frame even with no DOM
+        // mutation and no callback. A callback that touched nothing only
+        // needs a frame if it left an animation running.
+        let running_after_tick = self.animating || self.active_dom_animations();
+        let image = if dom_mutations > 0 || was_running || (callbacks_ran && running_after_tick) {
             Some(self.render()?)
         } else {
             None
         };
+        let active_dom_animations = self.animating || self.active_dom_animations();
         Ok(TickReport {
             dom_mutations,
             image,
@@ -727,17 +920,59 @@ impl Page {
 
     /// Rendered text of the document.
     ///
+    /// Walks the live tree so computed style is available: metadata elements
+    /// and hidden subtrees (`display: none`, `visibility: hidden`, `hidden`,
+    /// `aria-hidden`) contribute no text, while a descendant that restores
+    /// `visibility: visible` still does.
+    ///
     /// # Errors
     /// Returns [`PageError`] when the expression fails.
     pub(crate) fn visible_text(&mut self) -> Result<String, PageError> {
-        // `innerText` alone still reports `<script>`/`<style>` bodies and
-        // `hidden` subtrees here, so the rendered text is taken from a clone
-        // with the non-rendered subtrees removed.
         self.evaluate(
-            "(function(){var b=document.body;if(!b)return '';var c=b.cloneNode(true);\
-             var drop=c.querySelectorAll('script,style,noscript,template,title,[hidden]');\
-             for(var i=0;i<drop.length;i++){drop[i].remove();}\
-             return c.innerText||c.textContent||'';})()",
+            r"(function(){
+ var b=document.body; if(!b) return '';
+ function styleOf(el){ try { return getComputedStyle(el); } catch(e) { return null; } }
+ // Most text needs no change; checking first avoids a global regex
+ // replace over a long text node.
+ function collapse(data){
+  if(data.indexOf('  ')<0 && data.indexOf('\t')<0 && data.indexOf('\n')<0 && data.indexOf('\r')<0 && data.indexOf('\f')<0) return data;
+  return data.replace(/[ \t\r\n\f]+/g,' ');
+ }
+ var out='';
+ function walk(node, visible){
+  if(node.nodeType===3){
+    if(!visible) return;
+    var parent=node.parentNode, pre=false;
+    if(parent && parent.nodeType===1){
+      var pcs=styleOf(parent);
+      if(pcs){
+        var ws=pcs.whiteSpace||pcs.getPropertyValue('white-space');
+        pre=ws==='pre'||ws==='pre-wrap'||ws==='break-spaces';
+      }
+    }
+    var data=node.data||'';
+    if(!pre) data=collapse(data);
+    if(data) out+=data;
+    return;
+  }
+  if(node.nodeType!==1) return;
+  var tag=(node.tagName||'').toLowerCase();
+  if(tag==='script'||tag==='style'||tag==='noscript'||tag==='template'||tag==='title'||tag==='head') return;
+  if(hasAttribute(node,'hidden')||node.getAttribute('aria-hidden')==='true') return;
+  var cs=styleOf(node);
+  if(cs && cs.display==='none') return;
+  var visibleHere=!(cs && (cs.visibility==='hidden'||cs.visibility==='collapse'));
+  var display=cs ? (cs.display||'') : '';
+  var block=/^(block|flex|grid|list-item|table|table-row|table-caption|table-cell|flow-root)$/.test(display);
+  if(block) out+='\n';
+  var before=out.length;
+  for(var c=node.firstChild;c;c=c.nextSibling) walk(c,visibleHere);
+  if(block && out.length!==before) out+='\n';
+ }
+ function hasAttribute(el,name){ try { return el.hasAttribute(name); } catch(e) { return false; } }
+ walk(b,true);
+ return out.replace(/[ \t]*\n[ \t]*/g,'\n').replace(/\n{2,}/g,'\n').trim();
+})()",
         )
     }
 
@@ -762,6 +997,11 @@ impl Page {
         click_count: u8,
     ) -> Result<PointerReport, PageError> {
         let action = match pointer {
+            // Spec: UI Events §3.2 and §5.7: a secondary button opens the
+            // context menu after mousedown.
+            PointerKind::Down if button == 2 => {
+                "f('pointerdown');ok=f('mousedown');ok=f('contextmenu');".to_owned()
+            }
             PointerKind::Down => "if(e.focus)e.focus();var v=e.value;\
                  if(e.setSelectionRange&&typeof e.selectionStart==='number'&&typeof v==='string'){{e.setSelectionRange(v.length,v.length);}}\
                  f('pointerdown');ok=f('mousedown');"
@@ -774,7 +1014,11 @@ impl Page {
                 }
             }
             PointerKind::Move => "f('pointermove');f('mousemove');".to_owned(),
-            PointerKind::Wheel => "f('wheel');".to_owned(),
+            // Spec: UI Events §5.6; a page may cancel the scroll.
+            PointerKind::Wheel => format!(
+                "ok=e.dispatchEvent(new WheelEvent('wheel',{{clientX:{x},clientY:{y},\
+                 deltaX:{dx},deltaY:{dy},bubbles:true,cancelable:true}}));"
+            ),
         };
         let ((cx, cy), _client) = self.content_point(x, y);
         let script = format!(
@@ -799,7 +1043,7 @@ impl Page {
         // `value` starts with 2 when focus moved, which is a visible state
         // change even when no node or attribute changed.
         let mut changed = mutations.saturating_add(u32::from(focus_moved));
-        if pointer == PointerKind::Wheel && (dx != 0.0 || dy != 0.0) {
+        if pointer == PointerKind::Wheel && allowed && (dx != 0.0 || dy != 0.0) {
             changed = changed.saturating_add(self.scroll_by(dx, dy)?);
         }
         let mut hover_changed = false;
@@ -935,7 +1179,9 @@ impl Page {
             .embed
             .accessibility_tree_with_slots()
             .map_err(|err| PageError::new(err.to_string()))?;
-        let options = render_options(self.width, self.height, self.scale_milli);
+        let options = self
+            .source
+            .options(self.width, self.height, self.scale_milli);
         let Some(document) = self.embed.document() else {
             return Err(PageError::new("page has no live document"));
         };
@@ -999,6 +1245,7 @@ impl Page {
     pub(crate) fn dom(&mut self, op: DomOp) -> Result<DomResult, PageError> {
         match op {
             DomOp::State { now_ms } => {
+                let animating = self.animating;
                 let mut state = DocumentState {
                     scroll_x: 0,
                     scroll_y: 0,
@@ -1017,6 +1264,8 @@ impl Page {
                     pending_animation_events: false,
                     next_wake_deadline_ms: None,
                     title: String::new(),
+                    history_index: 0,
+                    history_length: 1,
                 };
                 self.embed
                     .with_document_mut(|document| -> Result<(), DomError> {
@@ -1049,7 +1298,9 @@ impl Page {
                             .extract_selection()
                             .is_ok_and(|text| !text.is_empty());
                         state.hovered_handle = document.hovered_element().map(node_handle);
-                        state.active_transitions = document.has_active_transitions();
+                        // CSS animations also advance with the timeline, so
+                        // the host needs to keep ticking while one is running.
+                        state.active_transitions = document.has_active_transitions() || animating;
                         state.pending_animation_events =
                             document.has_pending_transition_or_animation_events();
                         state.title = document_title(document).map_or_else(String::new, |title| {
@@ -1060,6 +1311,12 @@ impl Page {
                     .map_err(|err| PageError::new(err.to_string()))?;
                 state.selected_fragments = self.selection_highlight_count()?;
                 state.next_wake_deadline_ms = self.embed.next_wake_deadline_ms(now_ms);
+                let (history_index, history_length) = self
+                    .embed
+                    .history_position()
+                    .map_err(|err| PageError::new(err.to_string()))?;
+                state.history_index = history_index;
+                state.history_length = history_length;
                 Ok(DomResult::State(state))
             }
             DomOp::Focus(action) => {
@@ -1147,7 +1404,9 @@ impl Page {
                         height: 0.0,
                     }));
                 };
-                let options = render_options(self.width, self.height, self.scale_milli);
+                let options = self
+                    .source
+                    .options(self.width, self.height, self.scale_milli);
                 let (overrides, adopted) = self.embed.cssom_state();
                 let mut cache = self.render_cache.borrow_mut();
                 let (_styles, fragment) = layout_live_document_with_cssom(
@@ -1441,6 +1700,7 @@ impl Page {
                         url: pending.url,
                         replace: pending.replace,
                         reload: pending.reload,
+                        history_delta: pending.history_delta,
                     });
                 Ok(DomResult::Navigation { pending })
             }
@@ -1474,7 +1734,9 @@ impl Page {
         if range.is_collapsed() {
             return Ok(0);
         }
-        let options = render_options(self.width, self.height, self.scale_milli);
+        let options = self
+            .source
+            .options(self.width, self.height, self.scale_milli);
         let (overrides, adopted) = self.embed.cssom_state();
         let mut cache = self.render_cache.borrow_mut();
         let (_styles, fragment) =
@@ -1504,7 +1766,38 @@ impl Page {
     /// render cache (also backing [`LiveView`]) so parsed sheets, fonts,
     /// frames, container measurements, and glyph masks stay coherent.
     fn render(&mut self) -> Result<Image, PageError> {
-        let mut options = render_options(self.width, self.height, self.scale_milli);
+        let mut rounds = 0_usize;
+        loop {
+            let (image, image_loads) = self.paint()?;
+            let before = self.embed.dom_mutation_epoch();
+            self.fire_image_loads(&image_loads);
+            if self.embed.dom_mutation_epoch() == before {
+                return Ok(image);
+            }
+            rounds += 1;
+            if rounds >= MAX_LOAD_EVENT_ROUNDS {
+                return self.paint().map(|(image, _)| image);
+            }
+        }
+    }
+
+    fn render_and_settle_initial_links(
+        &mut self,
+        initial_links: &[(NodeSlot, String)],
+    ) -> Result<Image, PageError> {
+        let mut image = self.render()?;
+        let before_links = self.embed.dom_mutation_epoch();
+        self.fire_initial_link_events(initial_links)?;
+        if self.embed.dom_mutation_epoch() != before_links {
+            image = self.render()?;
+        }
+        Ok(image)
+    }
+
+    fn paint(&mut self) -> Result<(Image, ImageLoads), PageError> {
+        let mut options = self
+            .source
+            .options(self.width, self.height, self.scale_milli);
         let (overrides, adopted) = self.embed.cssom_state();
         let document = self
             .embed
@@ -1516,13 +1809,121 @@ impl Page {
         let live = render_live_document_view_cached(&document, &options, &mut cache)
             .map_err(|err| PageError::new(err.to_string()))?;
         drop(cache);
-        Ok(Image {
-            width: live.image.width,
-            height: live.image.height,
-            pixels: live.image.pixels,
-            damage: DamageRect::full(live.image.width, live.image.height),
-        })
+        drop(document);
+        self.animating = live.has_active_animations;
+        let image_loads = live.image_loads;
+        Ok((
+            Image {
+                width: live.image.width,
+                height: live.image.height,
+                pixels: live.image.pixels,
+                damage: DamageRect::full(live.image.width, live.image.height),
+            },
+            image_loads,
+        ))
     }
+
+    /// Reports image and stylesheet loads that settled since the last pass.
+    fn fire_image_loads(&mut self, loads: &[(NodeSlot, String, bool)]) {
+        let current: HashMap<NodeSlot, (String, bool)> = loads
+            .iter()
+            .map(|(slot, key, loaded)| (*slot, (key.clone(), *loaded)))
+            .collect();
+        let mut changed: Vec<(NodeSlot, bool)> = current
+            .iter()
+            .filter(|(slot, state)| self.image_states.get(slot) != Some(*state))
+            .map(|(slot, (_, loaded))| (*slot, *loaded))
+            .collect();
+        changed.sort_by_key(|(slot, _)| (slot.raw_index(), slot.generation()));
+        self.image_states.clone_from(&current);
+        for (slot, loaded) in changed {
+            let result = if loaded {
+                self.embed.fire_element_load(slot)
+            } else {
+                self.embed.fire_element_error(slot)
+            };
+            if let Err(error) = result {
+                self.script_errors.push(error.to_string());
+            }
+        }
+    }
+
+    fn fire_initial_link_events(
+        &mut self,
+        initial_links: &[(NodeSlot, String)],
+    ) -> Result<(), PageError> {
+        let options = self
+            .source
+            .options(self.width, self.height, self.scale_milli);
+        for (slot, href) in initial_links {
+            let loaded = {
+                let Some(document) = self.embed.document() else {
+                    break;
+                };
+                let current = stylesheet_link_href(&document, *slot).ok().flatten();
+                if current.as_deref() != Some(href.as_str()) {
+                    // Script-inserted or modified links have their own queued
+                    // load task; only links present before scripts fire here.
+                    continue;
+                }
+                let mut cache = self.render_cache.borrow_mut();
+                cache
+                    .load_linked_stylesheet(&options, &document, *slot)
+                    .map_err(|error| PageError::new(error.to_string()))?
+            };
+            if let Some(loaded) = loaded {
+                let result = if loaded {
+                    self.embed.fire_element_load(*slot)
+                } else {
+                    self.embed.fire_element_error(*slot)
+                };
+                if let Err(error) = result {
+                    self.script_errors.push(error.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn initial_stylesheet_links(document: &Document) -> Result<Vec<(NodeSlot, String)>, DomError> {
+    let mut links = Vec::new();
+    document.visit_shadow_including_elements(|slot, _| {
+        if let Some(href) = stylesheet_link_href(document, slot)? {
+            links.push((slot, href));
+        }
+        Ok(())
+    })?;
+    Ok(links)
+}
+
+fn stylesheet_link_href(document: &Document, slot: NodeSlot) -> Result<Option<String>, DomError> {
+    if document.element_namespace_uri(slot)? != Some("http://www.w3.org/1999/xhtml")
+        || document.element_local_name(slot)? != "link"
+    {
+        return Ok(None);
+    }
+    let Some(rel) = document.attribute(slot, "rel")? else {
+        return Ok(None);
+    };
+    let mut stylesheet = false;
+    for token in rel.split_ascii_whitespace() {
+        if token.eq_ignore_ascii_case("alternate") {
+            return Ok(None);
+        }
+        if token.eq_ignore_ascii_case("stylesheet") {
+            stylesheet = true;
+        }
+    }
+    if !stylesheet {
+        return Ok(None);
+    }
+    Ok(Some(
+        document
+            .attribute(slot, "href")?
+            .unwrap_or_default()
+            .to_owned(),
+    ))
 }
 
 /// Result of one child pointer dispatch.
@@ -2255,6 +2656,7 @@ mod tests {
             1,
             None,
             None,
+            None,
             |_| {},
         )
         .map_err(|error| error.to_string())?;
@@ -2364,6 +2766,7 @@ mod tests {
             1,
             None,
             None,
+            None,
             |_| {},
         )
         .map_err(|error| error.to_string())?;
@@ -2441,6 +2844,7 @@ mod tests {
             1000,
             (0, 0),
             1,
+            None,
             None,
             None,
             |_| {},

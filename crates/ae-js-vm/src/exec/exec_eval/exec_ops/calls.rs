@@ -892,6 +892,31 @@ impl<'gc> Interp<'gc> {
         new_target: Val<'gc>,
         construct: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.code_policy.eval {
+            return Err(self.code_blocked());
+        }
+        self.compile_dynamic_function(args, is_async, is_generator, callee, new_target, construct)
+    }
+
+    fn code_blocked(&mut self) -> Fail<'gc> {
+        self.error_fail(
+            self.eval_error_proto,
+            "EvalError",
+            "the document's Content Security Policy blocks compiling strings",
+        )
+    }
+
+    /// [`Self::create_dynamic_function`] without the string compilation policy,
+    /// which does not cover event handler attributes.
+    pub(crate) fn compile_dynamic_function(
+        &mut self,
+        args: &[Val<'gc>],
+        is_async: bool,
+        is_generator: bool,
+        callee: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let effective_target = if construct && self.is_object(new_target)? {
             new_target
         } else {
@@ -1474,6 +1499,9 @@ impl<'gc> Interp<'gc> {
         let Some(source) = self.primitive_string_units(input)? else {
             return Ok(input);
         };
+        if !self.code_policy.eval {
+            return Err(self.code_blocked());
+        }
         let caller_index = self
             .frames
             .len()

@@ -362,17 +362,19 @@ fn apply_seccomp(filter: &[SockFilter]) -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn prctl_checked(option: i32, arg2: u64, label: &str) -> Result<(), SandboxError> {
+fn prctl_scalar(option: i32, arg2: u64) -> io::Result<()> {
     // SAFETY: Every caller passes a pointer-free scalar `prctl(2)` option with trailing zeros.
     #[allow(unsafe_code)]
     let rc = unsafe { prctl(option, arg2, 0, 0, 0) };
     if rc != 0 {
-        return Err(SandboxError::PolicyFailed(format!(
-            "{label} failed: {}",
-            io::Error::last_os_error()
-        )));
+        return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn prctl_checked(option: i32, arg2: u64, label: &str) -> Result<(), SandboxError> {
+    prctl_scalar(option, arg2)
+        .map_err(|error| SandboxError::PolicyFailed(format!("{label} failed: {error}")))
 }
 
 /// Forks into the newly unshared PID namespace so the continuing process is
@@ -493,6 +495,17 @@ pub(crate) fn check_ptrace_blocked() -> bool {
     #[allow(unsafe_code)]
     let rc = unsafe { ptrace(PTRACE_SEIZE, 0, 0, 0) };
     rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Probes whether changing the parent-death signal is blocked with `EPERM`.
+///
+/// The signal number asked for does not exist, so nothing changes where the
+/// call is allowed.
+#[must_use]
+pub(crate) fn check_parent_death_signal_locked() -> bool {
+    // An out-of-range signal fails with `EINVAL` before it can have any effect.
+    prctl_scalar(PR_SET_PDEATHSIG, u64::MAX)
+        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
 }
 
 /// Probes whether `mprotect(..., PROT_READ | PROT_EXEC)` is actively blocked with `EPERM`.

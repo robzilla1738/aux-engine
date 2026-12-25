@@ -36,12 +36,14 @@
 
 mod accessibility;
 mod bidi;
-mod cdp;
+pub mod cdp;
 mod dom;
 mod json;
 mod network;
 mod page_runtime;
 mod protocol;
+mod remote_objects;
+pub use remote_objects::CdpNavigationCarry;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -50,13 +52,11 @@ pub mod webdriver;
 use self::dom::{missing_node_id, node_id};
 use self::network::{network_request_event, network_response_event};
 use self::page_runtime::{
-    bidi_remote, browser_version, cdp_remote, execution_context_created_event,
-    frame_navigated_event, frame_tree, layout_metrics, page_target_info, target_attached_event,
-    target_created_event,
+    bidi_remote, browser_version, cdp_remote, frame_navigated_event, frame_tree, layout_metrics,
+    page_target_info, target_attached_event, target_created_event,
 };
 use self::protocol::{
-    ScriptValue, expression, missing_param, request_id, request_method, rpc_error, rpc_ok,
-    string_param,
+    ScriptValue, missing_param, request_id, request_method, rpc_error, rpc_ok, string_param,
 };
 
 use std::cell::{Cell, RefCell};
@@ -111,12 +111,40 @@ pub struct Session {
     dom_enabled: bool,
     accessibility_enabled: bool,
     debugger_enabled: bool,
+    log_enabled: bool,
+    performance_enabled: bool,
+    /// `Audits.enable` state; read when something would feed the issue
+    /// stream (nothing does yet).
+    audits_enabled: bool,
+    /// Per-session random marker naming the hidden in-realm handle registry
+    /// and prefixing wrapper replies so page strings cannot imitate them.
+    cdp_marker: String,
+    /// Main frame id this session reports. Protocol clients rely on the
+    /// Chromium invariant that a page target's id equals its main frame id,
+    /// so the server assigns this when it binds the session to a target.
+    frame_id: String,
+    /// Announced execution contexts: the default world plus registered
+    /// isolated worlds (all sharing this session's one realm today).
+    worlds: Vec<remote_objects::WorldContext>,
+    next_context_id: u32,
+    /// Registered `Runtime.addBinding` names and the context id each
+    /// reports in `Runtime.bindingCalled`.
+    bindings: std::collections::BTreeMap<String, u32>,
+    /// Virtual clock driven while waiting for in-page promises to settle.
+    virtual_now_ms: i64,
+    /// Session creation time; base for the `Performance.getMetrics` `Timestamp` metric.
+    started: std::time::Instant,
     next_search_id: u64,
     search_results: BTreeMap<String, Vec<u32>>,
     scripts_on_new_document: BTreeMap<String, String>,
     compiled_scripts: BTreeMap<String, String>,
     next_script_id: u64,
     cdp_navigation: u64,
+    discover_targets: bool,
+    auto_attach: bool,
+    auto_attach_flatten: bool,
+    next_session_id: u64,
+    attached_sessions: BTreeMap<String, String>,
     bidi_subscriptions: BTreeSet<String>,
     bidi_subscription_ids: BTreeMap<String, BTreeSet<String>>,
     bidi_contexts: Vec<BidiContextState>,
@@ -127,6 +155,19 @@ pub struct Session {
     bidi_history_index: usize,
     /// Forced JavaScript execution tier for this session's realm.
     script_tier: ae_jit::ScriptTier,
+}
+
+/// 128-bit random hex marker for one session's hidden handle registry.
+///
+/// Sourced from two independently seeded `RandomState` hashers, which the
+/// standard library seeds from OS randomness; no new dependency needed.
+fn generate_cdp_marker() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut first = std::collections::hash_map::RandomState::new().build_hasher();
+    first.write_u64(u64::from(std::process::id()));
+    let mut second = std::collections::hash_map::RandomState::new().build_hasher();
+    second.write_u64(first.finish());
+    format!("{:016x}{:016x}", first.finish(), second.finish())
 }
 
 /// One runtime node as CDP `DOM.getDocument` needs it.
@@ -299,6 +340,20 @@ impl Session {
             current_url: "about:blank".to_owned(),
             page_enabled: false,
             runtime_enabled: false,
+            log_enabled: false,
+            performance_enabled: false,
+            audits_enabled: false,
+            cdp_marker: generate_cdp_marker(),
+            frame_id: "aux-frame-1".to_owned(),
+            worlds: vec![remote_objects::WorldContext {
+                id: 1,
+                name: String::new(),
+                is_default: true,
+            }],
+            next_context_id: 2,
+            bindings: std::collections::BTreeMap::new(),
+            virtual_now_ms: 0,
+            started: std::time::Instant::now(),
             dom_enabled: false,
             accessibility_enabled: false,
             debugger_enabled: false,
@@ -308,6 +363,11 @@ impl Session {
             compiled_scripts: BTreeMap::new(),
             next_script_id: 0,
             cdp_navigation: 0,
+            discover_targets: false,
+            auto_attach: false,
+            auto_attach_flatten: false,
+            next_session_id: 0,
+            attached_sessions: BTreeMap::new(),
             bidi_subscriptions: BTreeSet::new(),
             bidi_subscription_ids: BTreeMap::new(),
             bidi_contexts: vec![BidiContextState {
@@ -361,7 +421,16 @@ impl Session {
     }
 
     fn push_event(&self, event: Json) {
-        self.events.borrow_mut().push(event);
+        // Bound the queue so a caller that never drains events cannot grow
+        // it without limit; the oldest notifications go first, which a
+        // protocol client experiences as missed events, not stale ones.
+        const MAX_QUEUED_EVENTS: usize = 4096;
+        let mut queue = self.events.borrow_mut();
+        if queue.len() >= MAX_QUEUED_EVENTS {
+            let overflow = queue.len() - (MAX_QUEUED_EVENTS - 1);
+            queue.drain(..overflow);
+        }
+        queue.push(event);
     }
 
     fn push_bidi_event(&mut self, method: &str, params: Json) {
@@ -417,6 +486,11 @@ impl Session {
     #[must_use]
     pub const fn script_tier(&self) -> ae_jit::ScriptTier {
         self.script_tier
+    }
+
+    /// Restricts what page code may compile from strings.
+    pub fn set_code_policy(&mut self, policy: ae_js_vm::CodePolicy) {
+        self.realm.set_code_policy(policy);
     }
 
     /// Forces the JavaScript execution tier for later evaluations in this
@@ -728,6 +802,14 @@ impl Session {
     #[must_use]
     pub fn has_animation_event_listeners(&self) -> bool {
         self.realm.has_animation_event_listeners()
+    }
+
+    /// The current same-document session history position and length.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot read its history state.
+    pub fn history_position(&mut self) -> Result<(u32, u32), SessionError> {
+        self.realm.history_position().map_err(SessionError::Realm)
     }
 
     /// Dispatches a batch of CSS `@keyframes` animation lifecycle events

@@ -52,10 +52,20 @@ const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs 
                      window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] [--profile-dir <dir>] [--allow-unsandboxed-web] | \
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin>] [--window] [--json] | \
                      perf-lab --url <url> [--tabs N] [--renderer <bin>] [--hold] | \
-                     webdriver [--host <ip>] [--port <n>]]";
+                     webdriver [--host <ip>] [--port <n>] | \
+                     (--remote-debugging-port=<n> | --remote-debugging-pipe) [--remote-debugging-host=<ip>] [<url>]]";
 
 fn main() -> ExitCode {
     ae_base::stack::declare_main_thread();
+    // HOST-12: parse raster images in the OS-sandboxed `ae-decoder` child
+    // when its binary is built alongside this shell.
+    let sandboxed = std::env::current_exe()
+        .is_ok_and(|exe| ae_shell_headless::install_sandboxed_image_decoding_near(&exe));
+    if !sandboxed {
+        let _ = write_stderr(
+            "warning: ae-decoder is missing, so images are decoded in this process without its sandbox",
+        );
+    }
     match run(std::env::args_os().skip(1)) {
         Ok(text) => {
             if write_stdout(&text).is_err() {
@@ -93,6 +103,9 @@ fn is_app_bundle_exe(exe: &std::path::Path) -> bool {
 
 fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
     let collected: Vec<std::ffi::OsString> = args.into_iter().collect();
+    if ae_shell_headless::cdp_backend::has_remote_debugging_flag(&collected) {
+        return ae_shell_headless::cdp_backend::run_cdp_cli(collected);
+    }
     if std::env::current_exe().is_ok_and(|exe| is_app_bundle_exe(&exe)) {
         let first = collected.first().and_then(|s| s.to_str());
         if !matches!(

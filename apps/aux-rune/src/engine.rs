@@ -1,537 +1,417 @@
-//! The one engine entry point this app is allowed: `ae_embed::host`, contract version 1.
+//! The one engine entry point: `ae_embed`'s asynchronous SDK. Pages run in
+//! sandboxed `ae-renderer` processes; this process never parses web content.
 //!
-//! `Host` is UI-thread affine and `!Send`; it is created here on the AppKit main thread, driven
-//! here, and dropped here. Every call returns a value — a rejection is a [`HostError`] the caller
-//! can show, never a panic. No native object crosses into the engine: surfaces are a
-//! [`SurfaceDescriptor`] of pure data and a numeric id the engine never dereferences.
-//!
-//! The wrapper exists so the rest of the app never names a `Host` type it cannot call safely:
-//! every method maps to exactly one contract call, and nothing here unwraps.
-//!
-//! ## What contract 2 now provides, and the gaps that remain
-//!
-//! The frame path is real from contract 2: [`Host::frame_request`] names the document, surface,
-//! sequence, extent, format and damage the producer must fill, and
-//! [`Host::submit_requested_frame`] validates the result. The host still *produces* the bytes —
-//! `ae-embed` has no rasterizer — so this app paints the committed document's semantic tree into
-//! the requested buffer and hands it back through the contract.
-//!
-//! Recorded gaps, not patched:
-//!
-//! 1. **No rasterizer.** `frame_request` supplies metadata only; block boxes, glyphs and images
-//!    are the host's problem. The pane therefore shows a host-side text layout of the engine's own
-//!    semantic tree, not engine display lists.
-//! 2. **`frame_request` always asks for full damage.** Incremental damage cannot be exercised
-//!    from the request alone.
-//! 3. **No history capability query.** Back/forward/reload availability is only learnable by
-//!    calling and reading `NoBackEntry`/`NoForwardEntry`/`NoReloadEntry`.
-//! 4. **`evaluate_now` is still documented as non-draining only for the value.** It settles a
-//!    command each call, which moves the counters even when nothing changed.
-//! 5. **No accessible-node *identity* beyond `HitTarget`.** `AccessibleHandle` carries role, name
-//!    and depth but no child lists, so a platform bridge has to rebuild the tree from depth.
+//! A frame arrives on its view's own thread and goes straight into that view's
+//! Rune surface. Everything else the engine says is queued for the UI thread,
+//! which is woken to read it.
 
 #![forbid(unsafe_code)]
 
-use ae_embed::host::{
-    self, AccessibleHandle, ColourSpace, CommandId, DamageRect, Event, FrameDesc, FrameId,
-    FrameRequest, HitTarget, Host, HostConfig, HostError, InputEvent, InputReport, NavigateRequest,
-    PartitionHandle, PixelExtent, RevokeReason, SubmitOutcome, SurfaceDescriptor,
-    SurfaceGeneration, TickOutcome, ViewHandle, ViewHealth, ViewportPoints,
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use ae_embed::async_sdk::{
+    AsyncEngine, AsyncStoragePartition, AsyncViewDelegate, AsyncWebView, CrashInfo, DeliveredFrame,
+    FramePayload, FrameSink, HostSurface, InputReply, JsValue, LoadEvent, NavigationId,
+    NavigationRequest, NewWindowRequest, PageState, PartitionSpec, PendingResult, ScriptWorld,
+    SemanticTree, TreeOptions, ViewInput,
 };
-use ae_embed::sdk::PartitionSpec;
+use ae_embed::{BrowserRuntimeConfig, EmbedError};
+use rune::native_surface::{ByteFrame, DirtyByteFrame, Format};
+use rune::{ColorInfo, NativeSurface, Waker};
 
-/// What happened to a submitted frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Presented {
-    /// Accepted, presented and released; carries the frame identity.
-    Presented(FrameId),
-    /// Absorbed into an in-flight frame that had not been presented yet.
-    Coalesced,
-}
+use crate::shell::{Extent, Notice, ViewKey, Views};
 
-/// Why an engine call was refused.
+/// Something for the UI thread to act on.
 #[derive(Debug)]
-pub enum EngineError {
-    /// The host rejected the call; the payload says why and whether re-resolution is needed.
-    Host(HostError),
+pub enum Message {
+    /// The engine reported something about a view.
+    Engine(Notice),
+    /// The semantic tree of a view's document, for accessibility.
+    Tree(ViewKey, SemanticTree),
 }
 
-impl From<HostError> for EngineError {
-    fn from(error: HostError) -> Self {
-        Self::Host(error)
-    }
+/// Messages waiting for the UI thread, and the windows to wake for them.
+#[derive(Default)]
+pub struct Mailbox {
+    queue: Mutex<VecDeque<Message>>,
+    wakers: Mutex<Vec<Waker>>,
 }
 
-impl std::fmt::Display for EngineError {
+impl std::fmt::Debug for Mailbox {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Host(error) => error.fmt(formatter),
-        }
+        formatter.debug_struct("Mailbox").finish_non_exhaustive()
     }
 }
 
-impl EngineError {
-    /// Whether the caller must re-resolve its handle before retrying.
-    #[must_use]
-    pub fn needs_resolve(&self) -> bool {
-        match self {
-            Self::Host(error) => host::requires_resolve(error),
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Mailbox {
+    /// Queues `message` and wakes the UI.
+    pub fn post(&self, message: Message) {
+        locked(&self.queue).push_back(message);
+        self.wake();
+    }
+
+    /// Wakes every window.
+    pub fn wake(&self) {
+        for waker in locked(&self.wakers).iter() {
+            waker();
         }
     }
 
-    /// Whether the view needs [`Engine::recover_view`].
-    #[must_use]
-    pub fn needs_recovery(&self) -> bool {
-        match self {
-            Self::Host(error) => error.needs_recovery(),
-        }
+    /// Registers a window to wake.
+    pub fn add_waker(&self, waker: Waker) {
+        locked(&self.wakers).push(waker);
     }
 
-    /// Whether this is a staleness rejection rather than a bad argument.
-    #[must_use]
-    pub fn is_stale(&self) -> bool {
-        match self {
-            Self::Host(error) => error.is_stale(),
-        }
-    }
-
-    /// Whether the frame call was simply too early: no surface yet, or no document yet.
-    #[must_use]
-    pub fn is_not_ready(&self) -> bool {
-        match self {
-            Self::Host(host::HostError::Frame(reject)) => matches!(
-                reject,
-                host::FrameReject::SurfaceInactive { .. }
-                    | host::FrameReject::StaleDocument {
-                        committed: None,
-                        ..
-                    }
-            ),
-            Self::Host(_) => false,
-        }
-    }
-
-    /// Whether this is a typed history exhaustion (`NoBackEntry` and friends).
-    #[must_use]
-    pub fn is_history_exhausted(&self) -> bool {
-        match self {
-            Self::Host(error) => error.is_history_exhausted(),
-        }
-    }
-
-    /// Short label for the UI and the trace.
-    #[must_use]
-    pub fn label(&self) -> String {
-        match self {
-            Self::Host(error) => error.label().to_owned(),
-        }
+    /// Everything queued so far.
+    pub fn take(&self) -> VecDeque<Message> {
+        std::mem::take(&mut locked(&self.queue))
     }
 }
 
-/// The host process's engine: one `Host` and one ephemeral development partition.
+/// A frame as the engine delivered it, kept for comparisons and captures.
+#[derive(Debug, Clone)]
+pub struct LastFrame {
+    /// Frames delivered to this view so far.
+    pub count: u64,
+    /// Width in device pixels.
+    pub width: u32,
+    /// Height in device pixels.
+    pub height: u32,
+    /// Row stride in bytes.
+    pub stride: usize,
+    /// RGBA8 pixels.
+    pub bytes: Arc<[u8]>,
+    /// The engine's sequence number.
+    sequence: u64,
+}
+
+/// Where one view's pixels go.
+#[derive(Debug, Default)]
+pub struct PageOutput {
+    /// The Rune surface the page is drawn from.
+    pub surface: NativeSurface,
+    last: Mutex<Option<LastFrame>>,
+    problem: Mutex<Option<String>>,
+}
+
+impl PageOutput {
+    /// The newest frame, if one arrived.
+    #[must_use]
+    pub fn last(&self) -> Option<LastFrame> {
+        locked(&self.last).clone()
+    }
+
+    /// Why the newest frame could not be shown, if it could not.
+    #[must_use]
+    pub fn problem(&self) -> Option<String> {
+        locked(&self.problem).clone()
+    }
+
+    fn accept(&self, frame: DeliveredFrame) {
+        let FramePayload::CpuRgba8 { bytes, stride } = frame.payload else {
+            *locked(&self.problem) = Some("the engine sent a GPU frame".to_owned());
+            return;
+        };
+        let mut last = locked(&self.last);
+        let count = last.as_ref().map_or(0, |last| last.count) + 1;
+        // Damage is relative to the frame before; after a gap the whole frame is new.
+        let follows = last
+            .as_ref()
+            .is_some_and(|last| last.sequence + 1 == frame.sequence);
+        let next = LastFrame {
+            count,
+            width: frame.width,
+            height: frame.height,
+            stride,
+            bytes,
+            sequence: frame.sequence,
+        };
+        let damage = follows.then(|| {
+            let damage = frame.damage;
+            [[damage.x, damage.y, damage.width, damage.height]]
+        });
+        let pushed = byte_frame(&next).map_or_else(
+            || Err("the engine sent a short frame".to_owned()),
+            |bytes| {
+                let mut dirty = DirtyByteFrame::new(bytes, Default::default());
+                if let Some(damage) = damage {
+                    dirty = dirty
+                        .with_dirty_rects(damage.to_vec())
+                        .with_predecessor_frame_id(count - 1);
+                }
+                self.surface.push_dirty_bytes(dirty, count)
+            },
+        );
+        *locked(&self.problem) = pushed.err();
+        *last = Some(next);
+    }
+}
+
+/// The frame's rows, tightly packed. The pages the engine paints are opaque.
+fn byte_frame(frame: &LastFrame) -> Option<ByteFrame> {
+    let row = frame.width as usize * 4;
+    let rows = frame.height as usize;
+    let mut pixels = Vec::with_capacity(row * rows);
+    if frame.stride == row {
+        pixels.extend_from_slice(frame.bytes.get(..row * rows)?);
+    } else {
+        for line in 0..rows {
+            let at = line * frame.stride;
+            pixels.extend_from_slice(frame.bytes.get(at..at + row)?);
+        }
+    }
+    Some(ByteFrame::new(
+        frame.width,
+        frame.height,
+        Format::Rgbx,
+        ColorInfo::default(),
+        [pixels, Vec::new()],
+    ))
+}
+
+#[derive(Debug)]
+struct Sink(Arc<PageOutput>);
+
+impl FrameSink for Sink {
+    fn on_frame(&self, frame: DeliveredFrame) {
+        self.0.accept(frame);
+    }
+}
+
+/// Queues what the engine says about one view.
+#[derive(Debug)]
+struct Delegate {
+    key: ViewKey,
+    mail: Arc<Mailbox>,
+}
+
+impl Delegate {
+    fn tell(&self, notice: Notice) {
+        self.mail.post(Message::Engine(notice));
+    }
+}
+
+impl AsyncViewDelegate for Delegate {
+    fn on_load(&self, _navigation: NavigationId, event: &LoadEvent) {
+        self.tell(Notice::Load(self.key, event.clone()));
+    }
+
+    fn on_page_state(&self, state: &PageState) {
+        self.tell(Notice::Page(self.key, state.clone()));
+    }
+
+    fn on_new_window(&self, request: &NewWindowRequest) {
+        self.tell(Notice::NewWindow(self.key, request.url.clone()));
+    }
+
+    fn on_responsive(&self, responsive: bool) {
+        self.tell(Notice::Responsive(self.key, responsive));
+    }
+
+    fn on_crash(&self, info: &CrashInfo) {
+        self.tell(Notice::Crash(self.key, info.detail.clone()));
+    }
+}
+
+struct Live {
+    view: AsyncWebView,
+    output: Arc<PageOutput>,
+}
+
+/// The browser runtime, one ephemeral profile and the views of its tabs.
 pub struct Engine {
-    host: Host,
-    partition: PartitionHandle,
+    engine: AsyncEngine,
+    partition: AsyncStoragePartition,
+    views: BTreeMap<ViewKey, Live>,
+    mail: Arc<Mailbox>,
 }
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Engine")
-            .field("contract", &host::contract_version())
-            .field("host", &self.host)
-            .finish()
+            .field("views", &self.views.len())
+            .finish_non_exhaustive()
     }
+}
+
+/// The `ae-renderer` to run: `AUX_RENDERER`, or the one beside this program.
+///
+/// # Errors
+/// Returns a message when neither exists.
+pub fn renderer_binary() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("AUX_RENDERER") {
+        return Ok(PathBuf::from(path));
+    }
+    let program = std::env::current_exe().map_err(|error| error.to_string())?;
+    program
+        .parent()
+        .map(|dir| dir.join(format!("ae-renderer{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|path| path.is_file())
+        .ok_or_else(|| {
+            "ae-renderer is not beside aux-rune; build it or set AUX_RENDERER".to_owned()
+        })
 }
 
 impl Engine {
-    /// Creates the host and its partition.
+    /// Starts the runtime.
     ///
     /// # Errors
-    /// Propagates a realm-construction or partition rejection.
-    pub fn new(partition_name: &str) -> Result<Self, EngineError> {
-        let mut host = Host::new(HostConfig::default())?;
-        let partition = host.partition(PartitionSpec::ephemeral(partition_name))?;
-        Ok(Self { host, partition })
+    /// Returns the engine's reason when it cannot start.
+    pub fn start(mail: Arc<Mailbox>) -> Result<Self, String> {
+        let mut config = BrowserRuntimeConfig::new(renderer_binary()?);
+        config.system_fonts = true;
+        let engine = ae_embed::launch_browser(config).map_err(|error| error.to_string())?;
+        let partition = engine
+            .partition(PartitionSpec::ephemeral("aux-rune"))
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            engine,
+            partition,
+            views: BTreeMap::new(),
+            mail,
+        })
     }
 
-    /// Contract version in force.
+    /// Where `key`'s pixels go.
     #[must_use]
-    pub fn contract_version(&self) -> u16 {
-        host::contract_version()
+    pub fn output(&self, key: ViewKey) -> Option<Arc<PageOutput>> {
+        self.views.get(&key).map(|live| Arc::clone(&live.output))
     }
 
-    /// Creates a view in the app partition.
-    ///
-    /// # Errors
-    /// Propagates a realm-construction rejection.
-    pub fn create_view(&mut self) -> Result<ViewHandle, EngineError> {
-        Ok(self.host.create_view(self.partition, None)?)
-    }
-
-    /// Destroys a view and revokes every handle to it.
-    ///
-    /// # Errors
-    /// [`HostError::StaleHandle`] when the handle was already revoked.
-    pub fn destroy_view(
-        &mut self,
-        view: ViewHandle,
-        reason: RevokeReason,
-    ) -> Result<(), EngineError> {
-        Ok(self.host.destroy_view(view, reason)?)
-    }
-
-    /// Whether `view` still addresses a live view.
+    /// The process rendering `key`'s page.
     #[must_use]
-    pub fn is_live(&self, view: ViewHandle) -> bool {
-        self.host.is_live(view)
+    pub fn renderer_pid(&self, key: ViewKey) -> Option<u32> {
+        self.views.get(&key)?.view.renderer_os_pid()
     }
 
-    /// Navigates `view` to `url`, installing `html` as the document.
-    ///
-    /// # Errors
-    /// Propagates a navigation rejection.
-    pub fn navigate(
-        &mut self,
-        view: ViewHandle,
-        url: &str,
-        html: Option<&str>,
-    ) -> Result<CommandId, EngineError> {
-        Ok(self.host.navigate(
-            view,
-            NavigateRequest {
-                url: url.to_owned(),
-                same_document: false,
-                replace: false,
-            },
-            html,
-        )?)
+    /// Delivers one input event to `key`'s page.
+    pub fn send_input(&self, key: ViewKey, input: ViewInput) -> Option<PendingResult<InputReply>> {
+        Some(self.views.get(&key)?.view.send_input(input))
     }
 
-    /// Steps back in history.
-    ///
-    /// # Errors
-    /// Propagates a navigation rejection.
-    pub fn back(&mut self, view: ViewHandle) -> Result<CommandId, EngineError> {
-        Ok(self.host.back(view)?)
+    /// Evaluates `source` in `key`'s page, for the journey runner.
+    pub fn evaluate(&self, key: ViewKey, source: &str) -> Option<PendingResult<JsValue>> {
+        Some(
+            self.views
+                .get(&key)?
+                .view
+                .evaluate(ScriptWorld::Main, source),
+        )
     }
 
-    /// Steps forward in history.
-    ///
-    /// # Errors
-    /// Propagates a navigation rejection.
-    pub fn forward(&mut self, view: ViewHandle) -> Result<CommandId, EngineError> {
-        Ok(self.host.forward(view)?)
+    fn tree(&self, key: ViewKey) {
+        let Some(live) = self.views.get(&key) else {
+            return;
+        };
+        let options = TreeOptions {
+            max_nodes: 512,
+            outline_only: true,
+            since_revision: None,
+        };
+        let pending = live.view.semantic_tree(options);
+        let mail = Arc::clone(&self.mail);
+        // The answer takes a turn of the page; the UI thread must not wait for it.
+        let _ = std::thread::Builder::new()
+            .name("aux-rune-tree".to_owned())
+            .spawn(move || {
+                if let Ok(tree) = pending.wait() {
+                    mail.post(Message::Tree(key, tree));
+                }
+            });
     }
 
-    /// Reloads the committed document from the stored bytes.
-    ///
-    /// # Errors
-    /// Propagates a navigation rejection.
-    pub fn reload(&mut self, view: ViewHandle) -> Result<CommandId, EngineError> {
-        Ok(self.host.reload(view)?)
-    }
-
-    /// Cancels a pending command.
-    ///
-    /// # Errors
-    /// [`HostError::UnknownCommand`] when it is not pending.
-    pub fn stop(&mut self, command: CommandId, reason: RevokeReason) -> Result<(), EngineError> {
-        Ok(self.host.cancel_command(command, reason)?)
-    }
-
-    /// Runs the committed document's scripts once.
-    ///
-    /// # Errors
-    /// Propagates an engine rejection.
-    pub fn run_scripts(&mut self, view: ViewHandle) -> Result<(), EngineError> {
-        let mut resolve = |_source: &str| None;
-        self.host.run_scripts(view, &mut resolve)?;
-        Ok(())
-    }
-
-    /// Runs due timers and animation frames. `ran` says whether anything actually executed.
-    ///
-    /// # Errors
-    /// [`HostError::OwnedByRenderer`] when a renderer owns the document.
-    pub fn tick(&mut self, view: ViewHandle, now_ms: i64) -> Result<TickOutcome, EngineError> {
-        Ok(self.host.tick(view, now_ms)?)
-    }
-
-    /// Evaluates `source` and returns its value, draining the event queue.
-    ///
-    /// # Errors
-    /// Propagates an evaluation rejection.
-    pub fn probe(&mut self, view: ViewHandle, source: &str) -> Result<String, EngineError> {
-        Ok(self.host.evaluate_now(view, source)?)
-    }
-
-    /// Binds a surface of `width`×`height` points at `scale`.
-    ///
-    /// # Errors
-    /// Propagates a surface rejection.
-    pub fn bind_surface(
-        &mut self,
-        view: ViewHandle,
-        width: f64,
-        height: f64,
-        scale: f64,
-        visible: bool,
-    ) -> Result<SurfaceGeneration, EngineError> {
-        let descriptor = descriptor(width, height, scale, visible);
-        Ok(self.host.bind_surface(view, descriptor)?)
-    }
-
-    /// Resizes the bound surface.
-    ///
-    /// # Errors
-    /// Propagates a surface rejection.
-    pub fn resize_surface(
-        &mut self,
-        view: ViewHandle,
-        width: f64,
-        height: f64,
-        scale: f64,
-        visible: bool,
-    ) -> Result<SurfaceGeneration, EngineError> {
-        let descriptor = descriptor(width, height, scale, visible);
-        Ok(self.host.resize_surface(view, descriptor)?)
-    }
-
-    /// Puts the surface to sleep (frames rejected, window kept).
-    ///
-    /// # Errors
-    /// Propagates a surface rejection.
-    pub fn suspend_surface(&mut self, view: ViewHandle) -> Result<(), EngineError> {
-        Ok(self.host.suspend_surface(view)?)
-    }
-
-    /// Wakes a suspended surface with fresh geometry; mints a new generation.
-    ///
-    /// # Errors
-    /// Propagates a surface rejection.
-    pub fn reattach_surface(
-        &mut self,
-        view: ViewHandle,
-        width: f64,
-        height: f64,
-        scale: f64,
-        visible: bool,
-    ) -> Result<SurfaceGeneration, EngineError> {
-        let descriptor = descriptor(width, height, scale, visible);
-        Ok(self.host.reattach_surface(view, descriptor)?)
-    }
-
-    /// Asks what frame the producer must make next.
-    ///
-    /// # Errors
-    /// [`HostError::Frame`] when the surface cannot take frames or nothing is committed, and
-    /// [`HostError::RendererLost`] while the view is lost.
-    pub fn frame_request(&mut self, view: ViewHandle) -> Result<FrameRequest, EngineError> {
-        Ok(self.host.frame_request(view)?)
-    }
-
-    /// Submits `request` with `bytes`, presents the accepted frame and releases it.
-    ///
-    /// # Errors
-    /// Propagates every frame rule; a rejection leaves the view running.
-    pub fn present_request(
-        &mut self,
-        view: ViewHandle,
-        request: &FrameRequest,
-        bytes: &[u8],
-    ) -> Result<Presented, EngineError> {
-        match self.host.submit_requested_frame(view, request, bytes)? {
-            SubmitOutcome::Accepted(lease) => {
-                let frame = lease.frame();
-                self.host.present_frame(view, frame)?;
-                self.host.release_frame(view, lease)?;
-                self.host.retire_presented(view)?;
-                Ok(Presented::Presented(frame))
-            }
-            SubmitOutcome::Coalesced { .. } => Ok(Presented::Coalesced),
-        }
-    }
-
-    /// Submits a frame, presents it and releases the lease.
-    ///
-    /// # Errors
-    /// Propagates a validation rejection; the view keeps running.
-    #[allow(clippy::too_many_arguments)]
-    pub fn present(
-        &mut self,
-        view: ViewHandle,
-        document: u64,
-        surface: SurfaceGeneration,
-        sequence: u64,
-        width: u32,
-        height: u32,
-        bytes: &[u8],
-    ) -> Result<Presented, EngineError> {
-        let stride = width as usize * 4;
-        let damage = [DamageRect::new(0, 0, width, height)];
-        let desc = FrameDesc::new(document, surface, sequence, bytes)
-            .extent(width, height, stride)
-            .damage(&damage);
-        match self.host.submit_frame(view, &desc)? {
-            SubmitOutcome::Accepted(lease) => {
-                let frame = lease.frame();
-                self.host.present_frame(view, frame)?;
-                // A presented record only leaves the table once it is retired *and* released;
-                // skipping the retire would pin a slot per frame and hit the in-flight bound.
-                self.host.release_frame(view, lease)?;
-                self.host.retire_presented(view)?;
-                Ok(Presented::Presented(frame))
-            }
-            SubmitOutcome::Coalesced { .. } => Ok(Presented::Coalesced),
-        }
-    }
-
-    /// Attaches a renderer as document owner.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn attach_renderer(&mut self, view: ViewHandle, pid: u32) -> Result<(), EngineError> {
-        Ok(self.host.attach_renderer(view, pid)?)
-    }
-
-    /// Current health of the view: live, or lost with its loss details.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn health(&self, view: ViewHandle) -> Result<ViewHealth, EngineError> {
-        Ok(self.host.health(view)?)
-    }
-
-    /// Replaces a lost view with a fresh realm at a new generation.
-    ///
-    /// # Errors
-    /// [`HostError::NotLost`] when the view is healthy, or a handle/engine rejection.
-    pub fn recover_view(&mut self, view: ViewHandle) -> Result<ViewHandle, EngineError> {
-        Ok(self.host.recover_view(view, None)?)
-    }
-
-    /// Reports the owning renderer lost.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn report_renderer_loss(&mut self, view: ViewHandle, pid: u32) -> Result<(), EngineError> {
-        Ok(self.host.report_renderer_loss(view, pid)?)
-    }
-
-    /// Committed document identity.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn committed_document(&self, view: ViewHandle) -> Result<Option<u64>, EngineError> {
-        Ok(self.host.committed_document(view)?)
-    }
-
-    /// Finds a hit target by accessible name in the committed document.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn find_target(
-        &self,
-        view: ViewHandle,
-        name: &str,
-    ) -> Result<Option<HitTarget>, EngineError> {
-        Ok(self.host.find_target(view, name)?)
-    }
-
-    /// Delivers one input event to the document.
-    ///
-    /// # Errors
-    /// Propagates an input or handle rejection.
-    pub fn dispatch_input(
-        &mut self,
-        view: ViewHandle,
-        event: InputEvent,
-    ) -> Result<InputReport, EngineError> {
-        Ok(self.host.dispatch_input(view, event)?)
-    }
-
-    /// Current surface generation.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn surface_generation(&self, view: ViewHandle) -> Result<SurfaceGeneration, EngineError> {
-        Ok(self.host.surface_generation(view)?)
-    }
-
-    /// Current URL as the engine holds it.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn url(&self, view: ViewHandle) -> Result<&str, EngineError> {
-        Ok(self.host.url(view)?)
-    }
-
-    /// Accessible handles of the committed document, in tree order.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn accessible_handles(
-        &self,
-        view: ViewHandle,
-    ) -> Result<Vec<AccessibleHandle>, EngineError> {
-        Ok(self.host.accessible_handles(view)?)
-    }
-
-    /// Accessible names of the committed document.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn accessible_names(&self, view: ViewHandle) -> Result<Vec<String>, EngineError> {
-        Ok(self.host.accessible_names(view)?)
-    }
-
-    /// Number of frames currently in flight.
-    ///
-    /// # Errors
-    /// Propagates a handle rejection.
-    pub fn frames_in_flight(&self, view: ViewHandle) -> Result<usize, EngineError> {
-        Ok(self.host.frames_in_flight(view)?)
-    }
-
-    /// Drains every retained event.
-    pub fn drain_events(&mut self) -> Vec<Event> {
-        self.host.drain_events()
-    }
-
-    /// Total frames accepted by the engine.
-    #[must_use]
-    pub fn frames_accepted(&self) -> u64 {
-        self.host.counters().frames
-    }
-
-    /// Total stale frames or navigations rejected.
-    #[must_use]
-    pub fn stale_rejections(&self) -> u64 {
-        self.host.counters().stale
-    }
-
-    /// Total errors counted by the host.
-    #[must_use]
-    pub fn errors(&self) -> u64 {
-        self.host.counters().errors
-    }
-
-    /// Shuts the host down, revoking every view.
+    /// Ends the runtime and its renderer processes.
     pub fn shutdown(&mut self) {
-        self.host.shutdown();
+        self.views.clear();
+        let _ = self.engine.shutdown();
+    }
+
+    fn with(&self, key: ViewKey, command: impl FnOnce(&AsyncWebView)) {
+        if let Some(live) = self.views.get(&key) {
+            command(&live.view);
+        }
     }
 }
 
-/// Builds a validated surface descriptor; the pixel extent is the ceiling of points × scale.
-fn descriptor(width: f64, height: f64, scale: f64, visible: bool) -> SurfaceDescriptor {
-    let viewport = ViewportPoints::new(width.max(1.0), height.max(1.0));
-    let (pixel_width, pixel_height) = viewport.to_pixels(scale);
-    SurfaceDescriptor::new(
-        scale,
-        viewport,
-        PixelExtent::new(pixel_width, pixel_height),
-        ColourSpace::Srgb,
-        visible,
-    )
+/// How an engine error reads to a person.
+fn said(error: &EmbedError) -> String {
+    error.to_string()
+}
+
+impl Views for Engine {
+    // The tree arrives as [`Message::Tree`].
+    fn read_tree(&mut self, key: ViewKey) {
+        self.tree(key);
+    }
+
+    fn open(&mut self, key: ViewKey, extent: Extent) -> Result<(), String> {
+        let output = Arc::new(PageOutput::default());
+        let mail = Arc::clone(&self.mail);
+        output.surface.set_waker(Arc::new(move || mail.wake()));
+        let delegate = Arc::new(Delegate {
+            key,
+            mail: Arc::clone(&self.mail),
+        });
+        let view = self
+            .partition
+            .create_view(
+                HostSurface::Headless {
+                    width: extent.width,
+                    height: extent.height,
+                },
+                delegate,
+                Arc::new(Sink(Arc::clone(&output))),
+            )
+            .map_err(|error| said(&error))?;
+        self.views.insert(key, Live { view, output });
+        self.resize(key, extent);
+        Ok(())
+    }
+
+    fn close(&mut self, key: ViewKey) {
+        if let Some(live) = self.views.remove(&key) {
+            let _ = live.view.close();
+        }
+    }
+
+    // The delegate reports how a navigation goes, so its result is not awaited.
+    fn navigate(&mut self, key: ViewKey, url: &str) {
+        self.with(key, |view| {
+            drop(view.navigate(NavigationRequest::get(url)));
+        });
+    }
+
+    fn reload(&mut self, key: ViewKey) {
+        self.with(key, |view| drop(view.reload()));
+    }
+
+    fn back(&mut self, key: ViewKey) {
+        self.with(key, |view| drop(view.go_back()));
+    }
+
+    fn forward(&mut self, key: ViewKey) {
+        self.with(key, |view| drop(view.go_forward()));
+    }
+
+    fn stop(&mut self, key: ViewKey) {
+        self.with(key, AsyncWebView::stop);
+    }
+
+    fn set_visible(&mut self, key: ViewKey, visible: bool) {
+        self.with(key, |view| view.set_visible(visible));
+    }
+
+    fn resize(&mut self, key: ViewKey, extent: Extent) {
+        let (width, height) = extent.pixels();
+        self.with(key, |view| {
+            let _ = view.resize(width, height, extent.scale);
+        });
+    }
 }

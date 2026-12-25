@@ -13,7 +13,7 @@ use ae_render_tree::StyleMap;
 use ae_runtime::dom::paint_scene::frame_content_sizes;
 
 use crate::load::open_loader;
-use crate::load::page_loader::SubdocumentLoad;
+use crate::load::page_loader::{ResourceUse, SubdocumentLoad};
 use crate::paint::rasterize_document_image;
 use crate::render::{PageRenderCaches, PageView, RenderError, RenderOptions};
 use crate::script::prepare_document_loop;
@@ -57,6 +57,15 @@ pub(crate) fn is_about_blank_url(raw: &str) -> bool {
 
 /// Extracts one nested-frame candidate (`(source_key, optional_inline_html)`)
 /// for an HTML `<iframe>` or `<object>` element (WHATWG HTML §4.8.5 & §7.5.1).
+/// Which directive rules what the frame element at `slot` loads.
+fn frame_use(document: &Document, slot: NodeSlot) -> Result<ResourceUse, DomError> {
+    Ok(if document.element_local_name(slot)? == "object" {
+        ResourceUse::Object
+    } else {
+        ResourceUse::Frame
+    })
+}
+
 fn nested_frame_candidate(
     document: &Document,
     slot: NodeSlot,
@@ -111,7 +120,7 @@ pub(crate) fn sync_nested_frames(
                     return Ok(());
                 }
                 if let Some((source, inline)) = nested_frame_candidate(&document, slot)? {
-                    list.push((slot, source, inline));
+                    list.push((slot, source, inline, frame_use(&document, slot)?));
                 }
                 Ok(())
             })
@@ -119,7 +128,7 @@ pub(crate) fn sync_nested_frames(
         list
     };
     let mut newly_loaded = Vec::new();
-    for (slot, source, inline_html) in candidates {
+    for (slot, source, inline_html, use_as) in candidates {
         if window.has_nested_source(slot, &source) {
             continue;
         }
@@ -128,11 +137,13 @@ pub(crate) fn sync_nested_frames(
                 html,
                 document_dir: base.document_dir.clone(),
                 document_url: base.document_url.clone(),
+                policy: base.content_security_policy.clone(),
             })
         } else {
             view.opened
                 .borrow()
                 .as_page_ref()
+                .filter(|loader| loader.permits(use_as, &source))
                 .and_then(|loader| loader.read_subdocument(&source))
         };
         let Some(sub) = sub else {
@@ -141,6 +152,7 @@ pub(crate) fn sync_nested_frames(
         let mut child_base = base.clone();
         child_base.document_dir.clone_from(&sub.document_dir);
         child_base.document_url.clone_from(&sub.document_url);
+        child_base.content_security_policy = sub.policy;
         let child_view = Rc::new(PageView::new(child_base.clone(), open_loader(&child_base)?));
         let (mut child_loop, _) =
             prepare_document_loop(&sub.html, &child_base, &child_view, depth + 1)?;
@@ -220,12 +232,14 @@ fn sync_live_frames_at(
                 html,
                 document_dir: base.document_dir.clone(),
                 document_url: None,
+                policy: base.content_security_policy.clone(),
             })
         } else if let Some(html) = decode_data_html(&source) {
             Some(SubdocumentLoad {
                 html,
                 document_dir: None,
                 document_url: None,
+                policy: base.content_security_policy.clone(),
             })
         } else {
             let mut local_opts = base.clone();
@@ -241,6 +255,7 @@ fn sync_live_frames_at(
         let mut child_base = base.clone();
         child_base.document_dir.clone_from(&sub.document_dir);
         child_base.document_url = None;
+        child_base.content_security_policy = sub.policy;
         let child_view = Rc::new(PageView::new(child_base.clone(), open_loader(&child_base)?));
         let (mut child_loop, _) =
             prepare_document_loop(&sub.html, &child_base, &child_view, depth + 1)?;

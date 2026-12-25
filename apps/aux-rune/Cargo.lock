@@ -19,6 +19,28 @@ name = "ae-base"
 version = "0.1.0"
 
 [[package]]
+name = "ae-browser"
+version = "0.1.0"
+dependencies = [
+ "ae-a11y",
+ "ae-agent",
+ "ae-base",
+ "ae-devtools",
+ "ae-dom",
+ "ae-encoding",
+ "ae-fetch",
+ "ae-ipc",
+ "ae-ipc-schema",
+ "ae-kernel",
+ "ae-net",
+ "ae-page",
+ "ae-sandbox",
+ "ae-text",
+ "ae-url",
+ "rustls",
+]
+
+[[package]]
 name = "ae-codec"
 version = "0.1.0"
 dependencies = [
@@ -48,6 +70,7 @@ dependencies = [
  "ae-a11y",
  "ae-base",
  "ae-gc",
+ "ae-ipc",
  "ae-jit",
  "ae-js-vm",
  "ae-net",
@@ -72,11 +95,13 @@ dependencies = [
  "ae-a11y",
  "ae-agent",
  "ae-base",
+ "ae-browser",
  "ae-devtools",
  "ae-dom",
  "ae-ipc-schema",
  "ae-js-vm",
  "ae-kernel",
+ "ae-net",
  "ae-runtime",
  "ae-sandbox",
  "ae-storage",
@@ -88,6 +113,13 @@ name = "ae-encoding"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+]
+
+[[package]]
+name = "ae-fetch"
+version = "0.1.0"
+dependencies = [
+ "ae-url",
 ]
 
 [[package]]
@@ -164,6 +196,7 @@ dependencies = [
  "ae-base",
  "ae-css",
  "ae-encoding",
+ "ae-fetch",
  "ae-gc",
  "ae-jit-masm",
  "ae-js-bytecode",
@@ -226,6 +259,8 @@ dependencies = [
  "ae-base",
  "ae-codec",
  "ae-encoding",
+ "ae-fetch",
+ "ae-js-syntax",
  "ae-url",
  "aws-lc-rs",
  "bytes",
@@ -238,10 +273,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-page"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-codec",
+ "ae-css",
+ "ae-dom",
+ "ae-encoding",
+ "ae-layout",
+ "ae-net",
+ "ae-paint",
+ "ae-raster",
+ "ae-render-tree",
+ "ae-runtime",
+ "ae-style",
+ "ae-text",
+ "ae-url",
+ "ae-xml",
+]
+
+[[package]]
+name = "ae-paint"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-css",
+ "ae-layout",
+ "ae-raster",
+ "ae-style",
+]
+
+[[package]]
 name = "ae-pdf"
 version = "0.1.0"
 dependencies = [
  "ae-codec",
+]
+
+[[package]]
+name = "ae-raster"
+version = "0.1.0"
+dependencies = [
+ "ae-gpu",
+ "ae-shader",
 ]
 
 [[package]]
@@ -390,15 +465,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
 dependencies = [
  "alloc-no-stdlib",
-]
-
-[[package]]
-name = "android_system_properties"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "204ddd8b860c1ff4b89d3cef1d23180caa4d0c34d34c9c2b009bc441ffb94d0f"
-dependencies = [
- "libc",
 ]
 
 [[package]]
@@ -594,9 +660,9 @@ dependencies = [
 
 [[package]]
 name = "cpufeatures"
-version = "0.3.2"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
+checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
 ]
@@ -1271,31 +1337,32 @@ checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
 
 [[package]]
 name = "jni"
-version = "0.22.5"
+version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4248e6ad2d64f22d2571c2797765524dd5b54edb4fa77179bdee2130d85baf34"
+checksum = "5efd9a482cf3a427f00d6b35f14332adc7902ce91efb778580e180ff90fa3498"
 dependencies = [
- "android_system_properties",
  "cfg-if",
+ "combine",
  "jni-macros",
  "jni-sys",
  "log",
  "simd_cesu8",
  "thiserror",
- "windows-link 0.100.0",
+ "walkdir",
+ "windows-link",
 ]
 
 [[package]]
 name = "jni-macros"
-version = "0.22.5"
+version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "672258ce91341391d5c8d2cea722d54890592df5f63c388d8316d01814fb38f9"
+checksum = "a00109accc170f0bdb141fed3e393c565b6f5e072365c3bd58f5b062591560a3"
 dependencies = [
  "proc-macro2",
  "quote",
  "rustc_version",
  "simd_cesu8",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2534,10 +2601,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
-name = "schannel"
-version = "0.1.31"
+name = "same-file"
+version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
+checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
+dependencies = [
+ "winapi-util",
+]
+
+[[package]]
+name = "schannel"
+version = "0.1.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "scopeguard"
@@ -2720,18 +2799,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2843,6 +2922,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
+name = "walkdir"
+version = "2.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
+dependencies = [
+ "same-file",
+ "winapi-util",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2928,16 +3017,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "windows-link"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
 name = "windows-sys"
@@ -2954,7 +3046,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]

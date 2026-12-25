@@ -5,6 +5,7 @@
 // Handles: out-of-band non-zero unique descriptors indexed sequentially as u32le.
 
 const MAX_URL_BYTES: u32 = 65536;
+const MAX_METHOD_BYTES: u32 = 256;
 const MAX_HEADER_NAME_BYTES: u32 = 256;
 const MAX_HEADER_VALUE_BYTES: u32 = 16384;
 const MAX_HEADERS: u32 = 512;
@@ -26,6 +27,7 @@ http_method = {
         4 => empty, // Delete
         5 => empty, // Options
         6 => empty, // Patch
+        7 => utf8_bytes<len: u32le | { 0..=MAX_METHOD_BYTES }>, // Custom
     },
 }
 

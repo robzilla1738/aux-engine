@@ -635,6 +635,7 @@ fn setup_app(
                 headers: vec![("content-type".to_owned(), "application/json".to_owned())],
                 body: br#"{"items":[{"id":10,"name":"delta"},{"id":11,"name":"epsilon"},{"id":12,"name":"zeta"}]}"#.to_vec(),
                 redirected: false,
+                response_type: None,
             })
         } else if req.url == "https://app.example.test/api/fail" {
             Ok(HostFetchResponse {
@@ -644,6 +645,7 @@ fn setup_app(
                 headers: vec![("content-type".to_owned(), "application/json".to_owned())],
                 body: br#"{"error":"boom"}"#.to_vec(),
                 redirected: false,
+                response_type: None,
             })
         } else {
             Ok(HostFetchResponse {
@@ -653,6 +655,7 @@ fn setup_app(
                 headers: Vec::new(),
                 body: b"{}".to_vec(),
                 redirected: false,
+                response_type: None,
             })
         }
     });

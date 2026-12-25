@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 ae-base.workspace = true
 ae-codec.workspace = true
+ae-fetch.workspace = true
 ae-url.workspace = true
 ae-encoding.workspace = true
 rustls.workspace = true

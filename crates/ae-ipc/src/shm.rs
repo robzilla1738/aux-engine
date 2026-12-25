@@ -253,6 +253,11 @@ pub(crate) fn send_fds(
     payload: &[u8],
     fds: &[std::os::fd::RawFd],
 ) -> Result<(), IpcError> {
+    if fds.is_empty() {
+        use std::io::Write as _;
+        let mut writer = stream;
+        return writer.write_all(payload).map_err(IpcError::from);
+    }
     let too_long = || IpcError::Io(io::Error::from(io::ErrorKind::InvalidInput));
     let mut iov = IoVec {
         base: payload.as_ptr().cast_mut().cast::<c_void>(),

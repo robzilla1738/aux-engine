@@ -1,0 +1,31 @@
+[package]
+name = "ae-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ae-a11y = { workspace = true }
+ae-agent = { workspace = true }
+ae-base = { workspace = true }
+ae-devtools = { workspace = true }
+ae-dom = { workspace = true }
+ae-encoding = { workspace = true }
+ae-fetch = { workspace = true }
+ae-ipc = { workspace = true }
+ae-ipc-schema = { workspace = true }
+ae-kernel = { workspace = true }
+ae-net = { workspace = true }
+ae-page = { workspace = true }
+ae-sandbox = { workspace = true }
+ae-text = { workspace = true }
+ae-url = { workspace = true }
+rustls = { workspace = true }
+
+[dev-dependencies]
+rustls-pki-types = { workspace = true }
+
+[lints]
+workspace = true

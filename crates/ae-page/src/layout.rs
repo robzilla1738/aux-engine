@@ -475,6 +475,7 @@ pub(crate) fn layout_page_with_frames(
         &cascade.media,
         page_loader,
         Some(&mut caches.decoded_images),
+        base.document_url.as_deref(),
     )
     .map_err(RenderError::Html)?;
     insert_connected_frame_intrinsics(document, frames, &mut image_store.intrinsic);

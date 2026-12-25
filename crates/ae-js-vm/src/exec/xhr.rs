@@ -1930,6 +1930,7 @@ mod tests {
                 ],
                 body: br#"{"hello":"world"}"#.to_vec(),
                 redirected: false,
+                response_type: None,
             })
         })?;
 
@@ -1982,6 +1983,7 @@ mod tests {
                 headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
                 body: format!("{}:{}", req.method, String::from_utf8_lossy(&req.body)).into_bytes(),
                 redirected: false,
+                response_type: None,
             }),
             "https://cross.example/blocked" => Ok(HostFetchResponse {
                 url: req.url.clone(),
@@ -1990,6 +1992,7 @@ mod tests {
                 headers: vec![],
                 body: b"secret".to_vec(),
                 redirected: false,
+                response_type: None,
             }),
             _ => Err("network down".to_owned()),
         })?;

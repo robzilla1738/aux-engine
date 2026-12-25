@@ -1270,9 +1270,12 @@ impl<'gc> Interp<'gc> {
         &mut self,
         body: &str,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        if !self.code_policy.handlers {
+            return Ok(None);
+        }
         let parameter = self.new_string("event")?;
         let source = self.new_string(body)?;
-        match self.create_dynamic_function(
+        match self.compile_dynamic_function(
             &[parameter, source],
             false,
             false,

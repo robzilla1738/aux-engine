@@ -72,6 +72,9 @@ pub const MAX_CHUNK_BYTES: usize = 65536;
 /// Bound constant `MAX_RING_DAMAGE`.
 pub const MAX_RING_DAMAGE: usize = 8;
 
+/// Bound constant `MAX_POLICY_BYTES`.
+pub const MAX_POLICY_BYTES: usize = 65536;
+
 /// Enum `LegacyShutdownReason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyShutdownReason {
@@ -592,6 +595,10 @@ pub struct LegacyDocumentState {
     pub next_wake_deadline_ms: Option<i64>,
     /// Field `title`.
     pub title: String,
+    /// Field `history_index`.
+    pub history_index: u32,
+    /// Field `history_length`.
+    pub history_length: u32,
 }
 
 impl LegacyDocumentState {
@@ -631,6 +638,8 @@ impl LegacyDocumentState {
             None => w.write_u8(0),
         }
         w.write_str(&self.title, MAX_STRING_BYTES)?;
+        w.write_u32(self.history_index);
+        w.write_u32(self.history_length);
         Ok(())
     }
     pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
@@ -664,11 +673,13 @@ impl LegacyDocumentState {
                 other => return Err(WireError::UnknownVariant(other)),
             },
             title: r.read_str(MAX_STRING_BYTES)?.to_owned(),
+            history_index: r.read_u32()?,
+            history_length: r.read_u32()?,
         })
     }
     pub(crate) fn trace(&self) -> String {
         format!(
-            "LegacyDocumentState {{ scroll_x={}, scroll_y={}, focused_handle={}, focused_id={}, focused_tag={}, focused_input_type={}, focused_has_link={}, focused_is_password={}, focused_is_text_entry={}, focused_is_editable={}, has_selected_text={}, selected_fragments={}, hovered_handle={}, active_transitions={}, pending_animation_events={}, next_wake_deadline_ms={}, title={} }}",
+            "LegacyDocumentState {{ scroll_x={}, scroll_y={}, focused_handle={}, focused_id={}, focused_tag={}, focused_input_type={}, focused_has_link={}, focused_is_password={}, focused_is_text_entry={}, focused_is_editable={}, has_selected_text={}, selected_fragments={}, hovered_handle={}, active_transitions={}, pending_animation_events={}, next_wake_deadline_ms={}, title={}, history_index={}, history_length={} }}",
             format!("{}", &self.scroll_x),
             format!("{}", &self.scroll_y),
             match &self.focused_handle {
@@ -694,7 +705,9 @@ impl LegacyDocumentState {
                 Some(item) => format!("Some({})", format!("{}", item)),
                 None => "None".to_owned(),
             },
-            trace_str(&self.title)
+            trace_str(&self.title),
+            format!("{}", &self.history_index),
+            format!("{}", &self.history_length)
         )
     }
 }
@@ -1085,6 +1098,8 @@ pub struct LegacyPendingNavigation {
     pub replace: bool,
     /// Field `reload`.
     pub reload: bool,
+    /// Field `history_delta`.
+    pub history_delta: i32,
 }
 
 impl LegacyPendingNavigation {
@@ -1092,6 +1107,7 @@ impl LegacyPendingNavigation {
         w.write_str(&self.url, MAX_URL_BYTES)?;
         w.write_bool(self.replace);
         w.write_bool(self.reload);
+        w.write_i32(self.history_delta);
         Ok(())
     }
     pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
@@ -1099,14 +1115,16 @@ impl LegacyPendingNavigation {
             url: r.read_str(MAX_URL_BYTES)?.to_owned(),
             replace: r.read_bool()?,
             reload: r.read_bool()?,
+            history_delta: r.read_i32()?,
         })
     }
     pub(crate) fn trace(&self) -> String {
         format!(
-            "LegacyPendingNavigation {{ url={}, replace={}, reload={} }}",
+            "LegacyPendingNavigation {{ url={}, replace={}, reload={}, history_delta={} }}",
             trace_str(&self.url),
             format!("{}", &self.replace),
-            format!("{}", &self.reload)
+            format!("{}", &self.reload),
+            format!("{}", &self.history_delta)
         )
     }
 }
@@ -1977,6 +1995,13 @@ pub enum LegacyKernel {
         /// Field `bytes`.
         bytes: u32,
     },
+    /// Hands over the loader endpoint for the next document of `view`.
+    AttachLoader {
+        /// Field `view`.
+        view: ViewId,
+        /// Field `policy`.
+        policy: String,
+    },
 }
 
 /// Endpoint receiver trait for [`LegacyKernel`] messages.
@@ -2149,6 +2174,8 @@ pub trait LegacyKernelHandler {
     ) -> Result<(), Self::Error>;
     /// Handles [`LegacyKernel::BulkCommand`].
     fn on_bulk_command(&mut self, bytes: u32) -> Result<(), Self::Error>;
+    /// Handles [`LegacyKernel::AttachLoader`].
+    fn on_attach_loader(&mut self, view: ViewId, policy: String) -> Result<(), Self::Error>;
 }
 
 /// Encodes a [`LegacyKernel`] message into caller-provided buffers.
@@ -2442,6 +2469,11 @@ pub fn encode_legacy_kernel_into(
             w.write_legacy_header(INTERFACE_VERSION, 26);
             w.write_u32(*bytes);
         }
+        LegacyKernel::AttachLoader { view, policy } => {
+            w.write_legacy_header(INTERFACE_VERSION, 27);
+            view.encode(&mut w);
+            w.write_str(policy, MAX_POLICY_BYTES)?;
+        }
     }
     if out.len() > crate::MAX_BULK_BYTES {
         return Err(WireError::FrameTooLarge);
@@ -2624,6 +2656,10 @@ pub fn decode_legacy_kernel(
         26 => LegacyKernel::BulkCommand {
             bytes: r.read_u32()?,
         },
+        27 => LegacyKernel::AttachLoader {
+            view: ViewId::decode(&mut r)?,
+            policy: r.read_str(MAX_POLICY_BYTES)?.to_owned(),
+        },
         other => return Err(WireError::UnknownTag(other)),
     };
     r.finish()?;
@@ -2802,6 +2838,7 @@ pub fn dispatch_legacy_kernel<H: LegacyKernelHandler>(
             first_frame,
         ),
         LegacyKernel::BulkCommand { bytes } => receiver.on_bulk_command(bytes),
+        LegacyKernel::AttachLoader { view, policy } => receiver.on_attach_loader(view, policy),
     }
 }
 
@@ -3078,6 +3115,11 @@ pub fn trace_legacy_kernel(bytes: &[u8], handles: &[RawHandle]) -> Result<String
         LegacyKernel::BulkCommand { bytes } => {
             format!("BulkCommand {{ bytes={} }}", format!("{}", bytes))
         }
+        LegacyKernel::AttachLoader { view, policy } => format!(
+            "AttachLoader {{ view={}, policy={} }}",
+            view.trace(),
+            trace_str(policy)
+        ),
     };
     Ok(format!("LegacyV5.v6 LegacyKernel::{body}"))
 }
@@ -4629,6 +4671,10 @@ mod generated_tests {
                 first_frame: 4,
             },
             LegacyKernel::BulkCommand { bytes: 3 },
+            LegacyKernel::AttachLoader {
+                view: ViewId::new(1).ok_or(WireError::InvalidDomainValue)?,
+                policy: "sample".to_owned(),
+            },
         ])
     }
 
@@ -4881,6 +4927,8 @@ mod generated_tests {
                     pending_animation_events: true,
                     next_wake_deadline_ms: Some(-6),
                     title: "sample".to_owned(),
+                    history_index: 3,
+                    history_length: 3,
                 }),
             },
             LegacyRenderer::BulkBegin {

@@ -40,6 +40,29 @@ name = "ae-base"
 version = "0.1.0"
 
 [[package]]
+name = "ae-browser"
+version = "0.1.0"
+dependencies = [
+ "ae-a11y",
+ "ae-agent",
+ "ae-base",
+ "ae-devtools",
+ "ae-dom",
+ "ae-encoding",
+ "ae-fetch",
+ "ae-ipc",
+ "ae-ipc-schema",
+ "ae-kernel",
+ "ae-net",
+ "ae-page",
+ "ae-sandbox",
+ "ae-text",
+ "ae-url",
+ "rustls",
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "ae-codec"
 version = "0.1.0"
 dependencies = [
@@ -76,6 +99,7 @@ dependencies = [
  "ae-a11y",
  "ae-base",
  "ae-gc",
+ "ae-ipc",
  "ae-jit",
  "ae-js-vm",
  "ae-net",
@@ -100,15 +124,19 @@ dependencies = [
  "ae-a11y",
  "ae-agent",
  "ae-base",
+ "ae-browser",
  "ae-devtools",
  "ae-dom",
  "ae-ipc-schema",
  "ae-js-vm",
  "ae-kernel",
+ "ae-net",
  "ae-runtime",
  "ae-sandbox",
  "ae-storage",
  "ae-url",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -133,6 +161,13 @@ dependencies = [
  "ae-gc",
  "ae-js-vm",
  "serde_json",
+]
+
+[[package]]
+name = "ae-fetch"
+version = "0.1.0"
+dependencies = [
+ "ae-url",
 ]
 
 [[package]]
@@ -216,6 +251,7 @@ dependencies = [
  "ae-base",
  "ae-css",
  "ae-encoding",
+ "ae-fetch",
  "ae-gc",
  "ae-jit-masm",
  "ae-js-bytecode",
@@ -278,6 +314,7 @@ dependencies = [
  "ae-base",
  "ae-codec",
  "ae-encoding",
+ "ae-fetch",
  "ae-specgen",
  "ae-url",
  "aws-lc-rs",
@@ -298,7 +335,6 @@ dependencies = [
  "ae-codec",
  "ae-css",
  "ae-dom",
- "ae-embed",
  "ae-encoding",
  "ae-layout",
  "ae-net",
@@ -368,10 +404,12 @@ dependencies = [
  "ae-base",
  "ae-dom",
  "ae-embed",
+ "ae-fetch",
  "ae-ipc",
  "ae-ipc-schema",
  "ae-js-vm",
  "ae-layout",
+ "ae-net",
  "ae-page",
  "ae-raster",
  "ae-render-tree",
@@ -449,6 +487,7 @@ dependencies = [
  "ae-devtools",
  "ae-dom",
  "ae-embed",
+ "ae-kernel",
  "ae-net",
  "ae-page",
  "ae-raster",

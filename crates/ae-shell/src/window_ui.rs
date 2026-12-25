@@ -9566,6 +9566,7 @@ mod tests {
             status: 404,
             content_type: Some("text/html".to_owned()),
             error_body_html: None,
+            auth_realm: None,
         };
         assert_eq!(super::failure_http_status(&http_err), Some(404));
         assert!(!http_err.is_renderer_loss());

@@ -827,16 +827,11 @@ fn noop_commands_return_explicit_errors() -> Result<(), String> {
         r#"{"id":15,"method":"Page.captureScreenshot"}"#,
         r#"{"id":16,"method":"Page.createIsolatedWorld","params":{"frameId":"f1"}}"#,
         r#"{"id":17,"method":"Runtime.releaseObject","params":{"objectId":"o1"}}"#,
-        r#"{"id":18,"method":"Runtime.releaseObjectGroup","params":{"objectGroup":"g1"}}"#,
         r#"{"id":19,"method":"Runtime.discardConsoleEntries"}"#,
         r#"{"id":20,"method":"Runtime.setCustomObjectFormatterEnabled","params":{"enabled":true}}"#,
-        r#"{"id":21,"method":"Runtime.runIfWaitingForDebugger"}"#,
         r#"{"id":22,"method":"Runtime.terminateExecution"}"#,
-        r#"{"id":23,"method":"Runtime.addBinding","params":{"name":"b"}}"#,
-        r#"{"id":24,"method":"Runtime.removeBinding","params":{"name":"b"}}"#,
         r#"{"id":25,"method":"DOM.hideHighlight"}"#,
         r#"{"id":26,"method":"DOM.showHighlight"}"#,
-        r#"{"id":27,"method":"Network.setCacheDisabled","params":{"cacheDisabled":true}}"#,
         r#"{"id":28,"method":"Network.setBypassServiceWorker","params":{"bypass":true}}"#,
         r#"{"id":29,"method":"Network.setBlockedURLs","params":{"urls":[]}}"#,
         r#"{"id":30,"method":"Network.setExtraHTTPHeaders","params":{"headers":{}}}"#,
@@ -852,7 +847,6 @@ fn noop_commands_return_explicit_errors() -> Result<(), String> {
         r#"{"id":40,"method":"Network.setAttachDebugStack","params":{"enabled":true}}"#,
         r#"{"id":41,"method":"Network.getRequestPostData","params":{"requestId":"r1"}}"#,
         r#"{"id":42,"method":"Fetch.enable"}"#,
-        r#"{"id":43,"method":"Fetch.disable"}"#,
         r#"{"id":44,"method":"Fetch.continueRequest","params":{"requestId":"r1"}}"#,
         r#"{"id":45,"method":"Fetch.continueWithAuth","params":{"requestId":"r1"}}"#,
         r#"{"id":46,"method":"Fetch.continueResponse","params":{"requestId":"r1"}}"#,
@@ -882,13 +876,7 @@ fn noop_commands_return_explicit_errors() -> Result<(), String> {
         r#"{"id":70,"method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":8}}"#,
         r#"{"id":71,"method":"Debugger.continueToLocation","params":{}}"#,
         r#"{"id":72,"method":"Debugger.restartFrame","params":{}}"#,
-        r#"{"id":73,"method":"Performance.enable"}"#,
-        r#"{"id":74,"method":"Performance.disable"}"#,
         r#"{"id":75,"method":"Performance.setTimeDomain","params":{"timeDomain":"threadTicks"}}"#,
-        r#"{"id":76,"method":"Performance.getMetrics"}"#,
-        r#"{"id":77,"method":"Log.enable"}"#,
-        r#"{"id":78,"method":"Log.disable"}"#,
-        r#"{"id":79,"method":"Log.clear"}"#,
         r#"{"id":80,"method":"Log.startViolationsReport","params":{"config":[]}}"#,
         r#"{"id":81,"method":"Security.enable"}"#,
         r#"{"id":82,"method":"Security.disable"}"#,
@@ -960,4 +948,81 @@ fn noop_commands_return_explicit_errors() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// `Runtime.runIfWaitingForDebugger`, `Log.*` and `Performance.*` used to be
+/// in the explicit-error list above; they are real now, so this asserts their
+/// observable behaviour instead (no silent no-op: `Log.clear` still errors
+/// while the domain is off, and `Performance.getMetrics` reports values only
+/// while enabled).
+#[test]
+fn debugger_resume_log_and_performance_are_real() -> Result<(), String> {
+    let mut session = session()?;
+    let run = parsed(&session.cdp(r#"{"id":1,"method":"Runtime.runIfWaitingForDebugger"}"#))?;
+    assert!(
+        run.field("error").is_none(),
+        "nothing waits, so this succeeds"
+    );
+
+    let clear_off = parsed(&session.cdp(r#"{"id":2,"method":"Log.clear"}"#))?;
+    assert!(
+        clear_off.field("error").is_some(),
+        "Log.clear needs Log.enable"
+    );
+    let enable = parsed(&session.cdp(r#"{"id":3,"method":"Log.enable"}"#))?;
+    assert!(enable.field("error").is_none());
+    let clear_on = parsed(&session.cdp(r#"{"id":4,"method":"Log.clear"}"#))?;
+    assert!(clear_on.field("error").is_none());
+    let disable = parsed(&session.cdp(r#"{"id":5,"method":"Log.disable"}"#))?;
+    assert!(disable.field("error").is_none());
+
+    let cache =
+        parsed(&session.cdp(
+            r#"{"id":30,"method":"Network.setCacheDisabled","params":{"cacheDisabled":true}}"#,
+        ))?;
+    assert!(cache.field("error").is_none(), "no cache exists to disable");
+    let cache_missing = parsed(&session.cdp(r#"{"id":31,"method":"Network.setCacheDisabled"}"#))?;
+    assert!(
+        cache_missing.field("error").is_some(),
+        "cacheDisabled is required"
+    );
+    let fetch_off = parsed(&session.cdp(r#"{"id":32,"method":"Fetch.disable"}"#))?;
+    assert!(
+        fetch_off.field("error").is_none(),
+        "interception is already off"
+    );
+    let fetch_on = parsed(&session.cdp(r#"{"id":33,"method":"Fetch.enable"}"#))?;
+    assert!(
+        fetch_on.field("error").is_some(),
+        "interception cannot be enabled yet"
+    );
+
+    let disabled = parsed(&session.cdp(r#"{"id":6,"method":"Performance.getMetrics"}"#))?;
+    let empty = metric_names(&disabled)?;
+    assert!(empty.is_empty(), "no metrics before Performance.enable");
+    let enable = parsed(&session.cdp(r#"{"id":7,"method":"Performance.enable"}"#))?;
+    assert!(enable.field("error").is_none());
+    let enabled = parsed(&session.cdp(r#"{"id":8,"method":"Performance.getMetrics"}"#))?;
+    let names = metric_names(&enabled)?;
+    for expected in ["Timestamp", "Documents", "JSHeapTotalSize"] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing metric {expected}"
+        );
+    }
+    Ok(())
+}
+
+fn metric_names(reply: &Json) -> Result<Vec<String>, String> {
+    let metrics = reply
+        .field("result")
+        .and_then(|r| r.field("metrics"))
+        .ok_or_else(|| "Performance.getMetrics must return result.metrics".to_owned())?;
+    let Json::Array(items) = metrics else {
+        return Err("result.metrics must be an array".to_owned());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|m| m.field("name").and_then(Json::as_str).map(str::to_owned))
+        .collect())
 }

@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use ae_ipc::IpcError;
 use ae_ipc::shm::Ring;
-use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child};
+use ae_sandbox::{
+    CHILD_EXIT_DEADLINE, SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child,
+};
 
 /// Wire magic identifying GPU service IPC frames (`"AEG1"`).
 pub const GPU_MAGIC: [u8; 4] = *b"AEG1";
@@ -403,8 +405,7 @@ impl GpuService {
         };
         if !sandbox_enforced {
             let mut doomed = child;
-            let _ = doomed.child.kill();
-            let _ = doomed.child.wait();
+            let _ = doomed.terminate(CHILD_EXIT_DEADLINE);
             return Err(GpuServiceError::ChildCrashed(
                 "ae-gpu-proc failed GPU sandbox self-test".to_owned(),
             ));
@@ -650,8 +651,7 @@ impl GpuService {
             if let Ok(bytes) = encode_request(&GpuRequest::Shutdown) {
                 let _ = live.child.channel.send_raw(&bytes);
             }
-            let _ = live.child.child.kill();
-            let _ = live.child.child.wait();
+            let _ = live.child.terminate(CHILD_EXIT_DEADLINE);
         }
         self.views.clear();
         self.stats.active_pid = 0;
@@ -695,8 +695,7 @@ impl GpuService {
 
     fn drop_crashed(&mut self) {
         if let Some(mut live) = self.live.take() {
-            let _ = live.child.child.kill();
-            let _ = live.child.child.wait();
+            let _ = live.child.terminate(CHILD_EXIT_DEADLINE);
         }
         self.views.clear();
         self.stats.active_pid = 0;

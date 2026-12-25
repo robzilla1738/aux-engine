@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_ipc::{IpcError, RendererChannel};
@@ -23,8 +24,9 @@ use ae_ipc_schema::generated::storage::{
     decode_storage_to_client, encode_client_to_storage, encode_storage_to_client,
 };
 use ae_sandbox::{
-    SandboxProfile, SandboxScope, SandboxedChild, apply_current_process_sandbox_with_scope,
-    run_sandbox_self_test_for, spawn_sandboxed_child_with_scope,
+    CHILD_EXIT_DEADLINE, SandboxProfile, SandboxScope, SandboxedChild,
+    apply_current_process_sandbox_with_scope, run_sandbox_self_test_for,
+    spawn_sandboxed_child_with_scope,
 };
 use ae_storage::{
     StorageBucketKey, StorageError, StorageService, TxMode, WebStorageArea, idb, idb_wire,
@@ -44,6 +46,8 @@ const MAX_SCOPE_PART_BYTES: usize = 1024;
 const MAX_ENVELOPE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum logical handle tokens carried alongside one `StorageToClient` reply.
 const MAX_REPLY_HANDLES: usize = 64;
+/// Longest wait for the storage child's answer, `fsync` included.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Kernel-trusted four-tuple scope envelope prepended to each `ClientToStorage` frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +177,7 @@ pub struct StorageProcessClient {
     bottle_quota: u64,
     child: SandboxedChild,
     restart_count: u64,
+    call_timeout: Duration,
 }
 
 impl StorageProcessClient {
@@ -219,7 +224,15 @@ impl StorageProcessClient {
             bottle_quota,
             child,
             restart_count: 0,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
         })
+    }
+
+    /// Overrides how long a call waits for the child.
+    #[must_use]
+    pub const fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
     }
 
     /// Canonical profile directory owned by this storage process.
@@ -263,6 +276,12 @@ impl StorageProcessClient {
             Err(KernelError::Ipc(IpcError::Closed | IpcError::Io(_))) => {
                 self.restart()?;
                 self.exchange(&envelope)
+            }
+            // A child that stopped answering is replaced. The request is not
+            // repeated, because the child may have applied it.
+            Err(err @ KernelError::Ipc(IpcError::Timeout)) => {
+                self.restart()?;
+                Err(err)
             }
             Err(err) => Err(err),
         }
@@ -343,20 +362,29 @@ impl StorageProcessClient {
     }
 
     fn exchange(&mut self, envelope: &[u8]) -> Result<StorageToClient, KernelError> {
-        self.child
-            .channel
+        let channel = &mut self.child.channel;
+        // Bounds the send; the receive carries its own deadline.
+        channel
+            .set_deadline(Some(self.call_timeout))
+            .map_err(KernelError::Ipc)?;
+        channel
             .send_long(envelope, MAX_ENVELOPE_BYTES)
             .map_err(KernelError::Ipc)?;
-        let reply = self
-            .child
-            .channel
-            .recv_long(MAX_ENVELOPE_BYTES, None)
+        let reply = channel
+            .recv_long(MAX_ENVELOPE_BYTES, Some(self.call_timeout))
             .map_err(KernelError::Ipc)?;
         decode_reply(&reply)
     }
 
     fn restart(&mut self) -> Result<(), KernelError> {
-        self.terminate_child();
+        if !self.terminate_child() {
+            // The old worker's end of the socket never reached end of file,
+            // so it may still hold the profile directory. Spawning a
+            // replacement now could put two processes on one database.
+            return Err(KernelError::ProtocolViolation(
+                "storage child did not release its IPC socket before the replacement deadline",
+            ));
+        }
         let next = spawn_ready(
             &self.executable,
             &self.profile_dir,
@@ -368,15 +396,18 @@ impl StorageProcessClient {
         Ok(())
     }
 
-    fn terminate_child(&mut self) {
-        let _ = self.child.child.kill();
-        let _ = self.child.child.wait();
+    fn terminate_child(&mut self) -> bool {
+        // Kill, reap, then wait for the worker's socket end to close; on
+        // Linux the direct child is a PID-namespace supervisor and the real
+        // worker exits just after it, so only socket end-of-file proves the
+        // profile directory is free for a successor.
+        self.child.terminate(CHILD_EXIT_DEADLINE)
     }
 }
 
 impl Drop for StorageProcessClient {
     fn drop(&mut self) {
-        self.terminate_child();
+        let _ = self.terminate_child();
     }
 }
 
@@ -401,24 +432,26 @@ fn spawn_ready(
         ],
     )
     .map_err(KernelError::Sandbox)?;
-    let _ = spawned
+    let _ = spawned.channel.set_deadline(Some(DEFAULT_CALL_TIMEOUT));
+    let ready = match spawned
         .channel
-        .set_deadline(Some(std::time::Duration::from_secs(30)));
-    let ready = match spawned.channel.recv_long(MAX_ENVELOPE_BYTES, None) {
+        .recv_long(MAX_ENVELOPE_BYTES, Some(DEFAULT_CALL_TIMEOUT))
+    {
         Ok(frame) => frame,
         Err(err) => {
-            let _ = spawned.child.kill();
-            let _ = spawned.child.wait();
+            let _ = spawned.terminate(CHILD_EXIT_DEADLINE);
             return Err(KernelError::Ipc(err));
         }
     };
-    let msg = decode_reply(&ready).inspect_err(|_| {
-        let _ = spawned.child.kill();
-        let _ = spawned.child.wait();
-    })?;
+    let msg = match decode_reply(&ready) {
+        Ok(msg) => msg,
+        Err(err) => {
+            let _ = spawned.terminate(CHILD_EXIT_DEADLINE);
+            return Err(err);
+        }
+    };
     if !matches!(msg, StorageToClient::Ack { commit_seq: 0, .. }) {
-        let _ = spawned.child.kill();
-        let _ = spawned.child.wait();
+        let _ = spawned.terminate(CHILD_EXIT_DEADLINE);
         return Err(KernelError::ProtocolViolation(
             "unexpected storage readiness frame",
         ));

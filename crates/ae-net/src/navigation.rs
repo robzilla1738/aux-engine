@@ -241,6 +241,8 @@ pub enum ContentFailureKind {
     UnsupportedMediaType,
     /// HTML document parsing or DOM installation failed.
     ParseFailed,
+    /// The response is to be saved rather than shown.
+    Download,
 }
 
 impl ContentFailureKind {
@@ -251,6 +253,7 @@ impl ContentFailureKind {
             Self::ContentDecoding => "content_decoding",
             Self::UnsupportedMediaType => "unsupported_media_type",
             Self::ParseFailed => "parse_failed",
+            Self::Download => "download",
         }
     }
 }
@@ -311,6 +314,15 @@ pub enum NavigationFailure {
         content_type: Option<String>,
         /// Decoded server error page HTML if the response carried HTML/XHTML.
         error_body_html: Option<String>,
+        /// Realm named by a `WWW-Authenticate` header on a `401` response.
+        auth_realm: Option<String>,
+    },
+    /// The response asks to be saved rather than shown, and saving is not built yet.
+    Download {
+        /// Final URL after any redirects.
+        url: String,
+        /// File name suggested by `Content-Disposition`, if any.
+        suggested_name: Option<String>,
     },
     /// Main-resource content decoding, MIME validation, or HTML parse failure.
     Content {
@@ -351,7 +363,7 @@ impl NavigationFailure {
         match self {
             Self::Network { .. } => NavigationFailureCategory::Network,
             Self::HttpErrorStatus { .. } => NavigationFailureCategory::HttpErrorStatus,
-            Self::Content { .. } => NavigationFailureCategory::Content,
+            Self::Download { .. } | Self::Content { .. } => NavigationFailureCategory::Content,
             Self::PageScript { .. } => NavigationFailureCategory::PageScript,
             Self::Paint { .. } => NavigationFailureCategory::Paint,
             Self::RendererLoss { .. } => NavigationFailureCategory::RendererLoss,
@@ -379,6 +391,7 @@ impl NavigationFailure {
         match self {
             Self::Network { url, .. }
             | Self::HttpErrorStatus { url, .. }
+            | Self::Download { url, .. }
             | Self::Content { url, .. }
             | Self::PageScript { url, .. }
             | Self::Paint { url, .. }
@@ -412,10 +425,12 @@ impl NavigationFailure {
                 }
             },
             Self::HttpErrorStatus { .. } => "Server returned an error",
+            Self::Download { .. } => "This file cannot be saved yet",
             Self::Content { kind, .. } => match kind {
                 ContentFailureKind::ContentDecoding => "Could not decode page content",
                 ContentFailureKind::UnsupportedMediaType => "Unsupported page content type",
                 ContentFailureKind::ParseFailed => "Could not parse page document",
+                ContentFailureKind::Download => "This file cannot be saved yet",
             },
             Self::PageScript { .. } => "Page script failed during load",
             Self::Paint { .. } => "Could not display this page",
@@ -432,14 +447,22 @@ impl NavigationFailure {
             | Self::PageScript { detail, .. }
             | Self::Paint { detail, .. }
             | Self::RendererLoss { detail, .. } => detail.clone(),
+            Self::Download { url, .. } => format!("download offered by {url}"),
             Self::HttpErrorStatus {
                 status,
                 content_type,
+                auth_realm,
                 ..
-            } => match content_type.as_deref().filter(|ct| !ct.is_empty()) {
-                Some(ct) => format!("HTTP {status} ({ct})"),
-                None => format!("HTTP {status}"),
-            },
+            } => {
+                let base = match content_type.as_deref().filter(|ct| !ct.is_empty()) {
+                    Some(ct) => format!("HTTP {status} ({ct})"),
+                    None => format!("HTTP {status}"),
+                };
+                match auth_realm {
+                    Some(realm) if !realm.is_empty() => format!("{base}: {realm}"),
+                    _ => base,
+                }
+            }
         }
     }
 }

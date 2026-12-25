@@ -26,7 +26,8 @@
 //! changes, so that builds that disagree on a layout refuse each other at the
 //! handshake instead of misreading one another. Version 6 changed the layouts
 //! of `LoadDocumentShm`, `DestroyView`, `DocumentState` and the answer lists,
-//! and added the bulk messages.
+//! added the bulk messages, the loader endpoint attachment, and the
+//! same-document session-history position and traversal delta.
 //!
 //! # Bounds
 //!
@@ -413,6 +414,10 @@ pub struct DocumentState {
     pub next_wake_deadline_ms: Option<i64>,
     /// Document title text, empty when absent.
     pub title: String,
+    /// Current index in the same-document session history stack.
+    pub history_index: u32,
+    /// Number of entries in the same-document session history stack.
+    pub history_length: u32,
 }
 
 /// Focus operation sent to the child document.
@@ -556,6 +561,8 @@ pub struct PendingNavigation {
     pub replace: bool,
     /// Whether `location.reload` requested a reload.
     pub reload: bool,
+    /// Nonzero when `history.back`/`forward`/`go` crosses this document's stack.
+    pub history_delta: i32,
 }
 
 /// One contenteditable edit command.
@@ -922,6 +929,18 @@ pub enum KernelToRenderer {
         /// Exact byte length stored in the accompanying read-only SHM slot.
         bytes: u32,
     },
+    /// Hands over the loader endpoint for the next document of `view`, as an
+    /// accompanying socket fd that speaks [`generated::loader`].
+    ///
+    /// The browser binds the endpoint to one document's origin and storage
+    /// partition before it sends it. A document without one has no network.
+    AttachLoader {
+        /// View whose next document owns the endpoint.
+        view: ViewId,
+        /// That document's `Content-Security-Policy` response headers, joined
+        /// with commas; empty when it has none.
+        policy: String,
+    },
     /// Loads a document whose URL and markup sit in an accompanying read-only SHM fd (`R03`).
     LoadDocumentShm {
         /// Target view.
@@ -995,7 +1014,8 @@ impl KernelToRenderer {
             | Self::FrameRelease { view, .. }
             | Self::Ime { view, .. }
             | Self::Accessibility { view, .. }
-            | Self::Dom { view, .. } => Some(*view),
+            | Self::Dom { view, .. }
+            | Self::AttachLoader { view, .. } => Some(*view),
             Self::Hello { .. }
             | Self::InitRenderer { .. }
             | Self::AssignSite { .. }
@@ -1729,6 +1749,10 @@ mod tests {
                 op: DomOp::TakeNavigation,
             },
             KernelToRenderer::AttachFonts { bytes: 4096 },
+            KernelToRenderer::AttachLoader {
+                view: view()?,
+                policy: "script-src 'none'".to_owned(),
+            },
             KernelToRenderer::LoadDocumentShm {
                 view: view()?,
                 nav: NavId::new(3),
@@ -1939,6 +1963,8 @@ mod tests {
                     pending_animation_events: false,
                     next_wake_deadline_ms: Some(100),
                     title: "Example".to_owned(),
+                    history_index: 0,
+                    history_length: 1,
                 }),
             },
             RendererToKernel::DomDone {
@@ -2014,6 +2040,7 @@ mod tests {
                         url: "https://example.org/next".to_owned(),
                         replace: false,
                         reload: true,
+                        history_delta: 0,
                     }),
                 },
             },

@@ -11,11 +11,14 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ae_ipc::shm::Ring;
 use ae_ipc::{IpcError, KernelChannel};
-use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child};
+use ae_sandbox::{
+    CHILD_EXIT_DEADLINE, SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child,
+};
 
 /// Wire magic identifying decoder IPC frames (`"AED1"`).
 pub const DECODER_MAGIC: [u8; 4] = *b"AED1";
@@ -31,6 +34,10 @@ pub const MAX_DECODER_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DECODER_DETAIL_BYTES: usize = 1024;
 /// Default per-request deadline before treating a decoder child as hung.
 pub const DEFAULT_DECODER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default deadline for a freshly spawned decoder to finish its handshake.
+pub const DEFAULT_DECODER_READY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a failed startup is remembered before another spawn is tried.
+const DECODER_STARTUP_BACKOFF: Duration = Duration::from_secs(5);
 
 const TAG_READY: u8 = 0;
 const TAG_REQUEST: u8 = 1;
@@ -587,6 +594,8 @@ struct ActiveDecoder {
 pub struct DecoderService {
     executable: PathBuf,
     timeout: Duration,
+    ready_timeout: Duration,
+    retry_warm_after: Option<Instant>,
     next_req_id: u64,
     active: Option<ActiveDecoder>,
     stats: DecoderStats,
@@ -607,6 +616,8 @@ impl DecoderService {
         Self {
             executable,
             timeout: DEFAULT_DECODER_TIMEOUT,
+            ready_timeout: DEFAULT_DECODER_READY_TIMEOUT,
+            retry_warm_after: None,
             next_req_id: 1,
             active: None,
             stats: DecoderStats::default(),
@@ -640,19 +651,47 @@ impl DecoderService {
         if let Some(active) = &self.active {
             return Ok(active.pid);
         }
+        if let Some(retry_at) = self.retry_warm_after
+            && Instant::now() < retry_at
+        {
+            return Err(DecoderError::Crashed {
+                reason: "decoder child is backing off after a failed startup".to_owned(),
+            });
+        }
+        match self.start_child() {
+            Ok(active) => {
+                let pid = active.pid;
+                if self.stats.spawns > 0 {
+                    self.stats.restarts += 1;
+                }
+                self.stats.spawns += 1;
+                self.retry_warm_after = None;
+                self.active = Some(active);
+                Ok(pid)
+            }
+            Err(err) => {
+                self.retry_warm_after = Some(Instant::now() + DECODER_STARTUP_BACKOFF);
+                Err(err)
+            }
+        }
+    }
+
+    fn start_child(&mut self) -> Result<ActiveDecoder, DecoderError> {
+        let ready_timeout = self.ready_timeout.min(self.timeout);
         let mut child = spawn_sandboxed_child(&self.executable, SandboxProfile::Decoder)?;
         let pid = child.child.id();
-        let ready = match child.channel.recv_raw_within(self.timeout) {
-            Ok(bytes) => decode_response(&bytes).map_err(|msg| DecoderError::Crashed {
-                reason: msg.to_owned(),
-            }),
-            Err(err) => {
+        let ready = child
+            .channel
+            .recv_raw_within(ready_timeout)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| decode_response(&bytes).map_err(str::to_owned));
+        let ready = match ready {
+            Ok(ready) => ready,
+            Err(reason) => {
                 reap_child(&mut child);
-                Err(DecoderError::Crashed {
-                    reason: err.to_string(),
-                })
+                return Err(DecoderError::Crashed { reason });
             }
-        }?;
+        };
         match ready {
             DecoderResponse::Ready {
                 sandbox_enforced: true,
@@ -666,23 +705,18 @@ impl DecoderService {
                     }
                 };
                 if let Err(reason) =
-                    install_output_ring(&mut child.channel, &out_ring, self.timeout)
+                    install_output_ring(&mut child.channel, &out_ring, ready_timeout)
                 {
                     reap_child(&mut child);
                     return Err(DecoderError::Crashed { reason });
                 }
-                if self.stats.spawns > 0 {
-                    self.stats.restarts += 1;
-                }
-                self.stats.spawns += 1;
                 // Record the host-namespace PID (on Linux the child reports PID 1 inside
                 // its PID namespace; signaling the host PID trips PR_SET_PDEATHSIG).
-                self.active = Some(ActiveDecoder {
+                Ok(ActiveDecoder {
                     child,
                     pid,
                     out_ring,
-                });
-                Ok(pid)
+                })
             }
             DecoderResponse::Ready {
                 sandbox_enforced: false,
@@ -706,6 +740,7 @@ impl DecoderService {
     /// Returns [`DecoderError`] on oversized payloads, invalid image bytes, or crash.
     pub fn decode_image(&mut self, bytes: &[u8]) -> Result<DecodedImage, DecoderError> {
         let (out, width, height) = self.exchange(DecoderRole::Image, bytes, 0, 0, 0)?;
+        check_rgba_geometry(width, height, out.len())?;
         Ok(DecodedImage {
             width,
             height,
@@ -745,6 +780,7 @@ impl DecoderService {
         }
         let (out, out_w, out_h) =
             self.exchange(DecoderRole::Pdf, bytes, page_index, scale_percent, 0)?;
+        check_rgba_geometry(out_w, out_h, out.len())?;
         Ok(DecodedPdfPage {
             width: out_w,
             height: out_h,
@@ -987,11 +1023,74 @@ fn send_and_recv(
     decode_response(&reply).map_err(str::to_owned)
 }
 
-fn reap_child(child: &mut SandboxedChild) {
-    if child.child.try_wait().ok().flatten().is_none() {
-        let _ = child.child.kill();
-        let _ = child.child.wait();
+/// Rejects a decoder reply whose claimed dimensions do not match its pixel
+/// buffer: callers index the buffer by `width * height * 4`, and a hostile
+/// child must not hand them mismatched geometry.
+fn check_rgba_geometry(width: u32, height: u32, out_len: usize) -> Result<(), DecoderError> {
+    let expected = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4));
+    let actual = u64::try_from(out_len).ok();
+    if expected.is_some() && expected == actual {
+        Ok(())
+    } else {
+        Err(DecoderError::Decode {
+            code: DecoderErrorCode::Internal,
+            detail: format!("decoder claimed {width}x{height} but returned {out_len} bytes"),
+        })
     }
+}
+
+/// Decoder processes, one per site, so that a decoder flaw reached through one
+/// site's bytes cannot see another's.
+///
+/// Spec: Aux Engine SPEC §4 (decoder, per site).
+#[derive(Debug)]
+pub struct DecoderPool {
+    executable: PathBuf,
+    /// Least recently used first.
+    services: Mutex<Vec<(String, Arc<Mutex<DecoderService>>)>>,
+}
+
+/// Sites with a live decoder at once. The next one replaces the least recently
+/// used, whose decoder starts again if that site comes back.
+const LIVE_DECODER_SITES: usize = 8;
+
+impl DecoderPool {
+    /// Creates a pool that launches `executable` for each site.
+    #[must_use]
+    pub const fn new(executable: PathBuf) -> Self {
+        Self {
+            executable,
+            services: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The decoder of `site`. Its process starts with its first request.
+    #[must_use]
+    pub fn for_site(&self, site: &str) -> Arc<Mutex<DecoderService>> {
+        let mut services = self.services.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = if let Some(found) = services.iter().position(|(name, _)| name == site) {
+            services.remove(found)
+        } else {
+            if services.len() >= LIVE_DECODER_SITES {
+                services.remove(0);
+            }
+            let service = DecoderService::new(self.executable.clone());
+            (site.to_owned(), Arc::new(Mutex::new(service)))
+        };
+        let service = Arc::clone(&entry.1);
+        services.push(entry);
+        service
+    }
+}
+
+fn reap_child(child: &mut SandboxedChild) {
+    // Kill, reap, then wait for the worker's socket end of file: where the
+    // direct child is a PID-namespace supervisor the real worker exits just
+    // after it, and the next decode must not race a still-running worker on
+    // the shared-memory rings.
+    let _ = child.terminate(CHILD_EXIT_DEADLINE);
 }
 
 #[cfg(test)]

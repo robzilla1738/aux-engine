@@ -1,3 +1,12 @@
+# What the app is built for. The engine's deny.toml names its targets the same way; without
+# this, crates that only Android builds pull in are judged too.
+[graph]
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+]
+
 [licenses]
 # The engine tree (ae-*), the pinned Rune tree, and this app are MIT. Anything copyleft has to be
 # argued for explicitly; everything else below is the standard permissive set already present in

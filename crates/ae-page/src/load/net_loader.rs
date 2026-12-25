@@ -27,25 +27,40 @@ use std::time::{Duration, Instant};
 
 use ae_base::StoragePartitionId;
 use ae_encoding::{decode_with_bom_sniffing, determine_character_encoding};
+use ae_net::address::AddressSpace;
 use ae_net::client::{ClientError, RedirectMode, TimeoutStage, Timeouts};
 use ae_net::headers::Headers;
 use ae_net::mime::MimeType;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::service::{
-    LoadError, LoadEvent, LoadId, NetworkService, RequestDescriptor, ResponseHead,
+    LoadError, LoadEvent, LoadId, LoadTransport, NetworkService, RequestDescriptor,
+    RequestDestination, RequestMode, ResponseHead,
 };
 use ae_net::ua::{Platform, UserAgent};
 use ae_paint::UrlResolver;
 use ae_runtime::dom::stylesheets::{LinkRequest, StylesheetLoader};
 use ae_url::Url;
 
-use super::page_loader::{PageLoader, ResourceFailure, ResourceFailureReason};
+use super::page_loader::{PageLoader, ResourceFailure, ResourceFailureReason, ResourceUse};
+use ae_net::document_policy::DocumentPolicy;
 
 /// Most modules one prefetch wave follows.
 pub(crate) const MAX_WAVE_MODULES: usize = 256;
 
 /// Longest static ES module import chain one wave follows.
 pub(crate) const MAX_MODULE_DEPTH: usize = 16;
+
+/// How long a collected load may run and how much it may bring back.
+#[derive(Clone, Copy)]
+struct FetchControl<'a> {
+    deadline: Option<Instant>,
+    /// Stops the load when set.
+    cancel: Option<&'a AtomicBool>,
+    max_bytes: usize,
+}
+
+/// How often a cancellable load looks at its flag.
+const CANCEL_CHECK: Duration = Duration::from_millis(20);
 
 /// Profile-scoped handle to a single shared [`NetworkService`] reactor.
 ///
@@ -54,7 +69,9 @@ pub(crate) const MAX_MODULE_DEPTH: usize = 16;
 /// `fetch()`, and iframes.
 #[derive(Clone)]
 pub struct NetworkProfile {
-    service: Arc<NetworkService>,
+    transport: Arc<dyn LoadTransport>,
+    /// The reactor behind `transport`, when this process owns it.
+    service: Option<Arc<NetworkService>>,
     storage_partition: StoragePartitionId,
 }
 
@@ -62,8 +79,16 @@ impl std::fmt::Debug for NetworkProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NetworkProfile")
             .field("storage_partition", &self.storage_partition)
-            .field("reactor_thread_id", &self.service.reactor_thread_id())
+            .field("transport", &self.transport)
             .finish_non_exhaustive()
+    }
+}
+
+/// Two profiles are equal when they share one transport.
+impl PartialEq for NetworkProfile {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.transport, &other.transport)
+            && self.storage_partition == other.storage_partition
     }
 }
 
@@ -71,13 +96,27 @@ impl NetworkProfile {
     /// Wraps an existing [`NetworkService`] (used by tests injecting custom TLS
     /// configs or pool limits without adding `rustls` to `ae-page`).
     #[must_use]
-    pub const fn from_service(
+    pub fn from_service(
         service: Arc<NetworkService>,
         storage_partition: StoragePartitionId,
     ) -> Self {
         Self {
-            service,
+            transport: Arc::clone(&service) as Arc<dyn LoadTransport>,
+            service: Some(service),
             storage_partition,
+        }
+    }
+
+    /// Wraps a transport whose [`NetworkService`] lives in another process.
+    ///
+    /// The other side binds each request to an origin and a storage partition,
+    /// so the one named here never leaves this process.
+    #[must_use]
+    pub fn from_transport(transport: Arc<dyn LoadTransport>) -> Self {
+        Self {
+            transport,
+            service: None,
+            storage_partition: StoragePartitionId::new(0),
         }
     }
 
@@ -89,10 +128,10 @@ impl NetworkProfile {
     pub fn new() -> Result<Self, NetworkError> {
         let service = NetworkService::with_platform_tls(user_agent())
             .map_err(|error| NetworkError::Transport(error.to_string()))?;
-        Ok(Self {
-            service: Arc::new(service),
-            storage_partition: StoragePartitionId::new(0),
-        })
+        Ok(Self::from_service(
+            Arc::new(service),
+            StoragePartitionId::new(0),
+        ))
     }
 
     /// Process-wide default profile used by free functions that do not take an
@@ -108,16 +147,52 @@ impl NetworkProfile {
         }
     }
 
-    /// Shared [`NetworkService`] driving all loads for this profile.
+    /// The [`NetworkService`] driving this profile's loads, or `None` when it
+    /// lives in another process.
     #[must_use]
-    pub fn service(&self) -> &NetworkService {
-        &self.service
+    pub fn service(&self) -> Option<&NetworkService> {
+        self.service.as_deref()
     }
 
     /// Storage partition identifier associated with this profile.
     #[must_use]
     pub const fn storage_partition(&self) -> StoragePartitionId {
         self.storage_partition
+    }
+
+    /// Waits for the next event of load `id`, within `control`.
+    fn next_event(
+        rx: &mpsc::Receiver<LoadEvent>,
+        control: FetchControl<'_>,
+    ) -> Result<LoadEvent, ClientError> {
+        let stopped = || {
+            ClientError::Transport("network service stopped before response completed".to_owned())
+        };
+        loop {
+            if control
+                .cancel
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(ClientError::Transport("load cancelled".to_owned()));
+            }
+            let remaining = control
+                .deadline
+                .map(|limit| limit.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|left| left.is_zero()) {
+                return Err(ClientError::Timeout(TimeoutStage::Total));
+            }
+            let slice = match (remaining, control.cancel) {
+                (Some(left), Some(_)) => left.min(CANCEL_CHECK),
+                (Some(left), None) => left,
+                (None, Some(_)) => CANCEL_CHECK,
+                (None, None) => return rx.recv().map_err(|_| stopped()),
+            };
+            match rx.recv_timeout(slice) {
+                Ok(event) => return Ok(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
+            }
+        }
     }
 
     /// Executes one load on the shared reactor and collects its full response.
@@ -127,41 +202,38 @@ impl NetworkProfile {
         same_origin_base: Option<&Url>,
         deadline: Option<Instant>,
     ) -> Result<ServiceResponse, ClientError> {
+        let control = FetchControl {
+            deadline,
+            cancel: None,
+            max_bytes: usize::MAX,
+        };
+        self.execute_with(desc, same_origin_base, control)
+    }
+
+    /// [`Self::execute`] that can be stopped from another thread and bounds the
+    /// body it collects.
+    fn execute_with(
+        &self,
+        desc: RequestDescriptor,
+        same_origin_base: Option<&Url>,
+        control: FetchControl<'_>,
+    ) -> Result<ServiceResponse, ClientError> {
         if let Some(base) = same_origin_base {
             let parsed =
                 Url::parse(&desc.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
             check_same_origin(base, &parsed)?;
         }
-        let (id, rx) = self.service.start(desc)?;
+        let (id, rx) = self.transport.start(desc)?;
         let mut head: Option<ResponseHead> = None;
         let mut body = Vec::new();
         let mut redirect_chain = Vec::new();
         loop {
-            let event = match deadline {
-                Some(limit) => {
-                    let remaining = limit.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        let _ = self.service.cancel(id);
-                        return Err(ClientError::Timeout(TimeoutStage::Total));
-                    }
-                    match rx.recv_timeout(remaining) {
-                        Ok(ev) => ev,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let _ = self.service.cancel(id);
-                            return Err(ClientError::Timeout(TimeoutStage::Total));
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            return Err(ClientError::Transport(
-                                "network service stopped before response completed".to_owned(),
-                            ));
-                        }
-                    }
+            let event = match Self::next_event(&rx, control) {
+                Ok(event) => event,
+                Err(error) => {
+                    let _ = self.transport.cancel(id);
+                    return Err(error);
                 }
-                None => rx.recv().map_err(|_| {
-                    ClientError::Transport(
-                        "network service stopped before response completed".to_owned(),
-                    )
-                })?,
             };
             match event {
                 LoadEvent::Redirect { next_url, .. } => {
@@ -169,7 +241,7 @@ impl NetworkProfile {
                         let next = Url::parse(&next_url)
                             .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
                         if let Err(err) = check_same_origin(base, &next) {
-                            let _ = self.service.cancel(id);
+                            let _ = self.transport.cancel(id);
                             return Err(err);
                         }
                     }
@@ -179,6 +251,13 @@ impl NetworkProfile {
                     head = Some(h);
                 }
                 LoadEvent::Data { chunk, .. } => {
+                    if body.len().saturating_add(chunk.len()) > control.max_bytes {
+                        let _ = self.transport.cancel(id);
+                        return Err(ClientError::Transport(format!(
+                            "the response is larger than {} bytes",
+                            control.max_bytes
+                        )));
+                    }
                     // Return the consumed bytes as delivery credit: the
                     // reactor stops reading the socket once the initial
                     // credit window is spent, so without this grant any
@@ -186,7 +265,7 @@ impl NetworkProfile {
                     // navigation budget expires.
                     let consumed = chunk.len();
                     body.extend_from_slice(&chunk);
-                    let _ = self.service.credit(id, consumed);
+                    let _ = self.transport.credit(id, consumed);
                 }
                 LoadEvent::End { .. } => {
                     let head = head.ok_or_else(|| {
@@ -194,6 +273,8 @@ impl NetworkProfile {
                     })?;
                     let redirected = !redirect_chain.is_empty();
                     return Ok(ServiceResponse {
+                        address_space: head.address_space,
+                        response_type: head.response_type,
                         url: head.url,
                         status: head.status,
                         status_text: head.status_text,
@@ -241,7 +322,7 @@ impl NetworkProfile {
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
                 for active in in_flight.drain(..) {
-                    let _ = self.service.cancel(active.id);
+                    let _ = self.transport.cancel(active.id);
                 }
                 break;
             }
@@ -262,7 +343,9 @@ impl NetworkProfile {
             let now = Instant::now();
             let mut idx = 0;
             while idx < in_flight.len() {
-                if let Some(outcome) = drain_in_flight(&mut in_flight[idx], now, &self.service) {
+                if let Some(outcome) =
+                    drain_in_flight(&mut in_flight[idx], now, self.transport.as_ref())
+                {
                     progressed = true;
                     let finished = in_flight.swap_remove(idx);
                     record_batch_completion(
@@ -292,7 +375,7 @@ impl NetworkProfile {
                 if !wait_slice.is_zero()
                     && let Ok(event) = in_flight[0].rx.recv_timeout(wait_slice)
                     && let Some(outcome) =
-                        apply_batch_event(&mut in_flight[0], event, &self.service)
+                        apply_batch_event(&mut in_flight[0], event, self.transport.as_ref())
                 {
                     let finished = in_flight.swap_remove(0);
                     record_batch_completion(
@@ -340,7 +423,11 @@ impl NetworkProfile {
             let mut desc = RequestDescriptor::get(&job.key, partition.clone());
             desc.client_origin = Some(partition.origin.clone());
             desc.timeouts = bounded_timeouts(budget);
-            match self.service.start(desc) {
+            desc.destination = job.destination;
+            if job.cors {
+                require_cors(&mut desc);
+            }
+            match self.transport.start(desc) {
                 Ok((id, rx)) => in_flight.push(InFlightLoad {
                     job,
                     id,
@@ -391,6 +478,19 @@ fn record_batch_completion<F>(
 pub(crate) struct BatchJob {
     pub(crate) key: String,
     pub(crate) module_depth: Option<usize>,
+    /// Fonts and modules are fetched with CORS (WHATWG HTML §4.6.7.9 and
+    /// CSS Fonts §4.9); everything else an element names is not.
+    pub(crate) cors: bool,
+    /// What it is fetched for, which whoever follows its redirects asks the
+    /// document's policy about.
+    pub(crate) destination: RequestDestination,
+}
+
+/// Marks `desc` as a CORS request with same-origin credentials, as fonts and
+/// module scripts are.
+fn require_cors(desc: &mut RequestDescriptor) {
+    desc.mode = RequestMode::Cors;
+    desc.same_origin_credentials = true;
 }
 
 pub(crate) struct BatchResult {
@@ -409,6 +509,8 @@ struct InFlightLoad {
 }
 
 struct ServiceResponse {
+    address_space: Option<AddressSpace>,
+    response_type: Option<ae_runtime::ResponseType>,
     url: String,
     status: u16,
     status_text: String,
@@ -481,10 +583,10 @@ fn apply_load_event(
 fn apply_batch_event(
     active: &mut InFlightLoad,
     event: LoadEvent,
-    service: &NetworkService,
+    transport: &dyn LoadTransport,
 ) -> Option<Result<ReadyBody, ResourceFailure>> {
     if let LoadEvent::Data { chunk, .. } = &event {
-        let _ = service.credit(active.id, chunk.len());
+        let _ = transport.credit(active.id, chunk.len());
     }
     apply_load_event(active, event)
 }
@@ -492,18 +594,18 @@ fn apply_batch_event(
 fn drain_in_flight(
     active: &mut InFlightLoad,
     now: Instant,
-    service: &NetworkService,
+    transport: &dyn LoadTransport,
 ) -> Option<Result<ReadyBody, ResourceFailure>> {
     loop {
         match active.rx.try_recv() {
             Ok(event) => {
-                if let Some(outcome) = apply_batch_event(active, event, service) {
+                if let Some(outcome) = apply_batch_event(active, event, transport) {
                     return Some(outcome);
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {
                 if now >= active.deadline {
-                    let _ = service.cancel(active.id);
+                    let _ = transport.cancel(active.id);
                     return Some(Err(ResourceFailure::new(
                         active.job.key.clone(),
                         Some(active.job.key.clone()),
@@ -553,12 +655,17 @@ pub struct FetchedDocument {
     pub html: String,
     /// Final URL after redirects. Subresources resolve against this URL.
     pub final_url: String,
+    /// Address space of the server that sent the document; `None` when it came
+    /// from the cache.
+    pub address_space: Option<AddressSpace>,
     /// Final HTTP status.
     pub status: u16,
     /// Final `Content-Type` field value.
     pub content_type: String,
     /// Ordered redirect hop target URLs followed before reaching `final_url`.
     pub redirect_chain: Vec<String>,
+    /// The response's `Content-Security-Policy` headers, joined with commas.
+    pub content_security_policy: String,
 }
 
 /// Why the main document could not be fetched or decoded.
@@ -620,6 +727,14 @@ pub enum NetworkError {
         /// Raw `Content-Type`, or an empty string when the field was absent.
         content_type: String,
     },
+    /// The response asks to be saved, not shown, and the engine saves nothing
+    /// yet.
+    Attachment {
+        /// Final URL.
+        url: String,
+        /// File name suggested by `Content-Disposition`, if any.
+        suggested_name: Option<String>,
+    },
     /// The URL has no tuple origin, so it cannot form a partition key.
     Partition(String),
     /// The fetch exceeded its wall-clock budget.
@@ -633,10 +748,10 @@ pub enum NetworkError {
 
 impl NetworkError {
     /// Converts this network-layer error into a typed
-    /// [`ae_embed::navigation::NavigationFailure`] without string-sniffing.
+    /// [`ae_net::navigation::NavigationFailure`] without string-sniffing.
     #[must_use]
-    pub fn to_navigation_failure(&self) -> ae_embed::navigation::NavigationFailure {
-        use ae_embed::navigation::{
+    pub fn to_navigation_failure(&self) -> ae_net::navigation::NavigationFailure {
+        use ae_net::navigation::{
             ContentFailureKind, NavigationFailure, NetworkFailureKind, TimeoutStageKind,
         };
         match self {
@@ -690,11 +805,19 @@ impl NetworkError {
                 status: *status,
                 content_type: None,
                 error_body_html: None,
+                auth_realm: None,
             },
             Self::ContentType { url, content_type } => NavigationFailure::Content {
                 kind: ContentFailureKind::UnsupportedMediaType,
                 url: url.clone(),
                 detail: format!("content type {content_type:?} is not HTML"),
+            },
+            Self::Attachment {
+                url,
+                suggested_name,
+            } => NavigationFailure::Download {
+                url: url.clone(),
+                suggested_name: suggested_name.clone(),
             },
             Self::Partition(url) => NavigationFailure::Network {
                 kind: NetworkFailureKind::InvalidUrl,
@@ -746,6 +869,9 @@ impl std::fmt::Display for NetworkError {
                     formatter,
                     "document {url} content type {content_type:?} is not HTML"
                 )
+            }
+            Self::Attachment { url, .. } => {
+                write!(formatter, "{url} is a download, which is not supported yet")
             }
             Self::Partition(url) => write!(formatter, "document {url} has no network partition"),
             Self::Timeout { url, stage } => {
@@ -1085,47 +1211,14 @@ pub(crate) struct NetLoader {
     parsed_sheets: RefCell<HashMap<ParsedSheetCacheKey, ParsedSheetCacheEntry>>,
     shared_cache: Option<SharedSubresourceCache>,
     failures: RefCell<Vec<ResourceFailure>>,
+    /// What the document names each URL for, ahead of a wave that fetches them.
+    expected: RefCell<HashMap<String, ResourceUse>>,
     /// When `true`, cache misses never perform synchronous network I/O on the
     /// render thread; instead they record pending misses for the background
     /// progressive fetcher.
     non_blocking: bool,
-}
-
-/// Fetch §2.2.2, forbidden request headers controlled by the transport.
-fn script_header_allowed(name: &str, value: &str) -> bool {
-    match name {
-        "accept-charset"
-        | "accept-encoding"
-        | "access-control-request-headers"
-        | "access-control-request-method"
-        | "connection"
-        | "content-length"
-        | "cookie"
-        | "cookie2"
-        | "date"
-        | "dnt"
-        | "expect"
-        | "host"
-        | "keep-alive"
-        | "referer"
-        | "set-cookie"
-        | "te"
-        | "trailer"
-        | "transfer-encoding"
-        | "upgrade"
-        | "via" => false,
-        "x-http-method" | "x-http-method-override" | "x-method-override" => {
-            !value.split(',').any(|method| {
-                matches!(
-                    method.trim().to_ascii_uppercase().as_str(),
-                    "CONNECT" | "TRACE" | "TRACK"
-                )
-            })
-        }
-        // `origin` is allowed when synthesized by the VM's Fetch CORS layer.
-        "origin" => true,
-        _ => !name.starts_with("proxy-") && !name.starts_with("sec-"),
-    }
+    /// The document's Content Security Policy.
+    document_policy: Option<Arc<DocumentPolicy>>,
 }
 
 impl NetLoader {
@@ -1134,8 +1227,23 @@ impl NetLoader {
         &self,
         input: &ae_runtime::HostFetchRequest,
     ) -> Result<ae_runtime::HostFetchResponse, String> {
+        let blocked = || "the document's Content Security Policy blocks this URL".to_owned();
+        let permitted = |url: &str| {
+            self.document_policy
+                .as_ref()
+                .is_none_or(|policy| policy.allows_url("connect-src", url))
+        };
+        if !permitted(&input.url) {
+            return Err(blocked());
+        }
         let budget = self.next_budget().ok_or("Page fetch deadline exceeded")?;
-        execute_script_fetch(&self.profile, &self.base, &self.partition, input, budget)
+        let response =
+            execute_script_fetch(&self.profile, &self.base, &self.partition, input, budget)?;
+        // A redirect has to be allowed as well.
+        if !permitted(&response.url) {
+            return Err(blocked());
+        }
+        Ok(response)
     }
 
     /// Loader whose base is `document_url`, backed by the default profile's
@@ -1181,8 +1289,15 @@ impl NetLoader {
             parsed_sheets: RefCell::new(HashMap::new()),
             shared_cache,
             failures: RefCell::new(Vec::new()),
+            expected: RefCell::new(HashMap::new()),
             non_blocking: false,
+            document_policy: None,
         })
+    }
+
+    /// Holds every fetch to the document's policy.
+    pub(crate) fn set_document_policy(&mut self, policy: Option<Arc<DocumentPolicy>>) {
+        self.document_policy = policy;
     }
 
     /// Configures whether cache misses avoid synchronous network I/O on the
@@ -1202,6 +1317,15 @@ impl NetLoader {
 
     /// Budget for the next fetch: the smaller of the per-resource limit and
     /// what remains of the page budget, or `None` when the page budget expired.
+    /// Restarts the page budget, for loads that begin after the page settled.
+    pub(crate) fn renew_deadline(&self) {
+        self.deadline.set(
+            Instant::now()
+                .checked_add(self.policy.page_deadline.min(MAX_FETCH_BUDGET))
+                .unwrap_or_else(|| Instant::now() + MAX_FETCH_BUDGET),
+        );
+    }
+
     fn next_budget(&self) -> Option<Duration> {
         let remaining = self
             .deadline
@@ -1213,7 +1337,7 @@ impl NetLoader {
         Some(self.policy.resource_timeout.min(remaining))
     }
 
-    fn load(&self, href: &str) -> Result<ReadyBody, ResourceFailure> {
+    fn load(&self, href: &str, use_as: ResourceUse) -> Result<ReadyBody, ResourceFailure> {
         let key = match resolve_reference(&self.base, href) {
             Ok(key) => key,
             Err(failure) => {
@@ -1265,7 +1389,14 @@ impl NetLoader {
             self.record(failure.clone());
             return Err(failure);
         };
-        let outcome = fetch_body(&self.profile, &self.partition, href, &key, budget);
+        let outcome = fetch_body(
+            &self.profile,
+            &self.partition,
+            href,
+            &key,
+            budget,
+            destination_of(use_as),
+        );
         match outcome {
             Ok(body) => {
                 self.store_ready(&key, &body);
@@ -1287,7 +1418,7 @@ impl NetLoader {
     /// failures are merged into the same cache a synchronous read uses, so the
     /// later `read_*` calls stay ordered and decide content-type acceptance
     /// exactly as before.
-    fn prefetch_parallel(&self, hrefs: &[String], modules: &[String]) {
+    fn prefetch_parallel(&self, hrefs: &[String], modules: &[String], cors: bool) {
         if hrefs.is_empty() && modules.is_empty() {
             return;
         }
@@ -1302,11 +1433,7 @@ impl NetLoader {
         // A prefetch starts a fresh network window. The page budget bounds time
         // spent fetching, not script, style, or layout time: a page whose
         // scripts run for a minute must not lose its stylesheets because of it.
-        self.deadline.set(
-            Instant::now()
-                .checked_add(self.policy.page_deadline.min(MAX_FETCH_BUDGET))
-                .unwrap_or_else(|| Instant::now() + MAX_FETCH_BUDGET),
-        );
+        self.renew_deadline();
         let mut jobs = self.module_jobs(modules);
         let module_keys: HashSet<String> = jobs.iter().map(|job| job.key.clone()).collect();
         jobs.extend(
@@ -1314,11 +1441,25 @@ impl NetLoader {
                 .into_iter()
                 .filter(|key| !module_keys.contains(key))
                 .map(|key| BatchJob {
+                    destination: if cors {
+                        RequestDestination::Font
+                    } else {
+                        self.expected_destination(&key)
+                    },
                     key,
                     module_depth: None,
+                    cors,
                 }),
         );
         self.run_jobs(jobs);
+    }
+
+    fn expected_destination(&self, key: &str) -> RequestDestination {
+        self.expected
+            .try_borrow()
+            .ok()
+            .and_then(|expected| expected.get(key).copied())
+            .map_or(RequestDestination::Element, destination_of)
     }
 
     /// Follows the graphs of `roots` through the resources already prefetched
@@ -1352,6 +1493,8 @@ impl NetLoader {
                 None => jobs.push(BatchJob {
                     key,
                     module_depth: Some(depth),
+                    cors: true,
+                    destination: RequestDestination::Script,
                 }),
             }
         }
@@ -1404,6 +1547,8 @@ impl NetLoader {
                         next.push(BatchJob {
                             key,
                             module_depth: Some(depth + 1),
+                            cors: true,
+                            destination: RequestDestination::Script,
                         });
                     }
                     next
@@ -1529,8 +1674,29 @@ impl NetLoader {
         in_render.insert(key.to_owned(), slot);
     }
 
-    fn read_accepted(&self, href: &str, accept: fn(&MimeType) -> bool) -> Option<ReadyBody> {
-        let body = self.load(href).ok()?;
+    fn read_accepted(
+        &self,
+        use_as: ResourceUse,
+        href: &str,
+        accept: fn(&MimeType) -> bool,
+    ) -> Option<ReadyBody> {
+        let blocked = || {
+            self.record(ResourceFailure::new(
+                href,
+                self.resolve_key(href),
+                ResourceFailureReason::Policy,
+            ));
+        };
+        if !self.permits(use_as, href) {
+            blocked();
+            return None;
+        }
+        let body = self.load(href, use_as).ok()?;
+        // A redirect has to be allowed as well.
+        if !self.permits(use_as, &body.final_url) {
+            blocked();
+            return None;
+        }
         if let Err(reason) = type_decision(&body, accept) {
             self.record(ResourceFailure::new(href, self.resolve_key(href), reason));
             return None;
@@ -1632,17 +1798,58 @@ impl StylesheetLoader for NetLoader {
 
 impl PageLoader for NetLoader {
     fn read_text(&self, href: &str) -> Option<String> {
-        let body = self.read_accepted(href, css_mime)?;
+        let body = self.read_accepted(ResourceUse::Style, href, css_mime)?;
         Some(decode_subresource(&body.body, body.content_type.as_deref()))
     }
 
     fn read_script(&self, href: &str) -> Option<String> {
-        let body = self.read_accepted(href, script_mime)?;
+        let body = self.read_accepted(ResourceUse::Script, href, script_mime)?;
         Some(decode_subresource(&body.body, body.content_type.as_deref()))
     }
 
     fn read_bytes(&self, href: &str) -> Option<Vec<u8>> {
-        Some(self.read_accepted(href, binary_mime)?.body.as_ref().clone())
+        Some(
+            self.read_accepted(ResourceUse::Image, href, binary_mime)?
+                .body
+                .as_ref()
+                .clone(),
+        )
+    }
+
+    fn read_font(&self, href: &str) -> Option<Vec<u8>> {
+        Some(
+            self.read_accepted(ResourceUse::Font, href, binary_mime)?
+                .body
+                .as_ref()
+                .clone(),
+        )
+    }
+
+    fn expect(&self, use_as: ResourceUse, href: &str) {
+        if let Ok(key) = resolve_reference(&self.base, href)
+            && let Ok(mut expected) = self.expected.try_borrow_mut()
+        {
+            expected.insert(key, use_as);
+        }
+    }
+
+    fn permits_script_element(&self, src: &str, nonce: Option<&str>) -> bool {
+        self.document_policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows_script_element(src, nonce, true))
+    }
+
+    fn permits_inline_script(&self, nonce: Option<&str>, source: &str) -> bool {
+        self.document_policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows_inline_script(nonce, source))
+    }
+
+    fn permits(&self, use_as: ResourceUse, href: &str) -> bool {
+        let Some(policy) = &self.document_policy else {
+            return true;
+        };
+        policy.allows_resource(destination_of(use_as), href)
     }
 
     fn read_decoded_image(&self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
@@ -1681,6 +1888,10 @@ impl PageLoader for NetLoader {
             }
         };
         Some(super::page_loader::SubdocumentLoad {
+            policy: super::policy::document_policy(
+                &fetched.content_security_policy,
+                &fetched.final_url,
+            ),
             html: fetched.html,
             document_dir: None,
             document_url: Some(fetched.final_url),
@@ -1688,7 +1899,11 @@ impl PageLoader for NetLoader {
     }
 
     fn prefetch_with_modules(&self, hrefs: &[String], modules: &[String]) {
-        self.prefetch_parallel(hrefs, modules);
+        self.prefetch_parallel(hrefs, modules, false);
+    }
+
+    fn prefetch_fonts(&self, hrefs: &[String]) {
+        self.prefetch_parallel(hrefs, &[], true);
     }
 
     fn prefetch_module(&self, url: &str) {
@@ -1764,46 +1979,217 @@ pub fn fetch_document_with(url: &str, budget: Duration) -> Result<FetchedDocumen
 ///
 /// # Errors
 /// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
-/// non-HTML response, a transport failure, or an expired budget.
+/// download, a non-HTML response, a transport failure, or an expired budget.
 pub fn fetch_document_with_profile(
     profile: &NetworkProfile,
     url: &str,
     budget: Duration,
 ) -> Result<FetchedDocument, NetworkError> {
-    let parsed = parse_http_url(url)?;
+    success_document(send_navigation(
+        profile,
+        &DocumentRequest::get(url, budget),
+    )?)
+}
+
+/// One top-level navigation.
+#[derive(Debug, Clone, Copy)]
+pub struct DocumentRequest<'a> {
+    /// Absolute `http` or `https` URL.
+    pub url: &'a str,
+    /// Request method.
+    pub method: &'a str,
+    /// Extra request headers.
+    pub headers: &'a [(String, String)],
+    /// Request body.
+    pub body: &'a [u8],
+    /// Time for the whole fetch.
+    pub budget: Duration,
+    /// Stops the fetch when set.
+    pub cancel: Option<&'a AtomicBool>,
+    /// Largest document accepted.
+    pub max_bytes: usize,
+    /// Whether an HTML response with a non-success status is a document too,
+    /// as a browser shows a server's error page.
+    pub show_error_pages: bool,
+    /// Whether `text/plain` is a document too, shown as it is. A renderer of
+    /// pages refuses it instead.
+    pub show_text: bool,
+}
+
+impl<'a> DocumentRequest<'a> {
+    /// A plain `GET` of `url`.
+    #[must_use]
+    pub const fn get(url: &'a str, budget: Duration) -> Self {
+        Self {
+            url,
+            method: "GET",
+            headers: &[],
+            body: &[],
+            budget,
+            cancel: None,
+            max_bytes: usize::MAX,
+            show_error_pages: false,
+            show_text: false,
+        }
+    }
+}
+
+/// Fetches the document a navigation asks for. Every shell and the embedding
+/// runtime load documents through here, so they agree on what a response is:
+/// its status, whether it is a download, its type and charset, and its policy.
+///
+/// Spec: WHATWG HTML §7.4.5 (populating a session history entry) and §7.5.1
+/// (loading a document). RFC 9110 §9.2.2: a `POST` is never retried.
+///
+/// # Errors
+/// Returns a typed [`ae_net::navigation::NavigationFailure`].
+pub fn fetch_navigation(
+    profile: &NetworkProfile,
+    request: &DocumentRequest<'_>,
+) -> Result<FetchedDocument, ae_net::navigation::NavigationFailure> {
+    let response = send_navigation(profile, request)
+        .map_err(|err| with_url(err.to_navigation_failure(), request.url))?;
+    let success = (200..300).contains(&response.status);
+    let content_type = content_type_of(&response);
+    let html_type = content_type
+        .as_deref()
+        .and_then(MimeType::parse)
+        .is_some_and(|mime| is_html_document(&mime));
+    // Spec: RFC 9110 §15.5.2 / RFC 7617: a 401 with a challenge asks the
+    // embedder before the response becomes an error page.
+    if response.status == 401
+        && let Some(value) = response.headers.get("www-authenticate")
+    {
+        let realm = value.as_str().map(parse_auth_realm).unwrap_or_default();
+        let error_body_html = html_type
+            .then(|| decode_document(&response.body, content_type.as_deref().unwrap_or_default()));
+        return Err(ae_net::navigation::NavigationFailure::HttpErrorStatus {
+            url: response.url,
+            status: response.status,
+            content_type,
+            error_body_html,
+            auth_realm: Some(realm),
+        });
+    }
+    if !(success || request.show_error_pages && html_type) {
+        let error_body_html = html_type
+            .then(|| decode_document(&response.body, content_type.as_deref().unwrap_or_default()));
+        return Err(ae_net::navigation::NavigationFailure::HttpErrorStatus {
+            url: response.url,
+            status: response.status,
+            content_type,
+            error_body_html,
+            auth_realm: None,
+        });
+    }
+    let url = response.url.clone();
+    read_document(response, request.show_text)
+        .map_err(|err| with_url(err.to_navigation_failure(), &url))
+}
+
+fn send_navigation(
+    profile: &NetworkProfile,
+    request: &DocumentRequest<'_>,
+) -> Result<ServiceResponse, NetworkError> {
+    let parsed = parse_http_url(request.url)?;
     let partition = partition_for(profile, &parsed)?;
-    let mut nav_request = RequestDescriptor::get(&parsed.serialize(true), partition);
-    nav_request.is_top_level_navigation = true;
-    nav_request.timeouts = bounded_timeouts(budget);
-    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
-    let response = profile
-        .execute(nav_request, None, deadline)
-        .map_err(|error| map_client(&parsed.href(), error))?;
+    let mut desc = RequestDescriptor::get(&parsed.serialize(true), partition);
+    desc.is_top_level_navigation = true;
+    desc.timeouts = bounded_timeouts(request.budget);
+    request.method.clone_into(&mut desc.method);
+    desc.body = request.body.to_vec();
+    for (name, value) in request.headers {
+        desc.headers
+            .append_str(name, value)
+            .map_err(|error| NetworkError::Transport(error.to_string()))?;
+    }
+    let control = FetchControl {
+        deadline: Some(Instant::now() + request.budget.min(MAX_FETCH_BUDGET)),
+        cancel: request.cancel,
+        max_bytes: request.max_bytes,
+    };
+    profile
+        .execute_with(desc, None, control)
+        .map_err(|error| map_client(&parsed.href(), error))
+}
+
+fn success_document(response: ServiceResponse) -> Result<FetchedDocument, NetworkError> {
     if !(200..300).contains(&response.status) {
         return Err(NetworkError::Status {
             url: response.url,
             status: response.status,
         });
     }
-    let content_type = require_html(&response)?;
-    let html = decode_document(&response.body, &content_type);
+    read_document(response, false)
+}
+
+/// Turns a response into a document, or says why it cannot be one.
+fn read_document(
+    response: ServiceResponse,
+    show_text: bool,
+) -> Result<FetchedDocument, NetworkError> {
+    // Spec: WHATWG HTML §7.4.5: a response to be downloaded loads no document.
+    // Spec: RFC 6266 §4.1 (the `filename` disposition parameter).
+    if let Some(value) = response
+        .headers
+        .get("content-disposition")
+        .and_then(|value| value.as_str())
+        && value
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+    {
+        return Err(NetworkError::Attachment {
+            url: response.url,
+            suggested_name: disposition_filename(value),
+        });
+    }
+    let content_type = content_type_of(&response).unwrap_or_default();
+    let essence = MimeType::parse(&content_type).map(|mime| mime.essence());
+    // Spec: WHATWG HTML §7.5.3 (loading a text document).
+    let html = if show_text && essence.as_deref() == Some("text/plain") {
+        plain_text_document(&decode_document(&response.body, &content_type))
+    } else {
+        require_html(&response)?;
+        decode_document(&response.body, &content_type)
+    };
+    let content_security_policy = response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.as_str() == "content-security-policy")
+        // A policy that cannot be read blocks what it may have meant to.
+        .map(|(_, value)| value.as_str().unwrap_or("default-src 'none'"))
+        .collect::<Vec<_>>()
+        .join(",");
     Ok(FetchedDocument {
         html,
+        address_space: response.address_space,
         final_url: response.url,
         status: response.status,
         content_type,
         redirect_chain: response.redirect_chain,
+        content_security_policy,
     })
+}
+
+/// A page showing `text` as it is.
+#[must_use]
+pub fn plain_text_document(text: &str) -> String {
+    let escaped = text.replace('&', "&amp;").replace('<', "&lt;");
+    format!(
+        "<!doctype html><html><head></head><body>\
+         <pre style=\"word-wrap:break-word;white-space:pre-wrap\">\n{escaped}</pre></body></html>"
+    )
 }
 
 /// Fetches a document for top-level navigation using the default profile.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+/// Returns a typed [`ae_net::navigation::NavigationFailure`].
 pub fn fetch_document_navigation(
     url: &str,
     budget: Duration,
-) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+) -> Result<FetchedDocument, ae_net::navigation::NavigationFailure> {
     let profile = NetworkProfile::default_profile()
         .map_err(|err| with_url(err.to_navigation_failure(), url))?;
     fetch_document_navigation_with_profile(profile, url, budget)
@@ -1812,63 +2198,25 @@ pub fn fetch_document_navigation(
 /// Fetches a document for top-level navigation using `profile`.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+/// Returns a typed [`ae_net::navigation::NavigationFailure`].
 pub fn fetch_document_navigation_with_profile(
     profile: &NetworkProfile,
     url: &str,
     budget: Duration,
-) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
-    let parsed = parse_http_url(url).map_err(|err| with_url(err.to_navigation_failure(), url))?;
-    let partition = partition_for(profile, &parsed)
-        .map_err(|err| with_url(err.to_navigation_failure(), url))?;
-    let mut nav_request = RequestDescriptor::get(&parsed.serialize(true), partition);
-    nav_request.is_top_level_navigation = true;
-    nav_request.timeouts = bounded_timeouts(budget);
-    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
-    let response = profile
-        .execute(nav_request, None, deadline)
-        .map_err(|error| {
-            with_url(
-                map_client(&parsed.href(), error).to_navigation_failure(),
-                url,
-            )
-        })?;
-    if !(200..300).contains(&response.status) {
-        let content_type = content_type_of(&response);
-        let error_body_html = content_type
-            .as_deref()
-            .and_then(MimeType::parse)
-            .filter(is_html_document)
-            .map(|_| decode_document(&response.body, content_type.as_deref().unwrap_or("")));
-        return Err(ae_embed::navigation::NavigationFailure::HttpErrorStatus {
-            url: response.url,
-            status: response.status,
-            content_type,
-            error_body_html,
-        });
-    }
-    let content_type = require_html(&response)
-        .map_err(|err| with_url(err.to_navigation_failure(), &response.url))?;
-    let html = decode_document(&response.body, &content_type);
-    Ok(FetchedDocument {
-        html,
-        final_url: response.url,
-        status: response.status,
-        content_type,
-        redirect_chain: response.redirect_chain,
-    })
+) -> Result<FetchedDocument, ae_net::navigation::NavigationFailure> {
+    fetch_navigation(profile, &DocumentRequest::get(url, budget))
 }
 
 /// Fetches a form `POST` document using the default profile.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+/// Returns a typed [`ae_net::navigation::NavigationFailure`].
 pub fn fetch_document_post_navigation(
     url: &str,
     body: &[u8],
     content_type: &str,
     budget: Duration,
-) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+) -> Result<FetchedDocument, ae_net::navigation::NavigationFailure> {
     let profile = NetworkProfile::default_profile()
         .map_err(|err| with_url(err.to_navigation_failure(), url))?;
     fetch_document_post_navigation_with_profile(profile, url, body, content_type, budget)
@@ -1880,81 +2228,35 @@ pub fn fetch_document_post_navigation(
 /// `POST` requests are never retried implicitly on transport or timeout errors.
 ///
 /// # Errors
-/// Returns a typed [`ae_embed::navigation::NavigationFailure`].
+/// Returns a typed [`ae_net::navigation::NavigationFailure`].
 pub fn fetch_document_post_navigation_with_profile(
     profile: &NetworkProfile,
     url: &str,
     body: &[u8],
     content_type: &str,
     budget: Duration,
-) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
-    use ae_net::headers::{HeaderName, HeaderValue};
-    let parsed = parse_http_url(url).map_err(|err| with_url(err.to_navigation_failure(), url))?;
-    let partition = partition_for(profile, &parsed)
-        .map_err(|err| with_url(err.to_navigation_failure(), url))?;
-    let mut request = RequestDescriptor::get(&parsed.serialize(true), partition);
-    request.is_top_level_navigation = true;
-    request.timeouts = bounded_timeouts(budget);
-    "POST".clone_into(&mut request.method);
-    request.body = body.to_vec();
-    let name = HeaderName::new("content-type").map_err(|error| {
-        ae_embed::navigation::NavigationFailure::Network {
-            kind: ae_embed::navigation::NetworkFailureKind::Protocol,
-            url: url.to_owned(),
-            detail: error.to_string(),
-        }
-    })?;
-    let value = HeaderValue::from_str_value(content_type).map_err(|error| {
-        ae_embed::navigation::NavigationFailure::Network {
-            kind: ae_embed::navigation::NetworkFailureKind::Protocol,
-            url: url.to_owned(),
-            detail: error.to_string(),
-        }
-    })?;
-    request.headers.set(name, value);
-    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
-    let response = profile.execute(request, None, deadline).map_err(|error| {
-        with_url(
-            map_client(&parsed.href(), error).to_navigation_failure(),
-            url,
-        )
-    })?;
-    if !(200..300).contains(&response.status) {
-        let resp_ct = content_type_of(&response);
-        let error_body_html = resp_ct
-            .as_deref()
-            .and_then(MimeType::parse)
-            .filter(is_html_document)
-            .map(|_| decode_document(&response.body, resp_ct.as_deref().unwrap_or("")));
-        return Err(ae_embed::navigation::NavigationFailure::HttpErrorStatus {
-            url: response.url,
-            status: response.status,
-            content_type: resp_ct,
-            error_body_html,
-        });
-    }
-    let response_type = require_html(&response)
-        .map_err(|err| with_url(err.to_navigation_failure(), &response.url))?;
-    let html = decode_document(&response.body, &response_type);
-    Ok(FetchedDocument {
-        html,
-        final_url: response.url,
-        status: response.status,
-        content_type: response_type,
-        redirect_chain: response.redirect_chain,
-    })
+) -> Result<FetchedDocument, ae_net::navigation::NavigationFailure> {
+    let headers = [("content-type".to_owned(), content_type.to_owned())];
+    let request = DocumentRequest {
+        method: "POST",
+        headers: &headers,
+        body,
+        ..DocumentRequest::get(url, budget)
+    };
+    fetch_navigation(profile, &request)
 }
 
 fn with_url(
-    mut failure: ae_embed::navigation::NavigationFailure,
+    mut failure: ae_net::navigation::NavigationFailure,
     fallback_url: &str,
-) -> ae_embed::navigation::NavigationFailure {
+) -> ae_net::navigation::NavigationFailure {
     match &mut failure {
-        ae_embed::navigation::NavigationFailure::Network { url, .. }
-        | ae_embed::navigation::NavigationFailure::Content { url, .. }
-        | ae_embed::navigation::NavigationFailure::PageScript { url, .. }
-        | ae_embed::navigation::NavigationFailure::Paint { url, .. }
-        | ae_embed::navigation::NavigationFailure::RendererLoss { url, .. }
+        ae_net::navigation::NavigationFailure::Network { url, .. }
+        | ae_net::navigation::NavigationFailure::Download { url, .. }
+        | ae_net::navigation::NavigationFailure::Content { url, .. }
+        | ae_net::navigation::NavigationFailure::PageScript { url, .. }
+        | ae_net::navigation::NavigationFailure::Paint { url, .. }
+        | ae_net::navigation::NavigationFailure::RendererLoss { url, .. }
             if url.is_empty() =>
         {
             fallback_url.clone_into(url);
@@ -1988,39 +2290,14 @@ pub fn fetch_document_post_with_profile(
     body: &[u8],
     content_type: &str,
 ) -> Result<FetchedDocument, NetworkError> {
-    use ae_net::headers::{HeaderName, HeaderValue};
-    let parsed = parse_http_url(url)?;
-    let partition = partition_for(profile, &parsed)?;
-    let budget = NetworkPolicy::default().document_timeout;
-    let mut request = RequestDescriptor::get(&parsed.serialize(true), partition);
-    request.is_top_level_navigation = true;
-    request.timeouts = bounded_timeouts(budget);
-    "POST".clone_into(&mut request.method);
-    request.body = body.to_vec();
-    let name = HeaderName::new("content-type")
-        .map_err(|error| NetworkError::Transport(error.to_string()))?;
-    let value = HeaderValue::from_str_value(content_type)
-        .map_err(|error| NetworkError::Transport(error.to_string()))?;
-    request.headers.set(name, value);
-    let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
-    let response = profile
-        .execute(request, None, deadline)
-        .map_err(|error| map_client(&parsed.href(), error))?;
-    if !(200..300).contains(&response.status) {
-        return Err(NetworkError::Status {
-            url: response.url,
-            status: response.status,
-        });
-    }
-    let response_type = require_html(&response)?;
-    let html = decode_document(&response.body, &response_type);
-    Ok(FetchedDocument {
-        html,
-        final_url: response.url,
-        status: response.status,
-        content_type: response_type,
-        redirect_chain: response.redirect_chain,
-    })
+    let headers = [("content-type".to_owned(), content_type.to_owned())];
+    let request = DocumentRequest {
+        method: "POST",
+        headers: &headers,
+        body,
+        ..DocumentRequest::get(url, NetworkPolicy::default().document_timeout)
+    };
+    success_document(send_navigation(profile, &request)?)
 }
 
 /// Fetches a classic script's source over `http` or `https` using the default profile.
@@ -2089,6 +2366,8 @@ pub fn fetch_scripts_batch(
         .map(|url| BatchJob {
             key: url.clone(),
             module_depth: None,
+            cors: false,
+            destination: RequestDestination::Element,
         })
         .collect();
     profile
@@ -2161,15 +2440,27 @@ fn execute_script_fetch(
     request.method.clone_from(&input.method);
     request.body.clone_from(&input.body);
     request.include_credentials = input.credentials != "omit";
+    request.same_origin_credentials = input.credentials == "same-origin";
+    request.destination = RequestDestination::Fetch;
+    request.mode = match input.mode.as_str() {
+        "cors" => RequestMode::Cors,
+        "same-origin" => RequestMode::SameOrigin,
+        "navigate" => RequestMode::Navigate,
+        _ => RequestMode::NoCors,
+    };
     request.timeouts = bounded_timeouts(budget);
     request.redirect_mode = match input.redirect.as_str() {
         "error" => RedirectMode::Error,
         "manual" => RedirectMode::Manual,
         _ => RedirectMode::Follow,
     };
+    // A preflight names what it asks about in headers a script may not set.
+    let preflight = input.method == "OPTIONS" && request.mode == RequestMode::Cors;
     for (name, value) in &input.headers {
         let lower = name.to_ascii_lowercase();
-        if script_header_allowed(&lower, value) {
+        if (preflight && lower.starts_with("access-control-request-"))
+            || ae_net::headers::script_header_allowed(&lower, value)
+        {
             request
                 .headers
                 .append_str(&lower, value)
@@ -2199,7 +2490,19 @@ fn execute_script_fetch(
         url: response.url,
         headers,
         body: response.body,
+        response_type: response.response_type,
     })
+}
+
+fn destination_of(use_as: ResourceUse) -> RequestDestination {
+    match use_as {
+        ResourceUse::Style => RequestDestination::Style,
+        ResourceUse::Script => RequestDestination::Script,
+        ResourceUse::Image => RequestDestination::Image,
+        ResourceUse::Font => RequestDestination::Font,
+        ResourceUse::Frame => RequestDestination::Frame,
+        ResourceUse::Object => RequestDestination::Object,
+    }
 }
 
 /// Resolves `href` against `base` to an `http` or `https` URL without a fragment.
@@ -2280,9 +2583,14 @@ pub(crate) fn fetch_body(
     reference: &str,
     url: &str,
     budget: Duration,
+    destination: RequestDestination,
 ) -> Result<ReadyBody, ResourceFailure> {
     let mut request = RequestDescriptor::get(url, partition.clone());
     request.client_origin = Some(partition.origin.clone());
+    request.destination = destination;
+    if destination == RequestDestination::Font {
+        require_cors(&mut request);
+    }
     request.timeouts = bounded_timeouts(budget);
     let deadline = Some(Instant::now() + budget.min(MAX_FETCH_BUDGET));
     let response = profile
@@ -2359,7 +2667,44 @@ fn map_client(url: &str, error: ClientError) -> NetworkError {
             detail: err.to_string(),
         },
         ClientError::Transport(detail) => NetworkError::Transport(format!("{url}: {detail}")),
+        blocked @ ClientError::AddressSpaceBlocked(_) => {
+            NetworkError::Transport(format!("{url}: {blocked}"))
+        }
     }
+}
+
+/// The `filename` parameter of a `Content-Disposition` field, if any.
+fn disposition_filename(value: &str) -> Option<String> {
+    for parameter in value.split(';').skip(1) {
+        let Some((name, raw)) = parameter.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("filename") {
+            continue;
+        }
+        let raw = raw.trim();
+        let name = if let Some(quoted) = raw.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = quoted.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '"' => break,
+                    '\\' => {
+                        if let Some(next) = chars.next() {
+                            out.push(next);
+                        }
+                    }
+                    _ => out.push(ch),
+                }
+            }
+            out
+        } else {
+            raw.to_owned()
+        };
+        let name = name.trim();
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    None
 }
 
 fn content_type_of_headers(headers: &Headers) -> Option<String> {
@@ -2371,6 +2716,49 @@ fn content_type_of_headers(headers: &Headers) -> Option<String> {
 
 fn content_type_of(response: &ServiceResponse) -> Option<String> {
     content_type_of_headers(&response.headers)
+}
+
+/// The `realm` parameter of a `WWW-Authenticate` challenge, if it names one.
+///
+/// Spec: RFC 9110 §11.6.1 (`realm` auth-param).
+fn parse_auth_realm(header: &str) -> String {
+    let lower = header.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(offset) = lower[from..].find("realm") {
+        let start = from + offset;
+        let end = start + "realm".len();
+        let boundary = (start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_'))
+            && end < bytes.len()
+            && !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if boundary {
+            let rest = header[end..].trim_start();
+            if let Some(value) = rest.strip_prefix('=') {
+                let value = value.trim_start();
+                if let Some(quoted) = value.strip_prefix('"') {
+                    let mut out = String::new();
+                    let mut chars = quoted.chars();
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '"' => return out.trim().to_owned(),
+                            '\\' => {
+                                if let Some(next) = chars.next() {
+                                    out.push(next);
+                                }
+                            }
+                            _ => out.push(ch),
+                        }
+                    }
+                    return out.trim().to_owned();
+                }
+                let stop = value.find([',', ' ', '\t']).unwrap_or(value.len());
+                return value[..stop].trim().to_owned();
+            }
+        }
+        from = end;
+    }
+    String::new()
 }
 
 fn require_html(response: &ServiceResponse) -> Result<String, NetworkError> {
@@ -2835,7 +3223,7 @@ mod tests {
             }
         });
         let loader = super::NetLoader::open(&url, NetworkPolicy::default())?;
-        loader.prefetch_parallel(std::slice::from_ref(&url), &[]);
+        loader.prefetch_parallel(std::slice::from_ref(&url), &[], false);
         let got = super::PageLoader::read_text(&loader, &url).map(|body| body.len());
         assert_eq!(got, Some(bytes), "{:?}", loader.failures.borrow());
         Ok(())

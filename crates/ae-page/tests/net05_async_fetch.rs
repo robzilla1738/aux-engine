@@ -470,6 +470,7 @@ fn serial_sync_fetch_host_exceeds_single_rtt_negative_control() -> TestResult {
                 headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
                 body: b"sync".to_vec(),
                 redirected: false,
+                response_type: None,
             })
         });
     let start = Instant::now();

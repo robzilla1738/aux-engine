@@ -255,7 +255,7 @@ fn trim_trailing_http_whitespace(input: &mut String) {
     input.truncate(trimmed);
 }
 
-fn is_javascript_mime_type(type_name: &str, subtype: &str) -> bool {
+pub(crate) fn is_javascript_mime_type(type_name: &str, subtype: &str) -> bool {
     matches!(
         (type_name, subtype),
         (

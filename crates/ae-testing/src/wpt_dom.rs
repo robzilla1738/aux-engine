@@ -1262,6 +1262,7 @@ pub fn run_wptserve(options: &WptServeRunOptions) -> Result<RunReport, WptDomErr
             headers: resp.headers,
             body: resp.body,
             redirected: resp.redirected,
+            response_type: None,
         })
     });
 
@@ -1455,6 +1456,7 @@ fn handle_test_driver_request(
         ],
         body: body.into_bytes(),
         redirected: false,
+        response_type: None,
     }
 }
 
@@ -1911,6 +1913,7 @@ fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> R
             headers,
             body,
             redirected: false,
+            response_type: None,
         })
     });
     Ok(())

@@ -11,7 +11,7 @@ use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError};
 
-use super::page_loader::PageLoader;
+use super::page_loader::{PageLoader, ResourceUse};
 use super::{collect_img_urls, collect_page_urls};
 
 /// Default byte budget for retained decoded RGBA8 images (64 MiB).
@@ -36,6 +36,49 @@ pub struct ImageDecodeStats {
 static OFF_THREAD_DECODES: AtomicU64 = AtomicU64::new(0);
 static DOWNSCALED_IMAGES: AtomicU64 = AtomicU64::new(0);
 static LRU_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static SANDBOXED_PROCESS_DECODES: AtomicU64 = AtomicU64::new(0);
+static SANDBOXED_PROCESS_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Raster decode executed outside this process: RGBA8 pixels plus size,
+/// or `None` when the bytes are not a raster image this engine decodes.
+pub type SandboxedRasterDecode = (u32, u32, Vec<u8>);
+
+/// Pluggable out-of-process raster decoder (HOST-12).
+///
+/// A trusted embedder (browser shell, embedding runtime, headless shell)
+/// installs a function backed by the OS-sandboxed `ae-decoder` child, so
+/// hostile image bytes are parsed in a no-network, no-filesystem, no-JIT
+/// process; a decoder crash costs that one image and the service respawns.
+/// Installation is process-wide and happens once, before pages load.
+///
+/// When nothing is installed — inside an OS-sandboxed `ae-renderer` child,
+/// which cannot spawn processes and whose own sandbox already confines the
+/// parse, and in unit tests — raster decoding stays in-process via
+/// `ae-codec`, exactly as the renderer's sandbox assumes.
+///
+/// The first argument names the site of the document that uses the image, so
+/// the decoder can keep sites apart.
+pub type SandboxedImageDecoder =
+    dyn Fn(&str, &[u8]) -> Result<Option<SandboxedRasterDecode>, String> + Send + Sync;
+
+static SANDBOXED_DECODER: OnceLock<Box<SandboxedImageDecoder>> = OnceLock::new();
+
+/// Installs the process-wide sandboxed raster decoder. The first caller
+/// wins; later calls return `false` and change nothing.
+pub fn install_sandboxed_image_decoder(decoder: Box<SandboxedImageDecoder>) -> bool {
+    SANDBOXED_DECODER.set(decoder).is_ok()
+}
+
+/// Raster decodes performed by the installed out-of-process decoder, and
+/// decode attempts it failed (a failed attempt costs that image; nothing
+/// falls back to an in-process parse of the same hostile bytes).
+#[must_use]
+pub fn sandboxed_decode_counters() -> (u64, u64) {
+    (
+        SANDBOXED_PROCESS_DECODES.load(Ordering::Relaxed),
+        SANDBOXED_PROCESS_FAILURES.load(Ordering::Relaxed),
+    )
+}
 
 /// Snapshot of image-decode scheduling and LRU eviction counters.
 #[must_use]
@@ -225,6 +268,7 @@ impl ImageLruCache {
 }
 
 struct DecodeTask {
+    site: Arc<str>,
     bytes: Vec<u8>,
     target_size: Option<(u32, u32)>,
     /// URL fragment for `.svg` references (`#svgView(...)`, `#xywh=...`).
@@ -273,11 +317,12 @@ impl ImageDecodeScheduler {
         })
     }
 
-    fn decode_batch(&self, jobs: Vec<DecodeJob>) -> Vec<Option<DecodedAsset>> {
+    fn decode_batch(&self, site: &str, jobs: Vec<DecodeJob>) -> Vec<Option<DecodedAsset>> {
         if jobs.is_empty() {
             return Vec::new();
         }
         let mut receivers = Vec::with_capacity(jobs.len());
+        let site: Arc<str> = Arc::from(site);
         {
             let mut guard = self
                 .queue
@@ -287,6 +332,7 @@ impl ImageDecodeScheduler {
             for (bytes, target_size, fragment) in jobs {
                 let (tx, rx) = mpsc::channel();
                 guard.push_back(DecodeTask {
+                    site: Arc::clone(&site),
                     bytes,
                     target_size,
                     fragment,
@@ -321,18 +367,87 @@ fn worker_loop(queue: &SchedulerQueue) {
         let Some(task) = task else {
             continue;
         };
-        let decoded =
-            decode_asset_on_worker(&task.bytes, task.target_size, task.fragment.as_deref());
+        let decoded = decode_asset_on_worker(
+            &task.site,
+            &task.bytes,
+            task.target_size,
+            task.fragment.as_deref(),
+        );
         let _ = task.reply.send(decoded);
     }
 }
 
+/// Finishes a raster decode whose pixels came from the sandboxed decoder
+/// process: the child already applied colour management, so only the
+/// display-size downscale runs here, on validated pixel data.
+fn finish_sandboxed_decode(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    target_size: Option<(u32, u32)>,
+) -> Option<DecodedAsset> {
+    let decoded = ae_codec::Image::from_rgba(width, height, rgba).ok()?;
+    let natural_size = (decoded.width(), decoded.height());
+    let scaled = match target_size {
+        Some((max_w, max_h)) if max_w > 0 && max_h > 0 => {
+            match ae_codec::downscale_image(&decoded, max_w, max_h) {
+                Ok(img) => {
+                    if img.width() != decoded.width() || img.height() != decoded.height() {
+                        DOWNSCALED_IMAGES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    img
+                }
+                Err(_) => decoded,
+            }
+        }
+        _ => decoded,
+    };
+    let image = Arc::new(
+        ae_raster::scene::Image::new(scaled.width(), scaled.height(), scaled.rgba().to_vec())
+            .ok()?,
+    );
+    Some(DecodedAsset {
+        natural_size,
+        image,
+    })
+}
+
+fn starts_like_markup(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(bytes)
+        .trim_ascii_start()
+        .starts_with(b"<")
+}
+
 fn decode_asset_on_worker(
+    site: &str,
     bytes: &[u8],
     target_size: Option<(u32, u32)>,
     fragment: Option<&str>,
 ) -> Option<DecodedAsset> {
     OFF_THREAD_DECODES.fetch_add(1, Ordering::Relaxed);
+    // SVG is markup, not a codec bitstream: the raster decoder has no business
+    // with it, and no raster format starts like markup.
+    if starts_like_markup(bytes) {
+        return decode_svg_asset(bytes, fragment, target_size, 0, &mut SvgBudget::default());
+    }
+    if let Some(decoder) = SANDBOXED_DECODER.get() {
+        match decoder(site, bytes) {
+            Ok(Some((width, height, rgba))) => {
+                SANDBOXED_PROCESS_DECODES.fetch_add(1, Ordering::Relaxed);
+                return finish_sandboxed_decode(width, height, rgba, target_size);
+            }
+            Ok(None) => return None,
+            Err(_) => {
+                // The decoder child rejected the bytes or crashed. The crash
+                // costs exactly this image (the service respawns for the
+                // next one); the hostile bytes are never re-parsed here.
+                SANDBOXED_PROCESS_FAILURES.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
+    }
     if let Ok(decoded) = ae_codec::decode_image(bytes) {
         let natural_size = (decoded.width(), decoded.height());
         let scaled = match target_size {
@@ -525,9 +640,9 @@ fn crop_image(image: &ae_raster::scene::Image, crop: [u32; 4]) -> Option<ae_rast
 
 /// Decodes one raster image or standalone `.svg` asset on the dedicated
 /// background decode pool (never on the calling/main thread).
-pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode_image_bytes(site: &str, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut results =
-        ImageDecodeScheduler::global().decode_batch(vec![(bytes.to_vec(), None, None)]);
+        ImageDecodeScheduler::global().decode_batch(site, vec![(bytes.to_vec(), None, None)]);
     let asset = results.pop().flatten()?;
     Some((
         asset.image.width,
@@ -545,6 +660,8 @@ pub(crate) struct PageImages {
     pub(crate) shape_images: ae_layout::ShapeImageMap,
     /// Paint store: shared pixels plus slot/URL resolution.
     pub(crate) paint: ae_paint::ImagePaintStore,
+    /// Whether each `<img>` slot's selected source loaded, with its URL key.
+    pub(crate) img_loads: Vec<(NodeSlot, String, bool)>,
 }
 
 /// Whether the decoder supports an image MIME type on `<picture><source type>`.
@@ -595,6 +712,17 @@ fn target_display_size(
     Some((out_w, out_h))
 }
 
+/// Name under which a document's images are decoded: its site, or the whole
+/// URL where there is no site to share with anything.
+fn decoder_site(document: &Document, document_url: Option<&str>) -> String {
+    let parsed = document_url.and_then(|url| ae_url::Url::parse(url).ok());
+    let Some(url) = parsed.as_ref().or_else(|| document.document_url()) else {
+        return String::new();
+    };
+    url.as_site_key()
+        .map_or_else(|| url.serialize(true), |site| site.to_string())
+}
+
 /// Decodes every raster image the page references using the background decode
 /// worker pool and byte-budget [`ImageLruCache`].
 #[allow(clippy::too_many_lines)]
@@ -604,6 +732,7 @@ pub(crate) fn load_page_images(
     media: &MediaEnvironment,
     loader: Option<&dyn PageLoader>,
     mut cache: Option<&mut ImageLruCache>,
+    document_url: Option<&str>,
 ) -> Result<PageImages, DomError> {
     let mut pixels: HashMap<String, Arc<ae_raster::scene::Image>> = HashMap::new();
     let mut natural_dims: HashMap<String, (u32, u32)> = HashMap::new();
@@ -617,6 +746,7 @@ pub(crate) fn load_page_images(
     if let Some(loader) = loader {
         let mut hrefs = super::img_references(document, media)?;
         hrefs.extend(style_image_references(styles));
+        hrefs.retain(|href| loader.permits(ResourceUse::Image, href));
         if let Some(cached) = cache.as_deref_mut() {
             hrefs.retain(|raw| {
                 loader
@@ -625,6 +755,9 @@ pub(crate) fn load_page_images(
             });
         }
         if !hrefs.is_empty() {
+            for href in &hrefs {
+                loader.expect(ResourceUse::Image, href);
+            }
             loader.prefetch(&hrefs);
         }
     }
@@ -759,7 +892,8 @@ pub(crate) fn load_page_images(
             hints.push(hint);
             batch.push((job.bytes, hint, job.fragment));
         }
-        let decoded = ImageDecodeScheduler::global().decode_batch(batch);
+        let site = decoder_site(document, document_url);
+        let decoded = ImageDecodeScheduler::global().decode_batch(&site, batch);
         for ((key, hint), asset) in keys.into_iter().zip(hints).zip(decoded) {
             let Some(asset) = asset else {
                 continue;
@@ -827,11 +961,17 @@ pub(crate) fn load_page_images(
             shape_images.insert(slot, mask);
         }
     }
+    let mut img_loads: Vec<(NodeSlot, String, bool)> = by_slot
+        .iter()
+        .map(|(&slot, key)| (slot, key.clone(), intrinsic.contains_key(&slot)))
+        .collect();
+    img_loads.sort_by_key(|(slot, _, _)| (slot.raw_index(), slot.generation()));
     let mut canvas = collect_canvas_bitmaps(document);
     canvas.retain(|slot, _| !by_slot.contains_key(slot));
     Ok(PageImages {
         intrinsic,
         shape_images,
+        img_loads,
         paint: ae_paint::ImagePaintStore {
             by_url: pixels,
             stored,
@@ -1041,7 +1181,8 @@ mod tests {
     fn background_pool_decodes_off_calling_thread() -> Result<(), ae_codec::CodecError> {
         let before = image_decode_stats();
         let png = include_bytes!("../../../ae-codec/tests/fixtures/tiny.png");
-        let decoded = decode_image_bytes(png).ok_or(ae_codec::CodecError::Malformed("tiny.png"))?;
+        let decoded = decode_image_bytes("https://a.test", png)
+            .ok_or(ae_codec::CodecError::Malformed("tiny.png"))?;
         assert!(decoded.0 > 0 && decoded.1 > 0);
         let after = image_decode_stats();
         assert!(after.off_thread_decodes > before.off_thread_decodes);
@@ -1096,6 +1237,7 @@ mod tests {
             &media,
             Some(&loader),
             Some(&mut shared_cache),
+            None,
         )?;
         let slot_thumb = *render1
             .paint
@@ -1120,6 +1262,7 @@ mod tests {
             &media,
             Some(&loader),
             Some(&mut shared_cache),
+            None,
         )?;
         let slot_full = *render2
             .paint
@@ -1142,6 +1285,7 @@ mod tests {
             &media,
             Some(&loader),
             Some(&mut shared_cache),
+            None,
         )?;
         assert_eq!(render3.intrinsic.get(&slot_thumb).copied(), Some((16, 16)));
         let _ = std::fs::remove_dir_all(&dir);

@@ -263,6 +263,27 @@ pub(crate) fn regexp_static_slot_from_units(
     }
 }
 
+/// What page code may compile from strings at run time.
+///
+/// Spec: CSP3 §4.4 (`EnsureCSPDoesNotBlockStringCompilation`) and §4.2 (inline
+/// behavior of event handler attributes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodePolicy {
+    /// `eval`, the `Function` constructors and string timers.
+    pub eval: bool,
+    /// `on…` content attributes.
+    pub handlers: bool,
+}
+
+impl Default for CodePolicy {
+    fn default() -> Self {
+        Self {
+            eval: true,
+            handlers: true,
+        }
+    }
+}
+
 /// One JavaScript realm. Objects live in `heap`; symbols and bytecode live beside it.
 pub struct Realm {
     heap: GcHeap,
@@ -291,6 +312,8 @@ pub struct Realm {
     /// Reads a resolved module id when `import()` asks for a module that is
     /// not already in the active graph.
     module_loader: Option<ModuleSourceLoader>,
+    /// What the page may compile from strings at run time.
+    code_policy: CodePolicy,
     /// Reads the raw file bytes of a `type: "bytes"` module.
     module_byte_loader: Option<crate::module_rec::ModuleBytesLoader>,
     /// Path `import()` resolves against when the running code is a script.
@@ -611,6 +634,7 @@ impl Realm {
             console_host: None,
             dom_host: None,
             module_loader: None,
+            code_policy: CodePolicy::default(),
             module_byte_loader: None,
             script_referrer: String::new(),
             page_modules: PageModuleState::default(),
@@ -635,6 +659,12 @@ impl Realm {
     /// Installs the host that reads module source for `import()` and `<script type="module">`.
     pub fn set_module_loader(&mut self, loader: impl Fn(&str) -> Result<String, String> + 'static) {
         self.module_loader = Some(Box::new(loader));
+    }
+
+    /// Restricts what page code may compile from strings. The embedder's own
+    /// [`Realm::eval`] is not page code and stays unrestricted.
+    pub fn set_code_policy(&mut self, policy: CodePolicy) {
+        self.code_policy = policy;
     }
 
     /// Installs the host that reads the raw file bytes of a `type: "bytes"`
@@ -670,6 +700,22 @@ impl Realm {
         })?;
         self.import_map.merge(parsed);
         Ok(())
+    }
+
+    /// The current same-document session history position and length.
+    ///
+    /// # Errors
+    /// Returns [`VmError`] when the interpreter cannot read the realm state.
+    pub fn history_position(&mut self) -> Result<(u32, u32), VmError> {
+        self.with_interp(|vm| {
+            let (index, length) = vm
+                .history_position_inner()
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            Ok((
+                u32::try_from(index).unwrap_or(u32::MAX),
+                u32::try_from(length).unwrap_or(u32::MAX),
+            ))
+        })
     }
 
     /// Sets the embedder base URL that relative `new URL(input)` resolves
@@ -1431,6 +1477,7 @@ impl Realm {
         };
         let instruction_fuel = self.instruction_fuel;
         let interrupt = std::sync::Arc::clone(&self.interrupt);
+        let code_policy = self.code_policy;
         let task_deadline = self.task_deadline;
         let eval_deadline = self.eval_deadline;
         let last_observer_layout_rev = self.last_observer_layout_rev;
@@ -1461,6 +1508,7 @@ impl Realm {
             vm.console_host = console_host.take();
             vm.dom_host = dom_host.take();
             vm.module_loader = module_loader.take();
+            vm.code_policy = code_policy;
             vm.module_byte_loader = module_byte_loader.take();
             vm.script_referrer = script_referrer;
             vm.import_map = import_map;
@@ -2921,6 +2969,7 @@ pub(crate) struct Interp<'gc> {
     /// Sync completion of the entry, captured before a later module overwrites
     /// [`Self::returned`].
     pub(crate) module_entry_completion: Option<Val<'gc>>,
+    pub(crate) code_policy: CodePolicy,
     /// Remaining bytecode instruction budget. `u64::MAX` is effectively
     /// unlimited for production use; conformance harnesses set a finite
     /// budget so a pathological or non-terminating program unwinds with a
@@ -3043,6 +3092,7 @@ pub use dom_event::HostMouseEvent;
 pub(crate) use exec_run::{fail_gc, write_slot};
 pub use fetch_api::{
     FetchEvent, FetchHost, FetchId, HostFetchHead, HostFetchRequest, HostFetchResponse,
+    ResponseType,
 };
 pub(crate) use promise::CombinatorKind;
 pub use timers::TimerOutcome;

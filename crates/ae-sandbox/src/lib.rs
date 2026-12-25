@@ -97,6 +97,38 @@ pub struct SandboxedChild {
     pub channel: KernelChannel,
 }
 
+/// Default bound for [`SandboxedChild::terminate`]: a worker whose
+/// supervisor died is reparented and killed by the kernel within
+/// milliseconds, so five seconds only guards against a wedged host.
+pub const CHILD_EXIT_DEADLINE: Duration = Duration::from_secs(5);
+
+impl SandboxedChild {
+    /// Kills the child, reaps it, and then waits — bounded by `deadline` —
+    /// until the kernel-side IPC socket reports end of file.
+    ///
+    /// On platforms where the spawned process supervises the real worker in
+    /// a child PID namespace, reaping the direct child alone does not say
+    /// the worker is gone: the worker exits a moment later. The socket only
+    /// reaches end of file once every process holding the worker end has
+    /// exited, so a `true` return proves a replacement child cannot overlap
+    /// the old worker (for storage, that two processes never hold the same
+    /// profile directory). `false` means the deadline passed first; callers
+    /// that need the guarantee must not spawn a successor in that case.
+    #[must_use = "a false return means the old worker may still be running"]
+    pub fn terminate(&mut self, deadline: Duration) -> bool {
+        terminate_child(&mut self.child, &mut self.channel, deadline)
+    }
+}
+
+/// [`SandboxedChild::terminate`] for call sites that hold the OS child and
+/// the kernel channel as separate fields.
+#[must_use = "a false return means the old worker may still be running"]
+pub fn terminate_child(child: &mut Child, channel: &mut KernelChannel, deadline: Duration) -> bool {
+    let _ = child.kill();
+    let _ = child.wait();
+    channel.wait_peer_closed(deadline)
+}
+
 // SAFETY: Standard POSIX, macOS Seatbelt/Mach/SHM, and Linux `prctl` symbols
 // provided by the platform C runtime. Every call site below upholds the
 // symbol's preconditions and checks return values.
@@ -725,6 +757,9 @@ mod os_sandbox {
     pub(super) fn check_platform_probes(failed_checks: &mut Vec<&'static str>) {
         if !linux::check_mprotect_exec_blocked() {
             failed_checks.push("mprotect-exec");
+        }
+        if !linux::check_parent_death_signal_locked() {
+            failed_checks.push("parent-death-signal");
         }
     }
 }

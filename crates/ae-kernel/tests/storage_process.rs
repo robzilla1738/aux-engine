@@ -3,6 +3,7 @@
 //! Integration tests for the sandboxed `ae-storage-proc` process (STO-05).
 
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_ipc_schema::generated::storage::{
     ClientToStorage, Durability, KvEntry, MAX_IDB_BATCH_BYTES, StorageErrorCode, StorageReqId,
-    StorageToClient, StoreKind, TxId, WriteOp,
+    StorageToClient, StoreKind, TxId, WriteOp, encode_storage_to_client,
 };
+use ae_kernel::KernelError;
 use ae_kernel::storage_proc::{StorageProcessClient, StorageScopeHeader, encode_utf16_le};
 use ae_sandbox::{SandboxProfile, apply_current_process_sandbox};
 
@@ -371,6 +373,240 @@ fn sandboxed_renderer_cannot_open_storage_profile_file() -> Result<(), String> {
     Ok(())
 }
 
+/// Replacing the storage child while writes continue must never let the old
+/// and new worker touch the profile directory at the same time. On Linux the
+/// spawned child is a PID-namespace supervisor whose real worker exits a
+/// moment after it, so merely reaping the child says nothing; the client's
+/// restart path waits for the old worker's IPC socket to reach end of file
+/// before spawning the successor. If the two overlapped, the successor's
+/// readiness handshake would find the durable store still locked and the
+/// write after the kill would fail instead of being served by the
+/// replacement.
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_the_storage_child_under_write_load_never_overlaps() -> Result<(), String> {
+    let dir = TempDir::new("replace-under-load");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_ae-storage-proc"));
+    let mut client =
+        StorageProcessClient::spawn(&exe, &dir.0, 8 * 1024 * 1024).map_err(|e| e.to_string())?;
+    let scope = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("load.example")?,
+        "https://load.example",
+        "default",
+    )
+    .map_err(|e| e.to_string())?;
+    seed_scope(&mut client, &scope)?;
+
+    let mut req_id = 100_u64;
+    let mut put = |client: &mut StorageProcessClient, tag: &str| -> Result<(), String> {
+        req_id += 1;
+        let reply = client
+            .call(
+                &scope,
+                ClientToStorage::Put {
+                    req_id: req(req_id)?,
+                    kind: StoreKind::LocalStorage,
+                    store: "default".to_owned(),
+                    key: u16_bytes(tag),
+                    value: u16_bytes(&format!("value-{tag}")),
+                    blob_pipe: None,
+                    durability: Durability::Strict,
+                },
+            )
+            .map_err(|e| format!("put {tag}: {e}"))?;
+        if !matches!(reply, StorageToClient::Ack { .. }) {
+            return Err(format!("put {tag}: unexpected reply {reply:?}"));
+        }
+        Ok(())
+    };
+
+    for round in 0..6_u32 {
+        // Load before the replacement: committed writes the child must fsync.
+        for i in 0..4_u32 {
+            put(&mut client, &format!("pre-{round}-{i}"))?;
+        }
+        let doomed_pid = client.child_pid();
+        let status = Command::new("kill")
+            .args(["-9", &doomed_pid.to_string()])
+            .status()
+            .map_err(|e| e.to_string())?;
+        assert!(status.success(), "kill -9 failed");
+        // Write again immediately. `kill` returns while the PID-namespace
+        // worker can still be alive; the client's restart must not spawn a
+        // successor until the old worker's socket closed, so every one of
+        // these writes is served by exactly one healthy child.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match put(&mut client, &format!("post-{round}")) {
+                Ok(()) => break,
+                Err(err) => {
+                    // The write racing the kill may be the one that observes
+                    // the crash; the client surfaces it once and restarts.
+                    assert!(
+                        Instant::now() < deadline,
+                        "replacement never served writes in round {round}: {err}"
+                    );
+                }
+            }
+        }
+        assert_ne!(
+            client.child_pid(),
+            doomed_pid,
+            "round {round} must run on a replacement child"
+        );
+    }
+    assert!(
+        client.restart_count() >= 6,
+        "every round must have replaced the child"
+    );
+    client.shutdown();
+    Ok(())
+}
+
+/// Stops `pid` and its children: on Linux the worker is a child of the process
+/// the client spawned.
+#[cfg(target_os = "linux")]
+fn suspend(pid: u32) -> Result<(), String> {
+    let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .map_err(|e| e.to_string())?;
+    for target in children
+        .split_whitespace()
+        .chain([pid.to_string().as_str()])
+    {
+        let status = Command::new("kill")
+            .args(["-STOP", target])
+            .status()
+            .map_err(|e| e.to_string())?;
+        assert!(status.success(), "kill -STOP {target} failed");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_storage_child_that_stops_answering_fails_the_call_and_is_replaced() -> Result<(), String> {
+    let dir = TempDir::new("unresponsive");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_ae-storage-proc"));
+    let mut client = StorageProcessClient::spawn(&exe, &dir.0, 8 * 1024 * 1024)
+        .map_err(|e| e.to_string())?
+        .with_call_timeout(Duration::from_secs(2));
+    let scope = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("stuck.example")?,
+        "https://stuck.example",
+        "default",
+    )
+    .map_err(|e| e.to_string())?;
+    seed_scope(&mut client, &scope)?;
+    let get = |id| -> Result<ClientToStorage, String> {
+        Ok(ClientToStorage::Get {
+            req_id: req(id)?,
+            kind: StoreKind::LocalStorage,
+            store: "default".to_owned(),
+            key: u16_bytes("greeting"),
+        })
+    };
+    let stuck = client.child_pid();
+    suspend(stuck)?;
+
+    // On a thread of its own, so a client that waits forever fails the test.
+    let (sent, received) = std::sync::mpsc::channel();
+    let request = get(900)?;
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let failed = client.call(&scope, request).is_err();
+        let _ = sent.send((failed, started.elapsed(), client, scope));
+    });
+    let (failed, waited, mut client, scope) = received
+        .recv_timeout(Duration::from_secs(20))
+        .map_err(|_| "the call never returned")?;
+    assert!(failed, "a stopped child cannot have answered");
+    assert!(waited < Duration::from_secs(12), "waited {waited:?}");
+
+    let reply = client.call(&scope, get(901)?).map_err(|e| e.to_string())?;
+    assert!(matches!(reply, StorageToClient::Value { .. }), "{reply:?}");
+    assert_ne!(client.child_pid(), stuck);
+    client.shutdown();
+    Ok(())
+}
+
+fn octal_escapes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    for byte in bytes {
+        let _ = write!(out, "\\0{byte:03o}");
+    }
+    out
+}
+
+#[test]
+fn a_storage_child_that_will_not_release_its_socket_refuses_a_successor() -> Result<(), String> {
+    let dir = TempDir::new("refuse-successor");
+    let program = dir.0.join("fake-storage");
+    let starts = dir.0.join("starts");
+    let holder = dir.0.join("holder");
+    let profile = dir.0.join("profile");
+    let ack = encode_storage_to_client(StorageToClient::Ack {
+        req_id: req(1)?,
+        commit_seq: 0,
+    })
+    .map_err(|err| format!("encode readiness: {err:?}"))?;
+    let mut frame = Vec::with_capacity(4 + ack.bytes.len());
+    frame.extend_from_slice(&0_u32.to_le_bytes());
+    frame.extend_from_slice(&ack.bytes);
+    let frame_len = u32::try_from(frame.len()).map_err(|err| err.to_string())?;
+    // Readiness travels `send_long`: the frame carries the total message
+    // length before the envelope, and the transport prefixes the frame length.
+    let mut body = frame_len.to_le_bytes().to_vec();
+    body.extend_from_slice(&frame);
+    let body_len = u32::try_from(body.len()).map_err(|err| err.to_string())?;
+    let mut wire = body_len.to_le_bytes().to_vec();
+    wire.extend_from_slice(&body);
+    let ready = octal_escapes(&wire);
+    std::fs::create_dir_all(&dir.0).map_err(|err| err.to_string())?;
+    let script = format!(
+        "#!/bin/sh\necho $$ >> '{}'\n( /bin/sleep 30 ) &\necho $! > '{}'\nprintf '%b' '{}' >&3\nexec /bin/sleep 30\n",
+        starts.display(),
+        holder.display(),
+        ready
+    );
+    std::fs::write(&program, script).map_err(|err| err.to_string())?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+        .map_err(|err| err.to_string())?;
+    let mut client = StorageProcessClient::spawn(&program, &profile, 4 * 1024 * 1024)
+        .map_err(|err| err.to_string())?
+        .with_call_timeout(Duration::from_millis(150));
+    let scope = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("refuse.example")?,
+        "https://refuse.example",
+        "default",
+    )
+    .map_err(|err| err.to_string())?;
+    let outcome = client.call(&scope, ClientToStorage::Persist { req_id: req(2)? });
+    let Err(err) = outcome else {
+        return Err("a fake storage child that never answers was treated as replying".to_owned());
+    };
+    let refused = matches!(
+        &err,
+        KernelError::ProtocolViolation(message) if message.contains("replacement deadline")
+    );
+    assert!(refused, "unexpected error: {err:?}");
+    assert_eq!(client.restart_count(), 0, "a successor was counted");
+    let launches = std::fs::read_to_string(&starts)
+        .map_err(|err| err.to_string())?
+        .lines()
+        .count();
+    assert_eq!(launches, 1, "a second storage child was spawned");
+    let keeper = std::fs::read_to_string(&holder)
+        .map_err(|err| err.to_string())?
+        .trim()
+        .to_owned();
+    let _ = Command::new("kill").args(["-9", &keeper]).status();
+    Ok(())
+}
 #[test]
 fn an_oversized_database_batch_does_not_restart_the_storage_process() -> Result<(), String> {
     let dir = TempDir::new("oversize");

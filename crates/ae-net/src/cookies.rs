@@ -712,6 +712,11 @@ impl CookieStore {
             .retain(|_, c| c.partition_key.as_deref() != Some(serialized.as_str()));
     }
 
+    /// Removes every cookie, partitioned or not.
+    pub fn clear(&mut self) {
+        self.cookies.clear();
+    }
+
     /// Clears cookies matching `host` (for `Clear-Site-Data: "cookies"`).
     ///
     /// Spec: W3C Clear Site Data §4.3 (`clear cookies for origin`).

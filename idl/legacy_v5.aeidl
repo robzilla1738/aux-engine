@@ -22,6 +22,7 @@ interface LegacyV5 @id(13) @version(6) @legacy_header {
     const MAX_FIND_MATCHES = 1048576;
     const MAX_CHUNK_BYTES = 65536;
     const MAX_RING_DAMAGE = 8;
+    const MAX_POLICY_BYTES = 65536;
 
     enum LegacyShutdownReason {
         Clean = 0,
@@ -116,6 +117,8 @@ interface LegacyV5 @id(13) @version(6) @legacy_header {
         pending_animation_events: bool,
         next_wake_deadline_ms: option<i64>,
         title: string[MAX_STRING_BYTES],
+        history_index: u32,
+        history_length: u32,
     }
 
     struct LegacyFocusReq {
@@ -178,6 +181,7 @@ interface LegacyV5 @id(13) @version(6) @legacy_header {
         url: string[MAX_URL_BYTES],
         replace: bool,
         reload: bool,
+        history_delta: i32,
     }
 
     enum LegacyFocusAction {
@@ -412,6 +416,11 @@ interface LegacyV5 @id(13) @version(6) @legacy_header {
         /// sealed shared memory whose descriptor accompanies this message.
         BulkCommand = 26 {
             bytes: u32,
+        }
+        /// Hands over the loader endpoint for the next document of `view`.
+        AttachLoader = 27 {
+            view: ViewId,
+            policy: string[MAX_POLICY_BYTES],
         }
     }
 

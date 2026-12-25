@@ -651,6 +651,7 @@ impl<'gc> Interp<'gc> {
             module_parent: None,
             module_import_waiters: Vec::new(),
             fuel: u64::MAX,
+            code_policy: crate::exec::CodePolicy::default(),
             interrupt: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deadline_tick: 0,
             gc_epoch: 1,

@@ -412,6 +412,16 @@ fn trim_http_whitespace(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Whether a page script may set the request header `name` (lower case) to
+/// `value`; the transport controls the others.
+///
+/// Spec: WHATWG Fetch §2.2.2 (forbidden request-header).
+#[must_use]
+pub fn script_header_allowed(name: &str, value: &str) -> bool {
+    // `origin` is allowed when synthesized by the VM's Fetch CORS layer.
+    name == "origin" || !ae_fetch::is_forbidden_request_header(name, value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,10 +7,6 @@ pub(super) struct ScriptValue {
     pub(super) unserializable: Option<String>,
 }
 
-pub(super) fn expression(request: &Json) -> Option<&str> {
-    string_param(request, "expression")
-}
-
 pub(super) fn string_param<'request>(request: &'request Json, key: &str) -> Option<&'request str> {
     request
         .field("params")

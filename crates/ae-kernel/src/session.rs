@@ -85,11 +85,23 @@ impl RequestId {
     }
 }
 
+/// What one document needs to load subresources.
+#[derive(Debug)]
+pub struct DocumentLoader {
+    /// Renderer end of an endpoint the caller already bound to the document's
+    /// origin and partition.
+    pub endpoint: std::os::fd::OwnedFd,
+    /// The document's `Content-Security-Policy` response headers, joined with
+    /// commas.
+    pub policy: String,
+}
+
 /// What a request was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Load,
     Scroll,
+    Resize,
     Tick,
     Eval,
     HitTest,
@@ -108,6 +120,7 @@ impl Kind {
             self,
             Self::Load
                 | Self::Scroll
+                | Self::Resize
                 | Self::Tick
                 | Self::Eval
                 | Self::Pointer
@@ -153,7 +166,7 @@ pub enum Outcome {
     Load(NavigationOutcome),
     /// A tick ran; the frame, if any.
     Tick(TickOutcome),
-    /// A scroll or pointer frame.
+    /// A scroll or resize frame.
     Scroll(NavigationOutcome),
     /// An expression evaluated.
     Eval(EvalOutcome),
@@ -285,6 +298,17 @@ impl ProcHandle {
                 .lock()
                 .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
                 .attach_font_bundle(bundle),
+        }
+    }
+
+    /// Hands `view`'s next document its loader endpoint.
+    fn attach_loader(&mut self, view: ViewId, loader: &DocumentLoader) -> Result<(), KernelError> {
+        match self {
+            Self::Owned(handle) => handle.attach_loader(view, loader),
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| KernelError::ProtocolViolation("shared renderer lock poisoned"))?
+                .attach_loader(view, loader),
         }
     }
 
@@ -727,6 +751,7 @@ pub struct IsolatedSession {
     top_url: String,
     extent: Extent,
     request_deadline: Duration,
+    load_deadline: Duration,
     input_ack_timeout: Duration,
     hang_threshold: Duration,
     killed: Vec<FrameId>,
@@ -743,6 +768,8 @@ pub struct IsolatedSession {
     /// Outcomes collected by a poll but not yet claimed, by id.
     settled: HashMap<RequestId, Settled>,
     next_request: u64,
+    /// Loader of the document being submitted.
+    next_loader: Option<DocumentLoader>,
     /// Shared browser-wide kernel binding when this tab participates in process sharing.
     shared_tab: Option<(Arc<Mutex<BrowserKernel>>, TabId, Option<ViewId>)>,
 }
@@ -783,6 +810,7 @@ impl IsolatedSession {
             top_url: root_url.to_owned(),
             extent: Extent::new(800, 600, 2000),
             request_deadline: DEFAULT_REQUEST_TIMEOUT,
+            load_deadline: DEFAULT_REQUEST_TIMEOUT,
             input_ack_timeout: DEFAULT_INPUT_ACK_TIMEOUT,
             hang_threshold: DEFAULT_HANG_THRESHOLD,
             killed: Vec::new(),
@@ -793,6 +821,7 @@ impl IsolatedSession {
             unresponsive: HashMap::new(),
             settled: HashMap::new(),
             next_request: 1,
+            next_loader: None,
             shared_tab: Some((kernel, reg.tab_id, Some(reg.view_id))),
         })
     }
@@ -882,6 +911,7 @@ impl IsolatedSession {
             top_url: root_url.to_owned(),
             extent: Extent::new(800, 600, 2000),
             request_deadline: DEFAULT_REQUEST_TIMEOUT,
+            load_deadline: DEFAULT_REQUEST_TIMEOUT,
             input_ack_timeout: DEFAULT_INPUT_ACK_TIMEOUT,
             hang_threshold: DEFAULT_HANG_THRESHOLD,
             killed: Vec::new(),
@@ -892,6 +922,7 @@ impl IsolatedSession {
             unresponsive: HashMap::new(),
             settled: HashMap::new(),
             next_request: 1,
+            next_loader: None,
             shared_tab: None,
         })
     }
@@ -921,6 +952,12 @@ impl IsolatedSession {
     /// longer document loads.
     pub const fn set_input_ack_timeout(&mut self, timeout: Duration) {
         self.input_ack_timeout = timeout;
+    }
+
+    /// Sets how long a load may take. A load that fetches subresources over
+    /// the network needs longer than other requests.
+    pub const fn set_load_deadline(&mut self, deadline: Duration) {
+        self.load_deadline = deadline;
     }
 
     /// Sets the pending-request age after which a frame is marked unresponsive.
@@ -970,6 +1007,7 @@ impl IsolatedSession {
             Kind::Pointer | Kind::Key | Kind::Ime => {
                 self.input_ack_timeout.min(self.request_deadline)
             }
+            Kind::Load => self.load_deadline,
             _ => self.request_deadline,
         }
     }
@@ -1298,6 +1336,28 @@ impl IsolatedSession {
         self.processes.set_font_bundle(bundle)
     }
 
+    /// [`Self::submit_load`] for a document that may load subresources.
+    ///
+    /// `loader` is handed over before the document, so the first script and
+    /// stylesheet can use it.
+    ///
+    /// # Errors
+    /// See [`Self::submit_load_at`].
+    pub fn submit_load_with_loader(
+        &mut self,
+        frame: FrameId,
+        url: &str,
+        html: &str,
+        loader: DocumentLoader,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        self.next_loader = Some(loader);
+        let submitted = self.submit_load(frame, url, html, trace, now);
+        self.next_loader = None;
+        submitted
+    }
+
     /// Submits a load for an explicit `(view, nav)`.
     ///
     /// # Errors
@@ -1329,6 +1389,9 @@ impl IsolatedSession {
             height: extent.height,
             scale_milli: extent.scale_milli,
         })?;
+        if let Some(loader) = self.next_loader.take() {
+            handle.attach_loader(view, &loader)?;
+        }
         handle.send_load_document(view, nav, task, id.raw(), url, html, 0, 0, first_frame)?;
         trace.event(
             "nav_started",
@@ -1507,6 +1570,36 @@ impl IsolatedSession {
             y,
         })?;
         self.record(id, frame, view, nav, Kind::Scroll, None, now);
+        Ok(id)
+    }
+
+    /// Resizes `frame`'s live document. The answer is its frame at the new size.
+    ///
+    /// Later loads use `extent` too, as after [`Self::set_extent`].
+    ///
+    /// # Errors
+    /// See [`Self::submit_eval`].
+    pub fn submit_resize(
+        &mut self,
+        frame: FrameId,
+        extent: Extent,
+        trace: &mut Trace,
+        now: Instant,
+    ) -> Result<RequestId, KernelError> {
+        let (view, nav) = self.frame_view(frame).ok_or(KernelError::MissingView)?;
+        self.live(frame, view, nav, trace)?;
+        let process_id = self.frame_process(frame)?;
+        let id = self.alloc_request()?;
+        self.set_extent(extent);
+        self.processes
+            .handle(process_id)?
+            .send(&KernelToRenderer::Resize {
+                view,
+                width: extent.width,
+                height: extent.height,
+                scale_milli: extent.scale_milli,
+            })?;
+        self.record(id, frame, view, nav, Kind::Resize, None, now);
         Ok(id)
     }
 
@@ -2227,8 +2320,8 @@ impl IsolatedSession {
             | M::Error { request, .. } => *request,
             _ => 0,
         };
-        // A frame arriving before any reply is a scroll, which answers with the
-        // frame itself. Frames trailing a reply we already settled are noise.
+        // A frame arriving before any reply is a scroll or a resize, which
+        // answer with the frame itself. Frames trailing a reply we already settled are noise.
         if matches!(
             message,
             ae_ipc_schema::RendererToKernel::FrameHeader { .. }
@@ -2237,7 +2330,7 @@ impl IsolatedSession {
             let Some(entry) = self.oldest_for(view) else {
                 return Ok(());
             };
-            if entry.kind != Kind::Scroll {
+            if !matches!(entry.kind, Kind::Scroll | Kind::Resize) {
                 return Ok(());
             }
             // A frame from a request that already expired carries its old nav;
@@ -2283,6 +2376,10 @@ impl IsolatedSession {
                     .map(Outcome::Scroll),
                 Err(err) => Err(err),
             };
+            if entry.kind == Kind::Resize {
+                // The new geometry needs a ring of its own size.
+                let _ = self.attach_ring_for(entry.frame, view, trace);
+            }
             out.push(Settled {
                 id: entry.id,
                 frame: entry.frame,
@@ -2301,6 +2398,13 @@ impl IsolatedSession {
             {
                 self.unresponsive.remove(&frame);
             }
+            return Ok(());
+        }
+        // A `Cancel` that found nothing running is acknowledged without a
+        // request id. It confirms earlier cancellations and answers nothing.
+        if request == 0 && matches!(message, M::Cancelled { .. }) {
+            self.awaiting_cancel
+                .retain(|_, (_, waiting)| *waiting != view);
             return Ok(());
         }
         let Some(id) = (if request == 0 {
@@ -3347,6 +3451,52 @@ mod tests {
         Ok(())
     }
 
+    /// The kernel attaches the frame ring after a load, while the answer to a
+    /// request made during that load may already be on its way.
+    #[test]
+    fn a_reply_that_arrives_while_the_ring_is_attached_is_kept()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, Instant};
+
+        let mut session = stub_session()?;
+        let mut trace = trace("ring-race")?;
+        let frame = session.root_frame();
+        session.set_request_deadline(Duration::from_secs(5));
+        let load = session.submit_load(
+            frame,
+            "https://app.example.com/",
+            "<p>",
+            &mut trace,
+            Instant::now(),
+        )?;
+        let eval = session.submit_eval(frame, "1 + 1", &mut trace, Instant::now())?;
+        // Both answers are in the socket before either is read.
+        std::thread::sleep(Duration::from_millis(200));
+        let mut settled = Vec::new();
+        let started = Instant::now();
+        while settled.len() < 2 {
+            settled.extend(session.try_poll(&mut trace)?);
+            settled.extend(session.poll_deadline(Instant::now(), &mut trace));
+            assert!(started.elapsed() < Duration::from_secs(20), "{settled:?}");
+        }
+        for (id, expected) in [(load, "Load"), (eval, "Eval")] {
+            let answer = settled
+                .iter()
+                .find(|item| item.id == id)
+                .ok_or("unanswered")?;
+            assert!(
+                matches!(
+                    (&answer.result, expected),
+                    (Ok(crate::Outcome::Load(_)), "Load") | (Ok(crate::Outcome::Eval(_)), "Eval")
+                ),
+                "{expected}: {:?}",
+                answer.result
+            );
+        }
+        session.shutdown()?;
+        Ok(())
+    }
+
     #[test]
     fn a_second_commit_for_one_navigation_is_a_duplicate() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -3420,6 +3570,25 @@ mod tests {
         )?;
         assert!(!session.awaiting_cancel_ack(frame));
         assert!(!session.is_frame_unresponsive(frame));
+
+        // A `Cancel` that reached the child between tasks is acknowledged with
+        // no request id. It answers nothing, so what is pending stays pending.
+        let later = session.submit_eval(frame, "2 + 2", &mut trace, Instant::now())?;
+        let mut out = Vec::new();
+        session.handle_message(
+            view,
+            ae_ipc_schema::RendererToKernel::Cancelled {
+                task: expected_task.ok_or("missing task")?,
+                request: 0,
+            },
+            &mut trace,
+            &mut out,
+        )?;
+        assert_eq!(out.len(), 0, "an acknowledgement settled another request");
+        assert!(matches!(
+            session.wait_for(later, &mut trace)?,
+            crate::Outcome::Eval(_)
+        ));
 
         // Pointer input expires on input_ack_timeout even when request_deadline is 10s.
         let input_at = Instant::now();

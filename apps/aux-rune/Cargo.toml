@@ -43,11 +43,14 @@ reduced = [
     "rune/retained-paint",
     "rune/headless",
     "rune/json",
+    # Pages are CPU frames pushed into a surface the window draws.
+    "rune/native-surface",
 ]
 
 # The app talks to the engine only where it has a window host (RUNE-03 adds Linux,
 # PLAT-01 Windows). The portable Rune tests need no engine.
 [target.'cfg(target_os = "macos")'.dependencies]
+# The engine's only entry point: its asynchronous SDK, in this repository.
 ae-embed = { path = "../../crates/ae-embed" }
 
 [dependencies]

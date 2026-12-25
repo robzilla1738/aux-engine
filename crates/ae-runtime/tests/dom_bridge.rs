@@ -2246,6 +2246,7 @@ fn xml_http_request_sync_and_async_share_fetch_host_and_progress_events() -> Tes
                     .into_bytes(),
                     url: req.url.clone(),
                     redirected: false,
+                    response_type: None,
                 })
             } else if req.url == "https://app.example.test/api/sync" {
                 Ok(HostFetchResponse {
@@ -2255,6 +2256,7 @@ fn xml_http_request_sync_and_async_share_fetch_host_and_progress_events() -> Tes
                     body: b"sync-ok".to_vec(),
                     url: req.url.clone(),
                     redirected: false,
+                    response_type: None,
                 })
             } else {
                 Err(format!("unexpected url: {}", req.url))

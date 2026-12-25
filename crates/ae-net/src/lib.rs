@@ -63,12 +63,14 @@
 //!
 //! Spec: Aux Engine SPEC §6 (Networking, Security Policies, and Speculative Loading).
 
+pub mod address;
 pub mod cache;
 pub mod cache_disk;
 pub mod client;
 pub mod cookie_date;
 pub mod cookies;
 pub mod dns;
+pub mod document_policy;
 pub mod h2;
 pub mod h3;
 pub mod headers;
@@ -77,6 +79,8 @@ pub mod hpack_huffman;
 mod hpack_huffman_table;
 pub mod http1;
 pub mod mime;
+pub mod navigation;
+pub mod orb;
 pub mod partition;
 pub mod proxy;
 pub mod qpack_dyn;

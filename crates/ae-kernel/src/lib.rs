@@ -8,7 +8,7 @@
 //! child, hands it one site and one document at a time, validates the frames
 //! that come back, and rejects anything stale before a host can present it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd as _;
@@ -24,7 +24,9 @@ use ae_ipc_schema::{
     PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, RendererToKernel, ShutdownReason, TaskId, ViewId,
     negotiate_version,
 };
-use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child};
+use ae_sandbox::{
+    CHILD_EXIT_DEADLINE, SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child,
+};
 use ae_url::UrlError;
 
 mod assign;
@@ -78,9 +80,9 @@ pub use idb_broker::{BrokerClient, DatabaseBroker};
 pub use inbound::{Assembly, InboundFrame};
 pub use partition::{PartitionError, PartitionRegistry, StoragePartition, StoragePartitionKey};
 pub use session::{
-    ChildExit, ChildFrame, DEFAULT_HANG_THRESHOLD, DEFAULT_INPUT_ACK_TIMEOUT, EvalOutcome,
-    HitTargetInfo, InputOutcome, IsolatedSession, NavigationOutcome, Outcome, RequestId, Settled,
-    TickOutcome, error_code_name,
+    ChildExit, ChildFrame, DEFAULT_HANG_THRESHOLD, DEFAULT_INPUT_ACK_TIMEOUT, DocumentLoader,
+    EvalOutcome, HitTargetInfo, InputOutcome, IsolatedSession, NavigationOutcome, Outcome,
+    RequestId, Settled, TickOutcome, error_code_name,
 };
 pub use storage_proc::{StorageProcessClient, StorageScopeHeader};
 pub use trace::{CounterKind, Counters, SCHEMA, Trace, Val, redact_url};
@@ -91,6 +93,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time allowed for the version handshake. The child does no work before it.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Replies kept while the kernel waits for one particular answer. A renderer
+/// that sends more than this instead of the answer has broken the protocol.
+const MAX_EARLY_REPLIES: usize = 4096;
 
 /// Longest one non-blocking poll spends collecting a streamed answer, so a
 /// large one never holds up the caller's other tabs.
@@ -355,6 +360,10 @@ pub struct RendererHandle {
     pending_reply: bool,
     /// Shared-memory frame ring per view, once attached.
     rings: HashMap<ViewId, RingState>,
+    /// Replies to other requests that arrived while the kernel waited for the
+    /// answer to an attach, oldest first, with their encoded lengths. Every
+    /// later read takes them first.
+    early: VecDeque<(RendererToKernel, usize)>,
     /// What this renderer's views show, once it has a database socket.
     documents: Option<idb_broker::RendererDocuments>,
     /// Large messages in flight in either direction.
@@ -512,6 +521,18 @@ impl RendererHandle {
         &mut self,
         deadline: Duration,
     ) -> Result<(RendererToKernel, usize), KernelError> {
+        if let Some(message) = self.early.pop_front() {
+            return Ok(message);
+        }
+        self.receive_wire_sized(deadline)
+    }
+
+    /// Reads the next complete message from the wire, passing streamed answers
+    /// through the bulk ledger first.
+    fn receive_wire_sized(
+        &mut self,
+        deadline: Duration,
+    ) -> Result<(RendererToKernel, usize), KernelError> {
         let started = Instant::now();
         let mut remaining = deadline;
         while !remaining.is_zero() {
@@ -542,6 +563,7 @@ impl RendererHandle {
     fn release(&mut self) {
         self.bulk.release();
         self.rings.clear();
+        self.early.clear();
     }
 
     /// Decodes one inbound frame and passes it through the bulk ledger.
@@ -571,6 +593,25 @@ impl RendererHandle {
             .map_err(|_| KernelError::Inbound("font SHM create failed"))?;
         self.channel
             .send_with_fd(&KernelToRenderer::AttachFonts { bytes }, ring.raw_fd())?;
+        Ok(())
+    }
+
+    /// Hands `view`'s next document its [`DocumentLoader`].
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] when the descriptor cannot be sent.
+    pub fn attach_loader(
+        &mut self,
+        view: ViewId,
+        loader: &DocumentLoader,
+    ) -> Result<(), KernelError> {
+        use std::os::fd::AsRawFd as _;
+        let message = KernelToRenderer::AttachLoader {
+            view,
+            policy: loader.policy.clone(),
+        };
+        self.channel
+            .send_with_fd(&message, loader.endpoint.as_raw_fd())?;
         Ok(())
     }
 
@@ -651,6 +692,9 @@ impl RendererHandle {
 
     /// [`Self::try_take`] with the encoded length of the message.
     fn try_take_sized(&mut self) -> Result<Option<(RendererToKernel, usize)>, KernelError> {
+        if let Some(message) = self.early.pop_front() {
+            return Ok(Some(message));
+        }
         let started = Instant::now();
         while started.elapsed() < MAX_POLL_TIME {
             match self.channel.recv_raw_within(ae_ipc::PROBE_DEADLINE) {
@@ -914,26 +958,37 @@ impl RendererHandle {
         // across the sandbox boundary.
         self.channel
             .send_with_fd(&KernelToRenderer::AttachRing { view, name, bytes }, raw_fd)?;
-        // The child answers the attach with exactly one message, so this is a
-        // single bounded wait rather than a loop.
+        self.await_ring(view, deadline)
+    }
+
+    /// Waits for the child's answer to an attach. Requests may be in flight, so
+    /// their replies can arrive first; those are kept for whoever reads next.
+    fn await_ring(&mut self, view: ViewId, deadline: Duration) -> Result<bool, KernelError> {
         let started = Instant::now();
-        let remaining = deadline.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(KernelError::Timeout);
-        }
-        match self.receive(remaining)? {
-            RendererToKernel::RingAttached { .. } => Ok(true),
-            RendererToKernel::RingFailed { detail, .. } => {
-                let _ = detail;
-                self.rings.remove(&view);
-                Ok(false)
+        loop {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(KernelError::Timeout);
             }
-            RendererToKernel::Error { code, detail, .. } => {
-                Err(KernelError::Renderer { code, detail })
-            }
-            other => {
-                let _ = other;
-                Err(KernelError::ProtocolViolation("expected a ring answer"))
+            let (message, wire_bytes) = self.receive_wire_sized(remaining)?;
+            match message {
+                RendererToKernel::RingAttached { .. } => return Ok(true),
+                RendererToKernel::RingFailed { detail, .. } => {
+                    let _ = detail;
+                    self.rings.remove(&view);
+                    return Ok(false);
+                }
+                RendererToKernel::Error {
+                    code,
+                    detail,
+                    request: 0,
+                } => return Err(KernelError::Renderer { code, detail }),
+                other => {
+                    if self.early.len() >= MAX_EARLY_REPLIES {
+                        return Err(KernelError::ProtocolViolation("expected a ring answer"));
+                    }
+                    self.early.push_back((other, wire_bytes));
+                }
             }
         }
     }
@@ -1198,8 +1253,10 @@ impl RendererHandle {
         self.release();
         match &mut self.endpoint {
             RendererEndpoint::Child(child) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                // Waits for the worker's socket end of file so a replacement
+                // renderer cannot overlap a worker that outlives its
+                // supervisor by a moment (Linux PID-namespace spawns).
+                let _ = ae_sandbox::terminate_child(child, &mut self.channel, CHILD_EXIT_DEADLINE);
             }
             RendererEndpoint::SocketWorker(_) => {
                 // Dropping the kernel channel when `RendererHandle` drops closes
@@ -1214,8 +1271,7 @@ impl Drop for RendererHandle {
         if let RendererEndpoint::Child(child) = &mut self.endpoint
             && let Ok(None) = child.try_wait()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = ae_sandbox::terminate_child(child, &mut self.channel, CHILD_EXIT_DEADLINE);
         }
     }
 }
@@ -1388,6 +1444,7 @@ impl RendererPool {
                     accepted_version: PROTOCOL_MIN_VERSION,
                     pending_reply: false,
                     rings: HashMap::new(),
+                    early: VecDeque::new(),
                     documents: None,
                     bulk: bulk::BulkLedger::default(),
                 };
@@ -1409,6 +1466,7 @@ impl RendererPool {
             accepted_version: accepted,
             pending_reply: false,
             rings: HashMap::new(),
+            early: VecDeque::new(),
             documents: None,
             bulk: bulk::BulkLedger::default(),
         };
@@ -1845,6 +1903,18 @@ fn run_socket_renderer_worker(mut channel: RendererChannel) -> bool {
                     return false;
                 }
             }
+            // The stub draws into no ring, and says so as a child does.
+            Ok(KernelToRenderer::AttachRing { view, .. }) => {
+                if channel
+                    .send(&RendererToKernel::RingFailed {
+                        view,
+                        detail: "stub renderer".to_owned(),
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
             Ok(_) => {}
             Err(_) => return false,
         };
@@ -1872,6 +1942,8 @@ fn stub_dom_result(op: &ae_ipc_schema::DomOp) -> ae_ipc_schema::DomResult {
             pending_animation_events: false,
             next_wake_deadline_ms: Some(*now_ms),
             title: String::new(),
+            history_index: 0,
+            history_length: 1,
         }),
         DomOp::Selection(_) => DomResult::Selection(ae_ipc_schema::SelectionReport {
             changed: true,

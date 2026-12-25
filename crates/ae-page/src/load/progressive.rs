@@ -1,5 +1,5 @@
 //! Non-blocking progressive navigation and prioritized background subresource
-//! loading keyed by [`ae_embed::navigation::NavigationToken`].
+//! loading keyed by [`ae_net::navigation::NavigationToken`].
 //!
 //! Spec: WHATWG HTML §7.4.2 (navigating across documents), §13.2.5 (speculative
 //! resource prefetch), §4.12.1 (parser-blocking/deferred/module script loading),
@@ -33,11 +33,13 @@ use std::time::{Duration, Instant};
 use ae_base::NodeSlot;
 use ae_css::{ComponentValue, Stylesheet, Token};
 use ae_dom::Document;
-use ae_embed::navigation::{
+use ae_net::document_policy::DocumentPolicy;
+use ae_net::mime::MimeType;
+use ae_net::navigation::{
     NavigationFailure, NavigationMethod, NavigationStage, NavigationToken, redact_url_for_trace,
 };
-use ae_net::mime::MimeType;
 use ae_net::partition::NetworkPartitionKey;
+use ae_net::service::RequestDestination;
 use ae_url::Url;
 
 use super::net_loader::{
@@ -110,6 +112,15 @@ pub enum ProgressiveResourceKind {
     Stylesheet,
     /// Any other subresource.
     Other,
+}
+
+fn destination_of(kind: ProgressiveResourceKind) -> RequestDestination {
+    match kind {
+        ProgressiveResourceKind::Image => RequestDestination::Image,
+        ProgressiveResourceKind::Font => RequestDestination::Font,
+        ProgressiveResourceKind::Stylesheet => RequestDestination::Style,
+        ProgressiveResourceKind::Other => RequestDestination::Element,
+    }
 }
 
 /// Targeted cache invalidation hint for [`crate::render::LiveRenderCache`].
@@ -513,6 +524,8 @@ impl ProgressiveNavigation {
             let jobs: Vec<BatchJob> = to_fetch
                 .into_iter()
                 .map(|item| BatchJob {
+                    cors: item.kind == ProgressiveResourceKind::Font,
+                    destination: destination_of(item.kind),
                     key: item.url,
                     module_depth: None,
                 })
@@ -531,7 +544,8 @@ impl ProgressiveNavigation {
                         .get(&job.key)
                         .copied()
                         .unwrap_or(ProgressiveResourceKind::Other);
-                    if record_noncritical_outcome(kind, &job.key, outcome, &cache) {
+                    let site = partition.frame_site.to_string();
+                    if record_noncritical_outcome(&site, kind, &job.key, outcome, &cache) {
                         emit_event(
                             &tx,
                             &cancelled,
@@ -626,7 +640,10 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
         return;
     };
 
-    let discovered = discover_document_resources(&fetched.html, &base_url);
+    let response_policy =
+        super::policy::document_policy(&fetched.content_security_policy, &fetched.final_url);
+    let discovered =
+        discover_document_resources(&fetched.html, &base_url, response_policy.as_deref());
     let now = Instant::now();
     let page_deadline = now + ctx.policy.page_deadline;
     let critical_deadline = now + ctx.policy.page_deadline.min(CRITICAL_PHASE_BUDGET);
@@ -643,6 +660,7 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
         critical_policy,
         critical_deadline,
         &ctx.cancelled,
+        response_policy.as_deref(),
     );
     if ctx.is_cancelled() {
         ctx.mark_complete();
@@ -656,6 +674,7 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
         &partition,
         &ctx.shared_cache,
         &ctx.dynamic_queue,
+        response_policy.as_deref(),
     );
 
     if pending_count == 0 {
@@ -720,6 +739,7 @@ fn seed_noncritical_queue(
     partition: &NetworkPartitionKey,
     shared_cache: &SharedSubresourceCache,
     dynamic_queue: &Arc<Mutex<DynamicQueueState>>,
+    response_policy: Option<&DocumentPolicy>,
 ) -> usize {
     let mut noncritical = Vec::new();
     let mut seen = HashSet::new();
@@ -741,8 +761,12 @@ fn seed_noncritical_queue(
     for (priority, kind, url) in &discovered.noncritical {
         push_unique(*priority, *kind, url.clone());
     }
-    let sheet_assets =
-        discover_stylesheet_subresources(fetched_sheets, &discovered.inline_styles, base_url);
+    let sheet_assets = discover_stylesheet_subresources(
+        fetched_sheets,
+        &discovered.inline_styles,
+        base_url,
+        response_policy,
+    );
     for url in sheet_assets.fonts {
         push_unique(ResourcePriority::High, ProgressiveResourceKind::Font, url);
     }
@@ -794,6 +818,8 @@ fn run_background_subresource_pool(
         let jobs: Vec<BatchJob> = batch
             .into_iter()
             .map(|item| BatchJob {
+                cors: item.kind == ProgressiveResourceKind::Font,
+                destination: destination_of(item.kind),
                 key: item.url,
                 module_depth: None,
             })
@@ -812,7 +838,8 @@ fn run_background_subresource_pool(
                     .get(&job.key)
                     .copied()
                     .unwrap_or(ProgressiveResourceKind::Other);
-                if record_noncritical_outcome(kind, &job.key, outcome, &ctx.shared_cache) {
+                let site = partition.frame_site.to_string();
+                if record_noncritical_outcome(&site, kind, &job.key, outcome, &ctx.shared_cache) {
                     loaded_count += 1;
                     ctx.emit(ProgressiveEvent::ResourceReady(ResourceReadyUpdate {
                         token: ctx.token,
@@ -878,6 +905,7 @@ fn fetch_main_document(
 }
 
 fn record_noncritical_outcome(
+    site: &str,
     kind: ProgressiveResourceKind,
     url: &str,
     outcome: &Result<super::net_loader::ReadyBody, ResourceFailure>,
@@ -886,7 +914,7 @@ fn record_noncritical_outcome(
     match outcome {
         Ok(ready) => {
             if kind == ProgressiveResourceKind::Image
-                && let Some((width, height, rgba)) = super::decode_image_bytes(&ready.body)
+                && let Some((width, height, rgba)) = super::decode_image_bytes(site, &ready.body)
                 && let Ok(img) = ae_raster::scene::Image::new(width, height, rgba)
             {
                 cache.insert_decoded_image(url.to_owned(), Arc::new(img));
@@ -915,7 +943,19 @@ struct DiscoveredResources {
     noncritical: Vec<(ResourcePriority, ProgressiveResourceKind, String)>,
 }
 
-fn discover_document_resources(html: &str, base_url: &Url) -> DiscoveredResources {
+fn policy_allows(
+    policy: Option<&DocumentPolicy>,
+    destination: RequestDestination,
+    resolved: &str,
+) -> bool {
+    policy.is_none_or(|policy| policy.allows_resource(destination, resolved))
+}
+
+fn discover_document_resources(
+    html: &str,
+    base_url: &Url,
+    policy: Option<&DocumentPolicy>,
+) -> DiscoveredResources {
     let mut out = DiscoveredResources::default();
     let Ok(mut doc) = Document::new() else {
         return out;
@@ -930,7 +970,7 @@ fn discover_document_resources(html: &str, base_url: &Url) -> DiscoveredResource
             && let Ok(tag) = doc.element_local_name(node)
         {
             match tag {
-                "link" => collect_link_element(&doc, node, base_url, &mut out),
+                "link" => collect_link_element(&doc, node, base_url, policy, &mut out),
                 "style" => {
                     if let Ok(css) = doc.text_content(node)
                         && !css.trim().is_empty()
@@ -938,13 +978,21 @@ fn discover_document_resources(html: &str, base_url: &Url) -> DiscoveredResource
                         out.inline_styles.push(css);
                     }
                 }
-                "script" => collect_script_element(&doc, node, base_url, &mut out),
+                "script" => collect_script_element(&doc, node, base_url, policy, &mut out),
                 "img" => {
-                    collect_image_element(&doc, node, base_url, &mut eager_images_seen, &mut out);
+                    collect_image_element(
+                        &doc,
+                        node,
+                        base_url,
+                        policy,
+                        &mut eager_images_seen,
+                        &mut out,
+                    );
                 }
                 "video" => {
                     if let Ok(Some(poster)) = doc.attribute(node, "poster")
                         && let Ok(resolved) = resolve_reference(base_url, poster)
+                        && policy_allows(policy, RequestDestination::Image, &resolved)
                     {
                         out.noncritical.push((
                             ResourcePriority::Normal,
@@ -973,6 +1021,7 @@ fn collect_link_element(
     doc: &Document,
     node: NodeSlot,
     base_url: &Url,
+    policy: Option<&DocumentPolicy>,
     out: &mut DiscoveredResources,
 ) {
     let Ok(Some(rel_raw)) = doc.attribute(node, "rel") else {
@@ -992,11 +1041,21 @@ fn collect_link_element(
             .split_ascii_whitespace()
             .any(|tok| tok.eq_ignore_ascii_case(needle))
     };
+    let nonce = doc
+        .cryptographic_nonce(node)
+        .ok()
+        .filter(|nonce| !nonce.is_empty());
     if has_rel("stylesheet") && !has_rel("alternate") {
-        out.stylesheets.push(resolved);
+        if policy_allows(policy, RequestDestination::Style, &resolved) {
+            out.stylesheets.push(resolved);
+        }
     } else if has_rel("preload") || has_rel("modulepreload") {
         if has_rel("modulepreload") {
-            out.scripts.push(resolved);
+            if policy.is_none_or(|policy| {
+                policy.allows_script_element(&resolved, nonce.as_deref(), true)
+            }) {
+                out.scripts.push(resolved);
+            }
             return;
         }
         let as_attr = doc
@@ -1006,18 +1065,30 @@ fn collect_link_element(
             .unwrap_or("")
             .to_ascii_lowercase();
         match as_attr.as_str() {
-            "style" => out.stylesheets.push(resolved),
-            "script" => out.scripts.push(resolved),
-            "font" => out.noncritical.push((
-                ResourcePriority::High,
-                ProgressiveResourceKind::Font,
-                resolved,
-            )),
-            "image" => out.noncritical.push((
-                ResourcePriority::High,
-                ProgressiveResourceKind::Image,
-                resolved,
-            )),
+            "style" if policy_allows(policy, RequestDestination::Style, &resolved) => {
+                out.stylesheets.push(resolved);
+            }
+            "script"
+                if policy.is_none_or(|policy| {
+                    policy.allows_script_element(&resolved, nonce.as_deref(), true)
+                }) =>
+            {
+                out.scripts.push(resolved);
+            }
+            "font" if policy_allows(policy, RequestDestination::Font, &resolved) => {
+                out.noncritical.push((
+                    ResourcePriority::High,
+                    ProgressiveResourceKind::Font,
+                    resolved,
+                ));
+            }
+            "image" if policy_allows(policy, RequestDestination::Image, &resolved) => {
+                out.noncritical.push((
+                    ResourcePriority::High,
+                    ProgressiveResourceKind::Image,
+                    resolved,
+                ));
+            }
             _ => {}
         }
     }
@@ -1027,6 +1098,7 @@ fn collect_script_element(
     doc: &Document,
     node: NodeSlot,
     base_url: &Url,
+    policy: Option<&DocumentPolicy>,
     out: &mut DiscoveredResources,
 ) {
     let type_attr = doc
@@ -1036,11 +1108,20 @@ fn collect_script_element(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let nonce = doc
+        .cryptographic_nonce(node)
+        .ok()
+        .filter(|nonce| !nonce.is_empty());
     if let Ok(Some(src)) = doc.attribute(node, "src") {
         let is_exec = type_attr.is_empty()
             || type_attr == "module"
             || MimeType::parse(&type_attr).is_some_and(|m| script_mime(&m));
         if is_exec && let Ok(resolved) = resolve_reference(base_url, src) {
+            if !policy.is_none_or(|policy| {
+                policy.allows_script_element(&resolved, nonce.as_deref(), true)
+            }) {
+                return;
+            }
             // Spec: WHATWG HTML §4.12.1.1 — skip slow cross-origin `<script async>`
             // third-party trackers before `CriticalReady`, but preload same-origin
             // `<script async>` app chunks (e.g. Next.js/Vite hydration bundles) so
@@ -1055,8 +1136,13 @@ fn collect_script_element(
     } else if type_attr == "module"
         && let Ok(source) = doc.text_content(node)
     {
+        if !policy.is_none_or(|policy| policy.allows_inline_script(nonce.as_deref(), &source)) {
+            return;
+        }
         for spec in extract_static_module_specifiers(&source) {
-            if let Ok(resolved) = resolve_reference(base_url, &spec) {
+            if let Ok(resolved) = resolve_reference(base_url, &spec)
+                && policy_allows(policy, RequestDestination::Script, &resolved)
+            {
                 out.inline_module_imports.push(resolved);
             }
         }
@@ -1067,6 +1153,7 @@ fn collect_image_element(
     doc: &Document,
     node: NodeSlot,
     base_url: &Url,
+    policy: Option<&DocumentPolicy>,
     eager_images_seen: &mut usize,
     out: &mut DiscoveredResources,
 ) {
@@ -1076,7 +1163,8 @@ fn collect_image_element(
     let Ok(resolved) = resolve_reference(base_url, src) else {
         return;
     };
-    if resolved.starts_with("data:") {
+    if resolved.starts_with("data:") || !policy_allows(policy, RequestDestination::Image, &resolved)
+    {
         return;
     }
     let loading = doc.attribute(node, "loading").ok().flatten().unwrap_or("");
@@ -1124,6 +1212,7 @@ fn fetch_critical_resources(
     policy: NetworkPolicy,
     page_deadline: Instant,
     cancelled: &AtomicBool,
+    response_policy: Option<&DocumentPolicy>,
 ) -> (Vec<(Url, String)>, HashMap<String, String>) {
     let mut fetched_sheets = Vec::new();
     let mut preloaded = HashMap::new();
@@ -1140,6 +1229,8 @@ fn fetch_critical_resources(
         initial_jobs.push(BatchJob {
             key: url.clone(),
             module_depth: None,
+            cors: false,
+            destination: RequestDestination::Style,
         });
     }
     for url in initial_scripts
@@ -1152,6 +1243,8 @@ fn fetch_critical_resources(
         initial_jobs.push(BatchJob {
             key: url.clone(),
             module_depth: Some(0),
+            cors: inline_module_imports.contains(url),
+            destination: RequestDestination::Script,
         });
     }
     if initial_jobs.is_empty() {
@@ -1199,6 +1292,11 @@ fn fetch_critical_resources(
                             }
                             if let Ok(resolved) = resolve_reference(&base, &imp.url)
                                 && !resolved.starts_with("data:")
+                                && policy_allows(
+                                    response_policy,
+                                    RequestDestination::Style,
+                                    &resolved,
+                                )
                                 && seen_sheets.insert(resolved.clone())
                             {
                                 meta.insert(
@@ -1208,6 +1306,8 @@ fn fetch_critical_resources(
                                 follow_ups.push(BatchJob {
                                     key: resolved,
                                     module_depth: None,
+                                    cors: false,
+                                    destination: RequestDestination::Style,
                                 });
                             }
                         }
@@ -1235,6 +1335,11 @@ fn fetch_critical_resources(
                                 if names_a_url(&spec)
                                     && let Ok(resolved) = resolve_reference(&base, &spec)
                                     && !resolved.starts_with("data:")
+                                    && policy_allows(
+                                        response_policy,
+                                        RequestDestination::Script,
+                                        &resolved,
+                                    )
                                     && seen_scripts.insert(resolved.clone())
                                 {
                                     meta.insert(
@@ -1244,6 +1349,8 @@ fn fetch_critical_resources(
                                     follow_ups.push(BatchJob {
                                         key: resolved,
                                         module_depth: Some(depth + 1),
+                                        cors: true,
+                                        destination: RequestDestination::Script,
                                     });
                                 }
                             }
@@ -1387,20 +1494,26 @@ fn discover_stylesheet_subresources(
     fetched_sheets: &[(Url, String)],
     inline_styles: &[String],
     doc_base: &Url,
+    policy: Option<&DocumentPolicy>,
 ) -> SheetSubresources {
     let mut out = SheetSubresources::default();
     for (sheet_base, text) in fetched_sheets {
         let parsed = Stylesheet::parse(text);
-        collect_sheet_assets(&parsed, sheet_base, &mut out);
+        collect_sheet_assets(&parsed, sheet_base, policy, &mut out);
     }
     for text in inline_styles {
         let parsed = Stylesheet::parse(text);
-        collect_sheet_assets(&parsed, doc_base, &mut out);
+        collect_sheet_assets(&parsed, doc_base, policy, &mut out);
     }
     out
 }
 
-fn collect_sheet_assets(sheet: &Stylesheet, base: &Url, out: &mut SheetSubresources) {
+fn collect_sheet_assets(
+    sheet: &Stylesheet,
+    base: &Url,
+    policy: Option<&DocumentPolicy>,
+    out: &mut SheetSubresources,
+) {
     for face in &sheet.font_faces {
         let descriptors = face.parse_descriptors();
         if !descriptors.is_valid() {
@@ -1420,6 +1533,7 @@ fn collect_sheet_assets(sheet: &Stylesheet, base: &Url, out: &mut SheetSubresour
             }
             _ => None,
         }) && let Ok(resolved) = resolve_reference(base, url)
+            && policy_allows(policy, RequestDestination::Font, &resolved)
         {
             out.fonts.push(resolved);
         }
@@ -1432,7 +1546,7 @@ fn collect_sheet_assets(sheet: &Stylesheet, base: &Url, out: &mut SheetSubresour
             ) {
                 continue;
             }
-            collect_component_value_urls(&decl.value, base, out);
+            collect_component_value_urls(&decl.value, base, policy, out);
         }
     }
 }
@@ -1440,6 +1554,7 @@ fn collect_sheet_assets(sheet: &Stylesheet, base: &Url, out: &mut SheetSubresour
 fn collect_component_value_urls(
     values: &[ComponentValue],
     base: &Url,
+    policy: Option<&DocumentPolicy>,
     out: &mut SheetSubresources,
 ) {
     let mut stack = vec![values];
@@ -1447,7 +1562,9 @@ fn collect_component_value_urls(
         for cv in slice {
             match cv {
                 ComponentValue::PreservedToken(Token::Url(raw)) => {
-                    if let Ok(resolved) = resolve_reference(base, raw) {
+                    if let Ok(resolved) = resolve_reference(base, raw)
+                        && policy_allows(policy, RequestDestination::Image, &resolved)
+                    {
                         out.images.push(resolved);
                     }
                 }
@@ -1456,6 +1573,7 @@ fn collect_component_value_urls(
                         if let ComponentValue::PreservedToken(Token::String(raw) | Token::Url(raw)) =
                             arg
                             && let Ok(resolved) = resolve_reference(base, raw)
+                            && policy_allows(policy, RequestDestination::Image, &resolved)
                         {
                             out.images.push(resolved);
                         }
@@ -1500,7 +1618,7 @@ mod tests {
             <script src="https://tracker.other/tag.js" async></script>
             <script src="https://cdn.other/lib.js" defer></script>
         </head><body></body>"#;
-        let discovered = discover_document_resources(html, &base);
+        let discovered = discover_document_resources(html, &base, None);
         assert_eq!(
             discovered.scripts,
             vec![
@@ -1509,6 +1627,81 @@ mod tests {
                 "https://cdn.other/lib.js".to_owned(),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_skips_elements_the_response_policy_blocks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = Url::parse("https://app.example/dir/page")?;
+        let policy = DocumentPolicy::parse(
+            "default-src 'self'; script-src 'nonce-n0'; img-src 'self'; style-src 'self'",
+            &base,
+        );
+        let html = r#"<!doctype html><head>
+            <script src="/blocked.js?token=1"></script>
+            <script nonce=n0 src="/named.js"></script>
+            <link rel=modulepreload href="/blocked.mjs">
+            <link rel=modulepreload nonce=n0 href="/named.mjs">
+            <link rel=preload as=script href="/blocked-preload.js?secret=1">
+            <link rel=preload as=script nonce=n0 href="/named-preload.js">
+            <link rel=stylesheet href="https://elsewhere.test/sheet.css">
+            <link rel=stylesheet href="/own.css">
+            <style>@font-face{font-family:x;src:url(https://elsewhere.test/font.woff2)}</style>
+        </head><body>
+            <img src="https://elsewhere.test/tracker.png">
+            <img src="/own.png">
+            <img src="https://elsewhere.test/blocked-by-img-src.png">
+            <script type=module nonce=wrong>import '/inline-blocked.mjs'</script>
+            <script type=module nonce=n0>import './named-module.mjs'</script>
+        </body>"#;
+        assert!(
+            policy
+                .as_ref()
+                .is_some_and(|policy| policy.allows_script_element(
+                    "https://app.example/named.js",
+                    Some("n0"),
+                    true,
+                )),
+            "the policy itself allows the named script"
+        );
+        let discovered = discover_document_resources(html, &base, policy.as_ref());
+        assert_eq!(
+            discovered.scripts,
+            vec![
+                "https://app.example/named.js".to_owned(),
+                "https://app.example/named.mjs".to_owned(),
+                "https://app.example/named-preload.js".to_owned(),
+            ]
+        );
+        assert_eq!(
+            discovered.inline_module_imports,
+            vec!["https://app.example/dir/named-module.mjs".to_owned()]
+        );
+        assert_eq!(
+            discovered.stylesheets,
+            vec!["https://app.example/own.css".to_owned()]
+        );
+        let images: Vec<_> = discovered
+            .noncritical
+            .iter()
+            .filter(|(_, kind, _)| *kind == ProgressiveResourceKind::Image)
+            .map(|(_, _, url)| url.as_str())
+            .collect();
+        assert_eq!(images, ["https://app.example/own.png"]);
+        let policy = DocumentPolicy::parse(
+            "default-src 'self'; img-src 'self'; style-src 'self'; font-src 'self'",
+            &base,
+        );
+        let styles = discover_stylesheet_subresources(
+            &[],
+            &[String::from(
+                "@font-face{font-family:x;src:url(https://elsewhere.test/font.woff2)}",
+            )],
+            &base,
+            policy.as_ref(),
+        );
+        assert_eq!(styles.fonts, Vec::<String>::new());
         Ok(())
     }
 

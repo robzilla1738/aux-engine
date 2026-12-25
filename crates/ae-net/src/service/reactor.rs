@@ -23,6 +23,7 @@ use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token, Waker};
 use rustls::ClientConnection;
 
+use crate::address::AddressSpace;
 use crate::cache::{
     CacheDecision, CachedResponse, HttpCache, NoVarySearch, age_value, freshness_lifetime,
     is_storable_with_validators, now_unix, parse_http_date,
@@ -107,6 +108,12 @@ pub(crate) enum ReactorMsg {
     },
     ClearPartition {
         partition: NetworkPartitionKey,
+        reply: Sender<()>,
+    },
+    ClearStorage {
+        partition: StoragePartitionId,
+        cookies: bool,
+        cache: bool,
         reply: Sender<()>,
     },
     PoolStats {
@@ -444,6 +451,20 @@ impl Reactor {
                     self.cache.clear_partition(&partition);
                     let _ = reply.send(());
                 }
+                ReactorMsg::ClearStorage {
+                    partition,
+                    cookies,
+                    cache,
+                    reply,
+                } => {
+                    if cookies && let Some(state) = self.partitions.get_mut(&partition) {
+                        state.cookies.clear();
+                    }
+                    if cache {
+                        self.cache.clear_storage_partition(partition);
+                    }
+                    let _ = reply.send(());
+                }
                 ReactorMsg::PoolStats { reply } => {
                     let _ = reply.send(self.pool.snapshot_stats());
                 }
@@ -615,9 +636,17 @@ impl Reactor {
             load.normalized_uri.clone_from(&uri);
         }
         if matches!(method.as_str(), "GET" | "HEAD") {
-            let (decision, entry) =
+            let (mut decision, mut entry) =
                 self.cache
                     .lookup_arc(&partition, &method, &uri, &req_headers, now);
+            // What came from a network the request may not reach is not its to
+            // have from the cache either.
+            let limit = self.slots[slot_idx]
+                .as_ref()
+                .and_then(|load| load.desc.address_space_limit);
+            if entry.as_ref().and_then(|cached| cached.address_space) > limit && limit.is_some() {
+                (decision, entry) = (CacheDecision::Miss, None);
+            }
             match decision {
                 CacheDecision::Fresh => {
                     if let Some(cached) = entry {
@@ -794,9 +823,11 @@ impl Reactor {
         cookie_header: Option<String>,
         pool_opt_in: bool,
     ) -> Result<(), ClientError> {
-        if let Some(load) = self.slots[slot_idx].as_mut() {
+        let limit = self.slots[slot_idx].as_mut().and_then(|load| {
             load.leave_phase();
-        }
+            load.desc.address_space_limit
+        });
+        let candidates = within_address_space(candidates, limit)?;
         if !secure {
             return self.start_race(
                 slot_idx,
@@ -1305,7 +1336,11 @@ impl Reactor {
             .and_then(Option::as_ref)
             .and_then(ActiveLoad::desired_interest)
         else {
-            if let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) {
+            if let Some(load) = self.slots.get_mut(slot_idx).and_then(Option::as_mut)
+                && !matches!(load.stage, LoadStage::Racing { .. })
+            {
+                // Racing owns per-attempt mio registrations directly; only
+                // deregister load.token stages here.
                 load.deregister(&self.poll, &mut self.token_owners);
             }
             return Ok(());
@@ -2116,6 +2151,7 @@ impl Reactor {
                         &mut self.cache,
                         &headers,
                         NegotiatedProtocol::Http2,
+                        Some(AddressSpace::of(h2.peer_addr.ip())),
                     )
                 {
                     h2.streams.remove(&stream_id);
@@ -2131,6 +2167,7 @@ impl Reactor {
                     &load.normalized_uri,
                     status,
                     &headers,
+                    Some(AddressSpace::of(h2.peer_addr.ip())),
                     now_unix(),
                 );
                 if end_stream && let Err(e) = body_queue.finish() {
@@ -2145,6 +2182,8 @@ impl Reactor {
                     headers,
                     protocol: NegotiatedProtocol::Http2,
                     from_cache: false,
+                    address_space: Some(AddressSpace::of(h2.peer_addr.ip())),
+                    response_type: None,
                 };
                 if let LoadStage::H2Stream {
                     head: head_slot,
@@ -2329,7 +2368,7 @@ impl Reactor {
     fn demote_conn_to_http1(
         &mut self,
         conn_idx: usize,
-        tcp: TcpStream,
+        mut tcp: TcpStream,
         tls: Box<ClientConnection>,
     ) {
         let Some(mut conn) = self.pool.remove_conn(conn_idx) else {
@@ -2342,6 +2381,11 @@ impl Reactor {
             &mut self.conn_tokens,
             &mut self.token_owners,
         );
+        // The socket was moved out of the pooled state before this call, so
+        // the deregistration above cannot reach it; take it out of the poll
+        // here or the adopting load's registration is refused as a
+        // double-register.
+        let _ = self.poll.registry().deregister(&mut tcp);
         let primary_pos = conn.waiters.iter().position(|&wid| {
             self.by_id
                 .get(&wid)
@@ -2973,6 +3017,23 @@ impl ActiveLoad {
     }
 }
 
+/// The candidates a request limited to `limit` may connect to.
+fn within_address_space(
+    mut candidates: Vec<ConnectionCandidate>,
+    limit: Option<AddressSpace>,
+) -> Result<Vec<ConnectionCandidate>, ClientError> {
+    let Some(limit) = limit else {
+        return Ok(candidates);
+    };
+    let space = |candidate: &ConnectionCandidate| AddressSpace::of(candidate.addr.ip());
+    let refused = candidates.iter().map(space).filter(|&at| at > limit).min();
+    candidates.retain(|candidate| space(candidate) <= limit);
+    match refused {
+        Some(refused) if candidates.is_empty() => Err(ClientError::AddressSpaceBlocked(refused)),
+        _ => Ok(candidates),
+    }
+}
+
 fn hop_request_desc<'a>(
     desc: &'a RequestDescriptor,
     revalidation_headers: &[(String, String)],
@@ -3001,6 +3062,7 @@ struct CacheCapture {
     lifetime_secs: u64,
     body: Vec<u8>,
     overflowed: bool,
+    address_space: Option<AddressSpace>,
 }
 
 impl CacheCapture {
@@ -3009,6 +3071,7 @@ impl CacheCapture {
         normalized_uri: &str,
         status: u16,
         headers: &Headers,
+        address_space: Option<AddressSpace>,
         now: u64,
     ) -> Option<Self> {
         let request_cc = desc
@@ -3038,6 +3101,7 @@ impl CacheCapture {
             lifetime_secs,
             body: Vec::new(),
             overflowed: false,
+            address_space,
         })
     }
 
@@ -3078,6 +3142,7 @@ impl CacheCapture {
                 date_unix,
                 age_secs,
                 no_vary_search,
+                address_space: self.address_space,
             },
         );
     }
@@ -3126,6 +3191,8 @@ fn deliver_cached_entry(load: &mut ActiveLoad, entry: &CachedResponse, now: u64)
         headers,
         protocol: NegotiatedProtocol::Http11,
         from_cache: true,
+        address_space: entry.address_space,
+        response_type: None,
     };
     let _ = load.event_tx.send(LoadEvent::Head { id: load.id, head });
     let offset = flush_cached_slice(load, &entry.body, 0);
@@ -3330,6 +3397,11 @@ impl NonBlockTransport {
         match self {
             Self::Plain(tcp) | Self::Tls(tcp, _) => tcp,
         }
+    }
+
+    fn address_space(&self) -> Option<AddressSpace> {
+        let (Self::Plain(tcp) | Self::Tls(tcp, _)) = self;
+        tcp.peer_addr().ok().map(|peer| AddressSpace::of(peer.ip()))
     }
 
     fn wants_write(&self) -> bool {
@@ -3601,6 +3673,7 @@ fn handle_304_revalidation(
     cache: &mut HttpCache,
     response_headers: &Headers,
     protocol: NegotiatedProtocol,
+    peer_space: Option<AddressSpace>,
 ) -> Option<Arc<[u8]>> {
     let mut stored = load.cached_for_revalidation.take()?;
     let now = now_unix();
@@ -3642,6 +3715,10 @@ fn handle_304_revalidation(
         headers,
         protocol,
         from_cache: true,
+        // The body is the origin server's, the headers the revalidating one's:
+        // the document is as public as the more public of the two.
+        address_space: updated.address_space.into_iter().chain(peer_space).min(),
+        response_type: None,
     };
     let _ = load.event_tx.send(LoadEvent::Head { id: load.id, head });
     Some(updated.body)
@@ -3737,8 +3814,13 @@ fn feed_h1(
             return Err(StepOutcome::Redirect(redir));
         }
         if resp_head.status == 304
-            && let Some(body) =
-                handle_304_revalidation(load, cache, &resp_head.headers, NegotiatedProtocol::Http11)
+            && let Some(body) = handle_304_revalidation(
+                load,
+                cache,
+                &resp_head.headers,
+                NegotiatedProtocol::Http11,
+                st.transport.address_space(),
+            )
         {
             return Err(StepOutcome::CachedBody(body));
         }
@@ -3748,6 +3830,7 @@ fn feed_h1(
             &load.normalized_uri,
             resp_head.status,
             &resp_head.headers,
+            st.transport.address_space(),
             now_unix(),
         );
         let head = ResponseHead {
@@ -3757,6 +3840,8 @@ fn feed_h1(
             headers: resp_head.headers,
             protocol: NegotiatedProtocol::Http11,
             from_cache: false,
+            address_space: st.transport.address_space(),
+            response_type: None,
         };
         st.head = Some(head.clone());
         st.body_queue = Some(body_queue);

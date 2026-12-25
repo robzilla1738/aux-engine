@@ -2,12 +2,14 @@
 resolver = "3"
 members = [
     "crates/ae-base",
+    "crates/ae-browser",
     "crates/ae-codegen",
     "crates/ae-compositor",
     "crates/ae-specgen",
     "crates/ae-gc",
     "crates/ae-url",
     "crates/ae-encoding",
+    "crates/ae-fetch",
     "crates/ae-extensions",
     "crates/ae-net",
     "crates/ae-storage-kv",
@@ -70,12 +72,14 @@ publish = false
 
 [workspace.dependencies]
 ae-base = { path = "crates/ae-base" }
+ae-browser = { path = "crates/ae-browser" }
 ae-codegen = { path = "crates/ae-codegen" }
 ae-compositor = { path = "crates/ae-compositor" }
 ae-specgen = { path = "crates/ae-specgen" }
 ae-gc = { path = "crates/ae-gc" }
 ae-url = { path = "crates/ae-url" }
 ae-encoding = { path = "crates/ae-encoding" }
+ae-fetch = { path = "crates/ae-fetch" }
 ae-extensions = { path = "crates/ae-extensions" }
 ae-net = { path = "crates/ae-net" }
 ae-storage-kv = { path = "crates/ae-storage-kv" }

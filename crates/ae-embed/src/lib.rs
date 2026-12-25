@@ -13,12 +13,13 @@
 //!
 //! Absent: a headed OS window (see `ae-shell` and `HostSurface`).
 
+pub use ae_browser::contract as async_sdk;
 mod brokered;
 mod database_thread;
 pub mod host;
 #[cfg(test)]
 mod json;
-pub mod navigation;
+pub use ae_net::navigation;
 pub mod sdk;
 mod storage_client;
 
@@ -26,11 +27,9 @@ use std::cell::Ref;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use ae_a11y::{
-    AccessibleNode, Attribute, Snapshot, SnapshotError, SnapshotNode, accessibility_tree,
-};
+use ae_a11y::{AccessibleNode, Attribute, Snapshot, SnapshotNode, accessibility_tree};
 use ae_base::NodeSlot;
-use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
+use ae_devtools::{DocumentBridge, RuntimeNode, Session};
 pub use ae_devtools::{
     FetchHost, GcConfig, GcHeapStats, HostFetchRequest, HostFetchResponse,
     PendingLocationNavigation, TickReport,
@@ -53,6 +52,24 @@ use json::Json;
 /// typed history rejections, tick outcomes) through the same symbols. Earlier
 /// symbols are unchanged.
 pub const ABI_VERSION: u32 = 3;
+
+pub use ae_browser::contract::EmbedError;
+pub use ae_browser::{BrowserRuntime, BrowserRuntimeConfig};
+pub use ae_kernel::SparePolicy;
+
+/// Launches the multi-process browser runtime and wraps it in the thread-safe
+/// [`async_sdk::AsyncEngine`] client handle.
+///
+/// This is the one constructor applications use: they depend on `ae-embed`
+/// alone (SPEC §21; `xtask boundary`), and the sandboxed `ae-renderer`
+/// children, kernel, and network service all live behind the returned handle.
+///
+/// # Errors
+/// Returns [`EmbedError`] when the kernel, network service, or worker thread
+/// cannot be started.
+pub fn launch_browser(config: BrowserRuntimeConfig) -> Result<async_sdk::AsyncEngine, EmbedError> {
+    Ok(async_sdk::AsyncEngine::new(BrowserRuntime::start(config)?))
+}
 
 type ScriptLoaderFn = Box<dyn FnMut(&str) -> Option<String>>;
 
@@ -138,6 +155,8 @@ pub struct Embed {
     prepared_scripts: std::collections::HashSet<NodeSlot>,
     loaded_links: std::collections::HashSet<NodeSlot>,
     module_index: usize,
+    /// What the document's policy lets its scripts do.
+    script_policy: Option<std::rc::Rc<dyn ae_runtime::ScriptPolicy>>,
     script_loader: ScriptLoaderSlot,
 }
 
@@ -145,47 +164,6 @@ impl Drop for Embed {
     fn drop(&mut self) {
         if let Some(context) = self.storage_context.take() {
             let _ = self.storage_runtime.close_context(&context);
-        }
-    }
-}
-
-/// A snapshot, session, protocol, or evaluation failure.
-#[derive(Debug)]
-pub enum EmbedError {
-    /// The devtools realm could not be created.
-    Session(SessionError),
-    /// The snapshot was not a valid accessibility tree input.
-    Snapshot(SnapshotError),
-    /// The runtime document could not be created.
-    Document(DomError),
-    /// CDP returned a protocol error. The value is the error message.
-    Protocol(String),
-    /// The expression threw or was rejected by the virtual machine.
-    Exception(String),
-    /// The CDP response was not a successful evaluation.
-    Response(String),
-}
-
-impl fmt::Display for EmbedError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Session(error) => write!(formatter, "embed session: {error}"),
-            Self::Snapshot(error) => write!(formatter, "embed snapshot: {error}"),
-            Self::Document(error) => write!(formatter, "embed document: {error}"),
-            Self::Protocol(message) => write!(formatter, "embed protocol error: {message}"),
-            Self::Exception(message) => write!(formatter, "embed exception: {message}"),
-            Self::Response(message) => write!(formatter, "embed response: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for EmbedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Session(error) => Some(error),
-            Self::Snapshot(error) => Some(error),
-            Self::Document(error) => Some(error),
-            Self::Protocol(_) | Self::Exception(_) | Self::Response(_) => None,
         }
     }
 }
@@ -235,6 +213,7 @@ impl Embed {
             prepared_scripts: std::collections::HashSet::new(),
             loaded_links: std::collections::HashSet::new(),
             module_index: 0,
+            script_policy: None,
             script_loader: ScriptLoaderSlot(None),
         })
     }
@@ -289,6 +268,46 @@ impl Embed {
     #[must_use]
     pub fn cdp(&mut self, message: &str) -> String {
         self.session.cdp(message)
+    }
+
+    /// Drains the CDP notification events queued by earlier [`Self::cdp`]
+    /// calls, in queue order, each as one JSON-RPC notification string.
+    ///
+    /// The transport writes these before the command response so protocol
+    /// clients (which wait for events such as
+    /// `Runtime.executionContextCreated`) observe Chrome's ordering.
+    #[must_use]
+    pub fn take_cdp_events(&mut self) -> Vec<String> {
+        // Deliver page-side binding calls (`Runtime.bindingCalled`) made
+        // since the last drain before handing the queue over.
+        self.session.pump_binding_calls();
+        self.session.take_events()
+    }
+
+    /// Records a committed navigation in the CDP session: execution contexts
+    /// are renumbered and re-announced, as Chrome does per document. Call it
+    /// after the new document is installed.
+    pub fn cdp_did_navigate(&mut self, url: &str) {
+        self.session.did_navigate(url);
+    }
+
+    /// Snapshots the CDP protocol state (domain enables, registered worlds,
+    /// handle marker) so a navigation that rebuilds the embed can carry it.
+    #[must_use]
+    pub fn cdp_carry(&self) -> ae_devtools::CdpNavigationCarry {
+        self.session.cdp_carry()
+    }
+
+    /// Restores a snapshot from [`Self::cdp_carry`] into this fresh embed's
+    /// session; follow with [`Self::cdp_did_navigate`].
+    pub fn restore_cdp_carry(&mut self, carry: ae_devtools::CdpNavigationCarry) {
+        self.session.restore_cdp_carry(carry);
+    }
+
+    /// Sets the main frame id the CDP session reports (the owning target's
+    /// id, per the Chromium target/frame invariant).
+    pub fn set_cdp_main_frame_id(&mut self, frame_id: &str) {
+        self.session.set_main_frame_id(frame_id);
     }
 
     /// The live document installed in the session realm, for embedder
@@ -402,6 +421,41 @@ impl Embed {
         self.storage_runtime = runtime;
     }
 
+    /// Fires a trusted `load` event at `slot`, as a fetched subresource does.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Session`] when the event dispatch or a handler
+    /// fails.
+    pub fn fire_element_load(&mut self, slot: NodeSlot) -> Result<(), EmbedError> {
+        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+        let result = self
+            .session
+            .fire_element_load(node_handle(slot))
+            .map_err(EmbedError::Session);
+        self.session.set_instruction_fuel(u64::MAX);
+        if self.script_loader.0.is_some() {
+            let _ = self.drain_dynamic_scripts();
+        } else {
+            let _ = self.drain_dynamic_links();
+        }
+        result
+    }
+
+    /// Fires a trusted `error` event at `slot`, as a failed subresource does.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Session`] when the event dispatch or a handler
+    /// fails.
+    pub fn fire_element_error(&mut self, slot: NodeSlot) -> Result<(), EmbedError> {
+        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+        let result = self
+            .session
+            .fire_element_error(node_handle(slot))
+            .map_err(EmbedError::Session);
+        self.session.set_instruction_fuel(u64::MAX);
+        result
+    }
+
     /// Returns the active Web Storage context for this session, if a URL base
     /// has been installed.
     #[must_use]
@@ -501,6 +555,43 @@ impl Embed {
         self.session.set_module_loader(loader);
     }
 
+    /// Holds the document's scripts to `policy`. Set it before
+    /// [`Self::run_document_scripts`].
+    pub fn set_script_policy(&mut self, policy: std::rc::Rc<dyn ae_runtime::ScriptPolicy>) {
+        self.session.set_code_policy(policy.code_policy());
+        self.script_policy = Some(policy);
+    }
+
+    /// Whether the document's policy lets this script element run.
+    ///
+    /// Spec: WHATWG HTML §4.12.1.1 (prepare the script element), the Content
+    /// Security Policy steps.
+    fn policy_allows(&self, script: &PendingScript, parser_inserted: bool) -> bool {
+        let Some(policy) = &self.script_policy else {
+            return true;
+        };
+        // The `nonce` attribute reads empty once the DOM has taken its value
+        // (HTML §2.5.6, nonce hiding).
+        let nonce_of = |slot: NodeSlot| -> Option<String> {
+            let document = self.document.as_ref()?.try_borrow().ok()?;
+            document.cryptographic_nonce(slot).ok()
+        };
+        match script {
+            PendingScript::Inline { slot, text } | PendingScript::ModuleInline { slot, text } => {
+                policy.allows_inline(nonce_of(*slot).as_deref(), text)
+            }
+            PendingScript::ImportMap {
+                slot,
+                external: false,
+                text,
+            } => policy.allows_inline(nonce_of(*slot).as_deref(), text),
+            PendingScript::External { slot, src } | PendingScript::ModuleExternal { slot, src } => {
+                policy.allows_external(src, nonce_of(*slot).as_deref(), parser_inserted)
+            }
+            PendingScript::ImportMap { external: true, .. } | PendingScript::Skipped => true,
+        }
+    }
+
     /// Installs the embedder transport backing `fetch()` and `XMLHttpRequest`
     /// (WHATWG Fetch §5.6 & WHATWG XHR §4).
     pub fn install_fetch_host(&mut self, host: Box<dyn FetchHost>) {
@@ -559,11 +650,11 @@ impl Embed {
             };
             self.execute_pending_scripts(
                 pending,
-                EMBED_SCRIPT_FUEL,
                 &base_str,
                 &mut module_index,
                 resolve,
                 &mut report,
+                false,
             );
         }
         self.prepared_scripts = prepared;
@@ -666,18 +757,19 @@ impl Embed {
         // Spec: WHATWG HTML §4.12.1 — run initial scripts in document order
         // (with deferred external & module scripts after immediate scripts),
         // then drain dynamically inserted scripts up to MAX_DYNAMIC_ROUNDS.
-        for _ in 0..MAX_DYNAMIC_ROUNDS {
+        for round in 0..MAX_DYNAMIC_ROUNDS {
             let pending = self.collect_unprepared_scripts(&mut prepared)?;
             if pending.is_empty() {
                 break;
             }
             self.execute_pending_scripts(
                 pending,
-                EMBED_SCRIPT_FUEL,
                 &base_str,
                 &mut module_index,
                 resolve_external,
                 &mut report,
+                // Later rounds find what the earlier scripts inserted.
+                round == 0,
             );
         }
 
@@ -693,11 +785,11 @@ impl Embed {
             }
             self.execute_pending_scripts(
                 pending,
-                EMBED_SCRIPT_FUEL,
                 &base_str,
                 &mut module_index,
                 resolve_external,
                 &mut report,
+                false,
             );
         }
         self.prepared_scripts = prepared;
@@ -732,18 +824,29 @@ impl Embed {
     fn execute_pending_scripts(
         &mut self,
         pending: Vec<PendingScript>,
-        fuel: u64,
         base_str: &str,
         module_index: &mut usize,
         resolve_external: &mut dyn FnMut(&str) -> Option<String>,
         report: &mut ScriptRunReport,
+        parser_inserted: bool,
     ) {
         for script in pending {
+            if !self.policy_allows(&script, parser_inserted) {
+                report.skipped = report.skipped.saturating_add(1);
+                // A blocked external script fails its fetch.
+                if let PendingScript::External { slot, .. }
+                | PendingScript::ModuleExternal { slot, .. } = script
+                    && let Err(error) = self.session.fire_element_error(node_handle(slot))
+                {
+                    report.errors.push(error.to_string());
+                }
+                continue;
+            }
             match script {
                 PendingScript::Skipped => {
                     report.skipped = report.skipped.saturating_add(1);
                 }
-                PendingScript::ImportMap { external, text } => {
+                PendingScript::ImportMap { external, text, .. } => {
                     if external {
                         report
                             .errors
@@ -756,7 +859,7 @@ impl Embed {
                 }
                 PendingScript::Inline { slot, text } => {
                     let handle = node_handle(slot);
-                    self.session.set_instruction_fuel(fuel);
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                     let _ = self.session.set_current_script(Some(handle));
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self.session.run_script(&text) {
@@ -769,13 +872,13 @@ impl Embed {
                     let handle = node_handle(slot);
                     let Some(text) = resolve_external(&src) else {
                         report.errors.push(format!("cannot load script {src}"));
-                        self.session.set_instruction_fuel(fuel);
+                        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                         if let Err(error) = self.session.fire_element_error(handle) {
                             report.errors.push(error.to_string());
                         }
                         continue;
                     };
-                    self.session.set_instruction_fuel(fuel);
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                     let _ = self.session.set_current_script(Some(handle));
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self.session.run_script(&text) {
@@ -790,7 +893,7 @@ impl Embed {
                 PendingScript::ModuleInline { slot, text } => {
                     *module_index += 1;
                     let entry = format!("{base_str}#inline-module-{}", *module_index);
-                    self.session.set_instruction_fuel(fuel);
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                     let _ = self.session.set_current_script(None);
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self.session.eval_page_module(&entry, Some(&text)) {
@@ -806,7 +909,7 @@ impl Embed {
                         .and_then(|base| ae_url::Url::parse_with_base(&src, Some(&base)).ok())
                         .map_or_else(|| src.clone(), |u| u.href());
                     let preloaded = resolve_external(&src).or_else(|| resolve_external(&resolved));
-                    self.session.set_instruction_fuel(fuel);
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
                     let _ = self.session.set_current_script(None);
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self
@@ -1059,6 +1162,14 @@ impl Embed {
         Ok(allowed)
     }
 
+    /// The current same-document session history position and length.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the realm cannot read its history state.
+    pub fn history_position(&mut self) -> Result<(u32, u32), EmbedError> {
+        self.session.history_position().map_err(EmbedError::Session)
+    }
+
     /// Traverses the realm's same-document `window.history` session stack by
     /// `delta` (e.g. `-1` for Back, `1` for Forward), dispatching `popstate`
     /// (and `hashchange` when the fragment changes) per WHATWG HTML §7.4.6.
@@ -1188,7 +1299,11 @@ enum PendingScript {
     /// External classic `src`, resolved by the caller's loader.
     External { slot: NodeSlot, src: String },
     /// `<script type="importmap">` JSON block (WHATWG HTML §8.1.6.5).
-    ImportMap { external: bool, text: String },
+    ImportMap {
+        slot: NodeSlot,
+        external: bool,
+        text: String,
+    },
     /// Inline `<script type="module">` source text.
     ModuleInline { slot: NodeSlot, text: String },
     /// External `<script type="module" src="...">`.
@@ -1510,6 +1625,7 @@ fn collect_pending_scripts(
                     Some("importmap") => {
                         let text = document.text_content(slot).map_err(EmbedError::Document)?;
                         import_maps.push(PendingScript::ImportMap {
+                            slot,
                             external: src.is_some(),
                             text,
                         });
@@ -2434,6 +2550,7 @@ mod tests {
                     redirected: false,
                     headers: vec![("content-type".to_owned(), "application/json".to_owned())],
                     body: br#"{"latest":"19.3"}"#.to_vec(),
+                    response_type: None,
                 })
             } else {
                 Err(format!("unexpected fetch {}", req.url))
@@ -2667,6 +2784,7 @@ mod tests {
                 url: "https://app.example/next".to_owned(),
                 replace: false,
                 reload: false,
+                history_delta: 0,
             })
         );
         assert_eq!(embed.take_pending_navigation(), None);
@@ -2684,6 +2802,7 @@ mod tests {
                 url: "https://docs.example/guide".to_owned(),
                 replace: true,
                 reload: false,
+                history_delta: 0,
             })
         );
 
@@ -2697,6 +2816,7 @@ mod tests {
                 url: "https://app.example/next".to_owned(),
                 replace: true,
                 reload: true,
+                history_delta: 0,
             })
         );
         Ok(())

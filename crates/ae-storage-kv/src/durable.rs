@@ -962,8 +962,20 @@ impl DurableStore {
         }
         for op in ops {
             let old = match &op {
-                WalOp::Delete(key) | WalOp::PutInline(key, _) | WalOp::PutBlob(key, _) => {
-                    self.current_value_len(key)
+                WalOp::Delete(key) => self.current_value_len(key),
+                // A blind put only needs the old length when the key is already
+                // in an uncheckpointed overlay layer. Reading the committed
+                // tree here would make every commit walk the B+tree, so leave
+                // the logical byte count lazy when the key is new to the
+                // overlay.
+                WalOp::PutInline(key, _) | WalOp::PutBlob(key, _) => {
+                    let (found, old_len) = self.overlay_value_len(key);
+                    if found {
+                        Ok(old_len)
+                    } else {
+                        self.overlay_dirty_bytes_cache = true;
+                        Ok(None)
+                    }
                 }
             };
             let (key, value) = match op {
@@ -1024,7 +1036,7 @@ impl DurableStore {
         }
     }
 
-    fn current_value_len(&self, key: &[u8]) -> Result<Option<u64>, KvError> {
+    fn overlay_value_len(&self, key: &[u8]) -> (bool, Option<u64>) {
         let captured = self
             .pending_checkpoint
             .iter()
@@ -1034,11 +1046,22 @@ impl DurableStore {
             .chain(captured);
         for layer in newest_first {
             if let Some(entry) = layer.get(key) {
-                return Ok(match entry {
-                    OverlayValue::Delete => None,
-                    OverlayValue::Put(value) => Some(value.len_u64()),
-                });
+                return (
+                    true,
+                    match entry {
+                        OverlayValue::Delete => None,
+                        OverlayValue::Put(value) => Some(value.len_u64()),
+                    },
+                );
             }
+        }
+        (false, None)
+    }
+
+    fn current_value_len(&self, key: &[u8]) -> Result<Option<u64>, KvError> {
+        let (found, old_len) = self.overlay_value_len(key);
+        if found {
+            return Ok(old_len);
         }
         btree_file::get_value_len(&self.pager, &self.dir, self.meta.root_page, key)
     }

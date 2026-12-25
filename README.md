@@ -6,11 +6,11 @@ Aux Engine (`ae-*`) is an experimental, standalone, clean-room web engine writte
 
 ## Current state
 
-[STATUS.md](docs/STATUS.md) is the current scoreboard. It is generated from receipts under [`evidence/`](evidence/), names the commit each result was measured at when the receipt records one, and counts every test that did not run as a failure or an open gap. As of December 24, 2026:
+[STATUS.md](docs/STATUS.md) is the current scoreboard. It is generated from receipts under [`evidence/`](evidence/), names the commit each result was measured at when the receipt records one, and counts every test that did not run as a failure or an open gap. As of December 25, 2026:
 
 - **Memory safety**: 46 of the 56 `ae-*` crates and `xtask` enforce `#![forbid(unsafe_code)]`. The others hold counted `unsafe` lines inside their ledger budgets, with 0 violations ([ledger](security/unsafe-ledger.toml), [floor](docs/security/UNSAFE-FLOOR.md)).
 - **Verification**: `cargo xtask verify` passes all 21 steps on macOS arm64 (macOS 27) and on virtualized Linux x86-64 and arm64 hosts. CI runs it on macOS 15 arm64, Linux x86-64 and Linux arm64, and runs Miri strict provenance on the portable crates.
-- **JavaScript**: in an uncommitted run on December 23 the interpreter passed 52,317 of the 52,336 runnable Test262 cases. The committed receipt, over all four execution tiers together, stands at 119,140 of 209,344.
+- **JavaScript**: in an uncommitted run on December 24 the interpreter passed 52,321 of the 52,336 runnable Test262 cases. The committed receipt, over all four execution tiers together, stands at 119,140 of 209,344.
 - **Web platform tests**: 19,234 of 134,275 items pass in the full-suite receipt. The pinned Chrome passes 63,415 in the same setup, where 56,605 did not run.
 - **Real sites**: in the 100-site lab, 72 desktop renders are meaningful, 63 are recognizable, 10 time out and none crash.
 - **Speed**: a warm start reaches its first frame in 42 ms and a cold start in 303 ms on a quiet virtualized Linux host, against a 150 ms target. Earlier receipts put cold live renders of three real pages at 4.7 to 10.2 times Chrome's time.

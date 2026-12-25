@@ -63,29 +63,25 @@ claims from local `packet/*` branches unless `--no-claims` is passed):
 python3 -B tools/ci/parse_roadmap_packets.py --roadmap "$AUX_ROADMAP"
 ```
 
-## Unlanded work, December 23, 2026
+## Unlanded work, December 25, 2026
 
-Work stopped on this date with several branches unfinished. They are local to
-the maintainer's checkout and are not pushed. Each has passed its own tests at
-the commit named in its handover, but none has passed every check, so nothing
-below counts as done. `packets.json` carries the matching status.
+Several branches are unfinished. They are local to the maintainer's checkout and
+are not pushed. Each has passed its own tests at the commit named in its
+handover, but none has passed every check, so nothing below counts as done.
+`packets.json` carries the matching status.
 
 | Branch | Packets | What it adds | What is missing |
 | --- | --- | --- | --- |
-| `lane/limits2` | cross-cutting | Large documents and answers over shared memory, hundreds of tabs per site, bounded message queues | Memory bound for streamed documents, a few counts, re-check |
 | `lane/host` | HOST-11b, HOST-12, RUNE-02 | Embedding runtime, browser-side loader with CORS and opaque-response blocking, page images in the sandboxed decoder, real pages in the Rune app | SDK callbacks, session history and animations in the runtime, re-check |
 | `lane/loading` | NET-05, NET-19 | Both shells load images, fonts, styles and scripts one by one through the browser-side loader | Decoded-image memory, streamed `fetch`, first check |
 | `land/net-11`, `land/net-06` | NET-05, NET-06, NET-08, NET-09, NET-11, NET-15, NET-18 | HTTP/3, streaming decoders, document types, downloads, partitioned network state, one cookie store | Address and protocol racing, MIME extraction, downloads, 21 WPT regressions |
 | `lane/truth2` | TRUTH-07, TRUTH-24, JS-03 | wptrunner product, fuzzers in `verify`, error reporting, no time limit on page tasks | Needs `lane/loading` first; stronger fuzzer controls |
 | `lane/dom` | DOM-01, DOM-06, INPUT-01 | Generated WebIDL tables, ranges, trusted input | Input regressions against `main` |
 | `lane/dev` | DEV-01 | DevTools protocol over WebSocket and pipe; Playwright and Puppeteer matrix 24 of 24 | Move onto the browser runtime, isolated worlds |
-| `lane/sto` | STO-03 | IndexedDB in the storage process, also from the headed shell | Interrupted transactions, eviction, disk reclaiming |
-| `lane/svg` | R17 | One SVG implementation, `svg/` reftests 100 to 175 of 362 | Hit testing of filtered content, SMIL, re-check |
-| `lane/r16` | R16 | 3D transforms in one implementation, `css-transforms` 369 to 439 of 796 | Nested filters, three layout-dependent tests |
 | `lane/render` | R13 | Fonts at Chrome's `css-fonts` count, browser line heights | Hyphenation, `font-variant` parsing, three CSS2 tests |
 | `lane/js10` | JS-10 | Slots for function and module scopes | Script scope, 68 Test262 cases under repair |
 | `land/batch-4` | JS-05 | Shorter remark pauses in the concurrent mode | Live pages do not use that mode |
 
-Suggested order: `lane/limits2`, `lane/host`, `lane/loading`, then
-`land/net-11` and `lane/truth2`; `lane/r16` before `lane/render`; the others
-are independent of each other.
+Suggested order: `lane/host`, `lane/dom`, `lane/js10`, `lane/render`,
+`lane/loading`, then `land/net-11` and `lane/truth2`; the others are
+independent of each other.

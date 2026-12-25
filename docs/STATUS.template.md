@@ -22,7 +22,7 @@ Detailed historical narratives remain in [MOONSHOT-05-STATUS.md](MOONSHOT-05-STA
 
 ## Changes since these receipts
 
-This section is written by hand in the template. It lists what landed in `main` on December 22 to 24, 2026, after most of the receipts above were recorded. Apart from the perf-lab and page-archive evidence, no receipt has been re-run on these changes, so the numbers above should not be read as measuring them.
+This section is written by hand in the template. It lists what landed in `main` on December 22 to 25, 2026, after most of the receipts above were recorded. Apart from the perf-lab and page-archive evidence, no receipt has been re-run on these changes, so the numbers above should not be read as measuring them.
 
 ### Landed
 
@@ -38,6 +38,10 @@ This section is written by hand in the template. It lists what landed in `main` 
 - **Signed zeros**: `Math.min(-0, 0)` and `Math.max(0, -0)` return the right zero on x86-64. The nightly comparison with V8 found it.
 - **GitHub checks**: the hosted performance lab is a smoke test. A green run says that the lab works on that machine, not that a [performance target](perf-lab.md#hosted-ci) is met.
 - **Parser totality**: the bytecode decoder sizes a UTF-16 constant's preallocation from the bytes actually present instead of the untrusted count, and SVG path parsing rejects numbers after a closepath instead of repeating it forever. Both were found by the nightly fuzz sweep.
+- **SVG and SMIL**: clips, masks, filters, SVG images, text outlines, CSS transforms, SVG styles and dashed strokes go through one display pipeline with bounded output and geometry budgets. The SMIL timeline supports pause/seek and timing events, works in live rendering including the retained fast path, and samples once per layout pass. Reftests measured on December 24: `svg` 100 to 192, `filter-effects` 149 to 207, `css-masking` 140 to 143, `compositing` 39 to 40, `css-images` 137 to 145, `css-backgrounds` 364 to 379, with 0 pass-to-fail.
+- **Limits and messaging**: large documents, answers, tabs and messages travel over shared memory with bounded queues and delivery credit; focus stops are gathered in one layout pass and accessible names/aria-owns edges are cached per snapshot; cached bodies share bytes; fetch delivery is credited as the consumer reads; numeric document IDs are live window named properties; disabled fieldset/optgroup/option are not focus stops. New fuzz targets cover the bulk stream ledger and framed long messages.
+- **Storage and IndexedDB**: IndexedDB transactions from a cut-short script task abort correctly, in-use buckets survive quota eviction, blob bytes are reclaimed while respecting pinned snapshots and meta fallback, damaged WAL/registry/bucket files fail closed, missing bucket directories report `Corrupt`, idle database polling backs off, and Web Storage usage is cached between writes.
+- **Transforms and layout**: nested 3D filter groups are bounded by a shared pixel budget with one-pixel minimum tile dimensions; projected image culling has tests and mutation coverage; implied table row groups and split inline boundaries carry transform contexts, with outside list markers aligned through the new boundary; `css-transforms` reached 466 passing of 796 with no pass-to-fail, and the `css-color`, `css-display`, `css-nesting` and `css-shadow` ratchets hold with 0 regressions.
 
 Earlier the same day, pull requests [#1](https://github.com/robzilla1738/aux-engine/pull/1) (page loading), [#2](https://github.com/robzilla1738/aux-engine/pull/2) (script speed) and [#3](https://github.com/robzilla1738/aux-engine/pull/3) (stack limits) landed. They were timed only on local pages made by [`tools/perf/page_load_lab.py`](../tools/perf/page_load_lab.py).
 
@@ -48,9 +52,8 @@ On a virtualized Linux host, so not a claim against the targets: warm start to t
 ### Known gaps
 
 - In the headed and headless shells, images, fonts and backgrounds from the network do not reach the sandboxed page on its first load unless they are cached.
-- Documents, scripts and responses over about 256 KiB can time out while loading.
 - A script task that runs longer than its budget is stopped.
-- IndexedDB is not available to pages, and pages have no workers.
+- Pages have no workers.
 - Tier 2 and Tier 3 can return a wrong value for `x && true` and `x || false`.
 - Live pages do not meet the 2 ms limit on major garbage-collection steps (JS-05 is reopened).
 - Extremely deep markup can exhaust the native stack and end the process. HTML and CSS parsing, SVG, XSLT, layout and paint recurse without the stack check that script execution has.

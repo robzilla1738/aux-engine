@@ -803,18 +803,24 @@ impl Ring {
         }
     }
 
+    /// Copies the raw shared header bytes into local memory.
+    fn header_snapshot(&self) -> [u8; HEADER_BYTES] {
+        let mut header = [0_u8; HEADER_BYTES];
+        // SAFETY: the mapping is at least `HEADER_BYTES` long, and `header` is
+        // exactly that size. All readers validate the local snapshot so
+        // concurrent mutation by the peer cannot invalidate checks.
+        unsafe {
+            ptr::copy_nonoverlapping(self.base, header.as_mut_ptr(), HEADER_BYTES);
+        }
+        header
+    }
+
     /// Copies the frame header once into local memory and validates every field.
     ///
     /// # Errors
     /// Returns [`IpcError::Wire`] when any field is invalid or inconsistent.
     pub fn read_header(&self) -> Result<FrameMeta, IpcError> {
-        let mut header = [0_u8; HEADER_BYTES];
-        // SAFETY: the mapping is at least `HEADER_BYTES` long, and `header` is
-        // exactly that size. All validation below runs on this local snapshot
-        // so concurrent mutation by the peer cannot invalidate checks.
-        unsafe {
-            ptr::copy_nonoverlapping(self.base, header.as_mut_ptr(), HEADER_BYTES);
-        }
+        let header = self.header_snapshot();
         let invalid = || IpcError::Wire(ae_ipc_schema::WireError::InvalidDomainValue);
         let word = |at: usize| {
             u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
@@ -1080,13 +1086,7 @@ mod tests {
     #[test]
     fn write_header_is_a_noop_for_readonly_rings() -> Result<(), Box<dyn std::error::Error>> {
         fn header_bytes(ring: &Ring) -> Vec<u8> {
-            let mut bytes = vec![0_u8; HEADER_BYTES];
-            // SAFETY: `ring.base` is a live mapping of at least `HEADER_BYTES`
-            // bytes and `bytes` has exactly `HEADER_BYTES` capacity.
-            unsafe {
-                ptr::copy_nonoverlapping(ring.base, bytes.as_mut_ptr(), HEADER_BYTES);
-            }
-            bytes
+            ring.header_snapshot().to_vec()
         }
 
         let meta = FrameMeta {

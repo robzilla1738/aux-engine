@@ -17774,3 +17774,43 @@ fn a_float_cleared_below_a_tall_inline_block_does_not_shorten_its_line() -> Resu
     near("cleared float y", cleared.rect.y, 100.0)?;
     Ok(())
 }
+
+#[test]
+fn root_font_relative_units_use_the_root_font_metrics() -> Result<(), String> {
+    // Spec: CSS Values 4 §6.1.1 — rex/rcap/rch/ric resolve against the root
+    // element's font, not the font of the box that writes them.
+    let font_set = fonts()?;
+    let base = ae_text::FontQuery {
+        families: vec!["sans-serif".to_owned()],
+        size_px: 100.0,
+        ..ae_text::FontQuery::default()
+    };
+    let ex = font_set
+        .font_unit_px(&base, 100.0, ae_text::AdjustMetric::ExHeight)
+        .ok_or("builtin sans-serif has no x-height")?;
+    let root_style = styles(&[
+        ("display", "block"),
+        ("font-family", "sans-serif"),
+        ("font-size", "100px"),
+        ("width", "2rex"),
+    ]);
+    let child_style = styles(&[
+        ("display", "block"),
+        ("font-family", "monospace"),
+        ("width", "2rex"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    );
+    let laid = layout(&root, &font_set, &ConstraintSpace::horizontal(500.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "root 2rex width",
+        laid.fragment_tree.root.rect.width,
+        2.0 * ex,
+    )?;
+    let child = &laid.fragment_tree.root.children[0];
+    near("child 2rex width", child.rect.width, 2.0 * ex)?;
+    Ok(())
+}

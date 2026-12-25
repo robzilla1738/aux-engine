@@ -22,6 +22,39 @@ use crate::cache::LayoutCache;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, FloatSide};
 
+/// The root element's font metrics in CSS pixels, measured once at the root
+/// and shared by every descendant that resolves `rex`, `rcap`, `rch`, or `ric`.
+///
+/// Spec: CSS Values 4 §6.1.1.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct RootMetrics {
+    pub x_height: Option<f64>,
+    pub cap_height: Option<f64>,
+    pub ch_advance: Option<f64>,
+    pub ic_advance: Option<f64>,
+}
+
+impl RootMetrics {
+    fn measure(fonts: &ae_text::FontSet, query: &FontQuery, size: f64) -> Self {
+        Self {
+            x_height: fonts.font_unit_px(query, size, AdjustMetric::ExHeight),
+            cap_height: fonts.font_unit_px(query, size, AdjustMetric::CapHeight),
+            ch_advance: fonts.font_unit_px(query, size, AdjustMetric::ChWidth),
+            ic_advance: fonts.font_unit_px(query, size, AdjustMetric::IcWidth),
+        }
+    }
+
+    pub(crate) fn bits(self) -> [u64; 4] {
+        let bit = |value: Option<f64>| value.map_or(0, f64::to_bits);
+        [
+            bit(self.x_height),
+            bit(self.cap_height),
+            bit(self.ch_advance),
+            bit(self.ic_advance),
+        ]
+    }
+}
+
 /// Parent font and containing-block direction facts needed by children.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Inherited {
@@ -30,6 +63,7 @@ pub(crate) struct Inherited {
     pub root_font_size: f64,
     pub is_root: bool,
     pub direction: BaseDirection,
+    pub root_metrics: Option<RootMetrics>,
 }
 
 impl Inherited {
@@ -40,6 +74,7 @@ impl Inherited {
             root_font_size: 16.0,
             is_root: true,
             direction: BaseDirection::Ltr,
+            root_metrics: None,
         }
     }
 
@@ -50,6 +85,7 @@ impl Inherited {
             root_font_size: 16.0,
             is_root: false,
             direction: BaseDirection::Ltr,
+            root_metrics: None,
         }
     }
 
@@ -64,6 +100,7 @@ impl Inherited {
             },
             is_root: false,
             direction: style.direction,
+            root_metrics: style.root_metrics.or(self.root_metrics),
         }
     }
 }
@@ -350,6 +387,7 @@ pub(crate) struct UsedStyle {
     pub features: BTreeMap<[u8; 4], u32>,
     pub font_size: f64,
     pub root_font_size: f64,
+    pub root_metrics: Option<RootMetrics>,
     pub line_height: Option<f64>,
     pub white_space: WhiteSpace,
     pub word_break: WordBreak,
@@ -519,6 +557,11 @@ pub(crate) fn resolve_with_fonts(
         style.root_font_size_px.unwrap_or(inherited.root_font_size)
     };
     let font = resolve_font_query(style, inherited, font_size)?;
+    let root_metrics = if inherited.is_root {
+        fonts.map(|fonts| RootMetrics::measure(fonts, &font, font_size))
+    } else {
+        inherited.root_metrics
+    };
     let zero_len = || LengthPercentage::Length(0.0, LengthUnit::Px);
     let mut used = UsedStyle {
         display: or_fallback_with(display_of(style), || Display::Block)?,
@@ -599,9 +642,10 @@ pub(crate) fn resolve_with_fonts(
         features: or_fallback_with(crate::font_tuning::features(style), BTreeMap::new)?,
         font_size,
         root_font_size,
+        root_metrics,
     };
     if let Some(fonts) = fonts {
-        absolutize_used_font_units(&mut used, fonts);
+        absolutize_used_font_units(&mut used, fonts, root_metrics);
     }
     Ok(used)
 }
@@ -610,14 +654,46 @@ pub(crate) fn resolve_with_fonts(
 /// of the font in use (CSS Values 4 §6.1.1). Fonts are measured only for the
 /// lengths that hold such a unit; a unit no face can measure keeps its
 /// fallback ratio.
-fn absolutize_used_font_units(used: &mut UsedStyle, fonts: &ae_text::FontSet) {
-    let (query, font_size) = (&used.font, used.font_size);
+fn absolutize_used_font_units(
+    used: &mut UsedStyle,
+    fonts: &ae_text::FontSet,
+    root_metrics: Option<RootMetrics>,
+) {
+    let (query, font_size, root_font_size) = (&used.font, used.font_size, used.root_font_size);
     let px_per = |unit: LengthUnit| {
         let metric = match unit {
             LengthUnit::Ex => AdjustMetric::ExHeight,
             LengthUnit::Cap => AdjustMetric::CapHeight,
             LengthUnit::Ch => AdjustMetric::ChWidth,
             LengthUnit::Ic => AdjustMetric::IcWidth,
+            LengthUnit::Rex => {
+                return Some(
+                    root_metrics
+                        .and_then(|metrics| metrics.x_height)
+                        .unwrap_or(root_font_size * 0.5),
+                );
+            }
+            LengthUnit::Rcap => {
+                return Some(
+                    root_metrics
+                        .and_then(|metrics| metrics.cap_height)
+                        .unwrap_or(root_font_size * 0.7),
+                );
+            }
+            LengthUnit::Rch => {
+                return Some(
+                    root_metrics
+                        .and_then(|metrics| metrics.ch_advance)
+                        .unwrap_or(root_font_size * 0.5),
+                );
+            }
+            LengthUnit::Ric => {
+                return Some(
+                    root_metrics
+                        .and_then(|metrics| metrics.ic_advance)
+                        .unwrap_or(root_font_size),
+                );
+            }
             _ => return None,
         };
         fonts.font_unit_px(query, font_size, metric)

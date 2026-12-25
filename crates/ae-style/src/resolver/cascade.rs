@@ -948,6 +948,50 @@ impl StyleResolver {
         Arc::new(style)
     }
 
+    /// Computes the element's `math-depth` integer from its cascaded value and
+    /// its parent's computed depth.
+    ///
+    /// Spec: MathML Core §2.1.1 (`math-depth`): `auto-add` adds one when the
+    /// element's computed `math-style` is `compact`; `add(<integer>)` adds its
+    /// argument; a plain integer is absolute. The computed value is inherited.
+    fn resolve_math_depth(
+        style: &mut ComputedStyle,
+        parent_style: Option<&Arc<ComputedStyle>>,
+    ) -> i64 {
+        use crate::computed::PropertyValue;
+        let computed_depth = |s: &ComputedStyle| match s.get("math-depth") {
+            Some(PropertyValue::Number(n)) if n.is_finite() => Some(n.round() as i64),
+            _ => None,
+        };
+        let parent_depth = parent_style.and_then(|p| computed_depth(p)).unwrap_or(0);
+        let depth = match style.properties.get("math-depth").cloned() {
+            Some(PropertyValue::Number(n)) if n.is_finite() => n.round() as i64,
+            Some(PropertyValue::Keyword(keyword)) if keyword == "auto-add" => {
+                let compact = matches!(
+                    style.properties.get("math-style"),
+                    Some(PropertyValue::Keyword(style_math)) if style_math == "compact"
+                );
+                parent_depth.saturating_add(i64::from(compact))
+            }
+            Some(PropertyValue::Tokens(tokens)) => match tokens.as_slice() {
+                [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("add") => {
+                    match crate::computed::math_depth_integer_argument(value) {
+                        Some(delta) => parent_depth.saturating_add(delta),
+                        None => parent_depth,
+                    }
+                }
+                _ => parent_depth,
+            },
+            _ => parent_depth,
+        };
+        if let Some(math_depth_id) = property_id("math-depth") {
+            style
+                .properties
+                .insert_id(math_depth_id, PropertyValue::Number(depth as f64));
+        }
+        depth
+    }
+
     /// Spec: CSS Fonts 4 §5 and CSS Values 4 §5.1.2, §6.1.1. Relative and
     /// viewport-percentage font sizes compute once before inheritance. On the
     /// root, rem and rlh refer to initial metrics to avoid a circular dependency.
@@ -958,6 +1002,13 @@ impl StyleResolver {
     ) {
         use crate::computed::PropertyValue;
         use ae_css::values::{LengthPercentage, LengthUnit};
+        let depth = Self::resolve_math_depth(style, parent_style);
+        let parent_depth = parent_style
+            .and_then(|parent| match parent.get("math-depth") {
+                Some(PropertyValue::Number(n)) if n.is_finite() => Some(n.round() as i64),
+                _ => None,
+            })
+            .unwrap_or(0);
         let parent_px = parent_style
             .and_then(|parent| parent.font_size_px())
             .unwrap_or(16.0);
@@ -974,6 +1025,7 @@ impl StyleResolver {
             Some(PropertyValue::LengthPercentage(length)) => match length {
                 LengthPercentage::Length(value, unit)
                     if unit.is_element_font_relative()
+                        || unit.is_root_font_relative()
                         || unit.is_viewport_relative()
                         || *unit == LengthUnit::Rlh
                         || (*unit == LengthUnit::Rem && parent_style.is_none()) =>
@@ -985,6 +1037,16 @@ impl StyleResolver {
             },
             Some(PropertyValue::Keyword(keyword)) if keyword == "smaller" => Some(parent_px / 1.2),
             Some(PropertyValue::Keyword(keyword)) if keyword == "larger" => Some(parent_px * 1.2),
+            // Spec: MathML Core §2.1.1 and §3 — `font-size: math` scales the
+            // parent's used size by the script script-level factor for each
+            // step between the parent's depth and this element's. Faces without
+            // a `MATH` table use the default factor 0.71 per step.
+            Some(PropertyValue::Keyword(keyword)) if keyword == "math" => {
+                let delta = depth.saturating_sub(parent_depth).clamp(-1000, 1000);
+                let factor = 0.71_f64.powi(i32::try_from(delta).unwrap_or(0));
+                let size = parent_px * factor;
+                size.is_finite().then_some(size.max(0.0))
+            }
             _ => None,
         };
         if let Some(px) = resolved

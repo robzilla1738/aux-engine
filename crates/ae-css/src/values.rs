@@ -46,6 +46,14 @@ pub enum LengthUnit {
     Cap,
     /// Ideographic advance measure (`ic`).
     Ic,
+    /// x-height of the root element's font (`rex`).
+    Rex,
+    /// Cap height of the root element's font (`rcap`).
+    Rcap,
+    /// Advance measure of the root element's font zero glyph (`rch`).
+    Rch,
+    /// Ideographic advance measure of the root element's font (`ric`).
+    Ric,
     /// Line height of element (`lh`).
     Lh,
     /// Line height of root element (`rlh`).
@@ -110,6 +118,10 @@ impl LengthUnit {
             "ch" => Some(Self::Ch),
             "cap" => Some(Self::Cap),
             "ic" => Some(Self::Ic),
+            "rex" => Some(Self::Rex),
+            "rcap" => Some(Self::Rcap),
+            "rch" => Some(Self::Rch),
+            "ric" => Some(Self::Ric),
             "lh" => Some(Self::Lh),
             "rlh" => Some(Self::Rlh),
             "vw" => Some(Self::Vw),
@@ -151,6 +163,10 @@ impl LengthUnit {
             Self::Ch => "ch",
             Self::Cap => "cap",
             Self::Ic => "ic",
+            Self::Rex => "rex",
+            Self::Rcap => "rcap",
+            Self::Rch => "rch",
+            Self::Ric => "ric",
             Self::Lh => "lh",
             Self::Rlh => "rlh",
             Self::Vw => "vw",
@@ -204,6 +220,9 @@ impl LengthUnit {
             Self::Rem => value * ctx.root_font_size,
             Self::Ex | Self::Ch => value * (ctx.font_size * 0.5),
             Self::Cap => value * (ctx.font_size * 0.7),
+            Self::Rex | Self::Rch => value * (ctx.root_font_size * 0.5),
+            Self::Rcap => value * (ctx.root_font_size * 0.7),
+            Self::Ric => value * ctx.root_font_size,
             Self::Lh => value * ctx.line_height,
             Self::Rlh => value * ctx.root_line_height,
             Self::Vw => value * (ctx.viewport_width / 100.0),
@@ -277,7 +296,26 @@ impl LengthUnit {
     /// (CSS Values 4 §6.1.1).
     #[must_use]
     pub const fn is_font_metric(self) -> bool {
-        matches!(self, Self::Ex | Self::Cap | Self::Ch | Self::Ic)
+        matches!(
+            self,
+            Self::Ex
+                | Self::Cap
+                | Self::Ch
+                | Self::Ic
+                | Self::Rex
+                | Self::Rcap
+                | Self::Rch
+                | Self::Ric
+        )
+    }
+
+    /// Returns `true` for root font-relative metric units (`rex`, `rcap`,
+    /// `rch`, `ric`) that measure the root element's font.
+    ///
+    /// Spec: CSS Values 4 §6.1.1.
+    #[must_use]
+    pub const fn is_root_font_relative(self) -> bool {
+        matches!(self, Self::Rex | Self::Rcap | Self::Rch | Self::Ric)
     }
 
     /// Returns `true` if this is a viewport-percentage length unit (CSS Values 4 §5.1.2).

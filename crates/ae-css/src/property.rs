@@ -1163,6 +1163,7 @@ fn token_is_independent(token: &Token) -> bool {
 fn is_relative_length_unit(unit: &str) -> bool {
     LengthUnit::from_ident(unit).is_some_and(|length_unit| {
         length_unit.is_element_font_relative()
+            || length_unit.is_root_font_relative()
             || matches!(
                 length_unit,
                 LengthUnit::Rem

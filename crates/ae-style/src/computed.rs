@@ -1008,7 +1008,7 @@ pub fn is_inherited_property(name: &str) -> bool {
 /// Spec: CSS Cascade Level 4 §6.2.
 #[must_use]
 pub fn initial_value(name: &str) -> Option<PropertyValue> {
-    if name == "reading-order" {
+    if matches!(name, "reading-order" | "math-depth") {
         return Some(PropertyValue::Number(0.0));
     }
     let keyword = match name {
@@ -1023,6 +1023,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "z-index" => "auto",
         "font-style" | "font-stretch" => "normal",
         "font-weight" => "normal",
+        "math-style" => "normal",
         "line-height" => "normal",
         "text-align" => "start",
         "text-transform" => "none",
@@ -1276,9 +1277,13 @@ impl ComputedStyle {
             None => Some(16.0),
             Some(PropertyValue::Keyword(keyword)) => absolute_font_size(keyword),
             Some(PropertyValue::LengthPercentage(LengthPercentage::Length(value, unit))) => {
+                let root = self.root_font_size_px.unwrap_or(16.0);
                 match unit {
-                    LengthUnit::Rem => Some(value * self.root_font_size_px.unwrap_or(16.0)),
+                    LengthUnit::Rem => Some(value * root),
                     LengthUnit::Rlh => Some(value * self.root_line_height_px.unwrap_or(19.2)),
+                    LengthUnit::Rex | LengthUnit::Rch => Some(value * root * 0.5),
+                    LengthUnit::Rcap => Some(value * root * 0.7),
+                    LengthUnit::Ric => Some(value * root),
                     unit => unit.to_px_absolute(*value),
                 }
             }
@@ -2260,6 +2265,81 @@ fn compute_font_size_adjust(trimmed: &[ComponentValue]) -> Option<PropertyValue>
     })
 }
 
+/// Resolves the `<integer>` argument of `math-depth`'s `add()` or a numeric
+/// math function to a whole number. A plain fraction is invalid; a `calc()`
+/// result rounds to the nearest integer, ties toward positive infinity.
+///
+/// Spec: MathML Core §2.1.1 and CSS Values 4 §10.7.
+pub(crate) fn math_depth_integer_argument(values: &[ComponentValue]) -> Option<i64> {
+    let trimmed = trim_whitespace_slice(values);
+    match trimmed {
+        [
+            ComponentValue::PreservedToken(Token::Number {
+                int_value: Some(_),
+                value,
+                ..
+            }),
+        ] => {
+            if value.is_finite()
+                && value.fract() == 0.0
+                && *value >= i64::MIN as f64
+                && *value <= i64::MAX as f64
+            {
+                Some(*value as i64)
+            } else {
+                None
+            }
+        }
+        [ComponentValue::Function { .. }] => {
+            let (number, is_percentage) = resolve_math_number_or_percentage(trimmed)?;
+            if is_percentage || !number.is_finite() {
+                return None;
+            }
+            let rounded = (number + 0.5).floor();
+            (rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64).then_some(rounded as i64)
+        }
+        _ => None,
+    }
+}
+
+/// Computes `math-depth` to its specified form: `auto-add`, an integer, or
+/// `add(<integer>)` kept as canonical tokens for the resolver to add to the
+/// parent's computed depth.
+fn compute_math_depth_value(trimmed: &[ComponentValue]) -> PropertyValue {
+    match trimmed {
+        [ComponentValue::PreservedToken(Token::Ident(ident))]
+            if ident.eq_ignore_ascii_case("auto-add") =>
+        {
+            PropertyValue::Keyword("auto-add".to_owned())
+        }
+        [
+            ComponentValue::PreservedToken(Token::Number {
+                int_value: Some(_), ..
+            }),
+        ] => match math_depth_integer_argument(trimmed) {
+            Some(value) => PropertyValue::Number(value as f64),
+            None => PropertyValue::Tokens(trimmed.to_vec()),
+        },
+        [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("add") => {
+            match math_depth_integer_argument(value) {
+                Some(integer) => PropertyValue::Tokens(vec![ComponentValue::Function {
+                    name: "add".to_owned(),
+                    value: vec![ComponentValue::PreservedToken(Token::Number {
+                        value: integer as f64,
+                        int_value: Some(integer),
+                        has_sign: integer < 0,
+                    })],
+                }]),
+                None => PropertyValue::Tokens(trimmed.to_vec()),
+            }
+        }
+        _ => match math_depth_integer_argument(trimmed) {
+            Some(integer) => PropertyValue::Number(integer as f64),
+            None => PropertyValue::Tokens(trimmed.to_vec()),
+        },
+    }
+}
+
 /// Resolves a single post-substitution token stream into a typed computed value.
 ///
 /// Spec: CSS Cascade Level 4 §5 and individual property grammars.
@@ -2281,6 +2361,9 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
         && let [ComponentValue::PreservedToken(Token::Ident(ident))] = trimmed
     {
         return PropertyValue::Keyword(crate::marker_counter::canonical_name(ident));
+    }
+    if name == "math-depth" {
+        return compute_math_depth_value(trimmed);
     }
     if let Some(value) = compute_math_numeric_value(name, trimmed) {
         return value;

@@ -236,6 +236,30 @@ fn is_resolvable_integer_calc(values: &[ComponentValue]) -> bool {
                 .is_ok_and(|expr| expr.resolve_number().is_some())
     )
 }
+/// Validates `math-depth: auto-add | add(<integer>) | <integer>`.
+///
+/// Spec: MathML Core §2.1.1 (`math-depth`). `calc()` and other numeric math
+/// functions are valid when they resolve to a number without a percentage.
+fn validate_math_depth(values: &[ComponentValue]) -> bool {
+    let trimmed = trim_whitespace_slice(values);
+    match trimmed {
+        [ComponentValue::PreservedToken(Token::Ident(ident))] => {
+            ident.eq_ignore_ascii_case("auto-add")
+        }
+        [
+            ComponentValue::PreservedToken(Token::Number {
+                int_value: Some(_), ..
+            }),
+        ] => true,
+        [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("add") => {
+            crate::computed::math_depth_integer_argument(value).is_some()
+        }
+        [ComponentValue::Function { .. }] => {
+            crate::computed::math_depth_integer_argument(trimmed).is_some()
+        }
+        _ => false,
+    }
+}
 
 /// Spec: SVG 2 §§13.2, 14.2. Keep resource URLs for tree-scoped resolution.
 fn is_svg_fill(values: &[ComponentValue]) -> bool {
@@ -380,6 +404,7 @@ const FONT_SIZE_KEYWORDS: &[&str] = &[
     "xxx-large",
     "smaller",
     "larger",
+    "math",
 ];
 
 /// Looks up the grammar for a standard property. `None` means the property is unknown to
@@ -1021,6 +1046,7 @@ pub fn property_has_effect(name: &str) -> bool {
 /// These values have a richer syntax than their generic grammar category.
 fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
     Some(match name {
+        "math-depth" => validate_math_depth(trimmed),
         "list-style-image" => ae_css::property::list_style_image(trimmed, false).is_some(),
         "background-image" if ae_css::property::contains_light_dark_function(trimmed) => {
             ae_css::property::resolve_image_light_dark_list(trimmed, false, true).is_some()

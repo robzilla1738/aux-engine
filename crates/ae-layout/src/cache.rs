@@ -89,6 +89,7 @@ pub(crate) struct InheritedKey {
     font_size_bits: u64,
     font_weight: u16,
     root_font_size_bits: u64,
+    root_metrics_bits: [u64; 4],
     is_root: bool,
     rtl: bool,
 }
@@ -99,6 +100,9 @@ impl From<&Inherited> for InheritedKey {
             font_size_bits: inherited.font_size.to_bits(),
             font_weight: inherited.font_weight,
             root_font_size_bits: inherited.root_font_size.to_bits(),
+            root_metrics_bits: inherited
+                .root_metrics
+                .map_or([0; 4], crate::used::RootMetrics::bits),
             is_root: inherited.is_root,
             rtl: inherited.direction == ae_text::BaseDirection::Rtl,
         }

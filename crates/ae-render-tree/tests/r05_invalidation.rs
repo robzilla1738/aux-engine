@@ -333,6 +333,7 @@ const FUZZ_CSS: &str = r#"
     .gate:has(.flag) .c { border-right-width: 6px; }
     .flex .contents > span { color: rgb(0, 90, 180); }
     :has(> .flag) + .c { border-left-width: 9px; }
+    :has(> .flag) .c { border-left-width: 9px; }
     .gate:has(> .a + .b) .c { outline-width: 2px; }
     .a::before { content: "x"; color: rgb(1, 2, 3); }
     @scope (.gate) to (.limit) {
@@ -822,5 +823,64 @@ fn inserted_list_item_updates_following_ordinates() -> Result<(), DomError> {
     let stats = step_and_compare(&mut doc, &mut map, &sheets, &mut cache, "insert list item")?;
     assert!(!stats.full_rebuild);
     assert!(map.style(inserted).is_some());
+    Ok(())
+}
+
+#[test]
+fn unfiltered_has_anchor_removal_restyles_descendant() -> Result<(), DomError> {
+    let (mut doc, sheets, mut cache, mut map) =
+        new_document_with_skeleton(":has(> .flag) .c { border-left-width: 9px; }")?;
+    let body = doc
+        .first_child(doc.root())?
+        .and_then(|html| doc.last_child(html).ok().flatten());
+    let body = body.ok_or(DomError::InvalidState)?;
+    let wrap = doc.create_element("div")?;
+    doc.append_child(body, wrap)?;
+    let c = doc.create_element("div")?;
+    doc.set_attribute(c, "class", "c")?;
+    doc.append_child(wrap, c)?;
+    let _ = step_and_compare(
+        &mut doc,
+        &mut map,
+        &sheets,
+        &mut cache,
+        "initial unfiltered",
+    )?;
+    let flag = doc.create_element("div")?;
+    doc.set_attribute(flag, "class", "flag")?;
+    doc.append_child(wrap, flag)?;
+    let stats = step_and_compare(
+        &mut doc,
+        &mut map,
+        &sheets,
+        &mut cache,
+        "unfiltered insertion",
+    )?;
+    assert!(!stats.full_rebuild);
+    let width = |map: &StyleMap| {
+        map.style(c)
+            .and_then(|style| style.get("border-left-width"))
+            .map(|value| format!("{value:?}"))
+            .unwrap_or_default()
+    };
+    assert!(
+        width(&map).contains('9'),
+        "descendant gains rule: {}",
+        width(&map)
+    );
+    doc.remove_child(wrap, flag)?;
+    let stats = step_and_compare(
+        &mut doc,
+        &mut map,
+        &sheets,
+        &mut cache,
+        "unfiltered removal",
+    )?;
+    assert!(!stats.full_rebuild);
+    assert!(
+        !width(&map).contains('9'),
+        "plain :has() anchor removal must restyle descendant: {}",
+        width(&map)
+    );
     Ok(())
 }

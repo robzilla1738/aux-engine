@@ -95,8 +95,8 @@ fn live_document_with_transition_declarations_falls_back_to_full_rebuild() -> Te
     let mut doc = Document::new()?;
     doc.set_document_html(
         "<!doctype html><style>\
-         .box { transition: opacity 1s; color: rgb(1, 2, 3); }\
-         .hot { color: rgb(4, 5, 6); }\
+         .box { color: rgb(1, 2, 3); }\
+         .hot { transition: opacity 1s; color: rgb(4, 5, 6); }\
          </style><body><div id='target' class='box'>text</div></body>",
     )?;
     let target = doc

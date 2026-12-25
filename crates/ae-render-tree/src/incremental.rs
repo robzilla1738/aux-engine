@@ -447,7 +447,12 @@ fn can_update_incrementally(
     {
         return false;
     }
-    if !reuse.matches_doc_sheets(sheets, media, options.root_metrics) {
+    if !reuse.matches_doc_sheets(
+        sheets,
+        media,
+        options.root_metrics,
+        options.font_metrics.as_ref(),
+    ) {
         return false;
     }
     if !reuse.matches_doc_scope(
@@ -455,6 +460,7 @@ fn can_update_incrementally(
         media,
         options.animation_time_ms,
         options.root_metrics,
+        options.font_metrics.as_ref(),
     ) && (map.has_active_animations() || map.transitions_active)
     {
         return false;

@@ -67,7 +67,8 @@ pub use marker_animation::{
 };
 pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};
 pub use resolver::{
-    StyleResolver, SupportsEvaluator, supports_condition_text, supports_declaration_text,
+    FontMetricsProvider, StyleResolver, SupportsEvaluator, supports_condition_text,
+    supports_declaration_text,
 };
 pub use rule_tree::{RuleNode, RuleTree};
 pub use scroll_timeline::{

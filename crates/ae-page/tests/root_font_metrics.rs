@@ -136,3 +136,58 @@ fn paint_box_shadow_offset_uses_measured_root_metrics() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn element_and_root_cap_ex_metrics_agree_for_monospace_text() -> TestResult {
+    let resources = PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt/fonts");
+    let mut doc = Document::new()?;
+    doc.set_document_html(
+        r#"<!doctype html><style>
+        @font-face { font-family: Ahem; src: url("Ahem.ttf"); }
+        :root { font-family: Ahem; font-size: 16px; }
+        #rcap { font-family: sans-serif; font-size: 1rcap; }
+        #rex { font-family: sans-serif; font-size: 1rex; }
+        #cap { font-family: sans-serif; font-size: 1cap; }
+        #ex { font-family: sans-serif; font-size: 1ex; }
+        </style><body><div id="rcap">Text.</div><div id="rex">Text.</div>
+        <div id="cap">Text.</div><div id="ex">Text.</div></body>"#,
+    )?;
+    let mut options = RenderOptions::new(800.0);
+    options.document_dir = Some(resources);
+    let mut cache = LiveRenderCache::new();
+    let styles = resolve_live_document_styles(&doc, &options, &mut cache)?;
+    let html = {
+        let mut node = doc.first_child(doc.root())?;
+        while let Some(slot) = node {
+            if doc.node_type(slot)? == 1 {
+                break;
+            }
+            node = doc.next_sibling(slot)?;
+        }
+        node.ok_or("document element missing")?
+    };
+    let metrics = styles
+        .style(html)
+        .and_then(|style| style.root_metrics())
+        .ok_or("root metrics missing")?;
+    near("Ahem rex ratio", metrics.x_height.unwrap_or_default(), 0.8);
+    near(
+        "Ahem rcap ratio",
+        metrics.cap_height.unwrap_or_default(),
+        0.8,
+    );
+    for (id, label) in [
+        ("rcap", "1rcap"),
+        ("rex", "1rex"),
+        ("cap", "1cap"),
+        ("ex", "1ex"),
+    ] {
+        let slot = doc.get_element_by_id(id)?.ok_or("element missing")?;
+        let size = styles
+            .style(slot)
+            .and_then(|style| style.font_size_px())
+            .unwrap_or_default();
+        near(label, size, 12.8);
+    }
+    Ok(())
+}

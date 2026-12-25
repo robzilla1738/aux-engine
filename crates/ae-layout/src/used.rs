@@ -572,19 +572,39 @@ pub fn root_font_metrics(
     if !(font_size.is_finite() && font_size > 0.0) {
         return Some(ae_css::values::RootFontMetrics::default());
     }
-    let query = resolve_font_query(style, &inherited, font_size).ok()?;
+    Some(font_metrics(style, font_size, fonts))
+}
+
+/// Measures font metric ratios of `style`'s first available font at
+/// `font_size` CSS pixels for element-relative units (`ex`, `cap`, `ch`, `ic`).
+///
+/// Spec: CSS Values and Units 4 §6.1.1. Unmeasurable metrics stay `None` so
+/// callers keep the CSS initial fallback ratios.
+#[must_use]
+pub fn font_metrics(
+    style: &ComputedStyle,
+    font_size: f64,
+    fonts: &ae_text::FontSet,
+) -> ae_css::values::RootFontMetrics {
+    if !(font_size.is_finite() && font_size > 0.0) {
+        return ae_css::values::RootFontMetrics::default();
+    }
+    let inherited = Inherited::root();
+    let Ok(query) = resolve_font_query(style, &inherited, font_size) else {
+        return ae_css::values::RootFontMetrics::default();
+    };
     let ratio = |metric| {
         fonts
             .font_unit_px(&query, font_size, metric)
             .filter(|px| px.is_finite() && *px > 0.0)
             .map(|px| px / font_size)
     };
-    Some(ae_css::values::RootFontMetrics {
+    ae_css::values::RootFontMetrics {
         x_height: ratio(AdjustMetric::ExHeight),
         cap_height: ratio(AdjustMetric::CapHeight),
         ch_advance: ratio(AdjustMetric::ChWidth),
         ic_advance: ratio(AdjustMetric::IcWidth),
-    })
+    }
 }
 
 #[allow(clippy::too_many_lines)]

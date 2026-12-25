@@ -17,7 +17,7 @@ use ae_runtime::dom::layout_tree::LayoutArena;
 use ae_runtime::dom::stylesheets::{
     LinkRequest, NoLoader, StylesheetLoader, collect_stylesheets_with_overrides,
 };
-use ae_style::PropertyValue;
+use ae_style::{ComputedStyle, FontMetricsProvider, PropertyValue};
 use ae_text::FontSet;
 
 use crate::frames::{LoadedFrame, insert_connected_frame_intrinsics};
@@ -119,6 +119,8 @@ fn collect_page_sheets<'a, 'b>(
 pub(crate) struct StyleIncrementalCache {
     previous: Option<PreviousStyles>,
     last_stats: Option<IncrementalStyleStats>,
+    font_metric_fonts: Option<Arc<FontSet>>,
+    font_metric_provider: Option<Arc<dyn FontMetricsProvider>>,
 }
 
 #[derive(Debug)]
@@ -135,6 +137,42 @@ impl StyleIncrementalCache {
     pub(crate) fn clear(&mut self) {
         self.previous = None;
         self.last_stats = None;
+        self.font_metric_fonts = None;
+        self.font_metric_provider = None;
+    }
+
+    fn font_metrics_provider(&mut self, fonts: &Arc<FontSet>) -> Arc<dyn FontMetricsProvider> {
+        let same = self
+            .font_metric_fonts
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, fonts));
+        if !same {
+            self.font_metric_fonts = Some(Arc::clone(fonts));
+            self.font_metric_provider = Some(Arc::new(PageFontMetrics {
+                fonts: Arc::clone(fonts),
+            }));
+        }
+        if let Some(provider) = &self.font_metric_provider {
+            Arc::clone(provider)
+        } else {
+            let provider: Arc<dyn FontMetricsProvider> = Arc::new(PageFontMetrics {
+                fonts: Arc::clone(fonts),
+            });
+            self.font_metric_fonts = Some(Arc::clone(fonts));
+            self.font_metric_provider = Some(Arc::clone(&provider));
+            provider
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PageFontMetrics {
+    fonts: Arc<FontSet>,
+}
+
+impl FontMetricsProvider for PageFontMetrics {
+    fn metrics(&self, style: &ComputedStyle, font_size: f64) -> ae_css::values::RootFontMetrics {
+        ae_layout::font_metrics(style, font_size, &self.fonts)
     }
 }
 
@@ -333,6 +371,7 @@ pub(crate) struct Cascade {
     pub(crate) font_faces_installed: usize,
     pub(crate) font_faces_skipped: usize,
     pub(crate) root_metrics: Option<ae_css::values::RootFontMetrics>,
+    pub(crate) font_metrics: Option<Arc<dyn FontMetricsProvider>>,
 }
 
 pub(crate) fn resolve_styles<'a, 'b>(
@@ -384,17 +423,6 @@ pub(crate) fn resolve_styles<'a, 'b>(
     // animations reuse it instead of adding a second timeline that could drift;
     // the offline snapshot then paints the state a browser shows after its
     // frames instead of freezing every animation at the first keyframe.
-    let mut options = ScopedBuildOptions {
-        container_boxes: seeded_container_boxes.clone(),
-        animation_time_ms: document.transition_time_ms(),
-        ..ScopedBuildOptions::default()
-    };
-    // Root-relative units resolve against the root element's first available
-    // font metrics (CSS Values 4 §6.1.1). Resolve the root's own computed style
-    // first, assemble the fonts, measure those metrics, then cascade with them.
-    let root_style =
-        RenderTree::resolve_root_style(document, &sheets, &media, options.clone(), cascades)
-            .map_err(RenderError::Styles)?;
     let charset = DocumentCharset::collect(document, &sheets, &shadow_sheets);
     let (fonts, font_faces_installed, font_faces_skipped) = assemble_fonts(
         base.system_fonts,
@@ -405,6 +433,20 @@ pub(crate) fn resolve_styles<'a, 'b>(
         loader.as_deref(),
         fonts,
     )?;
+    let font_metrics = incremental.font_metrics_provider(&fonts);
+    let mut options = ScopedBuildOptions {
+        container_boxes: seeded_container_boxes.clone(),
+        animation_time_ms: document.transition_time_ms(),
+        font_metrics: Some(Arc::clone(&font_metrics)),
+        ..ScopedBuildOptions::default()
+    };
+    // Root-relative units resolve against the root element's first available
+    // font metrics (CSS Values 4 §6.1.1). Resolve the root's own computed style
+    // first, measure those metrics from the assembled fonts, then cascade with
+    // both root and element font metrics available.
+    let root_style =
+        RenderTree::resolve_root_style(document, &sheets, &media, options.clone(), cascades)
+            .map_err(RenderError::Styles)?;
     let root_metrics = root_style.and_then(|style| ae_layout::root_font_metrics(&style, &fonts));
     options.root_metrics = root_metrics;
     let (mut styles, _stats) = resolve_tree_styles(
@@ -431,6 +473,7 @@ pub(crate) fn resolve_styles<'a, 'b>(
         font_faces_installed,
         font_faces_skipped,
         root_metrics,
+        font_metrics: Some(font_metrics),
     })
 }
 
@@ -748,6 +791,7 @@ fn re_layout_for_container_queries(
         container_boxes,
         animation_time_ms: document.transition_time_ms(),
         root_metrics: cascade.root_metrics,
+        font_metrics: cascade.font_metrics.clone(),
         ..ScopedBuildOptions::default()
     };
     let mut styles = RenderTree::build_scoped_reusing(

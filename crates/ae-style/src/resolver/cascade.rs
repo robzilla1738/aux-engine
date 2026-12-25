@@ -1022,6 +1022,9 @@ impl StyleResolver {
             context.root_font_size = parent.root_font_size_px.unwrap_or(16.0);
             context.root_line_height = parent.root_line_height_px.unwrap_or(19.2);
             context.root_metrics = self.root_metrics.as_deref().copied().unwrap_or_default();
+            if let Some(provider) = self.font_metrics.as_deref() {
+                context.element_metrics = provider.metrics(parent, parent_px);
+            }
         }
         let resolved = match style.properties.get("font-size") {
             Some(PropertyValue::Number(number)) if number.abs() <= f64::EPSILON => Some(0.0),
@@ -1106,6 +1109,7 @@ impl StyleResolver {
             container_height: None,
             is_vertical_writing_mode: false,
             root_metrics: ae_css::values::RootFontMetrics::default(),
+            element_metrics: ae_css::values::RootFontMetrics::default(),
         }
     }
 

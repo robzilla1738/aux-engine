@@ -436,6 +436,18 @@ struct AncestorStyles<'a, E> {
     lookup: &'a dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
 }
 
+/// Source of measured element font metric ratios used by the cascade to
+/// resolve element-relative units (`ex`, `cap`, `ch`, `ic`) in `font-size`
+/// without coupling `ae-style` to a font library.
+pub trait FontMetricsProvider: std::fmt::Debug {
+    /// Measures `style`'s font metric ratios at `font_size` CSS pixels.
+    fn metrics(
+        &self,
+        style: &crate::computed::ComputedStyle,
+        font_size: f64,
+    ) -> ae_css::values::RootFontMetrics;
+}
+
 /// Combined resolver state for a document.
 #[derive(Debug)]
 pub struct StyleResolver {
@@ -475,6 +487,8 @@ pub struct StyleResolver {
     /// Measured root font metric ratios supplied by the embedding cascade
     /// caller for root-relative units (`rex`, `rcap`, `rch`, `ric`).
     root_metrics: Option<Arc<ae_css::values::RootFontMetrics>>,
+    /// Measured element font metrics supplied by the embedding cascade.
+    font_metrics: Option<Arc<dyn FontMetricsProvider>>,
 }
 
 /// Cascades a shared style outlives its last use by. `getComputedStyle` and
@@ -681,6 +695,7 @@ impl StyleResolver {
             animation_time_ms: 0.0,
             pass: 1,
             root_metrics: None,
+            font_metrics: None,
         };
         resolver.rebuild_conditional_state();
         resolver
@@ -723,6 +738,28 @@ impl StyleResolver {
     #[must_use]
     pub fn root_font_metrics(&self) -> Option<ae_css::values::RootFontMetrics> {
         self.root_metrics.as_deref().copied()
+    }
+
+    /// Sets the element font metric provider used for `ex`/`cap`/`ch`/`ic`
+    /// in `font-size`. Changing the provider drops shared styles computed with
+    /// the old metrics.
+    pub fn set_font_metrics_provider(&mut self, provider: Option<Arc<dyn FontMetricsProvider>>) {
+        let unchanged = match (&self.font_metrics, &provider) {
+            (None, None) => true,
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        self.font_metrics = provider;
+        self.sharing_cache.clear();
+    }
+
+    /// Element font metric provider currently supplied to this resolver.
+    #[must_use]
+    pub fn font_metrics_provider(&self) -> Option<&Arc<dyn FontMetricsProvider>> {
+        self.font_metrics.as_ref()
     }
 
     /// Whether a resolver built from `author_sheets` and `media` would resolve

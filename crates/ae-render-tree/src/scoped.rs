@@ -12,7 +12,7 @@ use ae_css::stylesheet::Stylesheet;
 use ae_css::values::RootFontMetrics;
 use ae_dom::{Document, DomError, PartAssignments, SlotAssignments};
 use ae_style::resolver::{PartStyle, SlotStyle};
-use ae_style::{ComputedStyle, StyleResolver};
+use ae_style::{ComputedStyle, FontMetricsProvider, StyleResolver};
 
 use super::element::{DomElement, FactCache};
 use super::{KeptStyles, RenderTree, StyleBuilder, StyleMap};
@@ -51,6 +51,9 @@ pub struct ScopedBuildOptions {
     ///
     /// Spec: CSS Values 4 §6.1.1.
     pub root_metrics: Option<RootFontMetrics>,
+    /// Measured element font metrics for `ex`/`cap`/`ch`/`ic` in cascade
+    /// `font-size`. `None` keeps the CSS initial fallback ratios.
+    pub font_metrics: Option<Arc<dyn FontMetricsProvider>>,
 }
 
 /// Resolvers one page's cascades hand on to the next.
@@ -72,6 +75,17 @@ pub struct CascadeCache {
     last_suppress_visited: bool,
 }
 
+fn same_font_metrics(
+    resolver: Option<&Arc<dyn FontMetricsProvider>>,
+    requested: Option<&Arc<dyn FontMetricsProvider>>,
+) -> bool {
+    match (resolver, requested) {
+        (None, None) => true,
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        _ => false,
+    }
+}
+
 impl CascadeCache {
     pub(crate) const fn has_shadow_roots(&self) -> bool {
         self.has_shadow_roots
@@ -87,6 +101,7 @@ impl CascadeCache {
         media: &MediaEnvironment,
         animation_time_ms: f64,
         root_metrics: Option<RootFontMetrics>,
+        font_metrics: Option<&Arc<dyn FontMetricsProvider>>,
     ) -> bool {
         if !animation_time_ms.is_finite() || animation_time_ms < 0.0 {
             return false;
@@ -98,6 +113,7 @@ impl CascadeCache {
                     .total_cmp(&animation_time_ms)
                     .is_eq()
                 && resolver.root_font_metrics() == root_metrics
+                && same_font_metrics(resolver.font_metrics_provider(), font_metrics)
         })
     }
 
@@ -108,9 +124,12 @@ impl CascadeCache {
         sheets: &[Arc<Stylesheet>],
         media: &MediaEnvironment,
         root_metrics: Option<RootFontMetrics>,
+        font_metrics: Option<&Arc<dyn FontMetricsProvider>>,
     ) -> bool {
         self.scopes.get(&None).is_some_and(|resolver| {
-            resolver.built_from(sheets, media) && resolver.root_font_metrics() == root_metrics
+            resolver.built_from(sheets, media)
+                && resolver.root_font_metrics() == root_metrics
+                && same_font_metrics(resolver.font_metrics_provider(), font_metrics)
         })
     }
 
@@ -140,6 +159,7 @@ impl CascadeCache {
         media: &MediaEnvironment,
         animation_time_ms: f64,
         root_metrics: Option<RootFontMetrics>,
+        font_metrics: Option<Arc<dyn FontMetricsProvider>>,
     ) -> StyleResolver {
         let mut resolver = match self.scopes.remove(&host) {
             Some(kept) if kept.built_from(sheets, media) => kept,
@@ -147,6 +167,7 @@ impl CascadeCache {
         };
         resolver.set_animation_time_ms(animation_time_ms);
         resolver.set_root_font_metrics(root_metrics);
+        resolver.set_font_metrics_provider(font_metrics);
         resolver
     }
 
@@ -224,6 +245,7 @@ impl RenderTree {
             container_boxes,
             animation_time_ms,
             root_metrics,
+            font_metrics,
         } = options;
         let cache = FactCache::with_options(
             SlotAssignments::collect(document, document.root())?,
@@ -235,7 +257,14 @@ impl RenderTree {
         let mut builder = StyleBuilder::default();
         let mut scopes = HashMap::from([(
             None,
-            reuse.take(None, sheets, media, animation_time_ms, root_metrics),
+            reuse.take(
+                None,
+                sheets,
+                media,
+                animation_time_ms,
+                root_metrics,
+                font_metrics.clone(),
+            ),
         )]);
         document.visit_shadow_including_elements(|node, host| {
             let slot = cache.assignments.assigned_slot(node);
@@ -281,8 +310,14 @@ impl RenderTree {
             }
             let inner = document.shadow_root_for_rendering(node)?.map(|_| {
                 let sheets: &[_] = shadow_sheets.get(&node).map_or(&[], Vec::as_slice);
-                let mut tree =
-                    reuse.take(Some(node), sheets, media, animation_time_ms, root_metrics);
+                let mut tree = reuse.take(
+                    Some(node),
+                    sheets,
+                    media,
+                    animation_time_ms,
+                    root_metrics,
+                    font_metrics.clone(),
+                );
                 tree.set_font_scope(format!("__ae_ff_{}_", node.index()));
                 tree.inherit_names_from(&outer);
                 tree
@@ -351,6 +386,7 @@ impl RenderTree {
         let cold = previous.is_none();
         let mut resolver = StyleResolver::with_reuse(sheets, media.clone(), previous);
         resolver.set_animation_time_ms(options.animation_time_ms);
+        resolver.set_font_metrics_provider(options.font_metrics.clone());
         let element = DomElement::new(document, &cache, root_slot);
         let styles =
             resolver.resolve_with_ancestors(&element, None, None, None, &[], &[], &|_| None);

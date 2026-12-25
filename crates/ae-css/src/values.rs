@@ -216,11 +216,13 @@ impl LengthUnit {
             return abs;
         }
         match self {
-            Self::Em | Self::Ic => value * ctx.font_size,
+            Self::Em => value * ctx.font_size,
+            Self::Ic => value * (ctx.font_size * ctx.element_metrics.ic_advance.unwrap_or(1.0)),
             Self::Rem => value * ctx.root_font_size,
             Self::Ric => value * (ctx.root_font_size * ctx.root_metrics.ic_advance.unwrap_or(1.0)),
-            Self::Ex | Self::Ch => value * (ctx.font_size * 0.5),
-            Self::Cap => value * (ctx.font_size * 0.7),
+            Self::Ex => value * (ctx.font_size * ctx.element_metrics.x_height.unwrap_or(0.5)),
+            Self::Ch => value * (ctx.font_size * ctx.element_metrics.ch_advance.unwrap_or(0.5)),
+            Self::Cap => value * (ctx.font_size * ctx.element_metrics.cap_height.unwrap_or(0.7)),
             Self::Rex => value * (ctx.root_font_size * ctx.root_metrics.x_height.unwrap_or(0.5)),
             Self::Rch => value * (ctx.root_font_size * ctx.root_metrics.ch_advance.unwrap_or(0.5)),
             Self::Rcap => value * (ctx.root_font_size * ctx.root_metrics.cap_height.unwrap_or(0.7)),
@@ -587,6 +589,9 @@ pub struct ValueContext {
     pub is_vertical_writing_mode: bool,
     /// Measured metrics of the root element's font for root-relative units.
     pub root_metrics: RootFontMetrics,
+    /// Measured metrics of the current element's font for element-relative
+    /// units (`ex`, `cap`, `ch`, `ic`). `None` fields keep initial fallback ratios.
+    pub element_metrics: RootFontMetrics,
 }
 
 impl Default for ValueContext {
@@ -609,6 +614,7 @@ impl Default for ValueContext {
             container_height: None,
             is_vertical_writing_mode: false,
             root_metrics: RootFontMetrics::default(),
+            element_metrics: RootFontMetrics::default(),
         }
     }
 }

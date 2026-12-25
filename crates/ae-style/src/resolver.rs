@@ -188,6 +188,8 @@ struct CompiledSheet {
     rule_uses_scope: Vec<bool>,
     /// What a mutation can invalidate through this sheet's selectors.
     invalidation: crate::invalidation::InvalidationAnalysis,
+    /// Selector-derived per-key invalidation sets for incremental restyle.
+    invalidation_map: Arc<crate::invalidation::InvalidationMap>,
     /// `PSEUDO_*` bits this sheet selects.
     pseudo_flags: u8,
 }
@@ -410,6 +412,7 @@ fn compile_sheet(sheet: Arc<Stylesheet>) -> CompiledSheet {
         .collect();
     CompiledSheet {
         invalidation: crate::invalidation::analyze_stylesheet(&sheet),
+        invalidation_map: Arc::new(crate::invalidation::InvalidationMap::build(&sheet)),
         pseudo_flags,
         sheet,
         index,
@@ -445,6 +448,9 @@ pub struct StyleResolver {
     rule_tree: RuleTree,
     sharing_cache: HashMap<ShareKey, Vec<SharedStyle>>,
     invalidation: crate::invalidation::InvalidationAnalysis,
+    invalidation_map: crate::invalidation::InvalidationMap,
+    /// Number of element style resolutions executed on this resolver.
+    restyle_count: u64,
     /// Registered custom properties from `@property` rules across all sheets.
     property_registry: HashMap<String, RegisteredProperty>,
     /// Bitmask of tree/typographic pseudo-elements present in registered sheets.
@@ -639,6 +645,10 @@ impl StyleResolver {
             crate::invalidation::InvalidationAnalysis::default(),
             crate::invalidation::InvalidationAnalysis::union,
         );
+        let mut invalidation_map = crate::invalidation::InvalidationMap::default();
+        for entry in &indices {
+            invalidation_map.union(&entry.invalidation_map);
+        }
         let pseudo_flags = indices
             .iter()
             .fold(0_u8, |flags, entry| flags | entry.pseudo_flags);
@@ -659,6 +669,8 @@ impl StyleResolver {
             rule_tree: RuleTree::new(),
             sharing_cache: HashMap::new(),
             invalidation,
+            invalidation_map,
+            restyle_count: 0,
             property_registry: HashMap::new(),
             pseudo_flags,
             pseudo_keys,
@@ -748,6 +760,7 @@ impl StyleResolver {
         let compiled = Arc::new(compile_sheet(sheet));
         self.pseudo_flags |= compiled.pseudo_flags;
         self.invalidation = self.invalidation.union(compiled.invalidation);
+        self.invalidation_map.union(&compiled.invalidation_map);
         self.indices
             .push(SheetIndex::new(compiled, CascadeOrigin::User, sheet_ord));
         self.rebuild_conditional_state();
@@ -814,6 +827,23 @@ impl StyleResolver {
     #[must_use]
     pub fn invalidation_analysis(&self) -> crate::invalidation::InvalidationAnalysis {
         self.invalidation
+    }
+
+    /// Selector-derived per-key invalidation sets across all registered sheets.
+    #[must_use]
+    pub fn invalidation_map(&self) -> &crate::invalidation::InvalidationMap {
+        &self.invalidation_map
+    }
+
+    /// Total number of element cascades executed via [`Self::resolve_with_ancestors`].
+    #[must_use]
+    pub fn restyle_count(&self) -> u64 {
+        self.restyle_count
+    }
+
+    /// Resets [`Self::restyle_count`] to zero before an incremental pass.
+    pub fn reset_restyle_count(&mut self) {
+        self.restyle_count = 0;
     }
 
     /// Invalidation directions for a mutation of `element`.
@@ -888,6 +918,7 @@ impl StyleResolver {
         parts: &[PartStyle<'_, E>],
         lookup: &dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
     ) -> ElementStyles {
+        self.restyle_count = self.restyle_count.saturating_add(1);
         let element_bloom = StyleBloom::from_bits(element.ancestor_bloom_bits());
         let style = self.resolve_at_with_bloom(
             element,

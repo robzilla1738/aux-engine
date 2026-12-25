@@ -52,7 +52,11 @@ pub use generated_properties::{
     AnimationKind, GeneratedGrammar, InvalidationClass, PROPERTY_SPECS, PropertyId, PropertySpec,
     lookup_property_by_camel_case, lookup_property_spec, property_spec_by_id,
 };
-pub use invalidation::{InvalidationAnalysis, InvalidationKind, analyze_stylesheet};
+pub use invalidation::{
+    DescendantSet, FilterKey, HasInvalidationEdge, InvalidationAnalysis, InvalidationKind,
+    InvalidationMap, InvalidationSet, PrevSiblingScope, StateKey, StructuralInvalidation, UpScope,
+    analyze_stylesheet, attr_pseudo_states,
+};
 pub use logical::{
     Flow, LogicalAxis, LogicalBoxStyle, LogicalEdge, LogicalLonghand, PhysicalLonghand, SizeBound,
     physical_longhands,

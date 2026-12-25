@@ -60,9 +60,56 @@ pub struct CascadeCache {
     scopes: HashMap<Option<NodeSlot>, StyleResolver>,
     /// What finishing the last cascade kept.
     finished: KeptStyles,
+    /// Whether the last full cascade saw any shadow roots.
+    has_shadow_roots: bool,
+    /// Whether the last full cascade suppressed `:visited`.
+    last_suppress_visited: bool,
 }
 
 impl CascadeCache {
+    pub(crate) const fn has_shadow_roots(&self) -> bool {
+        self.has_shadow_roots
+    }
+
+    pub(crate) const fn last_suppress_visited(&self) -> bool {
+        self.last_suppress_visited
+    }
+
+    pub(crate) fn matches_doc_scope(
+        &self,
+        sheets: &[Arc<Stylesheet>],
+        media: &MediaEnvironment,
+        animation_time_ms: f64,
+    ) -> bool {
+        let clamped = if animation_time_ms.is_finite() {
+            animation_time_ms.max(0.0)
+        } else {
+            return false;
+        };
+        self.scopes.get(&None).is_some_and(|resolver| {
+            resolver.built_from(sheets, media)
+                && resolver.animation_time_ms().total_cmp(&clamped).is_eq()
+        })
+    }
+
+    pub(crate) fn take_matching(
+        &mut self,
+        host: Option<NodeSlot>,
+        sheets: &[Arc<Stylesheet>],
+        media: &MediaEnvironment,
+    ) -> Option<StyleResolver> {
+        let matches = self
+            .scopes
+            .get(&host)
+            .is_some_and(|resolver| resolver.built_from(sheets, media));
+        matches.then(|| self.scopes.remove(&host)).flatten()
+    }
+
+    pub(crate) fn restore(&mut self, host: Option<NodeSlot>, mut resolver: StyleResolver) {
+        resolver.finish_pass();
+        self.scopes.insert(host, resolver);
+    }
+
     /// Takes the resolver kept for `host`, or builds one, for this cascade.
     fn take(
         &mut self,
@@ -231,7 +278,10 @@ impl RenderTree {
             }
             Ok(())
         })?;
+        let has_shadow_roots = !shadow_sheets.is_empty() || scopes.len() > 1;
         reuse.keep(scopes);
+        reuse.has_shadow_roots = has_shadow_roots;
+        reuse.last_suppress_visited = suppress_visited;
         builder.map.assignments = cache.assignments.into_assigned_nodes();
         Ok(builder.finish(document, &mut reuse.finished))
     }

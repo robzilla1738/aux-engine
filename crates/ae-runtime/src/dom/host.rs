@@ -602,6 +602,7 @@ impl RuntimeDomHost {
             && let Some(old_css_text) = shared.cssom_sheet_overrides.remove(&(index, slot))
             && index == 0
         {
+            shared.sync_deltas();
             shared.record_delta(ae_dom::DomDelta::StyleSheetChanged {
                 owner: slot,
                 old_css_text: Some(old_css_text),

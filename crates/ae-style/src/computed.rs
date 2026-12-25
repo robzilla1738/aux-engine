@@ -596,6 +596,18 @@ impl PropertyMap {
         }
     }
 
+    /// Returns whether all inherited property groups match (using `O(1)` `Arc::ptr_eq` first).
+    #[inline]
+    #[must_use]
+    pub fn inherited_groups_eq(&self, other: &Self) -> bool {
+        StyleGroupKind::INHERITED.iter().all(|kind| {
+            let idx = kind.index();
+            let lhs = &self.groups[idx];
+            let rhs = &other.groups[idx];
+            Arc::ptr_eq(lhs, rhs) || *lhs == *rhs
+        })
+    }
+
     /// Raw `Arc` target addresses of each group (for sharing/deduplication telemetry).
     #[must_use]
     pub fn group_ptrs(&self) -> [usize; StyleGroupKind::COUNT] {

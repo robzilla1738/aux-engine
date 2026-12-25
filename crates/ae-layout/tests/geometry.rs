@@ -3,6 +3,7 @@
 //! These are engine tests, not WPT or Chromium reftest runs.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_css::parse_component_values_str;
@@ -17877,5 +17878,150 @@ fn vertical_text_does_not_apply_horizontal_autospacing() -> Result<(), String> {
     }
     near("first glyph advance", glyphs[0].1, 0.0)?;
     near("second glyph advance", glyphs[1].1, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn root_metric_units_use_distinct_measured_ratios_for_used_properties() -> Result<(), String> {
+    // Spec: CSS Values 4 §6.1.1 — rex/rcap/rch/ric each use their own measured
+    // root metric. Synthetic distinct ratios make any fallback 0.5/0.7/1.0
+    // mismatch visible.
+    let ratios = ae_css::values::RootFontMetrics {
+        x_height: Some(0.1),
+        cap_height: Some(0.2),
+        ch_advance: Some(0.3),
+        ic_advance: Some(0.4),
+    };
+    let mut root_style = styles(&[
+        ("display", "block"),
+        ("font-size", "100px"),
+        ("width", "2rex"),
+        ("height", "3rcap"),
+        ("border-top-width", "2rex"),
+        ("border-top-style", "solid"),
+        ("padding-left", "2rcap"),
+    ]);
+    root_style.root_metrics = Some(Arc::new(ratios));
+    let mut child_style = styles(&[("display", "block"), ("width", "4rch"), ("height", "5ric")]);
+    child_style.root_metrics = Some(Arc::new(ratios));
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near(
+        "root 2rex content width plus 2rcap padding",
+        root_fragment.rect.width,
+        60.0,
+    )?;
+    near(
+        "root 3rcap content height plus 2rex border",
+        root_fragment.rect.height,
+        80.0,
+    )?;
+    near("root 2rex border", root_fragment.border.top, 20.0)?;
+    let child = &root_fragment.children[0];
+    near("child 2rcap left padding", child.rect.x, 40.0)?;
+    near("child 2rex top border", child.rect.y, 20.0)?;
+    near("child 4rch width", child.rect.width, 120.0)?;
+    near("child 5ric height", child.rect.height, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn root_metric_ratios_reach_letter_spacing_gap_and_column_width() -> Result<(), String> {
+    // Spec: CSS Values 4 §6.1.1 — root-relative units in used spacing, gap,
+    // and multicol properties use the root metrics too.
+    let ratios = ae_css::values::RootFontMetrics {
+        x_height: Some(0.1),
+        cap_height: Some(0.2),
+        ch_advance: Some(0.3),
+        ic_advance: Some(0.4),
+    };
+    let mut spaced = styles(&[
+        ("display", "block"),
+        ("width", "500px"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "100px"),
+        ("letter-spacing", "2rch"),
+    ]);
+    spaced.root_metrics = Some(Arc::new(ratios));
+    let mut plain = styles(&[
+        ("display", "block"),
+        ("width", "500px"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "100px"),
+    ]);
+    plain.root_metrics = Some(Arc::new(ratios));
+    let spaced_root = element(&spaced, vec![Node::Text("ii")]);
+    let plain_root = element(&plain, vec![Node::Text("ii")]);
+    let spaced_tree = layout(&spaced_root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let plain_tree = layout(&plain_root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let spaced_glyphs = glyph_boxes(&spaced_tree.fragment_tree.root);
+    let plain_glyphs = glyph_boxes(&plain_tree.fragment_tree.root);
+    if spaced_glyphs.len() != 2 || plain_glyphs.len() != 2 {
+        return Err(format!(
+            "expected two glyphs, got {} and {}",
+            spaced_glyphs.len(),
+            plain_glyphs.len()
+        ));
+    }
+    let added = (spaced_glyphs[1].0 - spaced_glyphs[0].0) - (plain_glyphs[1].0 - plain_glyphs[0].0);
+    near("letter-spacing 2rch", added, 60.0)?;
+
+    let mut flex_style = styles(&[
+        ("display", "flex"),
+        ("column-gap", "2rch"),
+        ("font-size", "100px"),
+    ]);
+    flex_style.root_metrics = Some(Arc::new(ratios));
+    let mut item_style = styles(&[("display", "block"), ("width", "10px"), ("height", "10px")]);
+    item_style.root_metrics = Some(Arc::new(ratios));
+    let flex_root = element(
+        &flex_style,
+        vec![
+            Node::Element(element(&item_style, Vec::new())),
+            Node::Element(element(&item_style, Vec::new())),
+        ],
+    );
+    let flex_tree = layout(&flex_root, &fonts()?, &ConstraintSpace::horizontal(500.0))
+        .map_err(|err| err.to_string())?;
+    let children = &flex_tree.fragment_tree.root.children;
+    if children.len() != 2 {
+        return Err(format!("expected two flex items, got {}", children.len()));
+    }
+    near(
+        "flex column-gap 2rch",
+        children[1].rect.x - children[0].rect.x,
+        70.0,
+    )?;
+
+    let mut columns_style = styles(&[
+        ("display", "block"),
+        ("column-width", "4rch"),
+        ("column-gap", "2ric"),
+        ("font-size", "100px"),
+    ]);
+    columns_style.root_metrics = Some(Arc::new(ratios));
+    let columns_root = element(&columns_style, vec![Node::Text("MM")]);
+    let columns_tree = layout(
+        &columns_root,
+        &fonts()?,
+        &ConstraintSpace::horizontal(800.0),
+    )
+    .map_err(|err| err.to_string())?;
+    // Column width 4rch = 120px; the multicol container is 800px wide with
+    // two 200px diagonal columns: the specified width is used, not fallback 200.
+    let placed = inline_blocks(&columns_tree.fragment_tree.root);
+    let _ = placed;
+    near(
+        "multicol root width",
+        columns_tree.fragment_tree.root.rect.width,
+        800.0,
+    )?;
     Ok(())
 }

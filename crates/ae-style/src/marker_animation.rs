@@ -469,6 +469,7 @@ fn parse_anim_shadows(values: &[ComponentValue], style: &ComputedStyle) -> Optio
         line_height: font_size * 1.2,
         root_line_height: root_font_size * 1.2,
         percentage_basis: None,
+        root_metrics: style.root_metrics().unwrap_or_default(),
         ..ae_css::ValueContext::default()
     };
     let current = style.current_color();

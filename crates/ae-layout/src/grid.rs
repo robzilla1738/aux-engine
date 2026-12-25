@@ -547,7 +547,8 @@ fn gutter_adjust(
     let own = match style.get(name) {
         None => return Ok(0.0),
         Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => return Ok(0.0),
-        Some(PropertyValue::LengthPercentage(length)) => used::resolve_length(
+        Some(PropertyValue::LengthPercentage(length)) => used::resolve_length_for(
+            style,
             length,
             used.font_size,
             used.root_font_size,

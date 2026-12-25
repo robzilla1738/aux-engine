@@ -354,20 +354,62 @@ pub struct Document {
     /// `Some(log)` while recording typed [`crate::DomDelta`] entries for
     /// incremental style, layout, and accessibility consumers; `None` when disabled.
     deltas: Option<Vec<crate::DomDelta>>,
+    /// Bounded, non-draining copy of recorded deltas for live consumers that
+    /// need independent cursors (render style reuse, scroll/layout caches).
+    /// `delta_history_base` is the sequence number of `delta_history[0]`;
+    /// entries always form a contiguous tail of the document's delta sequence.
+    delta_history: Vec<crate::DomDelta>,
+    delta_history_base: u64,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
 }
 
 impl Document {
     /// Enables or disables recording of typed [`crate::DomDelta`] entries.
+    ///
+    /// Disabling discards the bounded render history and advances its sequence
+    /// base so listeners holding an older [`Self::delta_cursor`] fall back to a
+    /// full rebuild instead of observing a gap.
     pub fn set_delta_recording(&mut self, enabled: bool) {
         if enabled {
             if self.deltas.is_none() {
                 self.deltas = Some(Vec::new());
             }
-        } else {
-            self.deltas = None;
+        } else if self.deltas.take().is_some() {
+            let end = self
+                .delta_history_base
+                .saturating_add(u64::try_from(self.delta_history.len()).unwrap_or(u64::MAX));
+            self.delta_history.clear();
+            self.delta_history_base = end.saturating_add(1);
         }
+    }
+
+    /// Cursor marking the end of the currently recorded delta history.
+    ///
+    /// Returns the next sequence number a listener should pass to
+    /// [`Self::deltas_since`], or `None` while delta recording is disabled.
+    #[must_use]
+    pub fn delta_cursor(&self) -> Option<u64> {
+        self.deltas.is_some().then(|| {
+            self.delta_history_base
+                .saturating_add(u64::try_from(self.delta_history.len()).unwrap_or(u64::MAX))
+        })
+    }
+
+    /// Returns the contiguous deltas recorded since `cursor`, or `None` when
+    /// recording is disabled or `cursor` is older than the retained history
+    /// window (the caller must rebuild from the live tree).
+    #[must_use]
+    pub fn deltas_since(&self, cursor: u64) -> Option<&[crate::DomDelta]> {
+        self.deltas.as_ref()?;
+        let end = self
+            .delta_history_base
+            .saturating_add(u64::try_from(self.delta_history.len()).unwrap_or(u64::MAX));
+        if cursor < self.delta_history_base || cursor > end {
+            return None;
+        }
+        let offset = usize::try_from(cursor - self.delta_history_base).ok()?;
+        self.delta_history.get(offset..)
     }
 
     /// Whether typed mutation delta recording is currently enabled.
@@ -395,9 +437,17 @@ impl Document {
 
     /// Appends `delta` when delta recording is active.
     pub(crate) fn record_delta(&mut self, delta: crate::DomDelta) {
-        if let Some(log) = &mut self.deltas {
-            log.push(delta);
+        let Some(log) = &mut self.deltas else {
+            return;
+        };
+        const MAX_RETAINED_DELTAS: usize = 4096;
+        const DROP_BATCH: usize = MAX_RETAINED_DELTAS / 2;
+        if self.delta_history.len() >= MAX_RETAINED_DELTAS {
+            self.delta_history.drain(..DROP_BATCH);
+            self.delta_history_base = self.delta_history_base.saturating_add(DROP_BATCH as u64);
         }
+        self.delta_history.push(delta.clone());
+        log.push(delta);
     }
 
     /// Reconstructs the live [`NodeSlot`] for `index` from the generation column.

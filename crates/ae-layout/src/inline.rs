@@ -45,6 +45,7 @@ use crate::tree::{ElementNode, Node};
 use crate::used::{
     BlockEllipsis, Display, Hyphens, Inherited, InitialLetter, OverflowAxes, OverflowWrap, Role,
     TextAlign, TextWrapStyle, UsedStyle, WhiteSpace, WordBreak, margin_px, resolve, resolve_length,
+    resolve_length_for,
 };
 
 pub(crate) struct InlineItem<'a> {
@@ -1299,7 +1300,8 @@ fn vertical_align(style: &ComputedStyle, used: &UsedStyle) -> Result<VerticalAli
             Ok(VerticalAlign::Raise(line_height * percent / 100.0))
         }
         PropertyValue::LengthPercentage(length) => Ok(VerticalAlign::Raise(
-            resolve_length(
+            resolve_length_for(
+                style,
                 length,
                 used.font_size,
                 used.root_font_size,
@@ -1311,7 +1313,8 @@ fn vertical_align(style: &ComputedStyle, used: &UsedStyle) -> Result<VerticalAli
         // arrives as tokens.
         PropertyValue::Tokens(tokens) => match LengthPercentage::parse(tokens) {
             Ok(length) => Ok(VerticalAlign::Raise(
-                resolve_length(
+                resolve_length_for(
+                    style,
                     &length,
                     used.font_size,
                     used.root_font_size,

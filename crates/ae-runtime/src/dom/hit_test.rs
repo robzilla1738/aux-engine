@@ -790,6 +790,7 @@ fn styles_with_loader_classified(
             // A CSSOM or embedder style read samples CSS animations at the
             // timeline origin; only a host-driven paint advances the clock.
             animation_time_ms: 0.0,
+            ..ScopedBuildOptions::default()
         },
     )
     .map_err(dom_host_error)?;
@@ -814,6 +815,7 @@ fn styles_with_loader_classified(
             suppress_visited,
             container_boxes,
             animation_time_ms: 0.0,
+            ..ScopedBuildOptions::default()
         },
     )
     .map_err(dom_host_error)?;
@@ -1404,6 +1406,7 @@ fn parent_content_width(
         let mut p_ctx = ValueContext::with_viewport(viewport.0, viewport.1);
         p_ctx.root_font_size = root_font_px;
         p_ctx.font_size = p_style.computed_font_size_px(root_font_px, viewport);
+        p_ctx.root_metrics = p_style.root_metrics().unwrap_or_default();
         p_ctx.percentage_basis = Some(viewport.0);
         let pl = resolve_padding_side(p_style, "padding-left", &p_ctx);
         let pr = resolve_padding_side(p_style, "padding-right", &p_ctx);
@@ -1461,6 +1464,7 @@ fn compute_box_metrics(
     let mut ctx = ValueContext::with_viewport(viewport.0, viewport.1);
     ctx.root_font_size = root_font_px;
     ctx.font_size = style.computed_font_size_px(root_font_px, viewport);
+    ctx.root_metrics = style.root_metrics().unwrap_or_default();
     ctx.percentage_basis = Some(basis);
     ctx.is_vertical_writing_mode = vertical_writing_mode;
     let padding_top = resolve_padding_side(style, "padding-top", &ctx);
@@ -1965,6 +1969,7 @@ fn fragment_local_affine(
     let mut ctx = ValueContext::with_viewport(viewport.0, viewport.1);
     ctx.root_font_size = root_font_px;
     ctx.font_size = style.computed_font_size_px(root_font_px, viewport);
+    ctx.root_metrics = style.root_metrics().unwrap_or_default();
     let Some(matrix) = parse_transform_list(tokens, rect, &ctx) else {
         return Affine2D::IDENTITY;
     };

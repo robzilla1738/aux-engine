@@ -129,9 +129,10 @@ pub use crate::load::net_loader::SharedSubresourceCache;
 use crate::frames::{LoadedFrame, rasterize_nested_frames, sync_live_frames};
 use crate::glyph_text::{GlyphText, PaletteRules};
 use crate::layout::{
-    Cascade, PageLayout, layout_page_with_frames, layout_with_clamped_scroll, resolve_styles,
+    Cascade, PageLayout, StyleIncrementalCache, StyleResolveCache, layout_page_with_frames,
+    layout_with_clamped_scroll, resolve_styles,
 };
-use crate::load::{OpenedLoader, open_loader, open_loader_with_profile};
+use crate::load::{OpenedLoader, ParsedSheetCache, open_loader, open_loader_with_profile};
 use crate::paint::{
     FontCache, compute_resource_signature, encode_rgba_png, rasterize_document_image,
     rasterize_document_image_with_glyph_cache,
@@ -738,6 +739,7 @@ impl LiveRenderCache {
             self.caches.adopted_sheets = adopted;
             self.caches.fonts.set = None;
             self.caches.last_styles = None;
+            self.caches.style_incremental.clear();
             self.last_resource_signature = None;
             self.resource_revision = self.resource_revision.wrapping_add(1);
         }
@@ -788,6 +790,7 @@ impl LiveRenderCache {
         }
         self.caches.fonts.timeline.begin_assembly();
         self.caches.fonts.set = None;
+        self.caches.style_incremental.clear();
         self.glyph_text = None;
         self.last_resource_signature = None;
         self.resource_revision = self.resource_revision.wrapping_add(1);
@@ -798,6 +801,15 @@ impl LiveRenderCache {
     #[must_use]
     pub const fn resource_revision(&self) -> u64 {
         self.resource_revision
+    }
+
+    /// Work counters of the most recent style resolution through this cache.
+    ///
+    /// `full_rebuild` distinguishes a full cascade from an incremental update
+    /// reusing the previous [`ae_render_tree::StyleMap`].
+    #[must_use]
+    pub fn last_incremental_style_stats(&self) -> Option<ae_render_tree::IncrementalStyleStats> {
+        self.caches.style_incremental.last_stats()
     }
 
     /// Invalidates ONLY the cached render state affected by a background
@@ -816,6 +828,7 @@ impl LiveRenderCache {
         }
         if font_arrived {
             self.caches.fonts.set = None;
+            self.caches.style_incremental.clear();
             self.glyph_text = None;
         }
         match invalidation {
@@ -826,11 +839,13 @@ impl LiveRenderCache {
             }
             crate::load::progressive::ResourceInvalidation::FontsAndLayout => {
                 self.caches.fonts.set = None;
+                self.caches.style_incremental.clear();
                 self.glyph_text = None;
             }
             crate::load::progressive::ResourceInvalidation::StylesAndLayout => {
                 self.caches.fonts.set = None;
                 self.caches.container_boxes.clear();
+                self.caches.style_incremental.clear();
             }
         }
         self.last_resource_signature = None;
@@ -942,7 +957,13 @@ pub fn resolve_live_document_styles_with_cssom(
         sheet_overrides,
         adopted_sheets,
         &empty_containers,
-        &mut cache.caches.cascades,
+        StyleResolveCache {
+            cascades: &mut cache.caches.cascades,
+            parsed_sheets: &mut cache.caches.parsed_sheets,
+            incremental: &mut cache.caches.style_incremental,
+            fonts: &mut cache.caches.fonts,
+            brokered_fonts: cache.brokered_fonts.as_ref(),
+        },
     )?;
     Ok(cascade.styles)
 }
@@ -1204,6 +1225,10 @@ pub(crate) struct PageRenderCaches {
     pub(crate) container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
     /// Resolvers of the last cascade, which the next one continues from.
     pub(crate) cascades: CascadeCache,
+    /// Parsed author stylesheets reused by identity across collections.
+    pub(crate) parsed_sheets: ParsedSheetCache,
+    /// Previous incremental style map and delta cursor for live mutations.
+    pub(crate) style_incremental: StyleIncrementalCache,
     /// The cascade of the last style read, for a layout that follows it over an
     /// unchanged document.
     pub(crate) last_styles: Option<Cascade>,
@@ -1288,6 +1313,8 @@ impl DocumentView for PageView {
             .caches
             .try_borrow_mut()
             .map_err(|error| DomHostError::Host(error.to_string()))?;
+        let caches = &mut *caches;
+        let brokered_fonts = caches.brokered_fonts.clone();
         resolve_styles(
             document,
             &self.options,
@@ -1295,7 +1322,13 @@ impl DocumentView for PageView {
             sheet_overrides,
             adopted_sheets,
             &HashMap::new(),
-            &mut caches.cascades,
+            StyleResolveCache {
+                cascades: &mut caches.cascades,
+                parsed_sheets: &mut caches.parsed_sheets,
+                incremental: &mut caches.style_incremental,
+                fonts: &mut caches.fonts,
+                brokered_fonts: brokered_fonts.as_ref(),
+            },
         )
         .map(|cascade| {
             let styles = cascade.styles.clone();

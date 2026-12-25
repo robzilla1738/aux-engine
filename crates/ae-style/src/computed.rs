@@ -1278,6 +1278,14 @@ pub struct ComputedStyle {
     pub root_font_size_px: Option<f64>,
     /// Root line height for resolving `rlh` in descendant font sizes (CSS Values 4 §6.1.1).
     pub root_line_height_px: Option<f64>,
+    /// Shared measured root font metric ratios for `rex`, `rcap`, `rch`, and
+    /// `ric` resolved outside the cascade (used/layout/paint values), or
+    /// `None` when the metrics were not measured (initial fallback ratios
+    /// apply). Stored inline as an `Arc` so every computed style shares one
+    /// allocation and the style struct stays within its size budget.
+    ///
+    /// Spec: CSS Values 4 §6.1.1.
+    pub root_metrics: Option<Arc<ae_css::values::RootFontMetrics>>,
     /// Layout viewport width in CSS pixels from the resolving `MediaEnvironment`
     /// (CSS Values 4 §5.1.2). `None` on detached or synthetic styles.
     pub viewport_width: Option<f64>,
@@ -1305,6 +1313,12 @@ fn absolute_font_size(keyword: &str) -> Option<f64> {
 }
 
 impl ComputedStyle {
+    /// Measured root font metric ratios shared by this style, if any.
+    #[must_use]
+    pub fn root_metrics(&self) -> Option<ae_css::values::RootFontMetrics> {
+        self.root_metrics.as_deref().copied()
+    }
+
     /// Resolves the used `font-size` in CSS pixels.
     ///
     /// Spec: CSS Values 4 §6.1.1 (`rem`, `rlh`) and CSS Fonts 4 §5.2. Root-relative
@@ -1320,12 +1334,14 @@ impl ComputedStyle {
             Some(PropertyValue::Keyword(keyword)) => absolute_font_size(keyword),
             Some(PropertyValue::LengthPercentage(LengthPercentage::Length(value, unit))) => {
                 let root = self.root_font_size_px.unwrap_or(16.0);
+                let metrics = self.root_metrics().unwrap_or_default();
                 match unit {
                     LengthUnit::Rem => Some(value * root),
                     LengthUnit::Rlh => Some(value * self.root_line_height_px.unwrap_or(19.2)),
-                    LengthUnit::Rex | LengthUnit::Rch => Some(value * root * 0.5),
-                    LengthUnit::Rcap => Some(value * root * 0.7),
-                    LengthUnit::Ric => Some(value * root),
+                    LengthUnit::Rex => Some(value * root * metrics.x_height.unwrap_or(0.5)),
+                    LengthUnit::Rch => Some(value * root * metrics.ch_advance.unwrap_or(0.5)),
+                    LengthUnit::Rcap => Some(value * root * metrics.cap_height.unwrap_or(0.7)),
+                    LengthUnit::Ric => Some(value * root * metrics.ic_advance.unwrap_or(1.0)),
                     unit => unit.to_px_absolute(*value),
                 }
             }

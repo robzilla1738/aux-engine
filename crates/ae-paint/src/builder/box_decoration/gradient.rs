@@ -227,6 +227,7 @@ pub(in crate::builder) fn gradient_value_context(computed: &ComputedStyle) -> Va
     ctx.root_font_size = root_font_size;
     ctx.line_height = font_size * 1.2;
     ctx.root_line_height = computed.root_line_height_px.unwrap_or(root_font_size * 1.2);
+    ctx.root_metrics = computed.root_metrics().unwrap_or_default();
     ctx
 }
 

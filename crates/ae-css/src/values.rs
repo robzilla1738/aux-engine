@@ -217,11 +217,13 @@ impl LengthUnit {
         }
         match self {
             Self::Em | Self::Ic => value * ctx.font_size,
-            Self::Rem | Self::Ric => value * ctx.root_font_size,
+            Self::Rem => value * ctx.root_font_size,
+            Self::Ric => value * (ctx.root_font_size * ctx.root_metrics.ic_advance.unwrap_or(1.0)),
             Self::Ex | Self::Ch => value * (ctx.font_size * 0.5),
             Self::Cap => value * (ctx.font_size * 0.7),
-            Self::Rex | Self::Rch => value * (ctx.root_font_size * 0.5),
-            Self::Rcap => value * (ctx.root_font_size * 0.7),
+            Self::Rex => value * (ctx.root_font_size * ctx.root_metrics.x_height.unwrap_or(0.5)),
+            Self::Rch => value * (ctx.root_font_size * ctx.root_metrics.ch_advance.unwrap_or(0.5)),
+            Self::Rcap => value * (ctx.root_font_size * ctx.root_metrics.cap_height.unwrap_or(0.7)),
             Self::Lh => value * ctx.line_height,
             Self::Rlh => value * ctx.root_line_height,
             Self::Vw => value * (ctx.viewport_width / 100.0),
@@ -530,6 +532,24 @@ impl Resolution {
     }
 }
 
+/// Ratios of the root element's font metrics to its computed font size.
+///
+/// Spec: CSS Values and Units 4 §6.1.1. Layout and style pass these measured
+/// ratios to [`ValueContext`] so `rex`, `rcap`, `rch`, and `ric` resolve
+/// against the root element's first available font rather than fixed fallback
+/// ratios. `None` means the metric was unmeasurable and uses the spec fallback.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RootFontMetrics {
+    /// Root `x-height` as a fraction of the root font size (`rex`).
+    pub x_height: Option<f64>,
+    /// Root cap height as a fraction of the root font size (`rcap`).
+    pub cap_height: Option<f64>,
+    /// Root `0` glyph advance as a fraction of the root font size (`rch`).
+    pub ch_advance: Option<f64>,
+    /// Root ideographic advance as a fraction of the root font size (`ric`).
+    pub ic_advance: Option<f64>,
+}
+
 /// Context for resolving relative CSS lengths, percentages, and math expressions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ValueContext {
@@ -565,6 +585,8 @@ pub struct ValueContext {
     pub container_height: Option<f64>,
     /// Whether the element's writing mode is vertical (`vertical-rl` / `vertical-lr` / etc.).
     pub is_vertical_writing_mode: bool,
+    /// Measured metrics of the root element's font for root-relative units.
+    pub root_metrics: RootFontMetrics,
 }
 
 impl Default for ValueContext {
@@ -586,6 +608,7 @@ impl Default for ValueContext {
             container_width: None,
             container_height: None,
             is_vertical_writing_mode: false,
+            root_metrics: RootFontMetrics::default(),
         }
     }
 }

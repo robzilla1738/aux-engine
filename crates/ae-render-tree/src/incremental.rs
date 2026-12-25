@@ -275,6 +275,7 @@ impl RenderTree {
             });
         };
 
+        resolver.set_animation_time_ms(options.animation_time_ms);
         resolver.reset_restyle_count();
         let cache = FactCache::with_options(
             ae_dom::SlotAssignments::default(),
@@ -446,7 +447,19 @@ fn can_update_incrementally(
     {
         return false;
     }
-    if !reuse.matches_doc_scope(sheets, media, options.animation_time_ms) {
+    if !reuse.matches_doc_sheets(sheets, media, options.root_metrics) {
+        return false;
+    }
+    if !reuse.matches_doc_scope(
+        sheets,
+        media,
+        options.animation_time_ms,
+        options.root_metrics,
+    ) && (map.has_active_animations() || map.transitions_active)
+    {
+        return false;
+    }
+    if sheets_declare_transitions(sheets) || map_declares_transitions(map) {
         return false;
     }
     !deltas.iter().any(|delta| {
@@ -458,7 +471,50 @@ fn can_update_incrementally(
                 | DomDelta::DocumentReplaced
                 | DomDelta::ShadowAttached { .. }
                 | DomDelta::SlotAssigned { .. }
+        ) || matches!(
+            delta,
+            DomDelta::AttributeChanged {
+                local_name,
+                new_value: Some(value),
+                ..
+            } if local_name.eq_ignore_ascii_case("style")
+                && value.to_ascii_lowercase().contains("transition")
         )
+    })
+}
+
+/// Whether any author selector declares a CSS transition longhand or
+/// shorthand. Incremental updates do not run the document transition diff, so
+/// a stylesheet that can sample transitions falls back to a full cascade.
+fn sheets_declare_transitions(sheets: &[Arc<Stylesheet>]) -> bool {
+    sheets.iter().any(|sheet| {
+        sheet.style_rules.iter().any(|rule| {
+            rule.declarations.iter().any(|declaration| {
+                let name = declaration.name.to_ascii_lowercase();
+                matches!(
+                    name.as_str(),
+                    "transition"
+                        | "transition-property"
+                        | "transition-duration"
+                        | "transition-delay"
+                        | "transition-timing-function"
+                        | "transition-behavior"
+                )
+            })
+        })
+    })
+}
+
+/// Whether any computed style currently carries transition state; catches
+/// inline style declarations not visible in author sheets.
+fn map_declares_transitions(map: &StyleMap) -> bool {
+    let Some(duration_id) = ae_style::computed::property_id("transition-duration") else {
+        return false;
+    };
+    let property_id = ae_style::computed::property_id("transition-property");
+    map.map().values().any(|style| {
+        style.properties.get_id(duration_id).is_some()
+            || property_id.is_some_and(|id| style.properties.get_id(id).is_some())
     })
 }
 

@@ -44,6 +44,21 @@ impl RootMetrics {
         }
     }
 
+    fn from_ratios(metrics: ae_css::values::RootFontMetrics, size: f64) -> Self {
+        let px = |ratio: Option<f64>| {
+            ratio.and_then(|ratio| {
+                let px = ratio * size;
+                (px.is_finite() && px > 0.0).then_some(px)
+            })
+        };
+        Self {
+            x_height: px(metrics.x_height),
+            cap_height: px(metrics.cap_height),
+            ch_advance: px(metrics.ch_advance),
+            ic_advance: px(metrics.ic_advance),
+        }
+    }
+
     pub(crate) fn bits(self) -> [u64; 4] {
         let bit = |value: Option<f64>| value.map_or(0, f64::to_bits);
         [
@@ -542,6 +557,36 @@ fn resolve_font_query(
     })
 }
 
+/// Measures the root element's font metric ratios for `rex`, `rcap`, `rch`,
+/// and `ric` using the same font query resolution as layout.
+///
+/// Spec: CSS Values and Units 4 §6.1.1. Returns `None` when the root style's
+/// font properties cannot form a query; callers then keep fallback ratios.
+#[must_use]
+pub fn root_font_metrics(
+    style: &ComputedStyle,
+    fonts: &ae_text::FontSet,
+) -> Option<ae_css::values::RootFontMetrics> {
+    let inherited = Inherited::root();
+    let font_size = resolve_font_size(style, &inherited).ok()?;
+    if !(font_size.is_finite() && font_size > 0.0) {
+        return Some(ae_css::values::RootFontMetrics::default());
+    }
+    let query = resolve_font_query(style, &inherited, font_size).ok()?;
+    let ratio = |metric| {
+        fonts
+            .font_unit_px(&query, font_size, metric)
+            .filter(|px| px.is_finite() && *px > 0.0)
+            .map(|px| px / font_size)
+    };
+    Some(ae_css::values::RootFontMetrics {
+        x_height: ratio(AdjustMetric::ExHeight),
+        cap_height: ratio(AdjustMetric::CapHeight),
+        ch_advance: ratio(AdjustMetric::ChWidth),
+        ic_advance: ratio(AdjustMetric::IcWidth),
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_with_fonts(
     style: &ComputedStyle,
@@ -559,7 +604,10 @@ pub(crate) fn resolve_with_fonts(
     };
     let font = resolve_font_query(style, inherited, font_size)?;
     let root_metrics = if inherited.is_root {
-        fonts.map(|fonts| RootMetrics::measure(fonts, &font, font_size))
+        style.root_metrics().map_or_else(
+            || fonts.map(|fonts| RootMetrics::measure(fonts, &font, font_size)),
+            |ratios| Some(RootMetrics::from_ratios(ratios, font_size)),
+        )
     } else {
         inherited.root_metrics
     };
@@ -646,9 +694,7 @@ pub(crate) fn resolve_with_fonts(
         root_font_size,
         root_metrics,
     };
-    if let Some(fonts) = fonts {
-        absolutize_used_font_units(&mut used, fonts, root_metrics);
-    }
+    absolutize_used_font_units(&mut used, fonts, root_metrics);
     Ok(used)
 }
 
@@ -658,7 +704,7 @@ pub(crate) fn resolve_with_fonts(
 /// fallback ratio.
 fn absolutize_used_font_units(
     used: &mut UsedStyle,
-    fonts: &ae_text::FontSet,
+    fonts: Option<&ae_text::FontSet>,
     root_metrics: Option<RootMetrics>,
 ) {
     let (query, font_size, root_font_size) = (&used.font, used.font_size, used.root_font_size);
@@ -698,7 +744,7 @@ fn absolutize_used_font_units(
             }
             _ => return None,
         };
-        fonts.font_unit_px(query, font_size, metric)
+        fonts?.font_unit_px(query, font_size, metric)
     };
     let resolve = |length: &mut LengthPercentage| {
         if length.contains_font_metric_unit() {
@@ -731,6 +777,7 @@ fn absolutize_used_font_units(
         &mut used.padding.bottom,
         &mut used.padding.left,
         &mut used.text_indent,
+        &mut used.shape_margin,
     ] {
         resolve(length);
     }
@@ -914,6 +961,7 @@ pub(crate) fn value_context_for(
     ctx.line_height = font_size * 1.2;
     ctx.root_line_height = root_font_size * 1.2;
     ctx.percentage_basis = basis;
+    ctx.root_metrics = style.root_metrics().unwrap_or_default();
     ctx
 }
 

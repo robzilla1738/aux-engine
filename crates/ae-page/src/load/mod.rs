@@ -402,6 +402,45 @@ pub(crate) enum OpenedLoader {
     None,
 }
 
+/// Parsed stylesheet cache shared across style collections of one page cache.
+///
+/// Keyed by `(base_url, text hash, text length)` with exact text verification,
+/// so a changed `<style>` or CSSOM override parses anew while an unchanged
+/// sheet keeps the same [`Arc<Stylesheet>`] identity for the resolver and
+/// incremental style reuse.
+#[derive(Debug, Default)]
+pub(crate) struct ParsedSheetCache {
+    entries: HashMap<(Option<String>, u64, usize), (String, Arc<Stylesheet>)>,
+}
+
+impl ParsedSheetCache {
+    const MAX_ENTRIES: usize = 512;
+
+    fn key(base_url: Option<&str>, text: &str) -> (Option<String>, u64, usize) {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in text.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        (base_url.map(str::to_owned), hash, text.len())
+    }
+
+    pub(crate) fn get(&self, base_url: Option<&str>, text: &str) -> Option<Arc<Stylesheet>> {
+        let (stored_text, sheet) = self.entries.get(&Self::key(base_url, text))?;
+        (stored_text == text).then(|| Arc::clone(sheet))
+    }
+
+    pub(crate) fn insert(&mut self, base_url: Option<&str>, text: &str, sheet: &Arc<Stylesheet>) {
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            return;
+        }
+        self.entries.insert(
+            Self::key(base_url, text),
+            (text.to_owned(), Arc::clone(sheet)),
+        );
+    }
+}
+
 impl OpenedLoader {
     pub(crate) fn as_page(&mut self) -> Option<&mut dyn PageLoader> {
         match self {

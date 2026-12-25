@@ -472,6 +472,9 @@ pub struct StyleResolver {
     animation_time_ms: f64,
     /// Ordinal of the current cascade over the document, counted from 1.
     pass: u64,
+    /// Measured root font metric ratios supplied by the embedding cascade
+    /// caller for root-relative units (`rex`, `rcap`, `rch`, `ric`).
+    root_metrics: Option<Arc<ae_css::values::RootFontMetrics>>,
 }
 
 /// Cascades a shared style outlives its last use by. `getComputedStyle` and
@@ -677,6 +680,7 @@ impl StyleResolver {
             pseudo_chains,
             animation_time_ms: 0.0,
             pass: 1,
+            root_metrics: None,
         };
         resolver.rebuild_conditional_state();
         resolver
@@ -701,6 +705,24 @@ impl StyleResolver {
         }
         self.animation_time_ms = ms;
         self.retain_shared(|record| !record.samples_clock());
+    }
+
+    /// Sets measured root font metric ratios for root-relative units.
+    ///
+    /// Changing the metrics drops shared styles computed with the previous
+    /// metrics, because equal selectors can now produce different values.
+    pub fn set_root_font_metrics(&mut self, metrics: Option<ae_css::values::RootFontMetrics>) {
+        if self.root_metrics.as_deref().copied() == metrics {
+            return;
+        }
+        self.root_metrics = metrics.map(Arc::new);
+        self.sharing_cache.clear();
+    }
+
+    /// Measured root font metric ratios currently supplied to this resolver.
+    #[must_use]
+    pub fn root_font_metrics(&self) -> Option<ae_css::values::RootFontMetrics> {
+        self.root_metrics.as_deref().copied()
     }
 
     /// Whether a resolver built from `author_sheets` and `media` would resolve

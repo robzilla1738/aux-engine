@@ -3315,8 +3315,12 @@ fn layout_atomic(
     let baseline = if used.display == Display::InlineTable {
         // Spec: CSS 2.2 §17.5.3 — an inline-table's baseline is the baseline of
         // its first row: the first in-flow line box of its first cell, or the
-        // cell bottom when it has none.
-        table_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom)
+        // cell bottom when it has none. A columnless table (for example a
+        // floating caption wrapped in an anonymous inline-table) has no row to
+        // supply that baseline, so its own text baseline is used.
+        table_baseline(&laid.fragment).unwrap_or_else(|| {
+            text_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom)
+        })
     } else if used.overflow == OverflowAxes::NotVisible {
         border_height + margin_bottom
     } else {

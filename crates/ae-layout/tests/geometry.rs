@@ -17814,3 +17814,43 @@ fn root_font_relative_units_use_the_root_font_metrics() -> Result<(), String> {
     near("child 2rex width", child.rect.width, 2.0 * ex)?;
     Ok(())
 }
+
+#[test]
+fn inline_table_with_only_a_caption_uses_the_caption_baseline() -> Result<(), String> {
+    // A table-caption wrapped in an anonymous inline-table (as produced for a
+    // caption child of an inline box) has no row. Its caption text must sit on
+    // the surrounding line's baseline rather than on the box's bottom edge.
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let table_style = styles(&[
+        ("display", "inline-table"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let caption_style = styles(&[
+        ("display", "table-caption"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let caption = element(&caption_style, vec![Node::Text("cap")]);
+    let table = element(&table_style, vec![Node::Element(caption)]);
+    let root = element(&root_style, vec![Node::Text("lead "), Node::Element(table)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    if glyphs.len() < 5 {
+        return Err(format!("{} glyphs", glyphs.len()));
+    }
+    let lead_y = glyphs[0].1;
+    for glyph in &glyphs[..4] {
+        near("lead baseline", glyph.1, lead_y)?;
+    }
+    for glyph in &glyphs[4..7] {
+        near("caption baseline", glyph.1, lead_y)?;
+    }
+    Ok(())
+}

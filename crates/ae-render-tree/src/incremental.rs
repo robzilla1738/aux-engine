@@ -368,11 +368,11 @@ fn process_dirty_queue(
         let new_style = store_resolved_element(document, map, slot, parent_slot, element_styles)?;
         restyled_nodes.push(slot);
 
-        let children_need_restyle = match old_style {
+        let inherited_changed = match old_style {
             None => true,
             Some(ref prev) => affects_descendant_styles(prev, &new_style, old_is_root),
         };
-        if children_need_restyle {
+        if inherited_changed {
             let propagate_all = old_is_root
                 && old_style.as_ref().is_some_and(|prev| {
                     prev.root_font_size_px != new_style.root_font_size_px
@@ -402,6 +402,25 @@ fn process_dirty_queue(
                         }));
                         seq = seq.saturating_add(1);
                     }
+                }
+            }
+        } else if let Some(prev) = old_style.as_ref() {
+            for child in child_elements(document, slot) {
+                if dirty.removed_nodes.contains(&child) {
+                    continue;
+                }
+                let parent_dependent = map.style(child).is_some_and(|child_style| {
+                    child_style
+                        .parent_dependent
+                        .any_id(|id| prev.properties.get_id(id) != new_style.properties.get_id(id))
+                });
+                if parent_dependent && enqueued.insert(child) {
+                    queue.push(Reverse(QueueItem {
+                        depth: depth.saturating_add(1),
+                        seq,
+                        slot: child,
+                    }));
+                    seq = seq.saturating_add(1);
                 }
             }
         }
@@ -651,6 +670,9 @@ fn collect_child_inserted(
     }
     if !parent_is_root {
         mark_empty_change(document, cache, inv_map, parent, dirty);
+        if inv_map.structural.uses_has {
+            mark_has_structural_ancestors(document, cache, inv_map, parent, dirty);
+        }
         if inv_map.structural.uses_within || inv_map.structural.uses_has_slotted {
             mark_ancestors_self(document, parent, dirty);
         }
@@ -683,7 +705,7 @@ fn collect_child_removed(
     if !parent_is_root {
         mark_empty_change(document, cache, inv_map, parent, dirty);
         if inv_map.structural.uses_has {
-            mark_has_structural_ancestors(document, inv_map, parent, dirty);
+            mark_has_structural_ancestors(document, cache, inv_map, parent, dirty);
         }
         if inv_map.structural.uses_within || inv_map.structural.uses_has_slotted {
             mark_ancestors_self(document, parent, dirty);
@@ -787,31 +809,73 @@ fn mark_ancestors_self(document: &Document, start: NodeSlot, dirty: &mut DirtySe
 
 fn mark_has_structural_ancestors(
     document: &Document,
+    cache: &FactCache,
     inv_map: &InvalidationMap,
     parent: NodeSlot,
     dirty: &mut DirtySet,
 ) {
     let mut cursor = Some(parent);
     while let Some(node) = cursor {
-        dirty.mark_self(node);
+        invalidate_has_anchor(document, cache, inv_map, node, dirty);
+        if inv_map.structural.uses_unfiltered_has_anchor {
+            dirty.mark_descendants(node, &DescendantSet::WholeSubtree);
+        }
+        if inv_map.structural.uses_sibling_combinators {
+            // Inserting/removing a node below `node` can change whether a
+            // `:has()` anchor on `node` matches, and a sibling-combinator rule
+            // can then restyle any descendant subtree of an ancestor.
+            dirty.mark_descendants(node, &DescendantSet::WholeSubtree);
+        }
         if inv_map.structural.uses_sibling_has {
             let mut prev = prev_element_sibling(document, node);
             while let Some(p) = prev {
-                dirty.mark_self(p);
+                invalidate_has_anchor(document, cache, inv_map, p, dirty);
+                if inv_map.structural.uses_unfiltered_has_anchor {
+                    dirty.mark_descendants(p, &DescendantSet::WholeSubtree);
+                }
                 prev = prev_element_sibling(document, p);
             }
         }
-        if inv_map.structural.uses_sibling_combinators {
-            dirty.mark_descendants(node, &DescendantSet::WholeSubtree);
-        }
         cursor = parent_element(document, node);
-        if !inv_map.structural.uses_sibling_has_descends {
-            // Still walk ancestors for upward `:has()`, skipping unrelated ancestor prev siblings.
-            while let Some(anc) = cursor {
-                dirty.mark_self(anc);
-                cursor = parent_element(document, anc);
+    }
+}
+
+/// A structural change below `node` can flip any `:has()` rule anchored on
+/// `node`. Re-evaluate its own declarations and propagate to subjects to the
+/// right of the anchor through the selector-derived invalidation sets.
+fn invalidate_has_anchor(
+    document: &Document,
+    cache: &FactCache,
+    inv_map: &InvalidationMap,
+    node: NodeSlot,
+    dirty: &mut DirtySet,
+) {
+    dirty.mark_self(node);
+    let handle = DomElement::new(document, cache, node);
+    if let Some(set) = inv_map.for_tag(&handle.tag_name()) {
+        dirty.apply_set(document, cache, node, set);
+    }
+    if let Some(id) = handle.id()
+        && let Some(set) = inv_map.for_id(&id)
+    {
+        dirty.apply_set(document, cache, node, set);
+    }
+    if let Some(classes) = handle.class_attr() {
+        for token in classes.split_ascii_whitespace() {
+            if let Some(set) = inv_map.for_class(token) {
+                dirty.apply_set(document, cache, node, set);
             }
-            break;
+            inv_map.visit_class_prefixes(token, |set| {
+                dirty.apply_set(document, cache, node, set);
+            });
+        }
+    }
+    if let Ok(pairs) = document.attribute_pairs_ns(node) {
+        for attr in pairs {
+            let lower = attr.local_name.to_ascii_lowercase();
+            if let Some(set) = inv_map.for_attribute(&lower) {
+                dirty.apply_set(document, cache, node, set);
+            }
         }
     }
 }
@@ -1098,6 +1162,10 @@ fn affects_descendant_styles(old: &ComputedStyle, new: &ComputedStyle, is_root: 
         return true;
     }
     old.get("display") != new.get("display")
+        || matches!(
+            new.get("display"),
+            Some(PropertyValue::Keyword(display)) if display == "contents"
+        )
         || old.get("container-type") != new.get("container-type")
         || old.get("container-name") != new.get("container-name")
 }

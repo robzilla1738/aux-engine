@@ -683,6 +683,32 @@ impl PropertyIdSet {
         property_id(name).is_some_and(|id| self.contains_id(id))
     }
 
+    /// Returns whether any property id in the set satisfies `predicate`.
+    pub fn any_id(&self, mut predicate: impl FnMut(PropertyId) -> bool) -> bool {
+        match &self.0 {
+            PropertyIdSetRepr::Empty => false,
+            PropertyIdSetRepr::Inline { len, ids } => {
+                ids[..usize::from(*len)].iter().copied().any(&mut predicate)
+            }
+            PropertyIdSetRepr::Bitset(words) => {
+                words.iter().enumerate().any(|(word_index, word)| {
+                    let mut bits = *word;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        let value = word_index * 64 + bit;
+                        if let Ok(raw) = u16::try_from(value) {
+                            if predicate(PropertyId(raw)) {
+                                return true;
+                            }
+                        }
+                        bits &= bits - 1;
+                    }
+                    false
+                })
+            }
+        }
+    }
+
     /// Inserts `id`, returning `true` if it was not already present.
     pub fn insert_id(&mut self, id: PropertyId) -> bool {
         let idx = usize::from(id.0);
@@ -1227,6 +1253,10 @@ pub struct ComputedStyle {
     /// Properties copied from the parent because nothing was declared are absent.
     /// Styles built outside the cascade (anonymous boxes, tests) leave this empty.
     pub specified: PropertyIdSet,
+    /// Non-inherited longhands whose computed value was taken from the parent
+    /// with the CSS-wide `inherit` keyword. Incremental style updates recascade
+    /// descendants whose style depends on one of these when the parent changes.
+    pub parent_dependent: PropertyIdSet,
     /// The winning `color` declaration was `inherit`, `unset`, or `currentcolor`.
     ///
     /// `color: currentcolor` computes as `inherit` (CSS Color 4 §4.4). A concrete

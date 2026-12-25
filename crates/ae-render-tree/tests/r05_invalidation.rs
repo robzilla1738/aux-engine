@@ -326,6 +326,14 @@ const FUZZ_CSS: &str = r#"
     .gate:has(> .b:not(.c)) { border-top-width: 13px; }
     :is(.a, .b).c { font-size: 14px; }
     .flex { display: flex; }
+    .contents { display: contents; }
+    .wide { width: 200px; }
+    .child { width: inherit; }
+    .gate:has(> :not(.skip)) { border-top-width: 5px; }
+    .gate:has(.flag) .c { border-right-width: 6px; }
+    .flex .contents > span { color: rgb(0, 90, 180); }
+    :has(> .flag) + .c { border-left-width: 9px; }
+    .gate:has(> .a + .b) .c { outline-width: 2px; }
     .a::before { content: "x"; color: rgb(1, 2, 3); }
     @scope (.gate) to (.limit) {
         .scoped { color: rgb(0, 150, 0); }
@@ -333,13 +341,14 @@ const FUZZ_CSS: &str = r#"
 "#;
 
 const FUZZ_TAGS: [&str; 6] = ["div", "span", "li", "a", "button", "p"];
-const FUZZ_CLASSES: [&str; 14] = [
+const FUZZ_CLASSES: [&str; 20] = [
     "",
     "a",
     "b",
     "c",
     "a b",
     "b c",
+    "a b c",
     "flag",
     "gate",
     "limit",
@@ -348,6 +357,11 @@ const FUZZ_CLASSES: [&str; 14] = [
     "flex",
     "big",
     "a flag item",
+    "contents",
+    "wide",
+    "child",
+    "skip",
+    "contents child",
 ];
 
 fn mutate_fuzz_dom(
@@ -490,7 +504,7 @@ fn randomized_mutations_match_full_cascade_every_step() -> Result<(), DomError> 
     let _ = doc.take_deltas();
 
     let mut incremental_steps = 0_usize;
-    for step in 0..400 {
+    for step in 0..900 {
         mutate_fuzz_dom(&mut doc, &mut rng, &mut elements, &mut texts)?;
         let deltas = doc.take_deltas();
         let stats = RenderTree::update_scoped_from_deltas(
@@ -510,8 +524,8 @@ fn randomized_mutations_match_full_cascade_every_step() -> Result<(), DomError> 
         assert_maps_equal(&map, &full, &format!("step {step} deltas={deltas:?}"));
     }
     assert!(
-        incremental_steps >= 380,
-        "expected almost all fuzz steps to run incrementally, got {incremental_steps}/400"
+        incremental_steps >= 860,
+        "expected almost all fuzz steps to run incrementally, got {incremental_steps}/900"
     );
     Ok(())
 }
@@ -567,5 +581,246 @@ fn inherited_color_stops_at_override_and_root_rem_propagates() -> Result<(), Dom
     assert_eq!(stats.restyled, map.style_nodes().count());
     let full = RenderTree::build_scoped(&doc, &sheets, &empty_shadow, &media)?;
     assert_maps_equal(&map, &full, "root rem change");
+    Ok(())
+}
+
+fn new_document_with_skeleton(
+    css: &str,
+) -> Result<(Document, Vec<Arc<Stylesheet>>, CascadeCache, StyleMap), DomError> {
+    let sheets = vec![Stylesheet::parse(css)];
+    let media = MediaEnvironment::default();
+    let empty = HashMap::new();
+    let mut doc = Document::new()?;
+    let root = doc.root();
+    let html = doc.create_element("html")?;
+    doc.append_child(root, html)?;
+    let body = doc.create_element("body")?;
+    doc.append_child(html, body)?;
+    doc.set_delta_recording(true);
+    let mut cache = CascadeCache::default();
+    let map = RenderTree::build_scoped_reusing(
+        &doc,
+        &sheets,
+        &empty,
+        &media,
+        ScopedBuildOptions::default(),
+        &mut cache,
+    )?;
+    let _ = doc.take_deltas();
+    Ok((doc, sheets, cache, map))
+}
+
+fn step_and_compare(
+    doc: &mut Document,
+    map: &mut StyleMap,
+    sheets: &[Arc<Stylesheet>],
+    cache: &mut CascadeCache,
+    label: &str,
+) -> Result<IncrementalStyleStats, DomError> {
+    let empty = HashMap::new();
+    let media = MediaEnvironment::default();
+    let deltas = doc.take_deltas();
+    let stats = RenderTree::update_scoped_from_deltas(
+        doc,
+        &deltas,
+        map,
+        sheets,
+        &empty,
+        &media,
+        ScopedBuildOptions::default(),
+        cache,
+    )?;
+    let full = RenderTree::build_scoped(doc, sheets, &empty, &media)?;
+    assert_maps_equal(map, &full, label);
+    Ok(stats)
+}
+
+#[test]
+fn has_descendant_removal_restyles_descendant_subject() -> Result<(), DomError> {
+    let (mut doc, sheets, mut cache, mut map) =
+        new_document_with_skeleton(".gate:has(.flag) .c { border-right-width: 6px; }")?;
+    let body = doc
+        .first_child(doc.root())?
+        .and_then(|html| doc.last_child(html).ok().flatten());
+    let body = body.ok_or(DomError::InvalidState)?;
+    let gate = doc.create_element("div")?;
+    doc.set_attribute(gate, "class", "gate")?;
+    doc.append_child(body, gate)?;
+    let flag = doc.create_element("div")?;
+    doc.set_attribute(flag, "class", "flag")?;
+    doc.append_child(gate, flag)?;
+    let subject = doc.create_element("div")?;
+    doc.set_attribute(subject, "class", "c")?;
+    doc.append_child(gate, subject)?;
+    let stats = step_and_compare(&mut doc, &mut map, &sheets, &mut cache, "has insertion")?;
+    assert!(!stats.full_rebuild);
+    doc.remove_child(gate, flag)?;
+    let stats = step_and_compare(
+        &mut doc,
+        &mut map,
+        &sheets,
+        &mut cache,
+        "has descendant removal",
+    )?;
+    assert!(!stats.full_rebuild);
+    assert!(
+        map.style(subject)
+            .and_then(|style| style.get("border-right-width"))
+            .is_none_or(|value| !format!("{value:?}").contains("6")),
+        "subject must lose the :has descendant rule"
+    );
+    Ok(())
+}
+
+#[test]
+fn has_negated_child_insertion_restyles_anchor() -> Result<(), DomError> {
+    let (mut doc, sheets, mut cache, mut map) =
+        new_document_with_skeleton(".gate:has(> :not(.skip)) { border-top-width: 5px; }")?;
+    let body = doc
+        .first_child(doc.root())?
+        .and_then(|html| doc.last_child(html).ok().flatten());
+    let body = body.ok_or(DomError::InvalidState)?;
+    let gate = doc.create_element("div")?;
+    doc.set_attribute(gate, "class", "gate")?;
+    doc.append_child(body, gate)?;
+    let _ = step_and_compare(&mut doc, &mut map, &sheets, &mut cache, "initial gate")?;
+    let child = doc.create_element("div")?;
+    doc.set_attribute(child, "class", "x")?;
+    doc.append_child(gate, child)?;
+    let stats = step_and_compare(
+        &mut doc,
+        &mut map,
+        &sheets,
+        &mut cache,
+        "has negated insertion",
+    )?;
+    assert!(!stats.full_rebuild);
+    let value = map
+        .style(gate)
+        .and_then(|style| style.get("border-top-width"))
+        .map(|value| format!("{value:?}"))
+        .unwrap_or_default();
+    assert!(
+        value.contains("5"),
+        "anchor must receive :has rule: {value}"
+    );
+    Ok(())
+}
+
+#[test]
+fn inherited_non_inherited_property_restyles_child() -> Result<(), DomError> {
+    let (mut doc, sheets, mut cache, mut map) =
+        new_document_with_skeleton(".wide { width: 200px; } .child { width: inherit; }")?;
+    let body = doc
+        .first_child(doc.root())?
+        .and_then(|html| doc.last_child(html).ok().flatten());
+    let body = body.ok_or(DomError::InvalidState)?;
+    let parent = doc.create_element("div")?;
+    doc.append_child(body, parent)?;
+    let child = doc.create_element("div")?;
+    doc.set_attribute(child, "class", "child")?;
+    doc.append_child(parent, child)?;
+    let _ = step_and_compare(&mut doc, &mut map, &sheets, &mut cache, "initial child")?;
+    doc.set_attribute(parent, "class", "wide")?;
+    let stats = step_and_compare(
+        &mut doc,
+        &mut map,
+        &sheets,
+        &mut cache,
+        "parent width inherit",
+    )?;
+    assert!(!stats.full_rebuild);
+    assert_eq!(stats.restyled, 2, "parent and inherit-dependent child");
+    Ok(())
+}
+
+#[test]
+fn flex_blockification_propagates_through_display_contents() -> Result<(), DomError> {
+    let (mut doc, sheets, mut cache, mut map) =
+        new_document_with_skeleton(".flex { display: flex; } .contents { display: contents; }")?;
+    let body = doc
+        .first_child(doc.root())?
+        .and_then(|html| doc.last_child(html).ok().flatten());
+    let body = body.ok_or(DomError::InvalidState)?;
+    let wrapper = doc.create_element("div")?;
+    doc.append_child(body, wrapper)?;
+    let contents = doc.create_element("div")?;
+    doc.set_attribute(contents, "class", "contents")?;
+    doc.append_child(wrapper, contents)?;
+    let span = doc.create_element("span")?;
+    doc.append_child(contents, span)?;
+    let _ = step_and_compare(&mut doc, &mut map, &sheets, &mut cache, "initial contents")?;
+    doc.set_attribute(wrapper, "class", "flex")?;
+    let stats = step_and_compare(
+        &mut doc,
+        &mut map,
+        &sheets,
+        &mut cache,
+        "flex through contents",
+    )?;
+    assert!(!stats.full_rebuild);
+    let display = map
+        .style(span)
+        .and_then(|style| style.get("display"))
+        .map(|value| format!("{value:?}"))
+        .unwrap_or_default();
+    assert!(
+        display.contains("block"),
+        "grandchild must blockify: {display}"
+    );
+    Ok(())
+}
+
+#[test]
+fn lang_ancestor_attribute_restyles_descendant() -> Result<(), DomError> {
+    let (mut doc, sheets, mut cache, mut map) =
+        new_document_with_skeleton("span:lang(fr) { color: rgb(1, 2, 3); }")?;
+    let body = doc
+        .first_child(doc.root())?
+        .and_then(|html| doc.last_child(html).ok().flatten());
+    let body = body.ok_or(DomError::InvalidState)?;
+    let div = doc.create_element("div")?;
+    doc.append_child(body, div)?;
+    let span = doc.create_element("span")?;
+    doc.append_child(div, span)?;
+    let _ = step_and_compare(&mut doc, &mut map, &sheets, &mut cache, "initial lang")?;
+    doc.set_attribute(div, "lang", "fr")?;
+    let stats = step_and_compare(&mut doc, &mut map, &sheets, &mut cache, "ancestor lang")?;
+    assert!(!stats.full_rebuild);
+    // The div inherits its changed --ae-content-language custom property, so
+    // the div and its dependent span both recascade.
+    assert_eq!(stats.restyled, 2);
+    let color = map
+        .style(span)
+        .and_then(|style| style.get("color"))
+        .map(|value| format!("{value:?}"))
+        .unwrap_or_default();
+    assert!(
+        color.contains("1") && color.contains("2"),
+        "lang color: {color}"
+    );
+    Ok(())
+}
+
+#[test]
+fn inserted_list_item_updates_following_ordinates() -> Result<(), DomError> {
+    let (mut doc, sheets, mut cache, mut map) =
+        new_document_with_skeleton("li { color: rgb(7, 8, 9); }")?;
+    let body = doc
+        .first_child(doc.root())?
+        .and_then(|html| doc.last_child(html).ok().flatten());
+    let body = body.ok_or(DomError::InvalidState)?;
+    let ol = doc.create_element("ol")?;
+    doc.append_child(body, ol)?;
+    let first = doc.create_element("li")?;
+    doc.append_child(ol, first)?;
+    let second = doc.create_element("li")?;
+    doc.append_child(ol, second)?;
+    let _ = step_and_compare(&mut doc, &mut map, &sheets, &mut cache, "initial list")?;
+    let inserted = doc.create_element("li")?;
+    doc.insert_before(ol, inserted, first)?;
+    let stats = step_and_compare(&mut doc, &mut map, &sheets, &mut cache, "insert list item")?;
+    assert!(!stats.full_rebuild);
+    assert!(map.style(inserted).is_some());
     Ok(())
 }

@@ -711,6 +711,10 @@ pub struct StructuralInvalidation {
     pub uses_sibling_combinators: bool,
     /// Any rule uses `:has()`.
     pub uses_has: bool,
+    /// A `:has()` anchor compound has no positive id/class/attribute/tag
+    /// filter, so structural mutations must invalidate ancestor subtrees
+    /// conservatively instead of following indexed feature sets.
+    pub uses_unfiltered_has_anchor: bool,
     /// Any rule uses `:has-slotted`.
     pub uses_has_slotted: bool,
     /// Any rule uses `:focus-within` or `:target-within`.
@@ -729,6 +733,7 @@ impl StructuralInvalidation {
         self.uses_end_relative_child_index |= other.uses_end_relative_child_index;
         self.uses_sibling_combinators |= other.uses_sibling_combinators;
         self.uses_has |= other.uses_has;
+        self.uses_unfiltered_has_anchor |= other.uses_unfiltered_has_anchor;
         self.uses_has_slotted |= other.uses_has_slotted;
         self.uses_within |= other.uses_within;
         self.uses_sibling_has |= other.uses_sibling_has;
@@ -1015,6 +1020,9 @@ impl InvalidationMap {
             PseudoClass::Has(relatives) => {
                 self.structural.uses_has = true;
                 let target_filter = compound_filter(compound);
+                if target_filter.is_none() {
+                    self.structural.uses_unfiltered_has_anchor = true;
+                }
                 for relative in relatives {
                     self.record_has_relative(
                         relative,

@@ -1176,6 +1176,9 @@ impl StyleResolver {
                     "inherit" => {
                         Self::inherit_or_initial(style, name, prop_id, parent_style, true);
                         Self::note_specified(style, name, prop_id, name == "color");
+                        if !crate::computed::is_inherited_property(name) {
+                            style.parent_dependent.insert_id(prop_id);
+                        }
                         return Some(current);
                     }
                     "initial" => {

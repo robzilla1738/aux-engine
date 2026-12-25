@@ -107,6 +107,10 @@ pub enum DeferredShorthand {
     Background,
     /// `font`, expanded into the font longhands it sets and the ones it resets.
     Font,
+    /// `font-synthesis`, expanded into weight, style, small-caps, and position.
+    ///
+    /// Spec: CSS Fonts Level 4 §7.3.
+    FontSynthesis,
     /// `text-decoration`, expanded into the four text-decoration longhands.
     TextDecoration,
     /// `list-style`, expanded into type, position, and image.
@@ -249,6 +253,7 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
         "place-self" => Some(DeferredShorthand::Pair(["align-self", "justify-self"])),
         "background" => Some(DeferredShorthand::Background),
         "font" => Some(DeferredShorthand::Font),
+        "font-synthesis" => Some(DeferredShorthand::FontSynthesis),
         "text-decoration" => Some(DeferredShorthand::TextDecoration),
         "list-style" => Some(DeferredShorthand::ListStyle),
         "transition" => Some(DeferredShorthand::Transition),
@@ -274,6 +279,7 @@ impl DeferredShorthand {
             Self::Border(names) => names.to_vec(),
             Self::Background => BACKGROUND_LONGHANDS.to_vec(),
             Self::Font => FONT_LONGHANDS.to_vec(),
+            Self::FontSynthesis => FONT_SYNTHESIS_LONGHANDS.to_vec(),
             Self::TextDecoration => TEXT_DECORATION_LONGHANDS.to_vec(),
             Self::ListStyle => LIST_STYLE_LONGHANDS.to_vec(),
             Self::Transition => TRANSITION_LONGHANDS.to_vec(),
@@ -589,6 +595,7 @@ fn expand_resolved_shorthand(
         DeferredShorthand::Border(names) => expand_border(declaration, names, out),
         DeferredShorthand::Background => expand_background(declaration, out),
         DeferredShorthand::Font => expand_font(declaration, out),
+        DeferredShorthand::FontSynthesis => expand_font_synthesis(declaration, out),
         DeferredShorthand::TextDecoration => expand_text_decoration(declaration, out),
         DeferredShorthand::ListStyle => expand_list_style(declaration, out),
         DeferredShorthand::Transition => expand_transition(declaration, out),
@@ -1503,6 +1510,76 @@ fn is_list_style_type_value(values: &[ComponentValue]) -> bool {
 /// not otherwise specified; when both are absent it suppresses both. Two bare
 /// `none` components are only meaningful when they can fill type and image
 /// separately. Duplicate or unclassified components invalidate the shorthand.
+/// Longhands written by `font-synthesis` (CSS Fonts 4 §7.3).
+const FONT_SYNTHESIS_LONGHANDS: [&str; 4] = [
+    "font-synthesis-weight",
+    "font-synthesis-style",
+    "font-synthesis-small-caps",
+    "font-synthesis-position",
+];
+
+fn expand_font_synthesis(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in FONT_SYNTHESIS_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+    let mut saw_none = false;
+    let mut flags = [false; 4];
+    let mut count = 0_usize;
+    for group in whitespace_groups(trimmed) {
+        let [ComponentValue::PreservedToken(Token::Ident(ident))] =
+            ae_css::parser::trim_whitespace_slice(group)
+        else {
+            return;
+        };
+        count += 1;
+        let slot = if ident.eq_ignore_ascii_case("none") {
+            saw_none = true;
+            continue;
+        } else if ident.eq_ignore_ascii_case("weight") {
+            0
+        } else if ident.eq_ignore_ascii_case("style") {
+            1
+        } else if ident.eq_ignore_ascii_case("small-caps") {
+            2
+        } else if ident.eq_ignore_ascii_case("position") {
+            3
+        } else {
+            return;
+        };
+        if flags[slot] {
+            return;
+        }
+        flags[slot] = true;
+    }
+    if count == 0 || (saw_none && count > 1) {
+        return;
+    }
+    let auto_val = parse_component_values_str("auto");
+    let none_val = parse_component_values_str("none");
+    for (idx, name) in FONT_SYNTHESIS_LONGHANDS.iter().enumerate() {
+        out.push(RawDeclaration {
+            name: (*name).to_owned(),
+            value: if flags[idx] {
+                auto_val.clone()
+            } else {
+                none_val.clone()
+            },
+            important: declaration.important,
+        });
+    }
+}
+
 fn expand_list_style(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
     let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
     if trimmed.is_empty() {
@@ -3132,6 +3209,56 @@ mod tests {
             inherited
                 .iter()
                 .all(|declaration| has_ident(&declaration.value, "inherit"))
+        );
+
+        let none = expand_shorthands(&[decl("font-synthesis", "none", false)]);
+        assert_eq!(none.len(), 4);
+        assert!(none.iter().all(|d| has_ident(&d.value, "none")));
+
+        let weight_only = expand_shorthands(&[decl("font-synthesis", "weight", false)]);
+        assert_eq!(weight_only.len(), 4);
+        assert!(
+            weight_only
+                .iter()
+                .any(|d| d.name == "font-synthesis-weight" && has_ident(&d.value, "auto"))
+        );
+        assert!(
+            weight_only
+                .iter()
+                .any(|d| d.name == "font-synthesis-style" && has_ident(&d.value, "none"))
+        );
+
+        let override_after = expand_shorthands(&[
+            decl("font-synthesis", "none", false),
+            decl("font-synthesis-weight", "auto", false),
+        ]);
+        let last_weight = override_after
+            .iter()
+            .rev()
+            .find(|d| d.name == "font-synthesis-weight");
+        assert!(last_weight.is_some_and(|d| has_ident(&d.value, "auto")));
+
+        let shorthand_after = expand_shorthands(&[
+            decl("font-synthesis-weight", "auto", false),
+            decl("font-synthesis", "style", false),
+        ]);
+        let last_weight_after = shorthand_after
+            .iter()
+            .rev()
+            .find(|d| d.name == "font-synthesis-weight");
+        assert!(last_weight_after.is_some_and(|d| has_ident(&d.value, "none")));
+
+        assert_eq!(
+            expand_shorthands(&[decl("font-synthesis", "none weight", false)]).len(),
+            0
+        );
+        assert_eq!(
+            expand_shorthands(&[decl("font-synthesis", "weight weight", false)]).len(),
+            0
+        );
+        assert_eq!(
+            expand_shorthands(&[decl("font-synthesis", "bogus", false)]).len(),
+            0
         );
     }
 

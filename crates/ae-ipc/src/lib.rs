@@ -470,10 +470,10 @@ impl Wire {
                         && !self.has_complete_frame()
                     {
                         let left = until.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            return Err(IpcError::Timeout);
-                        }
-                        self.set_read_deadline(Some(left))?;
+                        // Once the frame's deadline is spent, probe for already
+                        // buffered bytes or closure instead of abandoning them;
+                        // a blocking read then still expires on the next call.
+                        self.set_read_deadline(Some(left.max(PROBE_DEADLINE)))?;
                     }
                 }
                 Err(err) => return Err(err),

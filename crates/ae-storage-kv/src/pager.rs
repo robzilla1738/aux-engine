@@ -399,6 +399,17 @@ impl Pager {
         self.file.sync_data().map_err(|error| io_error(&error))
     }
 
+    /// The other meta slot when it holds a different valid generation, for
+    /// keeping its referenced blobs alive until it is overwritten.
+    pub(crate) fn stale_meta(&self, current: &Meta) -> Option<Meta> {
+        let slot = current.tx_id.wrapping_add(1) % 2;
+        let offset = slot.checked_mul(u64::try_from(PAGE_SIZE).ok()?)?;
+        let mut buf = [0u8; PAGE_SIZE];
+        read_at_exact(&self.file, offset, &mut buf).ok()?;
+        let meta = Meta::decode(&buf).ok()?;
+        (meta.store_id == current.store_id && meta.tx_id != current.tx_id).then_some(meta)
+    }
+
     pub(crate) fn write_meta(&self, meta: &Meta) -> Result<(), KvError> {
         let encoded = meta.encode()?;
         let slot = meta.tx_id % 2;

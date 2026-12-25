@@ -90,9 +90,6 @@ impl BrowserRuntimeConfig {
 pub(crate) struct Telemetry {
     /// Process of each view's live document.
     renderers: Mutex<BTreeMap<u64, u32>>,
-    /// Processes that have the system fonts, by the kernel's own identifiers,
-    /// which are not reused the way the OS's are.
-    fonted: Mutex<BTreeSet<ProcessId>>,
     /// What each process's loader endpoints count against, together.
     loading: Mutex<BTreeMap<ProcessId, Weak<RendererBudget>>>,
 }
@@ -108,11 +105,6 @@ impl Telemetry {
             Some(process) => renderers.insert(view, process),
             None => renderers.remove(&view),
         };
-    }
-
-    /// Whether `process` still has to be given the fonts.
-    pub(crate) fn needs_fonts(&self, process: ProcessId) -> bool {
-        locked(&self.fonted).insert(process)
     }
 
     /// The budget the endpoints of `process` share.

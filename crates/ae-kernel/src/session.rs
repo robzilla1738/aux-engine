@@ -278,6 +278,18 @@ impl ProcHandle {
         }
     }
 
+    /// See [`RendererHandle::bind_document`].
+    fn bind_document(&self, view: ViewId, url: &str, top_url: &str) {
+        match self {
+            Self::Owned(handle) => handle.bind_document(view, url, top_url),
+            Self::Shared(shared) => {
+                if let Ok(guard) = shared.lock() {
+                    guard.bind_document(view, url, top_url);
+                }
+            }
+        }
+    }
+
     /// Delivers a host-brokered `AEFB` font bundle over read-only sealed SHM (`R03`).
     fn attach_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
         match self {
@@ -472,6 +484,11 @@ struct SiteProcesses {
     browser_kernel: Option<(Arc<Mutex<BrowserKernel>>, TabId)>,
     assignments: HashMap<AgentClusterKey, ProcessId>,
     handles: HashMap<ProcessId, ProcHandle>,
+    /// Host-brokered `AEFB` font bundle, attached to every renderer before
+    /// its first document — late site assignments, warm spares and crash
+    /// restarts included (`R03`). Fonts must not change across a cross-site
+    /// navigation.
+    font_bundle: Option<Arc<[u8]>>,
 }
 
 impl SiteProcesses {
@@ -479,6 +496,7 @@ impl SiteProcesses {
         Self {
             pool,
             browser_kernel: None,
+            font_bundle: None,
             assignments: HashMap::new(),
             handles: HashMap::new(),
         }
@@ -498,6 +516,7 @@ impl SiteProcesses {
         Self {
             pool: RendererPool::in_process_ipc(),
             browser_kernel: Some((kernel, tab_id)),
+            font_bundle: None,
             assignments,
             handles,
         }
@@ -508,6 +527,33 @@ impl SiteProcesses {
             return Ok(());
         }
         self.pool.warm_spare()
+    }
+
+    /// Stores the host font bundle and attaches it to every live renderer;
+    /// renderers assigned or restarted later receive it before their first
+    /// document (`R03`).
+    fn set_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
+        // A bundle no renderer can receive must not stop later assignments.
+        if bundle.len() > ae_ipc_schema::MAX_FONT_SHM_BYTES {
+            return Err(KernelError::Inbound("font bundle exceeds 64 MiB"));
+        }
+        self.font_bundle = Some(Arc::from(bundle));
+        let ids: Vec<ProcessId> = self.handles.keys().copied().collect();
+        for id in ids {
+            if let Some(handle) = self.handles.get_mut(&id) {
+                handle.attach_font_bundle(bundle)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Attaches the stored font bundle (when any) to a renderer before it is
+    /// recorded, so none is ever assigned without its fonts.
+    fn attach_fonts_to(&self, handle: &mut ProcHandle) -> Result<(), KernelError> {
+        match &self.font_bundle {
+            Some(bundle) => handle.attach_font_bundle(bundle),
+            None => Ok(()),
+        }
     }
 
     fn assign(
@@ -544,7 +590,9 @@ impl SiteProcesses {
                     "cross-site navigation reused the parent process",
                 ));
             }
-            self.handles.insert(process_id, ProcHandle::Shared(shared));
+            let mut handle = ProcHandle::Shared(shared);
+            self.attach_fonts_to(&mut handle)?;
+            self.handles.insert(process_id, handle);
             self.assignments.insert(destination, process_id);
             return Ok(process_id);
         }
@@ -561,8 +609,9 @@ impl SiteProcesses {
                 Err(err) => Err(err),
             };
         }
-        self.handles
-            .insert(process_id, ProcHandle::Owned(Box::new(handle)));
+        let mut handle = ProcHandle::Owned(Box::new(handle));
+        self.attach_fonts_to(&mut handle)?;
+        self.handles.insert(process_id, handle);
         self.assignments.insert(destination, process_id);
         Ok(process_id)
     }
@@ -605,10 +654,12 @@ impl SiteProcesses {
                 .lock()
                 .map_err(|_| KernelError::ProtocolViolation("browser kernel lock poisoned"))?
                 .restart_process(crashed_pid, primary, ping_nonce)?;
+            let mut handle = ProcHandle::Shared(shared);
+            self.attach_fonts_to(&mut handle)?;
             for key in keys {
                 self.assignments.insert(key, new_pid);
             }
-            self.handles.insert(new_pid, ProcHandle::Shared(shared));
+            self.handles.insert(new_pid, handle);
             return Ok(new_pid);
         }
 
@@ -621,11 +672,12 @@ impl SiteProcesses {
             ));
         }
         replacement.ping(ping_nonce)?;
+        let mut handle = ProcHandle::Owned(Box::new(replacement));
+        self.attach_fonts_to(&mut handle)?;
         for key in keys {
             self.assignments.insert(key, new_pid);
         }
-        self.handles
-            .insert(new_pid, ProcHandle::Owned(Box::new(replacement)));
+        self.handles.insert(new_pid, handle);
         Ok(new_pid)
     }
 
@@ -695,6 +747,8 @@ pub struct IsolatedSession {
     next_frame: u64,
     next_task: u64,
     partition_id: StoragePartitionId,
+    /// URL of the top-level document, which partitions its frames' storage.
+    top_url: String,
     extent: Extent,
     request_deadline: Duration,
     load_deadline: Duration,
@@ -753,6 +807,7 @@ impl IsolatedSession {
             next_frame: reg.root_frame.raw().saturating_add(1),
             next_task: 1,
             partition_id: partition,
+            top_url: root_url.to_owned(),
             extent: Extent::new(800, 600, 2000),
             request_deadline: DEFAULT_REQUEST_TIMEOUT,
             load_deadline: DEFAULT_REQUEST_TIMEOUT,
@@ -853,6 +908,7 @@ impl IsolatedSession {
             next_frame: 2,
             next_task: 1,
             partition_id: partition,
+            top_url: root_url.to_owned(),
             extent: Extent::new(800, 600, 2000),
             request_deadline: DEFAULT_REQUEST_TIMEOUT,
             load_deadline: DEFAULT_REQUEST_TIMEOUT,
@@ -1267,16 +1323,17 @@ impl IsolatedSession {
         self.submit_load_at(frame, url, html, view, nav, first_frame, trace, now)
     }
 
-    /// Sends a host-brokered `AEFB` font bundle over read-only sealed SHM to `process`.
+    /// Delivers a host-brokered `AEFB` font bundle over read-only sealed SHM
+    /// to every renderer of this session, present and future.
     ///
     /// # Errors
-    /// Returns [`KernelError`] if `process` is unknown or SHM transfer fails.
-    pub fn attach_font_bundle(
-        &mut self,
-        process: ProcessId,
-        bundle: &[u8],
-    ) -> Result<(), KernelError> {
-        self.processes.handle(process)?.attach_font_bundle(bundle)
+    /// Returns [`KernelError`] when the SHM transfer fails.
+    pub fn attach_font_bundle(&mut self, bundle: &[u8]) -> Result<(), KernelError> {
+        // The session keeps the bundle so every renderer assigned later —
+        // cross-site navigations, warm spares and crash restarts included —
+        // receives it before its first document (`R03`); a page's fonts must
+        // not change when its site changes.
+        self.processes.set_font_bundle(bundle)
     }
 
     /// [`Self::submit_load`] for a document that may load subresources.
@@ -1321,7 +1378,11 @@ impl IsolatedSession {
         let task = self.alloc_task()?;
         let id = self.alloc_request()?;
         let extent = self.extent;
+        if frame == self.frames.root() {
+            url.clone_into(&mut self.top_url);
+        }
         let handle = self.processes.handle(process_id)?;
+        handle.bind_document(view, url, &self.top_url);
         handle.send(&KernelToRenderer::CreateView {
             view,
             width: extent.width,
@@ -3181,6 +3242,26 @@ mod tests {
             "https://app.example.com/",
             IsolationMode::Site,
         )
+    }
+
+    #[test]
+    fn a_renderer_that_cannot_take_the_fonts_is_never_assigned()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = stub_session()?;
+        // Too large to hand over, placed past the size check of the setter.
+        session.processes.font_bundle = Some(vec![0; ae_ipc_schema::MAX_FONT_SHM_BYTES + 1].into());
+        let site = "https://other.example.net/";
+        for _ in 0..2 {
+            assert!(session.process_for_url(site, IsolationMode::Site).is_err());
+        }
+        session.processes.font_bundle = None;
+        let assigned = session.process_for_url(site, IsolationMode::Site)?;
+        // A replacement after a crash is held to the same rule.
+        session.processes.font_bundle = Some(vec![0; ae_ipc_schema::MAX_FONT_SHM_BYTES + 1].into());
+        assert!(session.restart_process(assigned, 0x51).is_err());
+        session.processes.font_bundle = None;
+        assert!(session.restart_process(assigned, 0x52).is_ok());
+        Ok(())
     }
 
     #[test]

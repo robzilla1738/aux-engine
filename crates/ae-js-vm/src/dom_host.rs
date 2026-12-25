@@ -100,6 +100,11 @@ pub trait WebStorageHost {
     fn remove(&mut self, area: WebStorageType, key: &[u16]) -> Result<(), WebStorageHostError>;
     /// Clears the area.
     fn clear(&mut self, area: WebStorageType) -> Result<(), WebStorageHostError>;
+    /// The `IndexedDB` host of the same document, bound to the same storage
+    /// key; `None` where the document may not use storage.
+    fn indexed_db(&mut self) -> Option<Box<dyn crate::IdbHost>> {
+        None
+    }
 }
 
 /// Failure reported by the embedder's DOM implementation.
@@ -2438,6 +2443,16 @@ pub trait DomHost {
     /// zeroes rather than inventing geometry.
     fn viewport_size(&mut self) -> (f64, f64) {
         (0.0, 0.0)
+    }
+
+    /// The viewport of the document that owns `element`: the frame's content
+    /// box for a nested document (CSSOM View §6, `clientWidth` of the root
+    /// element).
+    ///
+    /// # Errors
+    /// Returns the host's cascade or layout failure.
+    fn element_viewport_size(&mut self, _element: u64) -> Result<(f64, f64), DomHostError> {
+        Ok(self.viewport_size())
     }
 
     /// Spec: CSSOM §7.2. Resolve the element's current marker image.

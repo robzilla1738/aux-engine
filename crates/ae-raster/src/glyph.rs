@@ -298,6 +298,276 @@ impl GlyphAtlas {
     pub fn get(&self, key: GlyphKey) -> Option<&Arc<GlyphMask>> {
         self.masks.get(&key)
     }
+
+    /// Returns the mask for `key` with optional synthetic bold/oblique styling.
+    ///
+    /// When `style` is [`SyntheticStyle::NONE`], this shares the regular cache
+    /// entry directly via [`Self::mask`].
+    ///
+    /// # Errors
+    /// Returns the source's error or a validation error for invalid geometry.
+    pub fn mask_styled(
+        &mut self,
+        source: &dyn OutlineSource,
+        key: GlyphKey,
+        style: SyntheticStyle,
+    ) -> Result<Option<Arc<GlyphMask>>, RasterError> {
+        if style.is_none() {
+            return self.mask(source, key);
+        }
+        let Some(outline) = source.outline(key)? else {
+            return Ok(None);
+        };
+        let mask = rasterize_outline_styled(&outline, FillRule::NonZero, style)?;
+        Ok(Some(Arc::new(mask)))
+    }
+}
+
+/// Synthetic bold and oblique adjustments applied when a face lacks native style.
+///
+/// Spec: CSS Fonts 4 §5.2 and §6.2.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SyntheticStyle {
+    /// Horizontal dilation offset in device pixels (`0.0` = none).
+    pub bold_offset_px: f32,
+    /// Horizontal slant tangent (`tan(angle)`, positive leans top rightward in `y`-down space).
+    pub oblique_tan: f32,
+}
+
+impl SyntheticStyle {
+    /// No synthetic transform.
+    pub const NONE: Self = Self {
+        bold_offset_px: 0.0,
+        oblique_tan: 0.0,
+    };
+
+    /// Whether neither synthetic bold nor oblique is active.
+    #[must_use]
+    pub fn is_none(self) -> bool {
+        self.bold_offset_px == 0.0 && self.oblique_tan == 0.0
+    }
+}
+
+/// Subpixel channel ordering for optional LCD glyph rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubpixelOrder {
+    /// Standard grayscale coverage (deterministic default).
+    #[default]
+    Grayscale,
+    /// Horizontal RGB LCD stripe order.
+    Rgb,
+    /// Horizontal BGR LCD stripe order.
+    Bgr,
+}
+
+/// Three-channel horizontal subpixel coverage mask for optional LCD text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LcdGlyphMask {
+    /// Left edge offset in whole device pixels from glyph origin.
+    pub left: i32,
+    /// Top edge offset in whole device pixels from glyph origin.
+    pub top: i32,
+    /// Width in whole device pixels.
+    pub width: u32,
+    /// Height in whole device pixels.
+    pub height: u32,
+    /// `width * height` RGB coverage triples (`0..=255` per channel).
+    pub coverage_rgb: Vec<[u8; 3]>,
+}
+
+/// Rasterizes `outline` with optional synthetic oblique shear and horizontal bold dilation.
+///
+/// # Errors
+/// Returns [`RasterError::Validation`] for non-finite geometry or oversized masks.
+pub fn rasterize_outline_styled(
+    outline: &Path,
+    fill_rule: FillRule,
+    style: SyntheticStyle,
+) -> Result<GlyphMask, RasterError> {
+    if style.is_none() {
+        return rasterize_outline(outline, fill_rule);
+    }
+    if !style.bold_offset_px.is_finite() || !style.oblique_tan.is_finite() {
+        return Err(RasterError::Validation(
+            "synthetic style parameters must be finite".into(),
+        ));
+    }
+    let transformed = if style.oblique_tan == 0.0 {
+        outline.clone()
+    } else {
+        transform_outline(outline, 1.0, -style.oblique_tan, 1.0)?
+    };
+    let mask = rasterize_outline(&transformed, fill_rule)?;
+    if mask.is_empty() || style.bold_offset_px <= 0.0 {
+        return Ok(mask);
+    }
+    Ok(dilate_mask_horizontal(&mask, style.bold_offset_px))
+}
+
+/// Rasterizes `outline` into a 3-channel LCD coverage mask with 3x horizontal
+/// oversampling and a balanced `[1/3, 1/3, 1/3]` color-fringe reduction filter.
+///
+/// # Errors
+/// Returns [`RasterError::Validation`] for non-finite geometry or oversized masks.
+pub fn rasterize_outline_lcd(
+    outline: &Path,
+    fill_rule: FillRule,
+    order: SubpixelOrder,
+) -> Result<LcdGlyphMask, RasterError> {
+    if matches!(order, SubpixelOrder::Grayscale) {
+        let mask = rasterize_outline(outline, fill_rule)?;
+        let coverage_rgb = mask.coverage.into_iter().map(|c| [c, c, c]).collect();
+        return Ok(LcdGlyphMask {
+            left: mask.left,
+            top: mask.top,
+            width: mask.width,
+            height: mask.height,
+            coverage_rgb,
+        });
+    }
+    let wide = transform_outline(outline, 3.0, 0.0, 1.0)?;
+    let hi = rasterize_outline(&wide, fill_rule)?;
+    if hi.is_empty() {
+        return Ok(LcdGlyphMask::default());
+    }
+    let left_px = hi.left.div_euclid(3);
+    let pad_left = usize::try_from(hi.left.rem_euclid(3)).unwrap_or(0);
+    let hi_w = usize::try_from(hi.width)
+        .map_err(|_| RasterError::Validation("LCD mask width overflows usize".into()))?;
+    let width_usize = (pad_left.saturating_add(hi_w))
+        .div_ceil(3)
+        .saturating_add(1);
+    let height_usize = usize::try_from(hi.height)
+        .map_err(|_| RasterError::Validation("LCD mask height overflows usize".into()))?;
+    let width = u32::try_from(width_usize)
+        .map_err(|_| RasterError::Validation("LCD mask width overflows u32".into()))?;
+    let mut coverage_rgb = vec![[0u8; 3]; width_usize.saturating_mul(height_usize)];
+    let sub_at = |row: usize, sx: isize| -> u32 {
+        let shifted = sx - isize::try_from(pad_left).unwrap_or(0);
+        if shifted < 0 {
+            return 0;
+        }
+        let Ok(col) = usize::try_from(shifted) else {
+            return 0;
+        };
+        if col >= hi_w {
+            return 0;
+        }
+        hi.coverage
+            .get(row.saturating_mul(hi_w).saturating_add(col))
+            .map_or(0, |&v| u32::from(v))
+    };
+    for row in 0..height_usize {
+        for x in 0..width_usize {
+            let base = isize::try_from(x.saturating_mul(3)).unwrap_or(0);
+            let mut ch = [0u8; 3];
+            for (i, slot) in ch.iter_mut().enumerate() {
+                let s = base + isize::try_from(i).unwrap_or(0);
+                let filtered = (sub_at(row, s - 1) + sub_at(row, s) + sub_at(row, s + 1) + 1) / 3;
+                *slot = u8::try_from(filtered.min(255)).unwrap_or(255);
+            }
+            let ordered = match order {
+                SubpixelOrder::Bgr => [ch[2], ch[1], ch[0]],
+                SubpixelOrder::Rgb | SubpixelOrder::Grayscale => ch,
+            };
+            if let Some(dst) = coverage_rgb.get_mut(row.saturating_mul(width_usize) + x) {
+                *dst = ordered;
+            }
+        }
+    }
+    Ok(LcdGlyphMask {
+        left: left_px,
+        top: hi.top,
+        width,
+        height: hi.height,
+        coverage_rgb,
+    })
+}
+
+fn transform_outline(
+    outline: &Path,
+    scale_x: f32,
+    shear_x: f32,
+    scale_y: f32,
+) -> Result<Path, RasterError> {
+    let mut builder = Path::builder();
+    for cmd in outline.commands() {
+        match *cmd {
+            crate::path::PathCommand::MoveTo(p) => {
+                builder.move_to(p.x * scale_x + p.y * shear_x, p.y * scale_y)?;
+            }
+            crate::path::PathCommand::LineTo(p) => {
+                builder.line_to(p.x * scale_x + p.y * shear_x, p.y * scale_y)?;
+            }
+            crate::path::PathCommand::QuadTo { control, end } => {
+                builder.quad_to(
+                    control.x * scale_x + control.y * shear_x,
+                    control.y * scale_y,
+                    end.x * scale_x + end.y * shear_x,
+                    end.y * scale_y,
+                )?;
+            }
+            crate::path::PathCommand::CubicTo {
+                control1,
+                control2,
+                end,
+            } => {
+                builder.cubic_to(
+                    control1.x * scale_x + control1.y * shear_x,
+                    control1.y * scale_y,
+                    control2.x * scale_x + control2.y * shear_x,
+                    control2.y * scale_y,
+                    end.x * scale_x + end.y * shear_x,
+                    end.y * scale_y,
+                )?;
+            }
+            crate::path::PathCommand::Close => builder.close(),
+        }
+    }
+    Ok(builder.finish())
+}
+
+fn dilate_mask_horizontal(mask: &GlyphMask, offset_px: f32) -> GlyphMask {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let extra = (offset_px.ceil() as u32).min(64);
+    let new_w = mask.width.saturating_add(extra);
+    let Ok(old_w_us) = usize::try_from(mask.width) else {
+        return mask.clone();
+    };
+    let Ok(new_w_us) = usize::try_from(new_w) else {
+        return mask.clone();
+    };
+    let Ok(h_us) = usize::try_from(mask.height) else {
+        return mask.clone();
+    };
+    let mut out = vec![0u8; new_w_us.saturating_mul(h_us)];
+    for row in 0..h_us {
+        for x in 0..new_w_us {
+            let mut max_cov = 0u8;
+            let max_shift = usize::try_from(extra).unwrap_or(0);
+            for dx in 0..=max_shift {
+                if x >= dx && x - dx < old_w_us {
+                    let src = mask.coverage_at(
+                        u32::try_from(x - dx).unwrap_or(0),
+                        u32::try_from(row).unwrap_or(0),
+                    );
+                    if src > max_cov {
+                        max_cov = src;
+                    }
+                }
+            }
+            if let Some(dst) = out.get_mut(row.saturating_mul(new_w_us) + x) {
+                *dst = max_cov;
+            }
+        }
+    }
+    GlyphMask {
+        left: mask.left,
+        top: mask.top,
+        width: new_w,
+        height: mask.height,
+        coverage: out,
+    }
 }
 
 /// Rasterizes one outline into a coverage mask anchored at the glyph origin.
@@ -798,6 +1068,75 @@ mod tests {
         assert_eq!(single.sample(0.5, 0.5), 1.0);
         assert!(single.sample(0.0, 0.0) > 0.0);
         assert_eq!(single.sample(5.0, 5.0), 0.0);
+    }
+
+    #[test]
+    fn synthetic_oblique_and_bold_modify_mask_geometry() -> TestResult {
+        use super::{SyntheticStyle, rasterize_outline_styled};
+        let mut builder = Path::builder();
+        builder.move_to(4.0, -10.0)?;
+        builder.line_to(8.0, -10.0)?;
+        builder.line_to(8.0, 0.0)?;
+        builder.line_to(4.0, 0.0)?;
+        builder.close();
+        let rect = builder.finish();
+        let plain = rasterize_outline(&rect, FillRule::NonZero)?;
+        let oblique = rasterize_outline_styled(
+            &rect,
+            FillRule::NonZero,
+            SyntheticStyle {
+                bold_offset_px: 0.0,
+                oblique_tan: 0.25,
+            },
+        )?;
+        // Top of the glyph (y = -10) shifts rightward by +2.5 px in y-down space.
+        assert!(
+            oblique.left + i32::try_from(oblique.width).unwrap_or(0)
+                > plain.left + i32::try_from(plain.width).unwrap_or(0),
+            "oblique must extend rightmost ink edge"
+        );
+        let bold = rasterize_outline_styled(
+            &rect,
+            FillRule::NonZero,
+            SyntheticStyle {
+                bold_offset_px: 2.0,
+                oblique_tan: 0.0,
+            },
+        )?;
+        assert_eq!(bold.width, plain.width + 2);
+        let plain_ink: u32 = plain.coverage.iter().map(|&c| u32::from(c)).sum();
+        let bold_ink: u32 = bold.coverage.iter().map(|&c| u32::from(c)).sum();
+        assert!(bold_ink > plain_ink, "bold must add ink coverage");
+        Ok(())
+    }
+
+    #[test]
+    fn lcd_subpixel_orders_mirror_and_grayscale_matches_oracle() -> TestResult {
+        use super::{SubpixelOrder, rasterize_outline_lcd};
+        let path = Square::path()?;
+        let oracle = rasterize_outline(&path, FillRule::NonZero)?;
+        let gray = rasterize_outline_lcd(&path, FillRule::NonZero, SubpixelOrder::Grayscale)?;
+        assert_eq!((gray.left, gray.top), (oracle.left, oracle.top));
+        assert_eq!(
+            gray.coverage_rgb,
+            oracle
+                .coverage
+                .iter()
+                .map(|&c| [c, c, c])
+                .collect::<Vec<_>>()
+        );
+        let rgb = rasterize_outline_lcd(&path, FillRule::NonZero, SubpixelOrder::Rgb)?;
+        let bgr = rasterize_outline_lcd(&path, FillRule::NonZero, SubpixelOrder::Bgr)?;
+        assert_eq!(rgb.coverage_rgb.len(), bgr.coverage_rgb.len());
+        assert!(
+            rgb.coverage_rgb
+                .iter()
+                .any(|p| p[0] > 0 && p[1] > 0 && p[2] > 0)
+        );
+        for (p_rgb, p_bgr) in rgb.coverage_rgb.iter().zip(bgr.coverage_rgb.iter()) {
+            assert_eq!(*p_bgr, [p_rgb[2], p_rgb[1], p_rgb[0]]);
+        }
+        Ok(())
     }
 
     #[test]

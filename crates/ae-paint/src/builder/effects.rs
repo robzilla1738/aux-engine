@@ -68,15 +68,19 @@ mod filter;
 mod tests;
 mod transform;
 
-use ae_css::values::ValueContext;
-use ae_layout::{PhysicalRect, finite, length, length_percentage_px};
+use ae_css::parser::ComponentValue;
+use ae_css::tokenizer::Token;
+use ae_css::values::{
+    LengthPercentage, ValueContext, parse_angle, resolve_math_number_or_percentage,
+};
+use ae_layout::PhysicalRect;
 use ae_raster::{AffineTransform, BlendMode, FillRule, Path, Rect};
 use ae_style::ComputedStyle;
 
 use super::paint_rect;
 use crate::display::PaintPropertyTrees;
 use crate::properties::{
-    ClipNodeId, ClipShape, EffectNodeId, FilterEffect, ScrollNodeId, TransformNodeId,
+    ClipNodeId, ClipShape, EffectNodeId, FilterEffect, Matrix4, ScrollNodeId, TransformNodeId,
 };
 use clip::clip_path_plan;
 use clip::clip_plan;
@@ -170,9 +174,21 @@ pub struct PropertyDiagnostics {
 enum TransformPlan {
     /// No transform, or a transform list that composes to the identity matrix.
     Identity,
-    /// Local document-space matrix, origin already applied.
+    /// Local document-space 2D affine matrix, origin already applied.
     Local(AffineTransform),
-    /// A value this phase cannot represent; paint under it is suppressed.
+    /// Full 4x4 3D transform and/or container perspective, `preserve-3d`, or
+    /// `backface-visibility: hidden`.
+    Local3d {
+        /// Local 4x4 transform matrix (origin already applied).
+        matrix: Matrix4,
+        /// Container perspective matrix applied to direct children.
+        perspective: Option<Matrix4>,
+        /// `transform-style: preserve-3d`.
+        preserve_3d: bool,
+        /// `backface-visibility: hidden`.
+        backface_hidden: bool,
+    },
+    /// A value this phase cannot represent; counted without dropping subtrees.
     Unsupported,
 }
 
@@ -293,17 +309,29 @@ pub struct AnimatedPropertyHandles {
 /// `style` on `border_box`, returning `None` if the style requires multiple
 /// chained filters or unsupported values.
 ///
-/// Spec: CSS Transforms 1 §5; CSS Color 4 §3.2; CSS Filter Effects 1 §9.
+/// Spec: CSS Transforms 1 §5; CSS Transforms 2 §3; CSS Color 4 §3.2;
+/// CSS Filter Effects 1 §9.
 #[must_use]
 pub fn resolve_animated_property_values(
     style: &ComputedStyle,
     border_box: PhysicalRect,
-) -> Option<(AffineTransform, f32, FilterEffect)> {
+) -> Option<(AnimatedLocalTransform, f32, FilterEffect)> {
     let mut diag = PropertyDiagnostics::default();
     let ctx = style_value_context(style, None);
     let local = match transform_plan(style, border_box, &ctx, &mut diag) {
-        TransformPlan::Identity => AffineTransform::IDENTITY,
-        TransformPlan::Local(m) => m,
+        TransformPlan::Identity => AnimatedLocalTransform::Flat(AffineTransform::IDENTITY),
+        TransformPlan::Local(m) => AnimatedLocalTransform::Flat(m),
+        TransformPlan::Local3d {
+            matrix,
+            perspective,
+            preserve_3d,
+            backface_hidden,
+        } => AnimatedLocalTransform::ThreeD {
+            matrix,
+            perspective,
+            preserve_3d,
+            backface_hidden,
+        },
         TransformPlan::Unsupported => return None,
     };
     let (opacity, filter) = match effect_plan(style, &ctx, &mut diag) {
@@ -324,6 +352,25 @@ pub fn resolve_animated_property_values(
         }
     };
     Some((local, opacity, filter))
+}
+
+/// One animation tick's resolved local transform (CSS Transforms 2 §3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnimatedLocalTransform {
+    /// A 2D affine local matrix.
+    Flat(AffineTransform),
+    /// A full 3D local matrix with its container perspective and context
+    /// flags; retargeting requires the flags to match the installed node.
+    ThreeD {
+        /// Local 4x4 matrix (origin applied).
+        matrix: Matrix4,
+        /// Container `perspective` matrix for direct children.
+        perspective: Option<Matrix4>,
+        /// `transform-style: preserve-3d` after grouping-property flattening.
+        preserve_3d: bool,
+        /// `backface-visibility: hidden`.
+        backface_hidden: bool,
+    },
 }
 
 /// Property contexts after installing one box's nodes.
@@ -420,19 +467,13 @@ pub(crate) fn install(
         return installed;
     }
 
-    let local_transform = match plan.transform {
-        TransformPlan::Local(local) => Some(local),
-        TransformPlan::Identity if force_nodes => Some(AffineTransform::IDENTITY),
-        TransformPlan::Identity | TransformPlan::Unsupported => None,
-    };
-    if let Some(local) = local_transform {
-        if let Ok(id) = trees.transforms.insert(parent.transform, local) {
-            installed.own.transform = id;
-            diagnostics.transform_nodes += 1;
-        } else {
-            diagnostics.property_node_failures += 1;
-        }
-    }
+    installed.own.transform = install_transform(
+        plan.transform,
+        parent.transform,
+        force_nodes,
+        trees,
+        diagnostics,
+    );
 
     if let EffectPlan::Group {
         opacity,
@@ -448,6 +489,7 @@ pub(crate) fn install(
                     .insert_full(current, *opacity, FilterEffect::None, *blend_mode, None)
             {
                 current = id;
+                trees.group_spaces.insert(id, installed.own.transform);
                 diagnostics.effect_nodes += 1;
             } else {
                 diagnostics.property_node_failures += 1;
@@ -470,6 +512,7 @@ pub(crate) fn install(
                         .insert_full(current, node_opacity, *filter, node_blend, None)
                 {
                     current = id;
+                    trees.group_spaces.insert(id, installed.own.transform);
                     diagnostics.effect_nodes += 1;
                 } else {
                     diagnostics.property_node_failures += 1;
@@ -546,15 +589,129 @@ fn clip_shape_of(
         }
     }
 }
+fn install_transform(
+    plan: TransformPlan,
+    parent: TransformNodeId,
+    force_nodes: bool,
+    trees: &mut PaintPropertyTrees,
+    diagnostics: &mut PropertyDiagnostics,
+) -> TransformNodeId {
+    match plan {
+        TransformPlan::Local(local) => {
+            if let Ok(id) = trees.transforms.insert(parent, local) {
+                diagnostics.transform_nodes += 1;
+                id
+            } else {
+                diagnostics.property_node_failures += 1;
+                parent
+            }
+        }
+        TransformPlan::Local3d {
+            matrix,
+            perspective,
+            preserve_3d,
+            backface_hidden,
+        } => {
+            if let Ok(id) = trees.transforms.insert_3d(parent, matrix) {
+                if let Some(p) = perspective {
+                    trees.transforms.set_perspective(id, p);
+                }
+                if preserve_3d {
+                    trees.transforms.set_preserve_3d(id);
+                }
+                if backface_hidden {
+                    trees.transforms.set_backface_hidden(id);
+                }
+                diagnostics.transform_nodes += 1;
+                id
+            } else {
+                diagnostics.property_node_failures += 1;
+                parent
+            }
+        }
+        TransformPlan::Identity if force_nodes => {
+            if let Ok(id) = trees.transforms.insert(parent, AffineTransform::IDENTITY) {
+                diagnostics.transform_nodes += 1;
+                id
+            } else {
+                diagnostics.property_node_failures += 1;
+                parent
+            }
+        }
+        TransformPlan::Identity | TransformPlan::Unsupported => parent,
+    }
+}
+
 /// Narrows a computed number to `f32`, rejecting overflow to infinity.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-/// Whether a matrix is the exact identity.
-#[allow(clippy::float_cmp)]
-fn is_identity(matrix: AffineTransform) -> bool {
-    matrix.a == 1.0
-        && matrix.b == 0.0
-        && matrix.c == 0.0
-        && matrix.d == 1.0
-        && matrix.e == 0.0
-        && matrix.f == 0.0
+fn finite(value: f64) -> Option<f32> {
+    let narrowed = value as f32;
+    narrowed.is_finite().then_some(narrowed)
+}
+
+/// Resolves a length, percentage, or unitless zero against `reference`.
+fn length(value: &ComponentValue, reference: f32, ctx: &ValueContext) -> Option<f32> {
+    let parsed = LengthPercentage::parse(std::slice::from_ref(value)).ok()?;
+    length_percentage_px(&parsed, reference, ctx)
+}
+
+/// Resolves a parsed `<length-percentage>` against `reference`.
+fn length_percentage_px(
+    value: &LengthPercentage,
+    reference: f32,
+    ctx: &ValueContext,
+) -> Option<f32> {
+    let mut local_ctx = *ctx;
+    local_ctx.percentage_basis = Some(f64::from(reference));
+    finite(value.resolve(&local_ctx)?)
+}
+
+/// Whether a component value is an exactly-zero `<length>`.
+fn is_zero_length(value: &ComponentValue) -> bool {
+    matches!(
+        LengthPercentage::parse(std::slice::from_ref(value)),
+        Ok(LengthPercentage::Length(amount, _)) if amount == 0.0
+    )
+}
+
+/// Resolves a unitless `<number>`, including math functions (`calc()`, `min()`, `max()`, `clamp()`).
+fn number(value: &ComponentValue) -> Option<f32> {
+    match value {
+        ComponentValue::PreservedToken(Token::Number { value, .. }) => finite(*value),
+        ComponentValue::Function { .. } => {
+            let (resolved, is_pct) =
+                resolve_math_number_or_percentage(std::slice::from_ref(value))?;
+            (!is_pct).then(|| finite(resolved)).flatten()
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a `<number>` or `<percentage>` scale factor (`50%` is `0.5`),
+/// including math functions (`calc()`, `min()`, `max()`, `clamp()`).
+fn scale_factor(value: &ComponentValue) -> Option<f32> {
+    match value {
+        ComponentValue::PreservedToken(Token::Number { value, .. }) => finite(*value),
+        ComponentValue::PreservedToken(Token::Percentage { value, .. }) => finite(*value / 100.0),
+        ComponentValue::Function { .. } => {
+            let (resolved, is_pct) =
+                resolve_math_number_or_percentage(std::slice::from_ref(value))?;
+            finite(if is_pct { resolved / 100.0 } else { resolved })
+        }
+        _ => None,
+    }
+}
+
+/// Resolves an `<angle>` to radians.
+/// Parses a CSS transform `<angle> | <zero>` into radians.
+///
+/// Spec: CSS Transforms 1 §15 — `rotate()`, `skew()`, `skewX()`, `skewY()`,
+/// and `rotate3d()` explicitly accept unitless `0` alongside `<angle>`.
+fn angle_radians(value: &ComponentValue) -> Option<f32> {
+    if let ComponentValue::PreservedToken(Token::Number { value: n, .. }) = value
+        && *n == 0.0
+    {
+        return Some(0.0);
+    }
+    finite(parse_angle(std::slice::from_ref(value)).ok()?.to_radians())
 }

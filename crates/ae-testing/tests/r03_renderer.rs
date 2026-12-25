@@ -212,11 +212,10 @@ fn html_over_256kib_loads_via_readonly_shm_and_accepts_brokered_fonts() -> TestR
         height: 40,
         scale_milli: 1000,
     });
-    let root_pid = session.root_process()?;
     if let Ok(system) = ae_text::discover_system_fonts() {
         let bundle = ae_text::pack_font_bundle(&system);
         if !bundle.is_empty() {
-            session.attach_font_bundle(root_pid, &bundle)?;
+            session.attach_font_bundle(&bundle)?;
         }
     }
     let root = session.root_frame();
@@ -236,5 +235,82 @@ fn html_over_256kib_loads_via_readonly_shm_and_accepts_brokered_fonts() -> TestR
         "expected white glyph ink rendered over >256 KiB SHM document"
     );
     session.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn cross_site_navigation_keeps_brokered_fonts_byte_for_byte() -> TestResult {
+    // Gate (`R03` follow-up): every renderer must hold the host font bundle
+    // before its first document — the process assigned for a cross-site
+    // navigation included — so a page's fonts never change with its site.
+    // The bundle carries a face under a standard family name no builtin
+    // face answers to, so a renderer without the bundle visibly falls back.
+    let dir = std::env::temp_dir().join(format!("ae-cross-fonts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let font_path = dir.join("cross-bundle-face.ttf");
+    std::fs::write(&font_path, ae_text::builtin_mono_font()?)?;
+    let bundle = ae_text::pack_font_bundle(&[ae_text::SystemFont {
+        family: "Georgia".to_owned(),
+        postscript: String::new(),
+        style: "Regular".to_owned(),
+        path: font_path.to_string_lossy().into_owned(),
+        weight: 400,
+        stretch: 100.0,
+        italic: false,
+    }]);
+    assert_ne!(bundle.len(), 0, "the packed bundle must hold the face");
+    let html = "<!doctype html><html><body style=\"margin:0;background:rgb(250,250,250)\">\
+        <div style=\"font-family:Georgia;font-size:22px;color:rgb(10,10,10)\">iiii llll</div>\
+        </body></html>";
+    let (width, height) = (240_u32, 60_u32);
+    let extent = Extent {
+        width,
+        height,
+        scale_milli: 1000,
+    };
+
+    let mut session = IsolatedSession::new(
+        locate_renderer_binary()?,
+        StoragePartitionId::new(1),
+        "https://first-site.test/",
+        IsolationMode::Site,
+    )?;
+    session.set_extent(extent);
+    session.attach_font_bundle(&bundle)?;
+    let root = session.root_frame();
+    let mut trace = Trace::sink();
+    let first_pid = session.frame_process(root)?;
+    let first = session.load_in_frame(root, "https://first-site.test/", html, &mut trace)?;
+    // The cross-site navigation assigns a different renderer process; it must
+    // already hold the same brokered fonts.
+    let (second_pid, _) =
+        session.navigate_root("https://second-site.test/", IsolationMode::Site)?;
+    assert_ne!(first_pid, second_pid, "navigation must change processes");
+    let second = session.load_in_frame(root, "https://second-site.test/", html, &mut trace)?;
+    session.shutdown()?;
+    assert_eq!((first.width, first.height), (width, height));
+    assert_eq!(
+        first.pixels, second.pixels,
+        "fonts changed across the cross-site navigation"
+    );
+
+    // Control: the same page without the bundle must differ, proving the
+    // brokered face actually painted in both frames above.
+    let mut control = IsolatedSession::new(
+        locate_renderer_binary()?,
+        StoragePartitionId::new(2),
+        "https://first-site.test/",
+        IsolationMode::Site,
+    )?;
+    control.set_extent(extent);
+    let control_root = control.root_frame();
+    let unbundled =
+        control.load_in_frame(control_root, "https://first-site.test/", html, &mut trace)?;
+    control.shutdown()?;
+    std::fs::remove_dir_all(&dir).ok();
+    assert_ne!(
+        first.pixels, unbundled.pixels,
+        "the brokered face did not affect rendering; the gate is vacuous"
+    );
     Ok(())
 }

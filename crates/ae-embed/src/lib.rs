@@ -14,6 +14,8 @@
 //! Absent: a headed OS window (see `ae-shell` and `HostSurface`).
 
 pub use ae_browser::contract as async_sdk;
+mod brokered;
+mod database_thread;
 pub mod host;
 #[cfg(test)]
 mod json;
@@ -37,6 +39,8 @@ use ae_js_vm::{DomHost, DomHostError, HostMouseEvent};
 pub use ae_runtime::ScriptTier;
 pub use ae_runtime::dom::DocumentView;
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
+pub use brokered::BrokeredDatabases;
+pub use storage_client::storage_process_binary;
 
 #[cfg(test)]
 use json::Json;

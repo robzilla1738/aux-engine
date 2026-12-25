@@ -19,15 +19,17 @@ use ae_css::values::{LengthPercentage, ValueContext, parse_angle};
 use ae_dom::{Document, DomError, Namespace, SlotAssignments};
 use ae_js_vm::{ClientRect, DomHostError, ElementOffsets, LayoutBoxMetrics};
 use ae_layout::{ConstraintSpace, ElementNode, Fragment, FragmentKind, Node, PhysicalRect};
+use ae_paint::HitTestScene;
+use ae_raster::Point;
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_style::PropertyValue;
-use ae_style::computed::{BoxPseudo, ComputedStyle};
+use ae_style::computed::ComputedStyle;
 use ae_text::{Face, FontSet};
 
 use std::collections::HashMap;
 
 use super::dom_host_error;
-use super::layout_tree::LayoutArena;
+use super::layout_tree::{LayoutArena, viewport_overflow_source};
 use super::stylesheets::{
     FileLoader, NoLoader, StylesheetLoader, collect_stylesheets_with_overrides,
     effective_sheet_text,
@@ -298,6 +300,22 @@ pub trait DocumentView {
         self.layout_with_cssom_classified(document, sheet_overrides, adopted_sheets)
     }
 
+    /// [`Self::layout_with_cssom`] for a nested document (`iframe`, `object`)
+    /// whose browsing context is `viewport` CSS pixels.
+    ///
+    /// Spec: CSS Values 4 §6.1.2 and Media Queries 4 §2 — viewport units and
+    /// media features of a nested document see its own viewport.
+    ///
+    /// # Errors
+    /// Returns the host's cascade or layout failure.
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError>;
+
     /// Build the active [`FontSet`] including `@font-face` rules for `document`.
     ///
     /// # Errors
@@ -365,59 +383,63 @@ pub(super) fn media_environment((width, height): (f64, f64)) -> MediaEnvironment
     }
 }
 
+/// The elements under a viewport point, front-most first, ending with the root
+/// element.
+///
+/// Spec: CSSOM View §5 (`elementsFromPoint`). Boxes are hit where the paint
+/// scene draws them, 3D transforms included.
 pub(super) fn unretargeted_elements_from_point_in(
-    styles: &StyleMap,
-    root: &Fragment,
+    scene: &HitTestScene,
     viewport: (f64, f64),
     document: &Document,
     x: f64,
     y: f64,
-) -> Vec<NodeSlot> {
+) -> Result<Vec<NodeSlot>, DomHostError> {
     if !in_viewport(viewport, x, y) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let root_font_px = root_font_size_px(document, styles, viewport);
-    let (scroll_x, scroll_y) = document.scroll_offset();
-    // Layout fragments stay in document coordinates; a viewport point reaches
-    // the scrolled content at (x + scroll_x, y + scroll_y).
-    let doc_x = x + f64::from(scroll_x);
-    let doc_y = y + f64::from(scroll_y);
-    let mut hits = Vec::new();
-    let walk = HitWalk {
-        styles,
-        viewport,
-        root_font_px,
-        x: doc_x,
-        y: doc_y,
-    };
-    visit(root, Affine2D::IDENTITY, &mut hits, &walk);
-    hits.reverse();
+    let mut hits: Vec<NodeSlot> = scene
+        .hit_test_all(viewport_point(x, y))
+        .map_err(|error| paint_host_error(&error))?
+        .into_iter()
+        .map(|region| region.dom_node)
+        .collect();
     hits.dedup();
-    hits
+    if let Some(root) = root_element(document)?
+        && hits.last() != Some(&root)
+    {
+        hits.push(root);
+    }
+    Ok(hits)
 }
 
 pub(super) fn unretargeted_element_from_point_in(
-    styles: &StyleMap,
-    root: &Fragment,
-    viewport: (f64, f64),
-    document: &Document,
-    x: f64,
-    y: f64,
-) -> Option<NodeSlot> {
-    unretargeted_elements_from_point_in(styles, root, viewport, document, x, y)
-        .first()
-        .copied()
-}
-
-pub(super) fn element_from_point_in(
-    styles: &StyleMap,
-    root: &Fragment,
+    scene: &HitTestScene,
     viewport: (f64, f64),
     document: &Document,
     x: f64,
     y: f64,
 ) -> Result<Option<NodeSlot>, DomHostError> {
-    let hit = unretargeted_element_from_point_in(styles, root, viewport, document, x, y);
+    if !in_viewport(viewport, x, y) {
+        return Ok(None);
+    }
+    match scene
+        .hit_test_point(viewport_point(x, y))
+        .map_err(|error| paint_host_error(&error))?
+    {
+        Some(region) => Ok(Some(region.dom_node)),
+        None => root_element(document),
+    }
+}
+
+pub(super) fn element_from_point_in(
+    scene: &HitTestScene,
+    viewport: (f64, f64),
+    document: &Document,
+    x: f64,
+    y: f64,
+) -> Result<Option<NodeSlot>, DomHostError> {
+    let hit = unretargeted_element_from_point_in(scene, viewport, document, x, y)?;
     // CSSOM View §5 and WHATWG DOM §2.9. A document hit must never
     // expose a node inside a shadow root, even if the root is open.
     hit.map(|node| document.retarget(node, document.root()))
@@ -426,14 +448,13 @@ pub(super) fn element_from_point_in(
 }
 
 pub(super) fn elements_from_point_in(
-    styles: &StyleMap,
-    root: &Fragment,
+    scene: &HitTestScene,
     viewport: (f64, f64),
     document: &Document,
     x: f64,
     y: f64,
 ) -> Result<Vec<NodeSlot>, DomHostError> {
-    let hits = unretargeted_elements_from_point_in(styles, root, viewport, document, x, y);
+    let hits = unretargeted_elements_from_point_in(scene, viewport, document, x, y)?;
     let mut out = Vec::new();
     for hit in hits {
         let retargeted = document
@@ -444,6 +465,31 @@ pub(super) fn elements_from_point_in(
         }
     }
     Ok(out)
+}
+
+fn viewport_point(x: f64, y: f64) -> Point {
+    #[allow(clippy::cast_possible_truncation)] // bounded by the viewport
+    Point {
+        x: x as f32,
+        y: y as f32,
+    }
+}
+
+fn paint_host_error(error: &ae_paint::PaintError) -> DomHostError {
+    DomHostError::Host(error.to_string())
+}
+
+fn root_element(document: &Document) -> Result<Option<NodeSlot>, DomHostError> {
+    let mut child = document
+        .first_child(document.root())
+        .map_err(dom_host_error)?;
+    while let Some(slot) = child {
+        if document.node_type(slot).map_err(dom_host_error)? == 1 {
+            return Ok(Some(slot));
+        }
+        child = document.next_sibling(slot).map_err(dom_host_error)?;
+    }
+    Ok(None)
 }
 
 pub(super) fn boxes_in(
@@ -466,6 +512,7 @@ pub(super) fn boxes_in(
         viewport,
         root_font_px,
         resample_time_ms,
+        document.element_scroll_offsets(),
         &mut boxes,
     );
     Ok(boxes)
@@ -501,7 +548,7 @@ pub(super) fn box_metrics_in(
             ..LayoutBoxMetrics::EMPTY
         });
     }
-    Ok(compute_box_metrics(
+    let mut metrics = compute_box_metrics(
         document,
         styles,
         root,
@@ -510,7 +557,13 @@ pub(super) fn box_metrics_in(
         is_root_element,
         is_svg,
         viewport,
-    ))
+    );
+    // Spec: CSS Overflow 3 §3.3. The viewport takes this element's `overflow`,
+    // so the element itself has no scroll container.
+    if viewport_overflow_source(document, styles) == Some(element) {
+        metrics.clips_overflow = false;
+    }
+    Ok(metrics)
 }
 
 pub(super) fn intersection_clip_rect_in(
@@ -680,6 +733,7 @@ fn styles_with_loader(
     suppress_visited: bool,
 ) -> Result<StyleMap, DomHostError> {
     styles_with_loader_classified(
+        (VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
         document,
         loader,
         color_profile_fetch,
@@ -691,6 +745,7 @@ fn styles_with_loader(
 }
 
 fn styles_with_loader_classified(
+    viewport: (f64, f64),
     document: &Document,
     loader: &mut dyn StylesheetLoader,
     color_profile_fetch: Option<ColorProfileFetch<'_>>,
@@ -703,7 +758,7 @@ fn styles_with_loader_classified(
     if let Some(fetch) = color_profile_fetch {
         collected.apply_color_profiles(fetch);
     }
-    let media = media_environment((VIEWPORT_WIDTH, VIEWPORT_HEIGHT));
+    let media = media_environment(viewport);
     let mut sheets = collected.sheets_matching(&media);
     if let Some(adopted) = adopted_sheets.get(&None) {
         sheets.extend(adopted.iter().cloned());
@@ -742,7 +797,7 @@ fn styles_with_loader_classified(
         let impact = classify_animation_layout_impact(&initial, &sheets, &shadow_sheets);
         return Ok((initial, impact));
     }
-    let Some(container_boxes) = measure_container_boxes(document, &initial) else {
+    let Some(container_boxes) = measure_container_boxes(viewport.0, document, &initial) else {
         let impact = classify_animation_layout_impact(&initial, &sheets, &shadow_sheets);
         return Ok((initial, impact));
     };
@@ -784,14 +839,13 @@ fn has_container_queries(
 }
 
 fn measure_container_boxes(
+    width: f64,
     document: &Document,
     styles: &StyleMap,
 ) -> Option<HashMap<NodeSlot, ae_style::ContainerBox>> {
     let fonts = Arc::new(FontSet::builtin().ok()?);
     let arena = LayoutArena::build(document, styles, fonts).ok()?;
-    let laid = arena
-        .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
-        .ok()?;
+    let laid = arena.layout(&ConstraintSpace::horizontal(width)).ok()?;
     if laid.query_containers.is_empty() {
         return Some(HashMap::new());
     }
@@ -817,6 +871,7 @@ fn resolve_container_slot(root: &ElementNode<'_>, path: &[usize]) -> Option<Node
 }
 
 fn layout_with_styles(
+    width: f64,
     styles: StyleMap,
     document: &Document,
     fonts: FontSet,
@@ -824,7 +879,7 @@ fn layout_with_styles(
     let arena = LayoutArena::build(document, &styles, Arc::new(fonts))
         .map_err(|error| DomHostError::Host(error.to_string()))?;
     let laid = arena
-        .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
+        .layout(&ConstraintSpace::horizontal(width))
         .map_err(|error| DomHostError::Host(error.to_string()))?;
     Ok((styles, laid.fragment_tree.root))
 }
@@ -960,7 +1015,7 @@ impl DocumentView for OfflineView {
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
         let styles = self.styles(document)?;
         let fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
-        layout_with_styles(styles, document, fonts)
+        layout_with_styles(VIEWPORT_WIDTH, styles, document, fonts)
     }
 
     fn layout_with_cssom(
@@ -973,6 +1028,26 @@ impl DocumentView for OfflineView {
             .map(|(styles, fragment, _)| (styles, fragment))
     }
 
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
+        let (styles, _) = styles_with_loader_classified(
+            viewport,
+            document,
+            &mut NoLoader,
+            None,
+            sheet_overrides,
+            adopted_sheets,
+            false,
+        )?;
+        let fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
+        layout_with_styles(viewport.0, styles, document, fonts)
+    }
+
     fn layout_with_cssom_classified(
         &self,
         document: &Document,
@@ -981,6 +1056,7 @@ impl DocumentView for OfflineView {
     ) -> Result<(StyleMap, Fragment, AnimationLayoutImpact), DomHostError> {
         let mut loader = NoLoader;
         let (styles, impact) = styles_with_loader_classified(
+            (VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
             document,
             &mut loader,
             None,
@@ -989,7 +1065,7 @@ impl DocumentView for OfflineView {
             false,
         )?;
         let fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
-        let (styles, fragment) = layout_with_styles(styles, document, fonts)?;
+        let (styles, fragment) = layout_with_styles(VIEWPORT_WIDTH, styles, document, fonts)?;
         Ok((styles, fragment, impact))
     }
 }
@@ -1072,6 +1148,7 @@ impl DocumentView for FileDocumentView {
         let mut loader = self.loader.clone();
         let profile_loader = self.loader.clone();
         let (styles, impact) = styles_with_loader_classified(
+            (VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
             document,
             &mut loader,
             Some(&|href| profile_loader.read_bytes(href)),
@@ -1080,8 +1157,30 @@ impl DocumentView for FileDocumentView {
             false,
         )?;
         let fonts = self.font_set_with_cssom(document, sheet_overrides, adopted_sheets)?;
-        let (styles, fragment) = layout_with_styles(styles, document, fonts)?;
+        let (styles, fragment) = layout_with_styles(VIEWPORT_WIDTH, styles, document, fonts)?;
         Ok((styles, fragment, impact))
+    }
+
+    fn layout_in_viewport(
+        &self,
+        document: &Document,
+        viewport: (f64, f64),
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
+        let mut loader = self.loader.clone();
+        let profile_loader = self.loader.clone();
+        let (styles, _) = styles_with_loader_classified(
+            viewport,
+            document,
+            &mut loader,
+            Some(&|href| profile_loader.read_bytes(href)),
+            sheet_overrides,
+            adopted_sheets,
+            false,
+        )?;
+        let fonts = self.font_set_with_cssom(document, sheet_overrides, adopted_sheets)?;
+        layout_with_styles(viewport.0, styles, document, fonts)
     }
 
     fn font_set_with_cssom(
@@ -1096,49 +1195,6 @@ impl DocumentView for FileDocumentView {
 }
 
 /// Immutable point-in-fragment inputs shared by the recursive hit walk.
-struct HitWalk<'a> {
-    styles: &'a StyleMap,
-    viewport: (f64, f64),
-    root_font_px: f64,
-    x: f64,
-    y: f64,
-}
-
-/// Later fragments paint above earlier ones, so the last containing box wins.
-/// `::before` and `::after` boxes hit-test targeting their originating element.
-fn visit(
-    fragment: &Fragment,
-    parent_affine: Affine2D,
-    hits: &mut Vec<NodeSlot>,
-    walk: &HitWalk<'_>,
-) {
-    let own_affine = if let Some(node) = border_box(fragment) {
-        parent_affine.multiply(fragment_local_affine(
-            walk.styles,
-            node,
-            fragment.rect,
-            walk.viewport,
-            walk.root_font_px,
-            None,
-        ))
-    } else {
-        parent_affine
-    };
-    if let Some(node) = hit_box(fragment)
-        && let Some(inverse) = own_affine.invert()
-    {
-        let (lx, ly) = inverse.map_point(walk.x, walk.y);
-        if contains(fragment.rect, lx, ly)
-            && !pointer_events_none_for_fragment(walk.styles, node, fragment.box_pseudo)
-        {
-            hits.push(node);
-        }
-    }
-    for child in &fragment.children {
-        visit(child, own_affine, hits, walk);
-    }
-}
-
 fn collect_element_boxes(
     root: &Fragment,
     styles: &StyleMap,
@@ -1181,47 +1237,6 @@ fn collect_inline_text(fragment: &Fragment, element: NodeSlot, boxes: &mut Vec<P
     }
 }
 
-fn hit_box(fragment: &Fragment) -> Option<NodeSlot> {
-    if matches!(
-        fragment.box_pseudo,
-        None | Some(BoxPseudo::Before | BoxPseudo::After)
-    ) && matches!(
-        fragment.kind,
-        FragmentKind::Block
-            | FragmentKind::Float { .. }
-            | FragmentKind::InlineBlock
-            | FragmentKind::Flex
-            | FragmentKind::Grid
-            | FragmentKind::Table
-            | FragmentKind::TableRow
-            | FragmentKind::TableCell
-            | FragmentKind::Math
-    ) {
-        fragment.node
-    } else {
-        None
-    }
-}
-
-fn pointer_events_none_for_fragment(
-    styles: &StyleMap,
-    node: NodeSlot,
-    pseudo: Option<BoxPseudo>,
-) -> bool {
-    let pseudo_name = match pseudo {
-        Some(BoxPseudo::Before) => Some("::before"),
-        Some(BoxPseudo::After) => Some("::after"),
-        _ => None,
-    };
-    if let Some(p_name) = pseudo_name
-        && let Some(p_style) = styles.cssom_style(node, Some(p_name))
-        && let Some(PropertyValue::Keyword(kw)) = p_style.get("pointer-events")
-    {
-        return kw.eq_ignore_ascii_case("none");
-    }
-    pointer_events_none(styles, node)
-}
-
 /// Element border boxes only. Lines, text, anonymous boxes, and effect
 /// wrappers are not the border box CSSOM View measures.
 fn border_box(fragment: &Fragment) -> Option<NodeSlot> {
@@ -1234,6 +1249,7 @@ fn border_box(fragment: &Fragment) -> Option<NodeSlot> {
                 | FragmentKind::Flex
                 | FragmentKind::Grid
                 | FragmentKind::Table
+                | FragmentKind::TableRowGroup
                 | FragmentKind::TableRow
                 | FragmentKind::TableCell
                 | FragmentKind::Math
@@ -1243,22 +1259,6 @@ fn border_box(fragment: &Fragment) -> Option<NodeSlot> {
     } else {
         None
     }
-}
-
-fn contains(rect: PhysicalRect, x: f64, y: f64) -> bool {
-    x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
-}
-
-/// `pointer-events: none` drops the element. A missing computed value is not
-/// treated as `none`.
-fn pointer_events_none(styles: &StyleMap, node: NodeSlot) -> bool {
-    let Some(style) = styles.style(node) else {
-        return false;
-    };
-    matches!(
-        style.get("pointer-events"),
-        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("none")
-    )
 }
 
 /// CSSOM View §6: no boxes is the zero rect. Every box empty keeps the first.
@@ -1654,6 +1654,8 @@ fn next_containing_block(
     Ok(None)
 }
 
+type ElementScrolls = HashMap<NodeSlot, (f32, f32)>;
+
 #[derive(Debug, Clone, Copy)]
 struct Affine2D {
     a: f64,
@@ -1714,25 +1716,6 @@ impl Affine2D {
         )
     }
 
-    fn invert(self) -> Option<Self> {
-        let det = self.a * self.d - self.b * self.c;
-        if det.abs() < f64::EPSILON || !det.is_finite() {
-            return None;
-        }
-        let a = self.d / det;
-        let b = -self.b / det;
-        let c = -self.c / det;
-        let d = self.a / det;
-        Some(Self {
-            a,
-            b,
-            c,
-            d,
-            e: -(a * self.e + c * self.f),
-            f: -(b * self.e + d * self.f),
-        })
-    }
-
     fn map_rect(self, rect: PhysicalRect) -> PhysicalRect {
         let corners = [
             self.map_point(rect.x, rect.y),
@@ -1759,6 +1742,7 @@ impl Affine2D {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_element_boxes_transformed(
     root: &Fragment,
     styles: &StyleMap,
@@ -1766,6 +1750,7 @@ fn collect_element_boxes_transformed(
     viewport: (f64, f64),
     root_font_px: f64,
     resample_time_ms: Option<f64>,
+    scrolls: &ElementScrolls,
     boxes: &mut Vec<PhysicalRect>,
 ) {
     collect_transformed(
@@ -1776,6 +1761,7 @@ fn collect_element_boxes_transformed(
         root_font_px,
         resample_time_ms,
         Affine2D::IDENTITY,
+        scrolls,
         boxes,
     );
     if boxes.is_empty() && !styles.style(element).is_some_and(|s| is_boxless_display(s)) {
@@ -1787,6 +1773,7 @@ fn collect_element_boxes_transformed(
             root_font_px,
             resample_time_ms,
             Affine2D::IDENTITY,
+            scrolls,
             boxes,
         );
     }
@@ -1801,6 +1788,7 @@ fn collect_transformed(
     root_font_px: f64,
     resample_time_ms: Option<f64>,
     parent_affine: Affine2D,
+    scrolls: &ElementScrolls,
     boxes: &mut Vec<PhysicalRect>,
 ) {
     let own_affine = if let Some(node) = border_box(fragment) {
@@ -1818,6 +1806,7 @@ fn collect_transformed(
     if border_box(fragment) == Some(element) {
         boxes.push(own_affine.map_rect(fragment.rect));
     }
+    let content_affine = scrolled_content(fragment, own_affine, scrolls);
     for child in &fragment.children {
         collect_transformed(
             child,
@@ -1826,7 +1815,8 @@ fn collect_transformed(
             viewport,
             root_font_px,
             resample_time_ms,
-            own_affine,
+            content_affine,
+            scrolls,
             boxes,
         );
     }
@@ -1841,6 +1831,7 @@ fn collect_inline_text_transformed(
     root_font_px: f64,
     resample_time_ms: Option<f64>,
     parent_affine: Affine2D,
+    scrolls: &ElementScrolls,
     boxes: &mut Vec<PhysicalRect>,
 ) {
     let own_affine = if let Some(node) = border_box(fragment) {
@@ -1861,6 +1852,7 @@ fn collect_inline_text_transformed(
     {
         boxes.push(own_affine.map_rect(fragment.rect));
     }
+    let content_affine = scrolled_content(fragment, own_affine, scrolls);
     for child in &fragment.children {
         collect_inline_text_transformed(
             child,
@@ -1869,9 +1861,21 @@ fn collect_inline_text_transformed(
             viewport,
             root_font_px,
             resample_time_ms,
-            own_affine,
+            content_affine,
+            scrolls,
             boxes,
         );
+    }
+}
+
+/// The space of `fragment`'s content: its own, moved by its element's scroll
+/// offset.
+///
+/// Spec: CSSOM View §6 (`getClientRects` reports scrolled positions).
+fn scrolled_content(fragment: &Fragment, own: Affine2D, scrolls: &ElementScrolls) -> Affine2D {
+    match border_box(fragment).and_then(|node| scrolls.get(&node)) {
+        Some(&(x, y)) => own.multiply(Affine2D::translation(-f64::from(x), -f64::from(y))),
+        None => own,
     }
 }
 

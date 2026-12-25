@@ -301,6 +301,24 @@ fn rectangle(left: i16, top: i16, right: i16, bottom: i16) -> Ring {
     [(left, top), (right, top), (right, bottom), (left, bottom)]
 }
 
+/// Horizontal outward growth of each stroke rectangle in the bold design.
+/// Half a cell keeps letter counters open in both families.
+const BOLD_EXPAND_X: i16 = 35;
+
+/// Vertical outward growth of each stroke rectangle in the bold design.
+const BOLD_EXPAND_Y: i16 = 25;
+
+/// Thickens every stroke rectangle outward for the weight-700 faces. The
+/// rings stay clockwise, so overlaps merge under the non-zero winding rule.
+fn embolden(rings: &mut [Ring]) {
+    for ring in rings {
+        ring[0] = (ring[0].0 - BOLD_EXPAND_X, ring[0].1 + BOLD_EXPAND_Y);
+        ring[1] = (ring[1].0 + BOLD_EXPAND_X, ring[1].1 + BOLD_EXPAND_Y);
+        ring[2] = (ring[2].0 + BOLD_EXPAND_X, ring[2].1 - BOLD_EXPAND_Y);
+        ring[3] = (ring[3].0 - BOLD_EXPAND_X, ring[3].1 - BOLD_EXPAND_Y);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
     Mono,
@@ -526,7 +544,7 @@ impl GlyphTable {
     /// # Errors
     /// Returns [`TextError::FontData`] when a bitmap is malformed or a glyph does
     /// not fit the TrueType encoding.
-    fn build(family: Family) -> Result<Self, TextError> {
+    fn build(family: Family, bold: bool) -> Result<Self, TextError> {
         let mut glyphs = Vec::with_capacity(usize::from(GLYPH_COUNT));
         glyphs.push(encode_glyph(&NOTDEF_RINGS, ADVANCE)?);
         let space = if family == Family::Mono { ADVANCE } else { 300 };
@@ -538,7 +556,10 @@ impl GlyphTable {
         for index in 1..GLYPHS.len() {
             let bitmap = glyph_bitmap(index)?;
             let grid = GlyphGrid::new(family, &bitmap)?;
-            let rings = bitmap_rings(&bitmap, &grid)?;
+            let mut rings = bitmap_rings(&bitmap, &grid)?;
+            if bold {
+                embolden(&mut rings);
+            }
             let points =
                 u16::try_from(rings.len().saturating_mul(4)).map_err(|_| TextError::FontData)?;
             let contours = u16::try_from(rings.len()).map_err(|_| TextError::FontData)?;
@@ -574,15 +595,21 @@ fn glyf_table(glyphs: &[EncodedGlyph]) -> Vec<u8> {
 /// # Errors
 /// Returns [`TextError::FontData`] if a table offset does not fit in the SFNT directory.
 pub fn builtin_mono_font() -> Result<Vec<u8>, TextError> {
-    build_face(Family::Mono)
+    build_face(Family::Mono, false)
 }
 
 pub(crate) fn builtin_sans_font() -> Result<Vec<u8>, TextError> {
-    build_face(Family::Sans)
+    build_face(Family::Sans, false)
 }
 
-fn build_face(family: Family) -> Result<Vec<u8>, TextError> {
-    let glyphs = GlyphTable::build(family)?;
+/// Builds the weight-700 member of a builtin family, so `font-weight: bold`
+/// selects a real bold face instead of synthesizing one (CSS Fonts 4 §2.2).
+pub(crate) fn builtin_bold_font(mono: bool) -> Result<Vec<u8>, TextError> {
+    build_face(if mono { Family::Mono } else { Family::Sans }, true)
+}
+
+fn build_face(family: Family, bold: bool) -> Result<Vec<u8>, TextError> {
+    let glyphs = GlyphTable::build(family, bold)?;
     let total: u32 = glyphs
         .glyphs
         .iter()
@@ -590,16 +617,17 @@ fn build_face(family: Family) -> Result<Vec<u8>, TextError> {
         .sum();
     let count = u32::from(GLYPH_COUNT);
     let average = i16::try_from((total + count / 2) / count).map_err(|_| TextError::FontData)?;
+    let weight = if bold { 700 } else { 400 };
     let tables = [
-        (*b"OS/2", os2_table(average)),
+        (*b"OS/2", os2_table(average, weight)),
         (*b"cmap", cmap_table()),
         (*b"glyf", glyf_table(&glyphs.glyphs)),
-        (*b"head", head_table()),
+        (*b"head", head_table(bold)),
         (*b"hhea", hhea_table()),
         (*b"hmtx", hmtx_table(&glyphs.glyphs)),
         (*b"loca", loca_table(&glyphs.glyphs)),
         (*b"maxp", maxp_table(glyphs.max_points, glyphs.max_contours)),
-        (*b"name", name_table(family)?),
+        (*b"name", name_table(family, bold)?),
         (*b"post", post_table(family)),
     ];
     assemble(&tables)
@@ -699,7 +727,7 @@ fn assemble(tables: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>, TextError> {
     Ok(font)
 }
 
-fn head_table() -> Vec<u8> {
+fn head_table(bold: bool) -> Vec<u8> {
     let mut table = Vec::with_capacity(54);
     push_u32(&mut table, 0x0001_0000);
     push_u32(&mut table, 0x0001_0000);
@@ -712,7 +740,8 @@ fn head_table() -> Vec<u8> {
     push_i16(&mut table, DESCENT);
     push_i16(&mut table, ADVANCE_I16);
     push_i16(&mut table, ASCENT);
-    push_u16(&mut table, 0);
+    // macStyle: bit 0 marks the bold member.
+    push_u16(&mut table, u16::from(bold));
     push_u16(&mut table, 8);
     push_i16(&mut table, 2);
     push_i16(&mut table, 1);
@@ -782,11 +811,11 @@ fn loca_table(glyphs: &[EncodedGlyph]) -> Vec<u8> {
     table
 }
 
-fn os2_table(average: i16) -> Vec<u8> {
+fn os2_table(average: i16, weight: u16) -> Vec<u8> {
     let mut table = Vec::with_capacity(96);
     push_u16(&mut table, 4);
     push_i16(&mut table, average);
-    push_u16(&mut table, 400);
+    push_u16(&mut table, weight);
     push_u16(&mut table, 5);
     push_u16(&mut table, 0);
     for _ in 0..10 {
@@ -865,14 +894,16 @@ fn post_table(family: Family) -> Vec<u8> {
     table
 }
 
-fn name_table(family: Family) -> Result<Vec<u8>, TextError> {
-    let (name, full, postscript) = match family {
-        Family::Mono => ("Aux Mono", "Aux Mono Regular", "AuxMono"),
-        Family::Sans => ("Aux Sans", "Aux Sans Regular", "AuxSans"),
+fn name_table(family: Family, bold: bool) -> Result<Vec<u8>, TextError> {
+    let (name, full, postscript) = match (family, bold) {
+        (Family::Mono, false) => ("Aux Mono", "Aux Mono Regular", "AuxMono"),
+        (Family::Mono, true) => ("Aux Mono", "Aux Mono Bold", "AuxMono-Bold"),
+        (Family::Sans, false) => ("Aux Sans", "Aux Sans Regular", "AuxSans"),
+        (Family::Sans, true) => ("Aux Sans", "Aux Sans Bold", "AuxSans-Bold"),
     };
     let strings = [
         (1u16, name),
-        (2, "Regular"),
+        (2, if bold { "Bold" } else { "Regular" }),
         (3, full),
         (4, full),
         (6, postscript),

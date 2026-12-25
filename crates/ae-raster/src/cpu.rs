@@ -13,6 +13,7 @@ mod glyph;
 mod image;
 mod layer;
 mod path;
+pub(crate) mod projected;
 mod simd;
 #[cfg(test)]
 mod tests;
@@ -472,6 +473,11 @@ fn draw_command(
             clip,
         } => {
             rasterize_glyph_run(framebuffer, width, height, glyphs, *color, *clip, blender)?;
+        }
+        DisplayCommand::ProjectedImage { .. } => {
+            if let Some(projected) = projected::Projected::of(command) {
+                projected.draw(framebuffer, width, height, blender, None)?;
+            }
         }
         DisplayCommand::Image {
             rect,

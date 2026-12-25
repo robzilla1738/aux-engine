@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use ae_storage_kv::{Bound, KeyRange};
 
 use crate::error::StorageError;
+use crate::idb_key::IdbKey;
 
 /// A bounded or unbounded range over record keys (`IDBKeyRange`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,14 @@ impl IdbKeyRange {
         }
     }
 
+    /// Exactly the canonical encoding of `key` (`IDBKeyRange.only`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidKeyRange`] when `key` is invalid.
+    pub fn only_key(key: &IdbKey) -> Result<Self, StorageError> {
+        Ok(Self::only(key.encode()?))
+    }
+
     /// Keys at or above `key`; `open` excludes `key` itself.
     #[must_use]
     pub fn lower_bound(key: impl Into<Vec<u8>>, open: bool) -> Self {
@@ -50,6 +59,14 @@ impl IdbKeyRange {
         }
     }
 
+    /// Keys at or above the canonical encoding of `key`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidKeyRange`] when `key` is invalid.
+    pub fn lower_bound_key(key: &IdbKey, open: bool) -> Result<Self, StorageError> {
+        Ok(Self::lower_bound(key.encode()?, open))
+    }
+
     /// Keys at or below `key`; `open` excludes `key` itself.
     #[must_use]
     pub fn upper_bound(key: impl Into<Vec<u8>>, open: bool) -> Self {
@@ -59,6 +76,28 @@ impl IdbKeyRange {
                 upper: edge(key.into(), open),
             },
         }
+    }
+
+    /// Keys at or below the canonical encoding of `key`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidKeyRange`] when `key` is invalid.
+    pub fn upper_bound_key(key: &IdbKey, open: bool) -> Result<Self, StorageError> {
+        Ok(Self::upper_bound(key.encode()?, open))
+    }
+
+    /// Keys between the canonical encodings of `lower` and `upper`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidKeyRange`] on invalid keys, inverted bounds,
+    /// or equal keys with either edge open.
+    pub fn bound_keys(
+        lower: &IdbKey,
+        upper: &IdbKey,
+        lower_open: bool,
+        upper_open: bool,
+    ) -> Result<Self, StorageError> {
+        Self::bound(lower.encode()?, upper.encode()?, lower_open, upper_open)
     }
 
     /// Keys between the two bounds.
@@ -134,6 +173,15 @@ impl IdbKeyRange {
             Bound::Excluded(bound) => key < bound.as_slice(),
         };
         above && below
+    }
+
+    /// The one key this range admits, when it admits exactly one.
+    #[must_use]
+    pub fn single(&self) -> Option<&[u8]> {
+        match (&self.inner.lower, &self.inner.upper) {
+            (Bound::Included(low), Bound::Included(high)) if low == high => Some(low),
+            _ => None,
+        }
     }
 }
 

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ae_base::{SiteKey, StoragePartitionId};
 use ae_ipc_schema::generated::storage::{
-    ClientToStorage, Durability, KvEntry, StorageErrorCode, StorageReqId, StorageToClient,
-    StoreKind, TxId, WriteOp, encode_storage_to_client,
+    ClientToStorage, Durability, KvEntry, MAX_IDB_BATCH_BYTES, StorageErrorCode, StorageReqId,
+    StorageToClient, StoreKind, TxId, WriteOp, encode_storage_to_client,
 };
 use ae_kernel::KernelError;
 use ae_kernel::storage_proc::{StorageProcessClient, StorageScopeHeader, encode_utf16_le};
@@ -605,5 +605,30 @@ fn a_storage_child_that_will_not_release_its_socket_refuses_a_successor() -> Res
         .trim()
         .to_owned();
     let _ = Command::new("kill").args(["-9", &keeper]).status();
+    Ok(())
+}
+#[test]
+fn an_oversized_database_batch_does_not_restart_the_storage_process() -> Result<(), String> {
+    let dir = TempDir::new("oversize");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_ae-storage-proc"));
+    let mut client =
+        StorageProcessClient::spawn(&exe, &dir.0, 1024 * 1024).map_err(|e| e.to_string())?;
+    let initial_pid = client.child_pid();
+    let scope = StorageScopeHeader::new(
+        StoragePartitionId::new(1),
+        &site("a.example")?,
+        "https://a.example",
+        "default",
+    )
+    .map_err(|e| e.to_string())?;
+    let too_large = vec![0u8; MAX_IDB_BATCH_BYTES + 1];
+    assert!(client.idb_step(&scope, 7, too_large).is_err());
+    assert_eq!(client.restart_count(), 0);
+    assert_eq!(client.child_pid(), initial_pid);
+    let (_events, more) = client
+        .idb_step(&scope, 7, Vec::new())
+        .map_err(|e| e.to_string())?;
+    assert!(!more);
+    client.shutdown();
     Ok(())
 }

@@ -192,21 +192,81 @@ impl PagedView {
         if self.layers.iter().all(|layer| layer.is_empty()) {
             return PagedScan::Direct(base);
         }
-        let mut merged = BTreeMap::new();
-        for layer in self.layers.iter().rev() {
-            for (k, v) in layer.iter() {
-                if key_in_range(k, range) {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-        }
         PagedScan::Merged {
             dir: self.dir.clone(),
             base,
             base_peek: None,
-            overlay: Box::new(merged.into_iter().peekable()),
+            overlay: LayerMerge {
+                layers: self.layers.clone(),
+                from: range.lower.clone(),
+                upper: range.upper.clone(),
+            },
             base_error: None,
         }
+    }
+
+    /// The greatest key inside `range` that holds a value.
+    ///
+    /// Cost is one descent per layer and one in the tree, plus one step per
+    /// deletion the overlay holds above the answer.
+    pub(crate) fn last(&self, range: &KeyRange) -> Result<Option<crate::Entry>, KvError> {
+        let mut upper = range.upper.clone();
+        loop {
+            let mut best = btree_file::last_key(&self.pager, &self.dir, self.root_page, &upper)?;
+            for layer in &self.layers {
+                let ceiling = (std::ops::Bound::Unbounded, std_bound(&upper));
+                if let Some((key, _)) = layer.range::<[u8], _>(ceiling).next_back()
+                    && best.as_ref().is_none_or(|found| found < key)
+                {
+                    best = Some(key.clone());
+                }
+            }
+            let Some(key) = best.filter(|key| above_lower(key, &range.lower)) else {
+                return Ok(None);
+            };
+            match self.get(&key)? {
+                Some(value) => return Ok(Some((key, value))),
+                None => upper = Bound::Excluded(key),
+            }
+        }
+    }
+}
+
+/// Ordered walk of the union of the overlay layers, newest entry winning.
+pub(crate) struct LayerMerge {
+    /// Newest first.
+    layers: Vec<Arc<OverlayMap>>,
+    from: Bound,
+    upper: Bound,
+}
+
+impl LayerMerge {
+    fn peek(&self) -> Option<(&[u8], &OverlayValue)> {
+        let mut best: Option<(&Vec<u8>, &OverlayValue)> = None;
+        for layer in &self.layers {
+            let floor = (std_bound(&self.from), std::ops::Bound::Unbounded);
+            if let Some((key, value)) = layer.range::<[u8], _>(floor).next()
+                && best.is_none_or(|(found, _)| key < found)
+            {
+                best = Some((key, value));
+            }
+        }
+        best.filter(|(key, _)| below_upper(key, &self.upper))
+            .map(|(key, value)| (key.as_slice(), value))
+    }
+
+    fn next(&mut self) -> Option<(Vec<u8>, OverlayValue)> {
+        let (key, value) = self.peek().map(|(k, v)| (k.to_vec(), v.clone()))?;
+        self.from = Bound::Excluded(key.clone());
+        Some((key, value))
+    }
+}
+
+fn std_bound(bound: &Bound) -> std::ops::Bound<&[u8]> {
+    match bound {
+        Bound::Unbounded => std::ops::Bound::Unbounded,
+        Bound::Included(key) => std::ops::Bound::Included(key.as_slice()),
+        Bound::Excluded(key) => std::ops::Bound::Excluded(key.as_slice()),
     }
 }
 
@@ -222,8 +282,7 @@ pub(crate) enum PagedScan {
         dir: PathBuf,
         base: PagedCursor,
         base_peek: Option<(Vec<u8>, Vec<u8>)>,
-        overlay:
-            Box<std::iter::Peekable<std::collections::btree_map::IntoIter<Vec<u8>, OverlayValue>>>,
+        overlay: LayerMerge,
         base_error: Option<KvError>,
     },
 }
@@ -255,49 +314,28 @@ impl Iterator for PagedScan {
                 if base_peek.is_none() {
                     *base_peek = base.next();
                 }
-                match (base_peek.as_ref(), overlay.peek()) {
+                let next_overlay = overlay.peek().map(|(key, _)| key.to_vec());
+                let order = match (base_peek.as_ref(), next_overlay.as_ref()) {
                     (None, None) => return None,
-                    (Some(_), None) => return base_peek.take(),
-                    (None, Some(_)) => {
-                        let (k, v) = overlay.next()?;
-                        if let OverlayValue::Put(val) = v {
-                            match val.materialize(dir) {
-                                Ok(bytes) => return Some((k, bytes)),
-                                Err(err) => {
-                                    *base_error = Some(err);
-                                    return None;
-                                }
-                            }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (Some((committed, _)), Some(pending)) => committed.cmp(pending),
+                };
+                if order == std::cmp::Ordering::Less {
+                    return base_peek.take();
+                }
+                if order == std::cmp::Ordering::Equal {
+                    let _ = base_peek.take();
+                }
+                let (key, value) = overlay.next()?;
+                if let OverlayValue::Put(value) = value {
+                    match value.materialize(dir) {
+                        Ok(bytes) => return Some((key, bytes)),
+                        Err(error) => {
+                            *base_error = Some(error);
+                            return None;
                         }
                     }
-                    (Some((bk, _)), Some((ok, _))) => match bk.cmp(ok) {
-                        std::cmp::Ordering::Less => return base_peek.take(),
-                        std::cmp::Ordering::Greater => {
-                            let (k, v) = overlay.next()?;
-                            if let OverlayValue::Put(val) = v {
-                                match val.materialize(dir) {
-                                    Ok(bytes) => return Some((k, bytes)),
-                                    Err(err) => {
-                                        *base_error = Some(err);
-                                        return None;
-                                    }
-                                }
-                            }
-                        }
-                        std::cmp::Ordering::Equal => {
-                            let _ = base_peek.take();
-                            let (k, v) = overlay.next()?;
-                            if let OverlayValue::Put(val) = v {
-                                match val.materialize(dir) {
-                                    Ok(bytes) => return Some((k, bytes)),
-                                    Err(err) => {
-                                        *base_error = Some(err);
-                                        return None;
-                                    }
-                                }
-                            }
-                        }
-                    },
                 }
             },
         }
@@ -314,6 +352,9 @@ struct IncrementalCheckpoint {
     entry_delta: i64,
     byte_delta: i64,
     freed_blobs: Vec<u64>,
+    /// Blob ids written in the captured overlay layers and superseded before
+    /// reaching the tree; safe to reclaim once WAL and snapshots cover them.
+    superseded_blobs: Vec<u64>,
     /// Overlay layers captured when this checkpoint began (newest-to-oldest).
     /// Stay readable until `finish_checkpoint` flips `meta.root_page`.
     captured_layers: Vec<Arc<OverlayMap>>,
@@ -336,7 +377,12 @@ pub struct DurableStore {
     overlay_dirty_bytes_cache: bool,
     cached_logical_bytes: u64,
     unsynced_blobs: Vec<u64>,
+    /// Blob ids written since the last checkpoint was started.
+    overlay_blobs: Vec<u64>,
     dead_blobs: VecDeque<(u64, u64)>,
+    /// Blobs written and superseded inside the overlay; they never reached a
+    /// tree page, so only pinned snapshots can still need them.
+    superseded_blobs: VecDeque<(u64, u64)>,
     checkpoints: u64,
     pending_checkpoint: Option<IncrementalCheckpoint>,
     /// True during `open_with_options` replay so checkpoints never truncate or
@@ -394,7 +440,9 @@ impl DurableStore {
             overlay_dirty_bytes_cache: false,
             cached_logical_bytes: logical_bytes,
             unsynced_blobs: Vec::new(),
+            overlay_blobs: Vec::new(),
             dead_blobs: VecDeque::new(),
+            superseded_blobs: VecDeque::new(),
             checkpoints: 0,
             pending_checkpoint: None,
             replaying: false,
@@ -453,7 +501,9 @@ impl DurableStore {
             overlay_dirty_bytes_cache: false,
             cached_logical_bytes: logical_bytes,
             unsynced_blobs: Vec::new(),
+            overlay_blobs: Vec::new(),
             dead_blobs: VecDeque::new(),
+            superseded_blobs: VecDeque::new(),
             checkpoints: 0,
             pending_checkpoint: None,
             replaying: true,
@@ -714,28 +764,7 @@ impl DurableStore {
             if self.overlay_is_empty() {
                 return Ok(0);
             }
-            if !self.unsynced_blobs.is_empty() {
-                blob::sync_blob_files(&self.dir, &self.unsynced_blobs)?;
-                self.unsynced_blobs.clear();
-            }
-            let (ops, captured_layers) = self.take_overlay_ops(true);
-            let next_tx = self
-                .meta
-                .tx_id
-                .checked_add(1)
-                .ok_or(KvError::LengthOverflow)?;
-            self.pending_checkpoint = Some(IncrementalCheckpoint {
-                staging_tx_id: next_tx,
-                staging_rev: self.revision,
-                staging_root: self.meta.root_page,
-                alloc_page_count: self.meta.page_count,
-                alloc_free_head: self.meta.free_list_head,
-                entry_delta: 0,
-                byte_delta: 0,
-                freed_blobs: Vec::new(),
-                captured_layers,
-                remaining: ops,
-            });
+            self.begin_checkpoint()?;
         }
 
         let Some(mut state) = self.pending_checkpoint.take() else {
@@ -785,6 +814,56 @@ impl DurableStore {
         self.sync()?;
         self.flush_checkpoint_full()?;
         self.reclaim_dead_blobs();
+        self.sweep_unreferenced_blobs()
+    }
+
+    /// Removes every external blob file the committed tree does not reference.
+    /// Only called after a full checkpoint has emptied the overlay and WAL.
+    fn sweep_unreferenced_blobs(&mut self) -> Result<(), KvError> {
+        if !self.overlay_is_empty() || self.pending_checkpoint.is_some() {
+            return Ok(());
+        }
+        let mut used = std::collections::BTreeSet::new();
+        btree_file::collect_blob_ids(&self.pager, self.meta.root_page, &mut used)?;
+        if let Some(stale) = self.pager.stale_meta(&self.meta) {
+            btree_file::collect_blob_ids(&self.pager, stale.root_page, &mut used)?;
+        }
+        // Blobs still queued for reclamation may be referenced by pinned
+        // snapshot overlays as well as older tree roots.
+        used.extend(self.dead_blobs.iter().map(|(_, blob_id)| *blob_id));
+        used.extend(self.superseded_blobs.iter().map(|(_, blob_id)| *blob_id));
+        used.extend(self.overlay_blobs.iter().copied());
+        let root = self.dir.join("blobs");
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for bucket in fs::read_dir(&root).map_err(|error| io_error(&error))? {
+            let bucket = bucket.map_err(|error| io_error(&error))?;
+            let path = bucket.path();
+            if !path.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&path).map_err(|error| io_error(&error))? {
+                let entry = entry.map_err(|error| io_error(&error))?;
+                let file = entry.path();
+                let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(hex) = name.strip_suffix(".blob") else {
+                    continue;
+                };
+                let Ok(id) = u64::from_str_radix(hex, 16) else {
+                    continue;
+                };
+                if !used.contains(&id) {
+                    match fs::remove_file(&file) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(io_error(&error)),
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -881,26 +960,87 @@ impl DurableStore {
             let previous = std::mem::take(&mut self.head_overlay);
             self.frozen_overlays.push(previous);
         }
-        let head = Arc::make_mut(&mut self.head_overlay);
         for op in ops {
-            match op {
-                WalOp::Delete(key) => {
-                    self.overlay_bytes = self.overlay_bytes.saturating_add(key.len() + 16);
-                    head.insert(key, OverlayValue::Delete);
+            let old = match &op {
+                WalOp::Delete(key) | WalOp::PutInline(key, _) | WalOp::PutBlob(key, _) => {
+                    self.current_value_len(key)
                 }
+            };
+            let (key, value) = match op {
+                WalOp::Delete(key) => (key, OverlayValue::Delete),
                 WalOp::PutInline(key, value) => {
-                    self.overlay_bytes = self
-                        .overlay_bytes
-                        .saturating_add(key.len() + value.len() + 16);
-                    head.insert(key, OverlayValue::Put(StoredValue::Inline(value)));
+                    (key, OverlayValue::Put(StoredValue::Inline(value)))
                 }
                 WalOp::PutBlob(key, blob_ref) => {
-                    self.overlay_bytes = self.overlay_bytes.saturating_add(key.len() + 36);
-                    head.insert(key, OverlayValue::Put(StoredValue::Blob(blob_ref)));
+                    self.overlay_blobs.push(blob_ref.id);
+                    (key, OverlayValue::Put(StoredValue::Blob(blob_ref)))
                 }
+            };
+            let old_len = old
+                .as_ref()
+                .ok()
+                .and_then(|len| *len)
+                .map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX));
+            self.account_overlay_op(&key, &value, &old);
+            let value_bytes = match &value {
+                OverlayValue::Delete => old_len,
+                OverlayValue::Put(StoredValue::Inline(bytes)) => bytes.len(),
+                OverlayValue::Put(StoredValue::Blob(blob_ref)) => {
+                    usize::try_from(blob_ref.len).unwrap_or(usize::MAX)
+                }
+            };
+            self.overlay_bytes = self
+                .overlay_bytes
+                .saturating_add(key.len())
+                .saturating_add(value_bytes)
+                .saturating_add(16);
+            Arc::make_mut(&mut self.head_overlay).insert(key, value);
+        }
+    }
+
+    /// Keeps the logical byte count current as one entry is replaced, so reading
+    /// it never walks the overlay. A failed lookup leaves the count marked
+    /// stale, and [`Self::bytes`] recomputes it.
+    fn account_overlay_op(
+        &mut self,
+        key: &[u8],
+        value: &OverlayValue,
+        old: &Result<Option<u64>, KvError>,
+    ) {
+        let Ok(old) = old else {
+            self.overlay_dirty_bytes_cache = true;
+            return;
+        };
+        let key_len = u64::try_from(key.len()).unwrap_or(u64::MAX);
+        if let Some(old_len) = old {
+            self.cached_logical_bytes = self
+                .cached_logical_bytes
+                .saturating_sub(key_len.saturating_add(*old_len));
+        }
+        if let OverlayValue::Put(new) = value {
+            self.cached_logical_bytes = self
+                .cached_logical_bytes
+                .saturating_add(key_len.saturating_add(new.len_u64()));
+        }
+    }
+
+    fn current_value_len(&self, key: &[u8]) -> Result<Option<u64>, KvError> {
+        let captured = self
+            .pending_checkpoint
+            .iter()
+            .flat_map(|checkpoint| checkpoint.captured_layers.iter());
+        let newest_first = std::iter::once(&self.head_overlay)
+            .chain(self.frozen_overlays.iter().rev())
+            .chain(captured);
+        for layer in newest_first {
+            if let Some(entry) = layer.get(key) {
+                return Ok(match entry {
+                    OverlayValue::Delete => None,
+                    OverlayValue::Put(value) => Some(value.len_u64()),
+                });
             }
         }
-        self.overlay_dirty_bytes_cache = true;
+        btree_file::get_value_len(&self.pager, &self.dir, self.meta.root_page, key)
     }
 
     fn overlay_is_empty(&self) -> bool {
@@ -947,31 +1087,49 @@ impl DurableStore {
         (ops, captured)
     }
 
+    fn begin_checkpoint(&mut self) -> Result<(), KvError> {
+        if !self.unsynced_blobs.is_empty() {
+            blob::sync_blob_files(&self.dir, &self.unsynced_blobs)?;
+            self.unsynced_blobs.clear();
+        }
+        let (ops, captured_layers) = self.take_overlay_ops(true);
+        let next_tx = self
+            .meta
+            .tx_id
+            .checked_add(1)
+            .ok_or(KvError::LengthOverflow)?;
+        let covered = std::mem::take(&mut self.overlay_blobs);
+        let referenced: std::collections::HashSet<u64> = ops
+            .iter()
+            .filter_map(|(_, op)| match op {
+                BatchOp::Put(StoredValue::Blob(blob_ref)) => Some(blob_ref.id),
+                _ => None,
+            })
+            .collect();
+        let superseded_blobs = covered
+            .into_iter()
+            .filter(|id| !referenced.contains(id))
+            .collect();
+        self.pending_checkpoint = Some(IncrementalCheckpoint {
+            staging_tx_id: next_tx,
+            staging_rev: self.revision,
+            staging_root: self.meta.root_page,
+            alloc_page_count: self.meta.page_count,
+            alloc_free_head: self.meta.free_list_head,
+            entry_delta: 0,
+            byte_delta: 0,
+            freed_blobs: Vec::new(),
+            superseded_blobs,
+            captured_layers,
+            remaining: ops,
+        });
+        Ok(())
+    }
+
     fn flush_checkpoint_full(&mut self) -> Result<(), KvError> {
         while self.pending_checkpoint.is_some() || !self.overlay_is_empty() {
             if self.pending_checkpoint.is_none() {
-                if !self.unsynced_blobs.is_empty() {
-                    blob::sync_blob_files(&self.dir, &self.unsynced_blobs)?;
-                    self.unsynced_blobs.clear();
-                }
-                let (ops, _) = self.take_overlay_ops(false);
-                let next_tx = self
-                    .meta
-                    .tx_id
-                    .checked_add(1)
-                    .ok_or(KvError::LengthOverflow)?;
-                self.pending_checkpoint = Some(IncrementalCheckpoint {
-                    staging_tx_id: next_tx,
-                    staging_rev: self.revision,
-                    staging_root: self.meta.root_page,
-                    alloc_page_count: self.meta.page_count,
-                    alloc_free_head: self.meta.free_list_head,
-                    entry_delta: 0,
-                    byte_delta: 0,
-                    freed_blobs: Vec::new(),
-                    captured_layers: Vec::new(),
-                    remaining: ops,
-                });
+                self.begin_checkpoint()?;
             }
             self.checkpoint_step(usize::MAX)?;
         }
@@ -1003,6 +1161,9 @@ impl DurableStore {
         for blob_id in state.freed_blobs {
             self.dead_blobs.push_back((self.meta.tx_id, blob_id));
         }
+        for blob_id in state.superseded_blobs {
+            self.superseded_blobs.push_back((self.meta.tx_id, blob_id));
+        }
 
         // Only `state.captured_layers` are dropped; any writes that arrived
         // after this checkpoint began stay live in `head_overlay` /
@@ -1011,8 +1172,6 @@ impl DurableStore {
             self.overlay_bytes = 0;
             self.overlay_dirty_bytes_cache = false;
             self.cached_logical_bytes = self.meta.logical_bytes;
-        } else {
-            self.overlay_dirty_bytes_cache = true;
         }
 
         if !self.replaying && state.staging_rev >= self.revision {
@@ -1024,16 +1183,25 @@ impl DurableStore {
     }
 
     fn reclaim_dead_blobs(&mut self) {
-        let safe_tx = self
-            .meta
-            .tx_id
-            .saturating_sub(1)
-            .min(self.pager.pinned.oldest());
+        // A blob removed from the tree may still be referenced by the
+        // alternate meta page (meta.tx_id - 1) or a pinned snapshot; keep it
+        // until both are past the checkpoint that freed it.
+        let pinned = self.pager.pinned.oldest();
+        let safe_tx = self.meta.tx_id.saturating_sub(1).min(pinned);
         while let Some(&(freed_at, blob_id)) = self.dead_blobs.front() {
             if freed_at > safe_tx {
                 break;
             }
             self.dead_blobs.pop_front();
+            let _ = blob::remove_blob(&self.dir, blob_id);
+        }
+        // Overlay-superseded blobs were never in a tree root; only pinned
+        // snapshot overlays can reference them.
+        while let Some(&(freed_at, blob_id)) = self.superseded_blobs.front() {
+            if freed_at > pinned {
+                break;
+            }
+            self.superseded_blobs.pop_front();
             let _ = blob::remove_blob(&self.dir, blob_id);
         }
     }
@@ -1307,18 +1475,20 @@ fn apply_delta(base: u64, delta: i64) -> Result<u64, KvError> {
     u64::try_from(wide).map_err(|_| KvError::LengthOverflow)
 }
 
-fn key_in_range(key: &[u8], range: &KeyRange) -> bool {
-    let lower_ok = match &range.lower {
+fn above_lower(key: &[u8], lower: &Bound) -> bool {
+    match lower {
         Bound::Unbounded => true,
         Bound::Included(lo) => key >= lo.as_slice(),
         Bound::Excluded(lo) => key > lo.as_slice(),
-    };
-    let upper_ok = match &range.upper {
+    }
+}
+
+fn below_upper(key: &[u8], upper: &Bound) -> bool {
+    match upper {
         Bound::Unbounded => true,
         Bound::Included(hi) => key <= hi.as_slice(),
         Bound::Excluded(hi) => key < hi.as_slice(),
-    };
-    lower_ok && upper_ok
+    }
 }
 
 fn sync_dir(dir: &Path) -> Result<(), KvError> {
@@ -1657,6 +1827,324 @@ mod tests {
         let snap = reopened.snapshot();
         assert_eq!(snap.try_get(b"blob").err(), Some(KvError::Corrupt));
         assert_eq!(snap.get(b"blob"), None);
+        Ok(())
+    }
+    fn blob_file_count(dir: &Path) -> Result<usize, KvError> {
+        let root = dir.join("blobs");
+        let mut count = 0usize;
+        if !root.is_dir() {
+            return Ok(0);
+        }
+        for bucket in fs::read_dir(&root).map_err(|error| io_error(&error))? {
+            let bucket = bucket.map_err(|error| io_error(&error))?;
+            if !bucket.path().is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(bucket.path()).map_err(|error| io_error(&error))? {
+                let entry = entry.map_err(|error| io_error(&error))?;
+                if entry.path().extension().is_some_and(|ext| ext == "blob") {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    #[test]
+    fn overwritten_and_deleted_blobs_are_reclaimed() -> Result<(), KvError> {
+        let dir = TempDir::new("blob-reclaim");
+        let mut store = DurableStore::create(&dir.path)?;
+        let first = vec![1u8; 8_192];
+        let second = vec![2u8; 8_192];
+        put(&mut store, b"k", &first)?;
+        put(&mut store, b"k", &second)?;
+        store.compact()?;
+        assert_eq!(blob_file_count(&dir.path)?, 1);
+        assert_eq!(store.snapshot().try_get(b"k")?, Some(second.clone()));
+        drop(store);
+
+        let mut store = DurableStore::open(&dir.path)?;
+        let mut tx = store.transaction();
+        tx.remove(b"k")?;
+        store.commit(tx)?;
+        store.compact()?;
+        // The alternate meta page still points at the tree that used the
+        // blob, so one more checkpoint is needed before it can be removed.
+        assert_eq!(blob_file_count(&dir.path)?, 1);
+        assert_eq!(store.snapshot().try_get(b"k")?, None);
+        put(&mut store, b"keep", b"inline")?;
+        store.compact()?;
+        assert_eq!(blob_file_count(&dir.path)?, 0);
+        drop(store);
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.snapshot().try_get(b"k")?, None);
+        assert_eq!(
+            reopened.snapshot().try_get(b"keep")?.as_deref(),
+            Some(b"inline".as_slice())
+        );
+        assert_eq!(blob_file_count(&dir.path)?, 0);
+        Ok(())
+    }
+    fn wal_segment_paths(dir: &Path) -> Result<Vec<PathBuf>, KvError> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|error| io_error(&error))? {
+            let entry = entry.map_err(|error| io_error(&error))?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with("wal-")
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+            {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn seed_forty_frames(dir: &TempDir) -> Result<(), KvError> {
+        let opts = DurableOptions {
+            wal_segment_bytes: 4_096,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir.path, opts)?;
+        for i in 0..40u32 {
+            let mut value = vec![0x61u8; 320];
+            value[0] = u8::try_from(i).unwrap_or(0);
+            put(&mut store, &i.to_be_bytes(), &value)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_length_in_a_non_final_segment_is_corrupt() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-nonfinal-len");
+        seed_forty_frames(&dir)?;
+        let segments = wal_segment_paths(&dir.path)?;
+        assert!(segments.len() >= 2, "expected multiple WAL segments");
+        assert!(
+            fs::metadata(&segments[1]).map_err(|e| io_error(&e))?.len() > 0,
+            "expected a later non-empty segment"
+        );
+        let mut raw = fs::read(&segments[0]).map_err(|e| io_error(&e))?;
+        let last_frame = raw
+            .windows(4)
+            .enumerate()
+            .filter(|(_, magic)| *magic == b"AEW2")
+            .map(|(at, _)| at)
+            .next_back()
+            .ok_or(KvError::Corrupt)?;
+        raw[last_frame + 20..last_frame + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&segments[0], &raw).map_err(|e| io_error(&e))?;
+        let later_len = fs::metadata(&segments[1]).map_err(|e| io_error(&e))?.len();
+        assert_eq!(DurableStore::open(&dir.path).err(), Some(KvError::Corrupt));
+        assert_eq!(
+            fs::metadata(&segments[1]).map_err(|e| io_error(&e))?.len(),
+            later_len
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_clean_rotation_with_an_empty_trailing_segment_reopens() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-empty-tail");
+        let opts = DurableOptions {
+            wal_segment_bytes: 4_096,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir.path, opts)?;
+        let value = vec![3u8; 3_000];
+        put(&mut store, b"a", &value)?;
+        put(&mut store, b"b", &value)?;
+        drop(store);
+        let segments = wal_segment_paths(&dir.path)?;
+        assert!(segments.len() >= 2, "expected rotation to create a segment");
+        let last = segments.last().ok_or(KvError::Corrupt)?;
+        assert_eq!(
+            fs::metadata(last).map_err(|e| io_error(&e))?.len(),
+            0,
+            "rotation leaves an empty active segment"
+        );
+        let mut reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.revision(), 2);
+        assert_eq!(
+            reopened.snapshot().try_get(b"a")?.as_deref(),
+            Some(value.as_slice())
+        );
+        put(&mut reopened, b"c", b"inline")?;
+        drop(reopened);
+        let again = DurableStore::open(&dir.path)?;
+        assert_eq!(again.revision(), 3);
+        assert_eq!(
+            again.snapshot().try_get(b"b")?.as_deref(),
+            Some(value.as_slice())
+        );
+        assert_eq!(
+            again.snapshot().try_get(b"c")?.as_deref(),
+            Some(b"inline".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_final_segment_before_an_empty_segment_recovers_the_prefix() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-torn-with-empty");
+        let opts = DurableOptions {
+            wal_segment_bytes: 4_096,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir.path, opts)?;
+        let value = vec![4u8; 4_096];
+        put(&mut store, b"a", &value)?;
+        drop(store);
+        let segments = wal_segment_paths(&dir.path)?;
+        assert!(segments.len() >= 2, "expected an empty rotated segment");
+        let first = &segments[0];
+        let original = fs::read(first).map_err(|e| io_error(&e))?;
+        let mut torn = original.clone();
+        torn.extend_from_slice(&original[..12]);
+        fs::write(first, &torn).map_err(|e| io_error(&e))?;
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.revision(), 1);
+        assert_eq!(
+            reopened.snapshot().try_get(b"a")?.as_deref(),
+            Some(value.as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_a_large_blob_counts_toward_the_checkpoint_threshold() -> Result<(), KvError> {
+        let dir = TempDir::new("delete-charge");
+        let opts = DurableOptions {
+            checkpoint_threshold_bytes: 64 * 1024,
+            ..DurableOptions::default()
+        };
+        let mut store = DurableStore::create_with_options(&dir.path, opts)?;
+        let big = vec![9u8; 50_000];
+        put(&mut store, b"k", &big)?;
+        assert_eq!(store.stats()?.checkpoints, 0);
+        let mut tx = store.transaction();
+        tx.remove(b"k")?;
+        store.commit(tx)?;
+        assert!(store.stats()?.checkpoints >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_wal_blob_is_reported_not_silently_dropped() -> Result<(), KvError> {
+        let dir = TempDir::new("missing-blob");
+        let mut store = DurableStore::create(&dir.path)?;
+        let big = vec![0x55u8; 8_192];
+        put(&mut store, b"k", &big)?;
+        drop(store);
+        let blob_path = blob::blob_path(&dir.path, 1);
+        fs::remove_file(&blob_path).map_err(|e| io_error(&e))?;
+        assert_eq!(DurableStore::open(&dir.path).err(), Some(KvError::Corrupt));
+        Ok(())
+    }
+    fn wal_path(dir: &Path) -> PathBuf {
+        dir.join("wal-0000000000000001.log")
+    }
+
+    fn write_three_commits(dir: &TempDir) -> Result<(), KvError> {
+        let mut store = DurableStore::create(&dir.path)?;
+        let value = vec![7u8; 120];
+        put(&mut store, b"a", &value)?;
+        put(&mut store, b"b", &value)?;
+        put(&mut store, b"c", &value)?;
+        drop(store);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_keeps_blobs_needed_by_a_pinned_snapshot() -> Result<(), KvError> {
+        let dir = TempDir::new("compact-pinned");
+        let mut store = DurableStore::create(&dir.path)?;
+        let first = vec![1u8; 8_192];
+        let second = vec![2u8; 8_192];
+        put(&mut store, b"k", &first)?;
+        store.compact()?;
+        let snapshot = store.snapshot();
+        put(&mut store, b"k", &second)?;
+        store.compact()?;
+        assert_eq!(snapshot.try_get(b"k")?, Some(first));
+        assert_eq!(store.snapshot().try_get(b"k")?, Some(second));
+        Ok(())
+    }
+
+    #[test]
+    fn meta_fallback_keeps_blobs_freed_by_the_latest_checkpoint() -> Result<(), KvError> {
+        let dir = TempDir::new("meta-fallback-blob");
+        let mut store = DurableStore::create(&dir.path)?;
+        let first = vec![1u8; 8_192];
+        let second = vec![2u8; 8_192];
+        put(&mut store, b"k", &first)?;
+        store.compact()?;
+        put(&mut store, b"k", &second)?;
+        store.compact()?;
+        let slot = usize::try_from(store.meta.tx_id % 2).map_err(|_| KvError::Corrupt)?;
+        drop(store);
+        let data_path = dir.path.join(DATA_FILE);
+        let mut raw = fs::read(&data_path).map_err(|e| io_error(&e))?;
+        raw[slot * PAGE_SIZE + 10] ^= 0xff;
+        fs::write(&data_path, &raw).map_err(|e| io_error(&e))?;
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.snapshot().try_get(b"k")?, Some(first));
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_wal_headers_are_reported_as_corrupt() -> Result<(), KvError> {
+        for (label, offset, bytes) in [
+            ("magic", 0usize, [0xffu8, 0x00, 0x00, 0x00]),
+            ("store id", 4usize, [0xffu8, 0, 0, 0]),
+            ("length", 20usize, [0xffu8, 0xff, 0xff, 0xff]),
+        ] {
+            let dir = TempDir::new("wal-header");
+            write_three_commits(&dir)?;
+            let path = wal_path(&dir.path);
+            let mut raw = fs::read(&path).map_err(|e| io_error(&e))?;
+            raw.get_mut(offset..offset + bytes.len())
+                .ok_or(KvError::Corrupt)?
+                .copy_from_slice(&bytes);
+            fs::write(&path, &raw).map_err(|e| io_error(&e))?;
+            assert_eq!(
+                DurableStore::open(&dir.path).err(),
+                Some(KvError::Corrupt),
+                "{label}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_flipped_wal_payload_byte_is_reported_as_corrupt() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-payload");
+        write_three_commits(&dir)?;
+        let path = wal_path(&dir.path);
+        let mut raw = fs::read(&path).map_err(|e| io_error(&e))?;
+        raw[40] ^= 0x01;
+        fs::write(&path, &raw).map_err(|e| io_error(&e))?;
+        assert_eq!(DurableStore::open(&dir.path).err(), Some(KvError::Corrupt));
+        Ok(())
+    }
+
+    #[test]
+    fn an_incomplete_trailing_frame_recovers_the_committed_prefix() -> Result<(), KvError> {
+        let dir = TempDir::new("wal-torn-tail");
+        write_three_commits(&dir)?;
+        let path = wal_path(&dir.path);
+        let raw = fs::read(&path).map_err(|e| io_error(&e))?;
+        fs::write(&path, &raw[..raw.len() - 5]).map_err(|e| io_error(&e))?;
+        let reopened = DurableStore::open(&dir.path)?;
+        assert_eq!(reopened.revision(), 2);
+        assert!(reopened.snapshot().try_get(b"a")?.is_some());
+        assert!(reopened.snapshot().try_get(b"b")?.is_some());
+        assert!(reopened.snapshot().try_get(b"c")?.is_none());
         Ok(())
     }
 }

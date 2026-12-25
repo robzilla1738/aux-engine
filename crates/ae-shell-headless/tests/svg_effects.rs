@@ -1187,3 +1187,36 @@ fn smil_syncbase_begin_waits_for_the_other_animation() -> TestResult {
     )?;
     sample(&image, 5, 5, [0, 128, 0])
 }
+
+#[test]
+fn filtered_svg_group_projects_through_a_3d_transform() -> TestResult {
+    let image = render(
+        r#"<svg width="40" height="20"
+          style="transform: perspective(200px) rotateY(20deg); transform-origin: 20px 10px">
+        <filter id="f" x="0" y="0" width="1" height="1">
+          <feFlood flood-color="green"/>
+        </filter>
+        <g filter="url(#f)"><rect width="40" height="20" fill="red"/></g>
+    </svg>"#,
+    )?;
+    let mut green = 0_u32;
+    let mut red = 0_u32;
+    for px in image.rgba().as_chunks::<4>().0 {
+        let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        if g > r + 40 && g > b + 40 {
+            green += 1;
+        }
+        if r > g + 40 && r > b + 40 {
+            red += 1;
+        }
+    }
+    assert!(
+        green > 100,
+        "the filtered green group must be projected: {green}"
+    );
+    assert_eq!(
+        red, 0,
+        "the red source must be replaced by the flood filter"
+    );
+    Ok(())
+}

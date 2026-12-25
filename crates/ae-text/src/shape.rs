@@ -677,7 +677,7 @@ fn shape_piece_run(
     };
     let face = fonts.get(first.face_index).ok_or(TextError::InvalidFont)?;
     let run_text = &text[first.start..pieces.last().map_or(first.end, |piece| piece.end)];
-    let variations = query.resolved_variations();
+    let variations = face.resolve_variations(query);
     let instance = Instance {
         face,
         variations: &variations,

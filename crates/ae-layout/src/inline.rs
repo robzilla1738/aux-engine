@@ -146,6 +146,8 @@ pub(crate) enum InlineBody<'a> {
         inherited: Inherited,
         /// Element path of this atomic inline box inside its enclosing flow.
         path: Vec<usize>,
+        /// Whether a line may break before this box.
+        wraps: bool,
     },
     /// A ruby container: its bases sit on the line and its annotations
     /// are stacked above them.
@@ -239,6 +241,8 @@ struct ShapedRun {
 }
 
 struct AtomicBox {
+    /// Whether a line may break before this box.
+    wraps: bool,
     fragment: Fragment,
     margin_width: f64,
     margin_left: f64,
@@ -847,8 +851,10 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 element,
                 inherited,
                 path,
+                wraps,
             } => {
-                let atomic = layout_atomic(element, *inherited, path, ctx)?;
+                let mut atomic = layout_atomic(element, *inherited, path, ctx)?;
+                atomic.wraps = *wraps;
                 let mut run = Run::new(false, false, Some(index));
                 run.lead = lead;
                 run.tail = tail;
@@ -2058,7 +2064,9 @@ fn absorb_atomic(
     strut: &Strut,
     line: &mut LineInk,
 ) -> Option<f64> {
-    if line.progressed && ink + atomic.margin_width > available + EPS {
+    // Spec: CSS Text 3 §5.1 — `nowrap` and `pre` allow no break around an
+    // atomic inline either.
+    if atomic.wraps && line.progressed && ink + atomic.margin_width > available + EPS {
         return None;
     }
     if run.align.detached() {
@@ -3161,6 +3169,7 @@ fn layout_atomic(
         let mut fragment = math.into_fragment(FragmentKind::Math);
         fragment.node = element.node;
         return Ok(AtomicBox {
+            wraps: true,
             fragment,
             margin_width,
             margin_left: 0.0,
@@ -3224,6 +3233,7 @@ fn layout_atomic(
         text_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom)
     };
     Ok(AtomicBox {
+        wraps: true,
         margin_width: laid.margin_left + laid.fragment.rect.width + laid.margin_right,
         margin_left: laid.margin_left,
         above: margin_top + baseline,
@@ -3360,6 +3370,7 @@ fn layout_ruby(
         fragment.children.push(line);
     }
     Ok(AtomicBox {
+        wraps: true,
         margin_width: width,
         margin_left: 0.0,
         above: ascent,

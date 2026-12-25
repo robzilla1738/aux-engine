@@ -367,6 +367,8 @@ dependencies = [
  "ae-jit",
  "ae-js-vm",
  "ae-layout",
+ "ae-paint",
+ "ae-raster",
  "ae-render-tree",
  "ae-storage",
  "ae-style",

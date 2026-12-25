@@ -26,6 +26,9 @@ mod wal;
 pub use durable::{Durability, DurableOptions, DurableStore, SharedDurableStore, StoreStats};
 pub use tree::{Bound, KeyRange};
 
+/// One stored key with its value.
+pub type Entry = (Vec<u8>, Vec<u8>);
+
 /// One mutation captured in a [`Transaction`] write set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteOp {
@@ -357,6 +360,26 @@ impl Snapshot {
             SnapshotInner::Paged(view) => Scan {
                 inner: ScanInner::Paged(view.scan(range)),
             },
+        }
+    }
+
+    /// The greatest key inside `range` with its value, found in one descent
+    /// rather than by scanning. The reverse counterpart of the first item of
+    /// [`Self::scan`].
+    ///
+    /// # Errors
+    /// Returns [`KvError::Corrupt`] or [`KvError::Io`] when a backing page or
+    /// blob cannot be read or fails checksum verification.
+    pub fn last(&self, range: &KeyRange) -> Result<Option<Entry>, KvError> {
+        match &self.inner {
+            SnapshotInner::Memory { root, .. } => Ok(tree::last(root, &range.upper)
+                .filter(|(key, _)| match &range.lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(lower) => *key >= lower.as_slice(),
+                    Bound::Excluded(lower) => *key > lower.as_slice(),
+                })
+                .map(|(key, value)| (key.to_vec(), value.to_vec()))),
+            SnapshotInner::Paged(view) => view.last(range),
         }
     }
 

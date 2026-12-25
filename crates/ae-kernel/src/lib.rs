@@ -11,7 +11,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
+use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,7 @@ pub mod decoder;
 mod frame;
 pub mod gpu_service;
 mod history;
+pub mod idb_broker;
 mod inbound;
 mod partition;
 #[cfg(test)]
@@ -48,6 +51,7 @@ pub use ae_ipc_schema::{
     FocusAction, FocusStop, GeometryQuery, GeometryReport, ImeKind, KeyKind, MAX_BULK_BYTES,
     PendingNavigation, PointerKind, SelectionOp, SelectionReport, TextSource,
 };
+pub use ae_storage::IdbLimits;
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
 pub use browser::{
     BrowserKernel, BrowserKernelStats, KernelServices, MemoryPressure, SparePolicy, TabId, TabInfo,
@@ -72,6 +76,7 @@ pub use history::{
     BfcachePolicy, DocumentSnapshot, HistoryError, HistoryEvent, HistoryOutcome,
     NavigateDisposition, NavigationEntry, NavigationType, SessionHistory,
 };
+pub use idb_broker::{BrokerClient, DatabaseBroker};
 pub use inbound::{Assembly, InboundFrame};
 pub use partition::{PartitionError, PartitionRegistry, StoragePartition, StoragePartitionKey};
 pub use session::{
@@ -359,6 +364,8 @@ pub struct RendererHandle {
     /// answer to an attach, oldest first, with their encoded lengths. Every
     /// later read takes them first.
     early: VecDeque<(RendererToKernel, usize)>,
+    /// What this renderer's views show, once it has a database socket.
+    documents: Option<idb_broker::RendererDocuments>,
     /// Large messages in flight in either direction.
     bulk: bulk::BulkLedger,
 }
@@ -412,17 +419,48 @@ impl RendererHandle {
         site: SiteKey,
         capability_token: CapabilityToken,
     ) -> Result<(), KernelError> {
+        self.assign(partition_id, site, capability_token, None)
+    }
+
+    /// [`Self::assign_site`], handing a sandboxed child the socket it reaches
+    /// `databases` through.
+    pub(crate) fn assign_site_with_databases(
+        &mut self,
+        partition_id: StoragePartitionId,
+        site: SiteKey,
+        capability_token: CapabilityToken,
+        databases: &Arc<DatabaseBroker>,
+    ) -> Result<(), KernelError> {
+        self.assign(partition_id, site, capability_token, Some(databases))
+    }
+
+    fn assign(
+        &mut self,
+        partition_id: StoragePartitionId,
+        site: SiteKey,
+        capability_token: CapabilityToken,
+        databases: Option<&Arc<DatabaseBroker>>,
+    ) -> Result<(), KernelError> {
         if self.assigned_site.is_some() {
             return Err(KernelError::ProtocolViolation(
                 "renderer is already locked to a site",
             ));
         }
 
-        self.channel.send(&KernelToRenderer::AssignSite {
+        let message = KernelToRenderer::AssignSite {
             partition_id,
             site: site.clone(),
             capability_token,
-        })?;
+        };
+        // An in-process worker runs no page scripts and takes no descriptor.
+        let databases = databases.filter(|_| matches!(self.endpoint, RendererEndpoint::Child(_)));
+        if let Some(databases) = databases {
+            let (documents, socket) = databases.connect(partition_id)?;
+            self.channel.send_with_fd(&message, socket.as_raw_fd())?;
+            self.documents = Some(documents);
+        } else {
+            self.channel.send(&message)?;
+        }
 
         if let RendererToKernel::SiteAssigned { .. } = self.read_any(HANDSHAKE_TIMEOUT)? {
             self.assigned_site = Some(site);
@@ -577,6 +615,14 @@ impl RendererHandle {
         Ok(())
     }
 
+    /// Records, before it is sent there, that `view` shows the document at `url`
+    /// under the top-level document at `top_url`; this fixes its storage key.
+    pub(crate) fn bind_document(&self, view: ViewId, url: &str, top_url: &str) {
+        if let Some(documents) = &self.documents {
+            documents.bind(view.raw(), url, top_url);
+        }
+    }
+
     /// Sends `LoadDocument` inline when `html` fits [`ae_ipc_schema::MAX_HTML_BYTES`],
     /// or the URL and markup over a read-only sealed SHM buffer
     /// (`LoadDocumentShm`) otherwise (`R03`).
@@ -712,6 +758,9 @@ impl RendererHandle {
     }
 
     fn drop_view(&mut self, view: ViewId, keep_ring: bool) -> Result<(), KernelError> {
+        if let Some(documents) = &self.documents {
+            documents.unbind(view.raw());
+        }
         self.bulk.forget_view(view);
         let message = KernelToRenderer::DestroyView { view, keep_ring };
         Ok(self.channel.send(&message)?)
@@ -1257,6 +1306,8 @@ pub struct RendererPool {
     next_capability_seed: u64,
     spare: Option<RendererHandle>,
     offer: (u16, u16),
+    /// Ephemeral databases for the renderers this pool assigns, from first use.
+    databases: Option<Arc<DatabaseBroker>>,
 }
 
 impl RendererPool {
@@ -1268,6 +1319,7 @@ impl RendererPool {
             next_process_id: 1,
             next_capability_seed: 0x1000_0001,
             spare: None,
+            databases: None,
             offer: (PROTOCOL_MIN_VERSION, PROTOCOL_MAX_VERSION),
         }
     }
@@ -1282,6 +1334,7 @@ impl RendererPool {
             next_process_id: 1,
             next_capability_seed: 0x1000_0001,
             spare: None,
+            databases: None,
             offer: (PROTOCOL_MIN_VERSION, PROTOCOL_MAX_VERSION),
         }
     }
@@ -1301,6 +1354,7 @@ impl RendererPool {
             next_process_id: 1,
             next_capability_seed: 0x1000_0001,
             spare: None,
+            databases: None,
             offer,
         }
     }
@@ -1350,7 +1404,8 @@ impl RendererPool {
             None => self.spawn_verified_renderer()?,
         };
         let token = self.mint_capability_token();
-        handle.assign_site(partition_id, site, token)?;
+        let databases = self.databases.get_or_insert_with(DatabaseBroker::in_memory);
+        handle.assign_site_with_databases(partition_id, site, token, databases)?;
         Ok(handle)
     }
 
@@ -1390,6 +1445,7 @@ impl RendererPool {
                     pending_reply: false,
                     rings: HashMap::new(),
                     early: VecDeque::new(),
+                    documents: None,
                     bulk: bulk::BulkLedger::default(),
                 };
                 handle.kill_and_reap();
@@ -1411,6 +1467,7 @@ impl RendererPool {
             pending_reply: false,
             rings: HashMap::new(),
             early: VecDeque::new(),
+            documents: None,
             bulk: bulk::BulkLedger::default(),
         };
 

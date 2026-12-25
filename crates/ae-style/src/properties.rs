@@ -259,6 +259,10 @@ enum Grammar {
     /// `<length>{1,2}` (`border-spacing`: one axis or horizontal + vertical).
     BorderSpacing,
     Keywords(&'static [&'static str]),
+    /// `normal | italic | oblique <angle [-90deg,90deg]>?` (CSS Fonts 4 §2.4).
+    FontStyle,
+    /// `<font-stretch-keyword> | <percentage [0,inf]>` (CSS Fonts 4 §2.3).
+    FontStretch,
     /// Complex grammar deferred: validate structural sanity only.
     Structural,
 }
@@ -329,9 +333,9 @@ const FONT_SIZE_KEYWORDS: &[&str] = &[
 #[allow(clippy::too_many_lines, clippy::match_same_arms)]
 fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
     use Grammar::{
-        Angle, BorderWidth, Color, CssWideOnly, FontSize, FontWeight, Gap, Integer, IntegerOrAuto,
-        Keywords, Length, LengthOrAuto, LengthPercentage, LengthPercentageOrAuto, LineHeight,
-        NonNegativeNumber, Number, Structural, Time,
+        Angle, BorderWidth, Color, CssWideOnly, FontSize, FontStretch, FontStyle, FontWeight, Gap,
+        Integer, IntegerOrAuto, Keywords, Length, LengthOrAuto, LengthPercentage,
+        LengthPercentageOrAuto, LineHeight, NonNegativeNumber, Number, Structural, Time,
     };
     let full = GrammarCoverage::Full;
     let structural = GrammarCoverage::Structural;
@@ -481,21 +485,9 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             ]),
             full,
         ),
-        "font-style" => (Keywords(&["normal", "italic", "oblique"]), full),
-        "font-stretch" => (
-            Keywords(&[
-                "normal",
-                "condensed",
-                "expanded",
-                "ultra-condensed",
-                "extra-condensed",
-                "semi-condensed",
-                "semi-expanded",
-                "extra-expanded",
-                "ultra-expanded",
-            ]),
-            full,
-        ),
+        "font-style" => (FontStyle, full),
+        // Spec: CSS Fonts 4 §2.3 — keywords or `<percentage [0,inf]>`.
+        "font-stretch" | "font-width" => (FontStretch, full),
         "font-variant" => (Keywords(&["normal", "small-caps", "none"]), full),
         "font-variant-caps" => (
             Keywords(&[
@@ -1229,10 +1221,64 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
                     .iter()
                     .all(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
         }
+        Grammar::FontStyle => validate_font_style(trimmed),
+        Grammar::FontStretch => match trimmed {
+            [ComponentValue::PreservedToken(Token::Ident(keyword))] => FONT_STRETCH_KEYWORDS
+                .iter()
+                .any(|kw| keyword.eq_ignore_ascii_case(kw)),
+            [ComponentValue::PreservedToken(Token::Percentage { value, .. })] => *value >= 0.0,
+            _ => false,
+        },
         Grammar::Structural => true,
         _ => false,
     }
 }
+
+/// Validates `font-style: normal | italic | oblique <angle [-90deg,90deg]>?`
+/// (CSS Fonts 4 §2.4).
+fn validate_font_style(trimmed: &[ComponentValue]) -> bool {
+    let mut parts = trimmed
+        .iter()
+        .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)));
+    let Some(ComponentValue::PreservedToken(Token::Ident(keyword))) = parts.next() else {
+        return false;
+    };
+    let angle = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    match keyword.to_ascii_lowercase().as_str() {
+        "normal" | "italic" => angle.is_none(),
+        "oblique" => match angle {
+            None => true,
+            Some(ComponentValue::PreservedToken(Token::Dimension { value, unit, .. })) => {
+                let degrees = match unit.to_ascii_lowercase().as_str() {
+                    "deg" => *value,
+                    "grad" => *value * 0.9,
+                    "rad" => value.to_degrees(),
+                    "turn" => *value * 360.0,
+                    _ => return false,
+                };
+                (-90.0..=90.0).contains(&degrees)
+            }
+            Some(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// `font-stretch` keywords (CSS Fonts 4 §2.3).
+const FONT_STRETCH_KEYWORDS: &[&str] = &[
+    "normal",
+    "condensed",
+    "expanded",
+    "ultra-condensed",
+    "extra-condensed",
+    "semi-condensed",
+    "semi-expanded",
+    "extra-expanded",
+    "ultra-expanded",
+];
 
 fn validate_container_name(trimmed: &[ComponentValue]) -> bool {
     !trimmed.is_empty()
@@ -1671,10 +1717,13 @@ const EFFECTFUL_PROPERTIES: &[&str] = &[
     "font-stretch",
     "font-style",
     "font-synthesis",
+    "font-synthesis-style",
+    "font-synthesis-weight",
     "font-variant",
     "font-variant-caps",
     "font-variant-ligatures",
     "font-variant-numeric",
+    "font-variation-settings",
     "font-weight",
     "gap",
     "grid",

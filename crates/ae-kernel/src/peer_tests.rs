@@ -12,6 +12,7 @@ use ae_ipc_schema::{
 };
 
 use crate::browser::SharedRenderer;
+use crate::idb_broker::DatabaseBroker;
 use crate::{KernelError, PROTOCOL_MAX_VERSION, RendererEndpoint, RendererHandle, bulk};
 
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -30,6 +31,7 @@ pub(crate) fn scripted(
         pending_reply: false,
         rings: HashMap::new(),
         early: VecDeque::new(),
+        documents: None,
         bulk: bulk::BulkLedger::default(),
     };
     Ok((handle, renderer))
@@ -333,5 +335,24 @@ fn memory_a_renderer_was_lent_is_released_when_it_answers() -> TestResult {
     for object in &kept {
         assert_eq!(object.metadata()?.len(), 0, "still held by the renderer");
     }
+    Ok(())
+}
+
+#[test]
+fn closing_and_destroying_a_view_unbind_its_database_key() -> TestResult {
+    let broker = DatabaseBroker::in_memory();
+    let (documents, socket) = broker.connect(ae_base::StoragePartitionId::new(1))?;
+    drop(socket);
+    let (mut handle, _renderer) = scripted(RendererEndpoint::SocketWorker(None))?;
+    handle.documents = Some(documents.clone());
+    handle.bind_document(view(1)?, "https://app.example/one", "https://app.example/");
+    handle.bind_document(view(2)?, "https://app.example/two", "https://app.example/");
+    let mut bound = documents.bound_views();
+    bound.sort_unstable();
+    assert_eq!(bound, [1, 2]);
+    handle.destroy_view(view(1)?)?;
+    assert_eq!(documents.bound_views(), [2]);
+    handle.close_view(view(2)?)?;
+    assert_eq!(documents.bound_views(), Vec::<u64>::new());
     Ok(())
 }

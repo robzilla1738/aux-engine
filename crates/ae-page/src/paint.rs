@@ -1,29 +1,28 @@
 //! Font assembly, fragment style keying, display-list lowering, rasterization, and PNG encoding.
 
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
+
 use ae_base::phase_trace::{self, Phase};
-use ae_css::{FontFaceSource, Stylesheet, UnicodeRange, parse_component_values_str};
-use ae_dom::{Document, DomError, SlotAssignments};
-use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
+use ae_css::{FontFaceDisplay, FontFaceSource, Stylesheet, UnicodeRange};
+use ae_dom::Document;
+use ae_layout::PhysicalRect;
 use ae_paint::{
     DecorationGeometry, DecorationMetrics, DisplayItemKind, DisplayList, DisplayListBuilder,
     FontFaceId, PaintError, TextProvider,
 };
 use ae_raster::{
-    FaceId, FastCpuRasterizer, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, Path, RasterError,
+    AffineTransform, DisplayCommand, FaceId, FastCpuRasterizer, GlyphAtlas, GlyphKey, GlyphMask,
+    LinearColor, OutlineSource, Path, Point, RasterError, Rect, SyntheticStyle,
 };
-use ae_style::{ComputedStyle, PropertyValue};
-use ae_text::{Face, FontQuery, FontSet, OutlineCommand};
+use ae_text::{Face, FontDisplay, FontQuery, FontSet, OutlineCommand};
+
+use ae_runtime::dom::paint_scene;
 
 use crate::frames::{LoadedFrame, rasterize_nested_frames};
-use crate::layout::{
-    Cascade, PageLayout, canvas_size, first_html_body, layout_with_clamped_scroll,
-    restore_fixed_fragments,
-};
+use crate::layout::{Cascade, PageLayout, canvas_size, layout_with_clamped_scroll};
 use crate::load::page_loader::PageLoader;
 use crate::render::{PageRenderCaches, RenderDiagnostics, RenderError, RenderOptions};
 use crate::script::HTML_NAMESPACE;
@@ -249,15 +248,8 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
     // by layout, so this one shift puts them at their viewport position; fixed
     // fragments are re-anchored because they do not move with the document
     // (CSS Position 3 §3.5).
-    if let Some((scroll_x, scroll_y)) = scroll {
-        let (scroll_x, scroll_y) = (f64::from(scroll_x), f64::from(scroll_y));
-        laid.fragment_tree.translate(-scroll_x, -scroll_y);
-        restore_fixed_fragments(
-            &mut laid.fragment_tree.root,
-            &cascade.styles,
-            scroll_x,
-            scroll_y,
-        );
+    if let Some(offset) = scroll {
+        paint_scene::scroll_into_viewport(&mut laid.fragment_tree, &cascade.styles, offset);
     }
     let mut svg_unsupported_layout = 0usize;
     let svg = match ae_runtime::dom::svg::layout_viewports(
@@ -303,48 +295,41 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
 
     let paint_span = phase_trace::span(Phase::Paint);
     let (mut paint_styles, keying, decorators) =
-        paint_styles(&laid.fragment_tree, &styles, document);
-    apply_svg_root_transforms(
+        paint_scene::paint_styles(&laid.fragment_tree, &styles, document);
+    paint_scene::apply_svg_root_transforms(
         &mut paint_styles,
         &image_store.paint.svg_root_transforms,
         &laid.fragment_tree,
     );
     let mut builder =
         DisplayListBuilder::with_images(&laid.fragment_tree, &paint_styles, &image_store.paint);
-    if let Some(root) = laid.fragment_tree.root.node
-        && let Some(style) = styles.style(root)
-    {
-        let body = first_html_body(document, root)
-            .map_err(RenderError::Html)?
-            .and_then(|slot| Some((slot, styles.style(slot)?.as_ref())));
-        builder.set_canvas_background((root, style), body, width, height);
-    }
-    builder.set_selected_fragments(
-        selected_text_slots(&laid.fragment_tree.root, document).map_err(RenderError::Html)?,
-    );
-    if !document.element_scroll_offsets().is_empty() {
-        let offsets = document
-            .element_scroll_offsets()
-            .iter()
-            .map(|(&slot, &(x, y))| (slot, ae_raster::Point { x, y }))
-            .collect();
-        builder.set_element_scroll_offsets(offsets);
-    }
+    paint_scene::set_canvas_background(
+        &mut builder,
+        document,
+        &styles,
+        &laid.fragment_tree,
+        width,
+        height,
+    )
+    .and_then(|()| {
+        paint_scene::configure_builder(&mut builder, document, &styles, &laid.fragment_tree)
+    })
+    .map_err(RenderError::Html)?;
     builder.set_text_decorators(decorators);
-    builder.set_tree_order(document_tree_order(document, &styles).map_err(RenderError::Html)?);
     let display_list = builder.build();
+    let palette_rules = crate::color_glyph::collect_palette_rules(&cascade.sheets);
     let mut local_text;
     let text = if let Some(slot) = glyph_cache {
-        let reuse = slot
-            .as_ref()
-            .is_some_and(|existing| Arc::ptr_eq(&existing.fonts, &fonts));
+        let reuse = slot.as_ref().is_some_and(|existing| {
+            Arc::ptr_eq(&existing.fonts, &fonts) && existing.palette_rules == palette_rules
+        });
         if !reuse {
-            *slot = Some(GlyphText::new(Arc::clone(&fonts)));
+            *slot = Some(GlyphText::new(Arc::clone(&fonts), palette_rules));
         }
         slot.as_mut()
             .ok_or_else(|| RenderError::Encode("glyph text cache missing".to_owned()))?
     } else {
-        local_text = GlyphText::new(Arc::clone(&fonts));
+        local_text = GlyphText::new(Arc::clone(&fonts), palette_rules);
         &mut local_text
     };
     let scene = ae_paint::lower_display_list_with_text_scaled(
@@ -390,7 +375,7 @@ pub(crate) fn rasterize_document_image_with_glyph_cache(
         display_items: display_list.items.len(),
         glyph_runs: builder.text_diagnostics().glyph_runs,
         glyph_masks: text.atlas.len(),
-        variable_font_glyphs: text.variable_default_instance.get(),
+        variable_font_glyphs: 0,
         active_animations: usize::from(styles.has_active_animations()),
         glyph_atlas_hits: text.atlas.hits(),
         glyph_atlas_misses: text.atlas.misses(),
@@ -694,6 +679,38 @@ fn install_authored_faces(
                         .collect();
                     face = face.with_unicode_ranges(ranges);
                 }
+                let display = match descriptors.display {
+                    FontFaceDisplay::Auto => FontDisplay::Auto,
+                    FontFaceDisplay::Block => FontDisplay::Block,
+                    FontFaceDisplay::Swap => FontDisplay::Swap,
+                    FontFaceDisplay::Fallback => FontDisplay::Fallback,
+                    FontFaceDisplay::Optional => FontDisplay::Optional,
+                };
+                face = face.with_font_display(display);
+                // Spec: CSS Fonts 4 §4.4 — the `font-style` descriptor decides
+                // how the face matches slanted requests and clamps the `slnt`
+                // axis; `left`/`right` declare slanted faces.
+                face = face.with_style_descriptor(match descriptors.style {
+                    ae_css::font_face::FontFaceStyle::Auto => ae_text::FaceStyleDescriptor::Auto,
+                    ae_css::font_face::FontFaceStyle::Normal => {
+                        ae_text::FaceStyleDescriptor::Normal
+                    }
+                    ae_css::font_face::FontFaceStyle::Italic
+                    | ae_css::font_face::FontFaceStyle::Left
+                    | ae_css::font_face::FontFaceStyle::Right => {
+                        ae_text::FaceStyleDescriptor::Italic
+                    }
+                    ae_css::font_face::FontFaceStyle::Oblique(range) => {
+                        ae_text::FaceStyleDescriptor::Oblique(
+                            range.start_degrees,
+                            range.end_degrees,
+                        )
+                    }
+                });
+                // Spec: CSS Fonts 4 §4.3 — descriptor-level axis defaults.
+                if !descriptors.variation_settings.is_empty() {
+                    face = face.with_variation_descriptor(descriptors.variation_settings.clone());
+                }
                 fonts.push(face);
                 installed += 1;
             } else {
@@ -770,52 +787,100 @@ pub(crate) fn format_is_supported(format: &str) -> bool {
 ///
 /// The atlas lives for exactly one [`render_html`] call, so masks are shared across
 /// every repeat of a glyph on that page and never leak into the next render.
-/// Variable faces receive distinct synthetic [`FaceId`] keys per `(face_index,
-/// weight, italic)` instance so variable `wght`/`ital` outlines cache accurately
-/// without collapsing to the default instance.
+/// Variable faces receive distinct synthetic [`FaceId`] keys per resolved
+/// `(face_index, all_variation_coords, palette, synth_bold, synth_oblique)`
+/// tuple so painted outlines and advances match `shape_text` for every axis.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InstanceKey {
+    font_index: usize,
+    coords: Vec<(String, u32)>,
+    palette: ae_text::FontPaletteSelection,
+    synth_bold_bits: u32,
+    synth_oblique_bits: u32,
+}
+
+struct GlyphInstance {
+    font_index: usize,
+    coords: Vec<(String, f32)>,
+    palette: ae_text::FontPaletteSelection,
+    synth: SyntheticStyle,
+}
+
 pub(crate) struct GlyphText {
     fonts: Arc<FontSet>,
+    /// Document `@font-palette-values` rules (CSS Fonts 4 §9.2).
+    palette_rules: Vec<crate::color_glyph::PaletteValuesRule>,
     pub(crate) atlas: GlyphAtlas,
-    /// Maps `(font_set_index, weight, italic)` to a synthetic `FaceId` index.
-    instance_keys: HashMap<(usize, u16, bool), u32>,
-    /// Reverse table indexed by `FaceId.0` -> `(font_set_index, variation_coords)`.
-    instances: Vec<(usize, Vec<(String, f32)>)>,
-    /// Glyph outlines drawn from a variable face with explicit variation
-    /// coordinates or default fallback.
-    variable_default_instance: std::cell::Cell<usize>,
+    instance_keys: HashMap<InstanceKey, u32>,
+    instances: Vec<GlyphInstance>,
 }
 
 impl GlyphText {
-    fn new(fonts: Arc<FontSet>) -> Self {
+    fn new(fonts: Arc<FontSet>, palette_rules: Vec<crate::color_glyph::PaletteValuesRule>) -> Self {
         Self {
             fonts,
+            palette_rules,
             atlas: GlyphAtlas::new(),
             instance_keys: HashMap::new(),
             instances: Vec::new(),
-            variable_default_instance: std::cell::Cell::new(0),
         }
     }
 
-    fn intern_instance(&mut self, font_index: usize, weight: u16, italic: bool) -> Option<u32> {
-        let is_var = self.fonts.get(font_index).is_some_and(Face::is_variable);
-        let key = if is_var {
-            (font_index, weight, italic)
+    fn intern_instance(&mut self, font_index: usize, face_id: &FontFaceId) -> Option<u32> {
+        let font = self.fonts.get(font_index)?;
+        let synth_text = font.synthetic_style_for_oblique(
+            face_id.weight,
+            face_id.italic,
+            face_id.oblique_deg.map(f64::from),
+            f64::from(face_id.size_px),
+            face_id.synthesis.weight,
+            face_id.synthesis.style,
+        );
+        let synth = SyntheticStyle {
+            bold_offset_px: narrow_metric(synth_text.bold_offset_px),
+            oblique_tan: narrow_metric(synth_text.oblique_tan),
+        };
+        let coords = if font.is_variable() {
+            let query = FontQuery {
+                families: face_id.families.clone(),
+                weight: face_id.weight,
+                italic: face_id.italic,
+                oblique_deg: face_id.oblique_deg.map(f64::from),
+                optical_sizing: face_id.optical_sizing,
+                stretch: f64::from(face_id.stretch),
+                size_px: f64::from(face_id.size_px),
+                variations: face_id.variations.clone(),
+                ..FontQuery::default()
+            };
+            font.resolve_variations(&query)
         } else {
-            (font_index, 400, false)
+            Vec::new()
+        };
+        // Spec: CSS Fonts 4 §9.1–§9.2 — resolve the computed `font-palette`
+        // against the matched face and the document's `@font-palette-values`
+        // rules once per instance.
+        let palette =
+            crate::color_glyph::resolve_palette_mode(&face_id.palette, font, &self.palette_rules);
+        let key = InstanceKey {
+            font_index,
+            coords: coords
+                .iter()
+                .map(|(t, v)| (t.clone(), v.to_bits()))
+                .collect(),
+            palette,
+            synth_bold_bits: synth.bold_offset_px.to_bits(),
+            synth_oblique_bits: synth.oblique_tan.to_bits(),
         };
         if let Some(&id) = self.instance_keys.get(&key) {
             return Some(id);
         }
-        let coords = if is_var {
-            vec![
-                ("wght".to_owned(), f32::from(weight)),
-                ("ital".to_owned(), if italic { 1.0 } else { 0.0 }),
-            ]
-        } else {
-            Vec::new()
-        };
         let id = u32::try_from(self.instances.len()).ok()?;
-        self.instances.push((font_index, coords));
+        self.instances.push(GlyphInstance {
+            font_index,
+            coords,
+            palette: key.palette.clone(),
+            synth,
+        });
         self.instance_keys.insert(key, id);
         Some(id)
     }
@@ -832,13 +897,16 @@ impl TextProvider for GlyphText {
                 families: face.families.clone(),
                 weight: face.weight,
                 italic: face.italic,
+                oblique_deg: face.oblique_deg.map(f64::from),
+                italic_oblique_fallback: face.synthesis.italic_oblique_fallback,
                 stretch: f64::from(face.stretch),
                 size_px: f64::from(face.size_px),
+                variations: face.variations.clone(),
                 ..FontQuery::default()
             };
             self.fonts.match_family(&query)?
         };
-        self.intern_instance(font_index, face.weight, face.italic)
+        self.intern_instance(font_index, face)
     }
 
     fn glyph_mask(
@@ -850,19 +918,18 @@ impl TextProvider for GlyphText {
         let Ok(key) = GlyphKey::new(FaceId(face_key), device_ppem, glyph_id) else {
             return Ok(None);
         };
+        let synth = usize::try_from(face_key)
+            .ok()
+            .and_then(|idx| self.instances.get(idx))
+            .map_or(SyntheticStyle::NONE, |inst| inst.synth);
         let Self {
             fonts,
             atlas,
             instances,
-            variable_default_instance,
             ..
         } = self;
-        let source = FaceOutlines {
-            fonts,
-            instances,
-            variable_default_instance,
-        };
-        match atlas.mask(&source, key) {
+        let source = FaceOutlines { fonts, instances };
+        match atlas.mask_styled(&source, key, synth) {
             Ok(mask) => Ok(mask),
             Err(RasterError::Unsupported(reason)) => Err(PaintError::Unsupported(reason)),
             Err(error) => Err(PaintError::Raster(error.to_string())),
@@ -879,16 +946,9 @@ impl TextProvider for GlyphText {
             return Ok(None);
         };
         let Self {
-            fonts,
-            instances,
-            variable_default_instance,
-            ..
+            fonts, instances, ..
         } = self;
-        let source = FaceOutlines {
-            fonts,
-            instances,
-            variable_default_instance,
-        };
+        let source = FaceOutlines { fonts, instances };
         source
             .outline(key)
             .map_err(|error| PaintError::Validation(error.to_string()))
@@ -896,7 +956,7 @@ impl TextProvider for GlyphText {
 
     fn decoration_metrics(&mut self, face_key: u32, size_px: f32) -> Option<DecorationMetrics> {
         let idx = usize::try_from(face_key).ok()?;
-        let font_index = self.instances.get(idx).map_or(idx, |(fi, _)| *fi);
+        let font_index = self.instances.get(idx).map_or(idx, |inst| inst.font_index);
         let face = self.fonts.get(font_index)?;
         let metrics = ae_text::DecorationMetrics::for_face(face, f64::from(size_px));
         Some(DecorationMetrics {
@@ -904,6 +964,40 @@ impl TextProvider for GlyphText {
             overline: decoration_geometry(metrics.overline),
             line_through: decoration_geometry(metrics.line_through),
         })
+    }
+
+    fn lower_color_glyph(
+        &mut self,
+        face_key: u32,
+        glyph_id: u32,
+        size_px: f32,
+        origin: Point,
+        transform: AffineTransform,
+        foreground: LinearColor,
+        clip: Option<Rect>,
+        commands: &mut Vec<DisplayCommand>,
+    ) -> Result<bool, PaintError> {
+        let Ok(idx) = usize::try_from(face_key) else {
+            return Ok(false);
+        };
+        let Some(inst) = self.instances.get(idx) else {
+            return Ok(false);
+        };
+        let Some(face) = self.fonts.get(inst.font_index) else {
+            return Ok(false);
+        };
+        crate::color_glyph::lower_color_glyph(
+            face,
+            glyph_id,
+            size_px,
+            &inst.coords,
+            &inst.palette,
+            origin,
+            transform,
+            foreground,
+            clip,
+            commands,
+        )
     }
 }
 
@@ -925,8 +1019,7 @@ fn narrow_metric(value: f64) -> f32 {
 /// [`OutlineSource`] over the render's [`FontSet`].
 struct FaceOutlines<'a> {
     fonts: &'a FontSet,
-    instances: &'a [(usize, Vec<(String, f32)>)],
-    variable_default_instance: &'a std::cell::Cell<usize>,
+    instances: &'a [GlyphInstance],
 }
 
 impl OutlineSource for FaceOutlines<'_> {
@@ -936,15 +1029,14 @@ impl OutlineSource for FaceOutlines<'_> {
         let (font_index, coords): (usize, &[(String, f32)]) = self
             .instances
             .get(idx)
-            .map_or((idx, &[]), |(fi, coords)| (*fi, coords.as_slice()));
+            .map_or((idx, &[]), |inst| (inst.font_index, inst.coords.as_slice()));
         let Some(face) = self.fonts.get(font_index) else {
             return Ok(None);
         };
         let ppem = f64::from(key.ppem());
         let mut outline = ae_text::GlyphOutline::default();
-        // Spec: CSS Fonts Level 4 §5.2 & OpenType `fvar` — instantiate
-        // variable faces at the resolved CSS `font-weight` and italic axis.
-        let _ = self.variable_default_instance;
+        // Spec: CSS Fonts Level 4 §5.2 & §8.2 — instantiate variable faces at
+        // every resolved axis matching `shape_text`.
         if !face.write_glyph_outline(key.glyph_id, ppem, coords, &mut outline) {
             return Ok(None);
         }
@@ -986,506 +1078,6 @@ fn px(value: f64) -> Result<f32, RasterError> {
             "glyph outline coordinate {value} is not representable"
         )))
     }
-}
-/// Counters for the fragment-to-style keying pass.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct StyleKeying {
-    fragments: usize,
-    element_fragments: usize,
-    text_fragments: usize,
-    text_without_style: usize,
-    missing_element_styles: usize,
-}
-
-/// `::first-line` color active for the fragment currently being keyed.
-#[derive(Clone)]
-struct FirstLine {
-    style: Arc<ComputedStyle>,
-    originating: NodeSlot,
-    /// Set once the block's first line box has been found.
-    active: bool,
-}
-
-struct KeyCtx<'a> {
-    document: &'a Document,
-    cascade: &'a ae_render_tree::StyleMap,
-    propagated_overflow: Option<NodeSlot>,
-    styles: &'a mut ae_paint::StyleMap,
-    keying: &'a mut StyleKeying,
-    index: &'a mut u32,
-    decorators: &'a mut ae_paint::TextDecorators,
-    slots: &'a OnceCell<SlotAssignments>,
-}
-
-/// WHATWG DOM node type of a `Text` node.
-const TEXT_NODE: u16 = 3;
-
-/// Spec: CSS 2.2 Appendix E and CSS Scoping §4. Positioned paint follows
-/// flattened preorder, including assigned nodes at their slot position.
-fn document_tree_order(
-    document: &Document,
-    styles: &ae_render_tree::StyleMap,
-) -> Result<HashMap<NodeSlot, u32>, DomError> {
-    let mut order = HashMap::new();
-    let mut pending = vec![document.root()];
-    while let Some(node) = pending.pop() {
-        order.insert(
-            node,
-            u32::try_from(order.len()).map_err(|_| DomError::Capacity)?,
-        );
-        let assigned = styles.assigned_nodes(node);
-        if !assigned.is_empty() {
-            pending.extend(assigned.iter().rev());
-            continue;
-        }
-        let container = if document.node_type(node)? == 1 {
-            document.shadow_root_for_rendering(node)?.unwrap_or(node)
-        } else {
-            node
-        };
-        let mut child = document.last_child(container)?;
-        while let Some(slot) = child {
-            pending.push(slot);
-            child = document.previous_sibling(slot)?;
-        }
-    }
-    Ok(order)
-}
-
-/// Fragment slots of text runs that lie inside the document selection.
-///
-/// # Errors
-/// Returns a boundary error when the stored selection or a fragment node is
-/// not a point in `document`.
-fn selected_text_slots(
-    root: &Fragment,
-    document: &Document,
-) -> Result<HashSet<NodeSlot>, DomError> {
-    let mut selected = HashSet::new();
-    collect_selected_text(root, document, &mut 0, &mut selected)?;
-    Ok(selected)
-}
-
-/// Records text-fragment slots whose characters lie inside the document selection.
-///
-/// The walk uses the same pre-order index as [`ae_paint::fragment_slot`] and the
-/// display-list recorder, so a slot names the fragment paint is about to draw.
-/// Geometry is that fragment's border box: layout already stored the line-box
-/// slice of the shaped run (`x` at the run's start pen, width the advances,
-/// height the line box). A run is selected when its governing element, an
-/// ancestor of that element, or every non-empty direct text child is fully
-/// contained in the range [`Document::set_selection`] stored. A partial
-/// code-unit range inside one text node does not mark the run.
-///
-/// Spec: CSS Pseudo-Elements 4 §3.2 (highlight overlay) and §4 (highlight
-/// bounds may cover the line box). WHATWG DOM §5.6 (range containment).
-///
-/// # Errors
-/// Returns a boundary error when the stored selection or a fragment's node is
-/// not a point in `document`.
-fn collect_selected_text(
-    root: &Fragment,
-    document: &Document,
-    index: &mut u32,
-    selected: &mut HashSet<NodeSlot>,
-) -> Result<(), DomError> {
-    let mut stack = vec![root];
-    while let Some(fragment) = stack.pop() {
-        let slot = ae_paint::fragment_slot(*index);
-        *index = index.saturating_add(1);
-        if matches!(fragment.kind, FragmentKind::Text)
-            && let Some(node) = fragment.node
-            && text_run_is_selected(document, node)?
-        {
-            let _inserted = selected.insert(slot);
-        }
-        for child in fragment.children.iter().rev() {
-            stack.push(child);
-        }
-    }
-    Ok(())
-}
-
-/// Whether the text shaped for `node` is entirely inside the document selection.
-///
-/// `node` is the element whose character data the run belongs to.
-///
-/// # Errors
-/// Returns a boundary error when `node` or the stored selection is not in the tree.
-fn selection_contains_in_tree(document: &Document, slot: NodeSlot) -> Result<bool, DomError> {
-    match document.selection_contains_node(slot) {
-        Ok(contained) => Ok(contained),
-        // A text run in a Shadow DOM tree is in a different tree than a
-        // light-DOM selection range (and vice versa), so it is not selected.
-        Err(DomError::WrongDocument) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn text_run_is_selected(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
-    if document.selection().range().is_none() {
-        return Ok(false);
-    }
-    let mut current = Some(node);
-    while let Some(slot) = current {
-        if selection_contains_in_tree(document, slot)? {
-            return Ok(true);
-        }
-        current = document.parent(slot)?;
-    }
-    let mut child = document.first_child(node)?;
-    let mut saw_text = false;
-    while let Some(slot) = child {
-        if document.node_type(slot)? == TEXT_NODE {
-            let data = document.character_data(slot)?;
-            if !data.is_empty() {
-                saw_text = true;
-                if !selection_contains_in_tree(document, slot)? {
-                    return Ok(false);
-                }
-            }
-        }
-        child = document.next_sibling(slot)?;
-    }
-    Ok(saw_text)
-}
-
-/// Builds the paint style side table keyed by fragment pre-order slot.
-///
-/// A fragment's own DOM slot ([`Fragment::node`]) supplies its style. Text on a
-/// block's first line box takes that block's `::first-line` color when no
-/// element between the text and the block specified a concrete `color`.
-/// Replaces the transform properties of each fragment named in `transforms`
-/// with its SMIL-animated outer SVG matrix.
-fn apply_svg_root_transforms(
-    styles: &mut ae_paint::StyleMap,
-    transforms: &HashMap<NodeSlot, [f64; 6]>,
-    tree: &FragmentTree,
-) {
-    if transforms.is_empty() {
-        return;
-    }
-    let mut index = 0u32;
-    let mut stack = vec![&tree.root];
-    while let Some(fragment) = stack.pop() {
-        let slot = ae_paint::fragment_slot(index);
-        index = index.saturating_add(1);
-        if let Some(node) = fragment.node
-            && let Some(matrix) = transforms.get(&node)
-            && let Some(style) = styles.get_mut(&slot)
-        {
-            let style = Arc::make_mut(style);
-            style.properties.remove("transform");
-            let [m0, m1, m2, m3, m4, m5] = *matrix;
-            style.properties.insert(
-                "transform",
-                PropertyValue::Tokens(parse_component_values_str(&format!(
-                    "matrix({m0}, {m1}, {m2}, {m3}, {m4}, {m5})"
-                ))),
-            );
-        }
-        stack.extend(fragment.children.iter().rev());
-    }
-}
-
-fn paint_styles(
-    tree: &FragmentTree,
-    cascade: &ae_render_tree::StyleMap,
-    document: &Document,
-) -> (ae_paint::StyleMap, StyleKeying, ae_paint::TextDecorators) {
-    let mut decorators = ae_paint::TextDecorators::default();
-    let mut styles = ae_paint::StyleMap::new();
-    let mut keying = StyleKeying::default();
-    let mut index = 0u32;
-    let propagated_overflow =
-        ae_runtime::dom::layout_tree::viewport_overflow_source(document, cascade);
-    let mut ctx = KeyCtx {
-        document,
-        cascade,
-        propagated_overflow,
-        styles: &mut styles,
-        keying: &mut keying,
-        index: &mut index,
-        decorators: &mut decorators,
-        slots: &OnceCell::new(),
-    };
-    key_fragment(&tree.root, None, None, &mut ctx);
-    (styles, keying, decorators)
-}
-
-fn key_single_fragment(
-    fragment: &Fragment,
-    inherited: Option<NodeSlot>,
-    incoming: Option<&FirstLine>,
-    ctx: &mut KeyCtx<'_>,
-) -> (Option<NodeSlot>, bool) {
-    let generated = fragment
-        .node
-        .zip(fragment.box_pseudo)
-        .and_then(|(node, pseudo)| ctx.cascade.pseudo_style(node, pseudo));
-    let slot = ae_paint::fragment_slot(*ctx.index);
-    // The display-list recorder counts exactly one index per fragment and saturates the
-    // same way, so the two walks cannot diverge on an adversarial tree.
-    *ctx.index = ctx.index.saturating_add(1);
-    ctx.keying.fragments = ctx.keying.fragments.saturating_add(1);
-
-    let governing = if let Some(style) = generated {
-        // Pseudo identity survives inline splitting, line wrapping and
-        // anonymous wrappers independently of the originating DOM slot.
-        ctx.styles.insert(slot, Arc::clone(style));
-        if matches!(fragment.kind, FragmentKind::Text) {
-            ctx.keying.text_fragments = ctx.keying.text_fragments.saturating_add(1);
-        } else {
-            ctx.keying.element_fragments = ctx.keying.element_fragments.saturating_add(1);
-        }
-        fragment.node
-    } else if let Some(node) = fragment.node {
-        match ctx.cascade.style(node) {
-            Some(style) => {
-                let paint_style = if ctx.propagated_overflow == Some(node) {
-                    let mut cleared = (**style).clone();
-                    cleared.properties.remove("overflow-x");
-                    cleared.properties.remove("overflow-y");
-                    Arc::new(cleared)
-                } else {
-                    Arc::clone(style)
-                };
-                ctx.styles.insert(slot, paint_style);
-                ctx.keying.element_fragments = ctx.keying.element_fragments.saturating_add(1);
-            }
-            None => {
-                ctx.keying.missing_element_styles =
-                    ctx.keying.missing_element_styles.saturating_add(1);
-            }
-        }
-        Some(node)
-    } else {
-        if matches!(fragment.kind, FragmentKind::Text) {
-            match inherited.and_then(|node| ctx.cascade.style(node)) {
-                Some(style) => {
-                    ctx.styles.insert(slot, Arc::clone(style));
-                    ctx.keying.text_fragments = ctx.keying.text_fragments.saturating_add(1);
-                }
-                None => {
-                    ctx.keying.text_without_style = ctx.keying.text_without_style.saturating_add(1);
-                }
-            }
-        }
-        inherited
-    };
-    decorate(fragment, governing, slot, ctx);
-    recolor_first_line(fragment, inherited, incoming, slot, ctx);
-    (governing, generated.is_some())
-}
-
-/// Records the boxes whose text decorations reach a text fragment.
-///
-/// Spec: CSS Text Decoration 4 §2.1.
-fn decorate(fragment: &Fragment, element: Option<NodeSlot>, slot: NodeSlot, ctx: &mut KeyCtx<'_>) {
-    if !matches!(fragment.kind, FragmentKind::Text) {
-        return;
-    }
-    let Some((element, style)) = element.zip(ctx.styles.get(&slot)) else {
-        return;
-    };
-    let (document, cascade) = (ctx.document, ctx.cascade);
-    ctx.decorators.reach(
-        ae_paint::DecoratedRun {
-            fragment: slot,
-            element,
-            pseudo: fragment
-                .is_outside_marker()
-                .then_some(ae_style::computed::BoxPseudo::Marker)
-                .or(fragment.box_pseudo),
-            style,
-        },
-        // A stale node has no ancestors to decorate it.
-        |node| document.flat_tree_parent(node, ctx.slots).ok().flatten(),
-        |node| cascade.style(node).cloned(),
-        |node| declared_language(document, node),
-    );
-}
-
-/// The language `node` declares itself (WHATWG HTML §3.2.6.1).
-fn declared_language(document: &Document, node: NodeSlot) -> Option<String> {
-    ["lang", "xml:lang"].into_iter().find_map(|name| {
-        let value = document.attribute(node, name).ok().flatten()?;
-        Some(value.to_string())
-    })
-}
-
-/// Keys every fragment in pre-order using an explicit stack so deeply nested
-/// fragment trees never overflow the call stack.
-fn key_fragment(
-    root: &Fragment,
-    root_parent: Option<NodeSlot>,
-    root_incoming: Option<FirstLine>,
-    ctx: &mut KeyCtx<'_>,
-) {
-    enum Seek {
-        Fixed(Option<FirstLine>),
-        From(usize),
-    }
-
-    let mut seeks: Vec<Option<FirstLine>> = Vec::new();
-    let mut stack = vec![(root, root_parent, Seek::Fixed(root_incoming))];
-    while let Some((fragment, parent, seek)) = stack.pop() {
-        let (incoming, parent_seek) = match seek {
-            Seek::Fixed(line) => (line, None),
-            Seek::From(id) => (assign_first_line(&mut seeks[id], fragment).0, Some(id)),
-        };
-        let (governing, has_generated) =
-            key_single_fragment(fragment, parent, incoming.as_ref(), ctx);
-
-        if element_box(&fragment.kind) {
-            let seeking = if has_generated {
-                None
-            } else {
-                fragment.node.and_then(|node| {
-                    ctx.cascade.first_line(node).map(|style| FirstLine {
-                        style: Arc::clone(style),
-                        originating: node,
-                        active: false,
-                    })
-                })
-            };
-            let seek_id = seeks.len();
-            seeks.push(seeking);
-            for child in fragment.children.iter().rev() {
-                stack.push((child, governing, Seek::From(seek_id)));
-            }
-            continue;
-        }
-        match fragment.kind {
-            FragmentKind::Line => {
-                let active = incoming.map(|mut line| {
-                    line.active = true;
-                    line
-                });
-                for child in fragment.children.iter().rev() {
-                    stack.push((child, parent, Seek::Fixed(active.clone())));
-                }
-            }
-            FragmentKind::AnonymousBlock if incoming.as_ref().is_some_and(|line| !line.active) => {
-                let seek_id = parent_seek.unwrap_or_else(|| {
-                    let id = seeks.len();
-                    seeks.push(incoming);
-                    id
-                });
-                for child in fragment.children.iter().rev() {
-                    stack.push((child, parent, Seek::From(seek_id)));
-                }
-            }
-            FragmentKind::AnonymousBlock => {
-                for child in fragment.children.iter().rev() {
-                    stack.push((child, parent, Seek::Fixed(incoming.clone())));
-                }
-            }
-            _ => {
-                let pass = incoming.filter(|line| line.active);
-                for child in fragment.children.iter().rev() {
-                    stack.push((child, governing, Seek::Fixed(pass.clone())));
-                }
-            }
-        }
-    }
-}
-
-/// The state a child receives from a block that is still seeking its first line.
-fn assign_first_line(
-    seeking: &mut Option<FirstLine>,
-    child: &Fragment,
-) -> (Option<FirstLine>, bool) {
-    let Some(arm) = seeking.clone() else {
-        return (None, false);
-    };
-    if arm.active {
-        return (Some(arm), false);
-    }
-    match child.kind {
-        FragmentKind::Line => {
-            let mut active = arm;
-            active.active = true;
-            *seeking = None;
-            (Some(active), true)
-        }
-        FragmentKind::AnonymousBlock => (Some(arm), false),
-        _ => (None, false),
-    }
-}
-
-fn element_box(kind: &FragmentKind) -> bool {
-    matches!(
-        kind,
-        FragmentKind::Block
-            | FragmentKind::Float { .. }
-            | FragmentKind::InlineBlock
-            | FragmentKind::Flex
-            | FragmentKind::Grid
-            | FragmentKind::Table
-            | FragmentKind::TableRow
-            | FragmentKind::TableCell
-            | FragmentKind::Math
-    )
-}
-
-fn recolor_first_line(
-    fragment: &Fragment,
-    inherited: Option<NodeSlot>,
-    line: Option<&FirstLine>,
-    slot: NodeSlot,
-    ctx: &mut KeyCtx<'_>,
-) {
-    let Some(line) = line.filter(|line| line.active) else {
-        return;
-    };
-    // An effect fragment is an inline box's `filter` or `opacity` on this
-    // line, so its `currentcolor` is the first-line color too.
-    if !matches!(fragment.kind, FragmentKind::Text | FragmentKind::Effect) {
-        return;
-    }
-    if matches!(fragment.kind, FragmentKind::Text) {
-        ctx.decorators
-            .set_first_line_color(slot, line.originating, line.style.current_color());
-    }
-    let Some(color) = first_line_text_color(fragment, inherited, line, ctx) else {
-        return;
-    };
-    let Some(style) = ctx.styles.get(&slot) else {
-        return;
-    };
-    if style.current_color() == color {
-        return;
-    }
-    let mut owned = (**style).clone();
-    owned
-        .properties
-        .insert("color", PropertyValue::Color(color));
-    ctx.styles.insert(slot, Arc::new(owned));
-}
-
-/// First-line color for this text, or `None` when a concrete specified color wins.
-fn first_line_text_color(
-    fragment: &Fragment,
-    inherited: Option<NodeSlot>,
-    line: &FirstLine,
-    ctx: &KeyCtx<'_>,
-) -> Option<ae_css::color::Rgba> {
-    let mut slot = fragment.node.or(inherited);
-    while let Some(current) = slot {
-        if current == line.originating {
-            return Some(line.style.current_color());
-        }
-        if ctx
-            .cascade
-            .style(current)
-            .is_some_and(|style| style.specifies_concrete_color())
-        {
-            return None;
-        }
-        slot = ctx.document.parent(current).ok().flatten();
-    }
-    None
 }
 
 /// Encodes straight RGBA8 pixels as a non-interlaced 8-bit PNG.

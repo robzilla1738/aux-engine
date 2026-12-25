@@ -109,6 +109,36 @@ use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
 /// font set, which paint does not own. The fields mirror the resolved
 /// `ae-layout`/`ae-text` font query fields that select a face: family list,
 /// weight, italic, stretch, and size.
+/// CSS `font-palette` computed value carried from style to color-glyph
+/// lowering, where the embedder resolves it against the matched face's
+/// `CPAL` palettes and the document's `@font-palette-values` rules.
+///
+/// Spec: CSS Fonts 4 §9.1 and §9.2.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
+pub enum FontPaletteMode {
+    /// `normal` (palette index 0).
+    #[default]
+    Normal,
+    /// `light` (first palette usable with light backgrounds).
+    Light,
+    /// `dark` (first palette usable with dark backgrounds).
+    Dark,
+    /// `<dashed-ident>` naming an `@font-palette-values` rule, case-sensitive
+    /// and including the leading `--`.
+    Named(String),
+    /// `palette-mix(in srgb, A, B)` (CSS Fonts 4 §9.1, CSS Color 5 §3
+    /// percentage normalization). Only the `srgb` interpolation space is
+    /// representable; other spaces compute to [`Self::Normal`].
+    Mix {
+        /// First palette operand.
+        first: Box<FontPaletteMode>,
+        /// Second palette operand.
+        second: Box<FontPaletteMode>,
+        /// Weight of the second operand in per-mille (`0..=1000`).
+        second_permille: u16,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontFaceId {
     /// `font-family` list in cascade order. Empty means the UA default face.
@@ -117,12 +147,48 @@ pub struct FontFaceId {
     pub weight: u16,
     /// Computed `font-style` is `italic` or `oblique`.
     pub italic: bool,
+    /// Computed `font-style: oblique <angle>` in CSS degrees; `None` for
+    /// `normal` and plain `italic` (CSS Fonts 4 §2.4).
+    pub oblique_deg: Option<f32>,
     /// Computed `font-stretch` percentage. `100` is `normal`.
     pub stretch: f32,
     /// Used font size in CSS pixels.
     pub size_px: f32,
     /// Exact [`ae_text::FontSet`] face index resolved during shaping, if any.
     pub face_index: Option<usize>,
+    /// Explicit CSS `font-variation-settings` axes (CSS Fonts 4 §8.2).
+    pub variations: Vec<(String, f32)>,
+    /// CSS `font-optical-sizing`: `true` for `auto` (CSS Fonts 4 §8.1).
+    pub optical_sizing: bool,
+    /// Computed CSS `font-palette` selection (CSS Fonts 4 §9.1).
+    pub palette: FontPaletteMode,
+    /// Synthesis and matching switches from the `font-synthesis-*` longhands.
+    pub synthesis: FontSynthesisFlags,
+}
+
+/// The `font-synthesis-*` switches a run carries into face matching and
+/// synthetic styling (CSS Fonts 4 §5.2, §7.3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontSynthesisFlags {
+    /// Whether synthetic bolding is allowed (`font-synthesis-weight: auto`).
+    pub weight: bool,
+    /// Whether synthetic oblique is allowed for this run's `font-style`
+    /// request: `font-synthesis-style: auto`, or `oblique-only` with an
+    /// oblique (not italic) request.
+    pub style: bool,
+    /// Whether an italic request may fall back to oblique faces: `false`
+    /// exactly for `font-synthesis-style: oblique-only`.
+    pub italic_oblique_fallback: bool,
+}
+
+impl Default for FontSynthesisFlags {
+    fn default() -> Self {
+        Self {
+            weight: true,
+            style: true,
+            italic_oblique_fallback: true,
+        }
+    }
 }
 
 /// One shaped glyph in the fragment tree's paint space.
@@ -1067,7 +1133,7 @@ fn emphasis_is_under(style: &ComputedStyle) -> bool {
 fn face_id(style: &ComputedStyle) -> Result<FontFaceId, Unresolved> {
     let size_px = style.font_size_px().ok_or(Unresolved)?;
     let weight = font_weight(style).ok_or(Unresolved)?;
-    let italic = font_italic(style).ok_or(Unresolved)?;
+    let (italic, oblique_deg) = font_style_slant(style).ok_or(Unresolved)?;
     let stretch = font_stretch(style).ok_or(Unresolved)?;
     let size_px = narrow(size_px)
         .filter(|size| *size >= 0.0)
@@ -1079,10 +1145,150 @@ fn face_id(style: &ComputedStyle) -> Result<FontFaceId, Unresolved> {
         families: ae_layout::font_families(style),
         weight,
         italic,
+        oblique_deg: oblique_deg.and_then(narrow),
         stretch,
         size_px,
         face_index: None,
+        variations: ae_layout::font_variations(style),
+        optical_sizing: ae_layout::optical_sizing(style),
+        palette: font_palette(style),
+        synthesis: FontSynthesisFlags {
+            weight: synth_allowed(style, "font-synthesis-weight"),
+            // Spec: CSS Fonts 4 §7.3 — `oblique-only` may synthesize oblique
+            // requests but never an italic one.
+            style: synth_allowed(style, "font-synthesis-style")
+                && !(ae_layout::synthesis_style_oblique_only(style)
+                    && italic
+                    && oblique_deg.is_none()),
+            italic_oblique_fallback: !ae_layout::synthesis_style_oblique_only(style),
+        },
     })
+}
+
+fn font_palette(style: &ComputedStyle) -> FontPaletteMode {
+    match style.get("font-palette") {
+        Some(PropertyValue::Keyword(keyword)) => palette_keyword(keyword),
+        Some(PropertyValue::Tokens(values)) => {
+            let significant: Vec<&ComponentValue> = values
+                .iter()
+                .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+                .collect();
+            palette_operand(&significant).unwrap_or_default()
+        }
+        _ => FontPaletteMode::Normal,
+    }
+}
+
+/// One `font-palette` keyword or `<dashed-ident>` (CSS Fonts 4 §9.1).
+fn palette_keyword(keyword: &str) -> FontPaletteMode {
+    if keyword.starts_with("--") {
+        return FontPaletteMode::Named(keyword.to_owned());
+    }
+    match keyword.to_ascii_lowercase().as_str() {
+        "light" => FontPaletteMode::Light,
+        "dark" => FontPaletteMode::Dark,
+        _ => FontPaletteMode::Normal,
+    }
+}
+
+/// One palette operand: a keyword, a `<dashed-ident>`, or a nested
+/// `palette-mix()` (CSS Fonts 4 §9.1).
+fn palette_operand(values: &[&ComponentValue]) -> Option<FontPaletteMode> {
+    match values {
+        [ComponentValue::PreservedToken(Token::Ident(ident))] => Some(palette_keyword(ident)),
+        [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("palette-mix") => {
+            parse_palette_mix(value)
+        }
+        _ => None,
+    }
+}
+
+/// Parses `palette-mix(in <space>, A <pct>?, B <pct>?)`.
+///
+/// Spec: CSS Fonts 4 §9.1 with the CSS Color 5 §3.1 percentage
+/// normalization: a missing percentage is the complement of the given one,
+/// and both missing means an even mix.
+fn parse_palette_mix(args: &[ComponentValue]) -> Option<FontPaletteMode> {
+    let significant: Vec<&ComponentValue> = args
+        .iter()
+        .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    let mut groups: Vec<Vec<&ComponentValue>> = vec![Vec::new()];
+    for value in significant {
+        if matches!(value, ComponentValue::PreservedToken(Token::Comma)) {
+            groups.push(Vec::new());
+        } else if let Some(last) = groups.last_mut() {
+            last.push(value);
+        }
+    }
+    let [space, first_group, second_group] = groups.as_slice() else {
+        return None;
+    };
+    let [
+        ComponentValue::PreservedToken(Token::Ident(in_kw)),
+        ComponentValue::PreservedToken(Token::Ident(space_kw)),
+    ] = space.as_slice()
+    else {
+        return None;
+    };
+    if !in_kw.eq_ignore_ascii_case("in") {
+        return None;
+    }
+    // Only sRGB interpolation is representable here; other spaces fall back
+    // to `normal` at the resolver rather than mis-mixing.
+    if !space_kw.eq_ignore_ascii_case("srgb") {
+        return None;
+    }
+    let (first, first_pct) = split_palette_percent(first_group)?;
+    let (second, second_pct) = split_palette_percent(second_group)?;
+    // Spec: CSS Color 5 §3.1 — percentage normalization.
+    let second_weight = match (first_pct, second_pct) {
+        (None, None) => 50.0,
+        (Some(p1), None) => 100.0 - p1,
+        (None, Some(p2)) => p2,
+        (Some(p1), Some(p2)) => {
+            let sum = p1 + p2;
+            if sum <= 0.0 {
+                return None;
+            }
+            p2 / sum * 100.0
+        }
+    };
+    if !(0.0..=100.0).contains(&second_weight) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let second_permille = (second_weight * 10.0).round() as u16;
+    Some(FontPaletteMode::Mix {
+        first: Box::new(first),
+        second: Box::new(second),
+        second_permille,
+    })
+}
+
+/// Splits one mix operand group into its palette and optional percentage.
+fn split_palette_percent(group: &[&ComponentValue]) -> Option<(FontPaletteMode, Option<f64>)> {
+    match group {
+        [
+            rest @ ..,
+            ComponentValue::PreservedToken(Token::Percentage { value, .. }),
+        ] => {
+            if !(0.0..=100.0).contains(value) {
+                return None;
+            }
+            Some((palette_operand(rest)?, Some(*value)))
+        }
+        _ => Some((palette_operand(group)?, None)),
+    }
+}
+
+/// Checks the expanded `font-synthesis-*` longhand (`ae-style` expands the
+/// `font-synthesis` shorthand in cascade order per CSS Fonts 4 §7.3).
+fn synth_allowed(style: &ComputedStyle, longhand: &str) -> bool {
+    !matches!(
+        style.get(longhand),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("none")
+    )
 }
 
 /// Resolves the computed `color`, falling back to the initial `CanvasText`.
@@ -1342,16 +1548,9 @@ fn finite_weight(value: f64) -> Option<u16> {
 }
 
 /// Resolves `font-style` to the italic flag used for face selection.
-fn font_italic(style: &ComputedStyle) -> Option<bool> {
-    match style.get("font-style") {
-        None => Some(false),
-        Some(PropertyValue::Keyword(keyword)) => match keyword.to_ascii_lowercase().as_str() {
-            "normal" => Some(false),
-            "italic" | "oblique" => Some(true),
-            _ => None,
-        },
-        Some(_) => None,
-    }
+/// Computed `font-style` as `(italic, oblique_deg)` (CSS Fonts 4 §2.4).
+fn font_style_slant(style: &ComputedStyle) -> Option<(bool, Option<f64>)> {
+    ae_layout::font_style_slant(style)
 }
 
 /// Resolves `font-stretch` to a percentage.
@@ -2380,9 +2579,14 @@ mod tests {
             families: vec!["Aux Sans".to_owned()],
             weight: 400,
             italic: false,
+            oblique_deg: None,
             stretch: 100.0,
             size_px: 16.0,
             face_index: None,
+            variations: Vec::new(),
+            optical_sizing: true,
+            palette: super::FontPaletteMode::Normal,
+            synthesis: super::FontSynthesisFlags::default(),
         };
         let glyphs = vec![
             ShapedGlyph {

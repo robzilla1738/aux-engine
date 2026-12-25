@@ -98,7 +98,7 @@ fn first_line_center(fragment: &Fragment) -> Option<f64> {
     for child in &fragment.children {
         match child.kind {
             FragmentKind::Line => return Some(child.rect.y + child.rect.height / 2.0),
-            FragmentKind::Block | FragmentKind::AnonymousBlock => {
+            FragmentKind::Block | FragmentKind::AnonymousBlock | FragmentKind::InlineBoundary => {
                 if let Some(center) = first_line_center(child) {
                     return Some(center);
                 }

@@ -520,12 +520,9 @@ impl View {
         session.set_hang_threshold(HANG_THRESHOLD);
         if self.host.system_fonts {
             let bundle = system_font_bundle();
-            let process = session
-                .root_process()
-                .map_err(|err| failed(err.to_string()))?;
-            if !bundle.is_empty() && self.host.telemetry.needs_fonts(process) {
+            if !bundle.is_empty() {
                 session
-                    .attach_font_bundle(process, bundle)
+                    .attach_font_bundle(bundle)
                     .map_err(|err| failed(err.to_string()))?;
             }
         }

@@ -225,6 +225,19 @@ impl<'gc> Interp<'gc> {
         self.enqueue_task_record(callback, extra, 0, 0, 0)
     }
 
+    /// [`Self::queue_event_loop_task`] that becomes due `delay_ms` from now,
+    /// so that other tasks and rendering run first.
+    pub(crate) fn queue_event_loop_task_after(
+        &mut self,
+        callback: Val<'gc>,
+        delay_ms: i64,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let queued = self.script_tasks;
+        let id = self.enqueue_task_record(callback, &[], delay_ms, 0, 0);
+        self.script_tasks = queued;
+        id
+    }
+
     fn enqueue_task_record(
         &mut self,
         callback: Val<'gc>,
@@ -233,6 +246,7 @@ impl<'gc> Interp<'gc> {
         interval: i64,
         nesting: u32,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.script_tasks += 1;
         self.with_native_roots(|vm| {
             let callback = vm.root_native(callback);
             let extra: Vec<_> = extra.iter().map(|value| vm.root_native(*value)).collect();
@@ -606,7 +620,11 @@ impl<'gc> Interp<'gc> {
         outcome: &mut TimerOutcome,
     ) -> Result<(), Fail<'gc>> {
         let rooted = self.root_native(reason);
+        let stack_overflow = self.is_stack_overflow_value(rooted.get(self));
         let _ = self.dom_report_error(rooted.get(self))?;
+        if stack_overflow {
+            self.idb.cut = true;
+        }
         let reported = self.fail_to_vm(Fail::Throw(rooted.get(self)));
         outcome.errors.push(reported.to_string());
         Ok(())
@@ -614,6 +632,7 @@ impl<'gc> Interp<'gc> {
 
     /// The earliest pending deadline, if any.
     pub(crate) fn timers_next_deadline(&mut self) -> Result<Option<i64>, Fail<'gc>> {
+        let _ = self.idb_poll();
         let registry = self.timer_registry()?;
         let mut earliest = self.timers_only_next_deadline()?;
         let idle_queue = self.get_str(registry, IDLE_QUEUE_KEY)?;
@@ -651,6 +670,7 @@ impl<'gc> Interp<'gc> {
     /// while the queue is still young. Both are therefore published as native
     /// roots for the whole pump and re-read through the pin after every call.
     pub(crate) fn timer_pump(&mut self, now_ms: i64) -> Result<TimerOutcome, Fail<'gc>> {
+        self.idb_poll()?;
         self.with_native_roots(|vm| {
             let registry = vm.timer_registry()?;
             let registry = vm.root_native(registry);
@@ -716,7 +736,10 @@ impl<'gc> Interp<'gc> {
                 match call_outcome {
                     Ok(_) => {}
                     Err(Fail::Throw(reason)) => vm.report_callback_error(reason, &mut outcome)?,
-                    Err(fail @ Fail::Host(_)) => return Err(fail),
+                    Err(fail @ Fail::Host(_)) => {
+                        vm.idb_release_pump();
+                        return Err(fail);
+                    }
                 }
                 if repeating {
                     // The callback may have cleared its own timer; only reschedule
@@ -743,6 +766,8 @@ impl<'gc> Interp<'gc> {
                 outcome.fired += 1;
                 // One task, one microtask checkpoint (WHATWG HTML §8.4).
                 vm.drain_microtasks()?;
+                // Everything this loop holds is published as a native root.
+                vm.idb_collect_after_burst()?;
                 if task_fuel != u64::MAX {
                     let spent = step_budget.saturating_sub(vm.fuel);
                     pump_fuel_remaining = pump_fuel_remaining.saturating_sub(spent);
@@ -803,7 +828,10 @@ impl<'gc> Interp<'gc> {
                         Err(Fail::Throw(reason)) => {
                             vm.report_callback_error(reason, &mut outcome)?;
                         }
-                        Err(fail @ Fail::Host(_)) => return Err(fail),
+                        Err(fail @ Fail::Host(_)) => {
+                            vm.idb_release_pump();
+                            return Err(fail);
+                        }
                     }
                     outcome.fired += 1;
                     vm.drain_microtasks()?;

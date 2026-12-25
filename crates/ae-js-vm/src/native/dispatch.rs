@@ -52,6 +52,9 @@ pub(crate) fn call<'gc>(
         id if crate::exec::window_extra::owns(id) => {
             crate::exec::window_extra::call(vm, id, this, args)
         }
+        id if crate::exec::indexeddb::owns(id) => {
+            crate::exec::indexeddb::call(vm, id, this, args, new_target, construct)
+        }
         id if crate::exec::html_stream::owns(id) => {
             crate::exec::html_stream::call(vm, id, this, args)
         }

@@ -297,6 +297,23 @@ impl View {
     }
 }
 
+/// Tiles of `content` for `view`, evaluated on the stack sized for the
+/// content's nesting.
+fn compute_tiles(
+    content: &FilteredContent,
+    view: &View,
+    pass: &mut FilterPass,
+) -> Option<Vec<(Rect, Arc<Image>)>> {
+    let mut tiles = None;
+    // A group inside another runs on the stack sized for the outer one.
+    if pass.nested > 0 {
+        tiles = filter_tiles(content, view, pass);
+    } else {
+        run_nested(content.depth, || tiles = filter_tiles(content, view, pass));
+    }
+    tiles
+}
+
 /// Appends the images of `content` under `transform`. `false` when the filter
 /// cannot run within the frame's limits, so the caller draws the content bare.
 pub(crate) fn lower_filtered(
@@ -317,17 +334,7 @@ pub(crate) fn lower_filtered(
             .filter(|cached| cached.view == key)
             .map(|cached| cached.tiles.clone())
     });
-    let run = |pass: &mut FilterPass| {
-        let mut tiles = None;
-        // A group inside another runs on the stack sized for the outer one.
-        if pass.nested > 0 {
-            tiles = filter_tiles(content, &view, pass);
-        } else {
-            run_nested(content.depth, || tiles = filter_tiles(content, &view, pass));
-        }
-        tiles
-    };
-    let Some(tiles) = cached.or_else(|| run(pass)) else {
+    let Some(tiles) = cached.or_else(|| compute_tiles(content, &view, pass)) else {
         return false;
     };
     let pixels: f64 = tiles
@@ -347,6 +354,25 @@ pub(crate) fn lower_filtered(
         *cache = Some(CachedTiles { view: key, tiles });
     }
     true
+}
+
+/// Tiles of `content` under `transform` without using the display-list cache.
+///
+/// A 3D-projected group rasterizes its filter in local space and samples the
+/// tiles through the plane homography, which needs fresh tile rectangles for
+/// its own local view.
+pub(crate) fn lower_filtered_local(
+    content: &FilteredContent,
+    transform: AffineTransform,
+    pass: &mut FilterPass,
+) -> Option<Vec<(Rect, Arc<Image>)>> {
+    let view = View::new(content, transform, None, pass.scene)?;
+    let tiles = compute_tiles(content, &view, pass)?;
+    let pixels: f64 = tiles
+        .iter()
+        .map(|(_, image)| f64::from(image.width) * f64::from(image.height))
+        .sum();
+    pass.retains(pixels).then_some(tiles)
 }
 
 /// Runs the filter over every strip of `view`, at lower resolution when the

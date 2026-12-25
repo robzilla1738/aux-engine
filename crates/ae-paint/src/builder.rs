@@ -76,7 +76,7 @@ use ae_base::NodeSlot;
 use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_raster::{AffineTransform, Point, Rect};
 use ae_style::ComputedStyle;
-use ae_style::computed::PropertyValue;
+use ae_style::computed::{BoxPseudo, PropertyValue};
 
 use crate::display::{
     DisplayItem, DisplayItemKind, DisplayList, HitTestRegion, HitTestScene, PaintPropertyTrees,
@@ -88,7 +88,7 @@ mod box_decoration;
 pub mod decorators;
 pub mod effects;
 
-pub(crate) use box_decoration::{FilterPass, lower_filtered};
+pub(crate) use box_decoration::{FilterPass, lower_filtered, lower_filtered_local};
 pub use box_decoration::{FilteredContent, rasterize_svg_draws, rasterize_svg_draws_with_images};
 pub mod text;
 
@@ -171,6 +171,12 @@ pub struct BuildDiagnostics {
 /// and extend the per-fragment emission step without changing the entry point.
 #[derive(Debug)]
 pub struct DisplayListBuilder<'a> {
+    /// DOM parent of each element node, when the embedder supplies it.
+    /// 3D rendering-context membership follows the DOM tree even where the
+    /// fragment tree hoists a box to its containing block
+    /// (CSS Transforms 2 §4).
+    dom_parents: std::collections::HashMap<ae_base::NodeSlot, ae_base::NodeSlot>,
+
     fragments: &'a FragmentTree,
     canvas: Option<box_decoration::canvas::Canvas<'a>>,
     styles: &'a StyleMap,
@@ -221,6 +227,7 @@ impl<'a> DisplayListBuilder<'a> {
             decorators: decorators::TextDecorators::default(),
             hit_regions: Vec::new(),
             scroll_containers: Vec::new(),
+            dom_parents: std::collections::HashMap::new(),
         }
     }
 
@@ -252,7 +259,21 @@ impl<'a> DisplayListBuilder<'a> {
             decorators: decorators::TextDecorators::default(),
             hit_regions: Vec::new(),
             scroll_containers: Vec::new(),
+            dom_parents: std::collections::HashMap::new(),
         }
+    }
+
+    /// Supplies the DOM parent of each element node, so 3D rendering-context
+    /// membership follows the DOM tree where the fragment tree hoists a box
+    /// to its containing block (CSS Transforms 2 §4). A transformed ancestor
+    /// is always a containing block (CSS Transforms 1 §2), so re-parenting the
+    /// transform context onto the DOM parent never changes the accumulated 2D
+    /// matrix, only where flattening boundaries sit.
+    pub fn set_dom_parents(
+        &mut self,
+        parents: std::collections::HashMap<ae_base::NodeSlot, ae_base::NodeSlot>,
+    ) {
+        self.dom_parents = parents;
     }
 
     /// Spec: CSS Backgrounds 3 §2.11. Propagate the document background
@@ -385,6 +406,8 @@ impl<'a> DisplayListBuilder<'a> {
             tree_order: &self.tree_order,
             force_property_nodes: &self.force_property_nodes,
             element_scroll_offsets: &self.element_scroll_offsets,
+            dom_parents: &self.dom_parents,
+            node_child_transforms: HashMap::new(),
             animated_handles: HashMap::new(),
             text_clip_layers: None,
             current_box_origin: None,
@@ -565,6 +588,16 @@ struct InlineEffectEntry {
 }
 
 /// One display-list recording pass: fragment cursor, counters, trees, and items.
+/// Whether the computed style takes the box out of flow (hoisted in the
+/// fragment tree to its containing block).
+fn is_out_of_flow(style: &Arc<ComputedStyle>) -> bool {
+    matches!(
+        style.get("position"),
+        Some(PropertyValue::Keyword(kw))
+            if kw.eq_ignore_ascii_case("absolute") || kw.eq_ignore_ascii_case("fixed")
+    )
+}
+
 struct Recorder<'a> {
     canvas: Option<box_decoration::canvas::Canvas<'a>>,
     styles: &'a StyleMap,
@@ -606,6 +639,11 @@ struct Recorder<'a> {
     tree_order: &'a HashMap<NodeSlot, u32>,
     force_property_nodes: &'a HashSet<NodeSlot>,
     element_scroll_offsets: &'a HashMap<NodeSlot, Point>,
+    /// DOM parent of each element node (see
+    /// [`DisplayListBuilder::set_dom_parents`]).
+    dom_parents: &'a HashMap<NodeSlot, NodeSlot>,
+    /// The transform context each walked element hands to its DOM children.
+    node_child_transforms: HashMap<NodeSlot, TransformNodeId>,
     animated_handles: HashMap<NodeSlot, Vec<effects::AnimatedPropertyHandles>>,
     /// Active `background-clip: text` layers inherited from an enclosing box fragment.
     text_clip_layers: Option<std::sync::Arc<Vec<DisplayItemKind>>>,
@@ -630,6 +668,25 @@ struct Recorder<'a> {
 }
 
 impl Recorder<'_> {
+    /// The transform context `node`'s nearest recorded DOM ancestor hands its
+    /// children, when the embedder supplied DOM parentage (see
+    /// [`DisplayListBuilder::set_dom_parents`]).
+    fn dom_parent_transform(&self, node: Option<NodeSlot>) -> Option<TransformNodeId> {
+        let mut cursor = self.dom_parents.get(&node?);
+        let mut hops = 0usize;
+        while let Some(&parent) = cursor {
+            if let Some(&tx) = self.node_child_transforms.get(&parent) {
+                return Some(tx);
+            }
+            if hops > self.dom_parents.len() {
+                return None;
+            }
+            cursor = self.dom_parents.get(&parent);
+            hops += 1;
+        }
+        None
+    }
+
     /// Visits `fragment` in pre-order, installing property nodes and emitting its paint.
     ///
     /// `suppressed` carries an unsupported ancestor property down the subtree: the walk still
@@ -724,6 +781,25 @@ impl Recorder<'_> {
                     } else {
                         self.diagnostics.unstyled_fragments += 1;
                     }
+                    // Spec: CSS Transforms 2 §4 — a hoisted box (absolute or
+                    // fixed position) participates in 3D rendering contexts
+                    // through its DOM parent, not its containing block. Only
+                    // out-of-flow boxes are hoisted, and every transformed
+                    // ancestor is a containing block (CSS Transforms 1 §2),
+                    // so for them the 2D accumulation is identical either way
+                    // and only the flattening boundaries move.
+                    let mut context = context;
+                    if style.is_some_and(is_out_of_flow)
+                        && let Some(dom_tx) = self.dom_parent_transform(fragment.node)
+                        && dom_tx != context.transform
+                        && let (Ok(via_dom), Ok(via_walk)) = (
+                            self.properties.transforms.to_root(dom_tx),
+                            self.properties.transforms.to_root(context.transform),
+                        )
+                        && via_dom == via_walk
+                    {
+                        context.transform = dom_tx;
+                    }
 
                     let saved_sc = self.active_sc;
                     let saved_target = self.active_target;
@@ -759,8 +835,10 @@ impl Recorder<'_> {
                     let mut children_suppressed = suppressed;
                     let mut child_scroll_container = active_scroll_container;
 
-                    if matches!(fragment.kind, FragmentKind::Effect)
-                        && let Some(style) = style
+                    if matches!(
+                        fragment.kind,
+                        FragmentKind::Effect | FragmentKind::InlineBoundary
+                    ) && let Some(style) = style
                     {
                         // `::first-line` can give one line's fragment of the
                         // box another `currentcolor`, so it is part of the key.
@@ -790,11 +868,25 @@ impl Recorder<'_> {
                             let force_nodes = fragment
                                 .node
                                 .is_some_and(|node| self.force_property_nodes.contains(&node));
+                            // Spec: CSS Transforms 2 §3 and §4 — `perspective`
+                            // and `preserve-3d` act on an element's children,
+                            // and a flat child flattens its own subtree. A
+                            // child without transform properties still needs
+                            // its own (identity, flat) node so deeper
+                            // descendants do not inherit the container's 3D
+                            // behavior directly.
+                            let in_3d_container =
+                                self.properties.transforms.is_preserve_3d(context.transform)
+                                    || self
+                                        .properties
+                                        .transforms
+                                        .perspective_of(context.transform)
+                                        .is_some();
                             let installed = effects::install(
                                 &plan,
                                 context,
                                 suppressed,
-                                force_nodes,
+                                force_nodes || in_3d_container,
                                 &mut self.properties,
                                 &mut self.property_diagnostics,
                             );
@@ -815,6 +907,10 @@ impl Recorder<'_> {
                             }
                             children_context = installed.children;
                             children_suppressed = suppressed || installed.suppress_children;
+                            if let Some(node) = fragment.node {
+                                self.node_child_transforms
+                                    .insert(node, children_context.transform);
+                            }
                             let created_effect = plan.creates_effect_stacking_context();
                             let (sc_id, _) = self.enter_stacking_for_style(
                                 Some(style.as_ref()),
@@ -848,7 +944,8 @@ impl Recorder<'_> {
                             })
                             .or_else(|| paint_rect(fragment.rect));
                         if !children_suppressed
-                            && fragment.box_pseudo.is_none()
+                            && matches!(fragment.kind, FragmentKind::Effect)
+                            && targets_originating_element(fragment)
                             && let Some(dom_node) = fragment.node
                             && let Some(rect) = inline_bounds
                             && !rect.is_empty()
@@ -916,11 +1013,21 @@ impl Recorder<'_> {
                         let force_nodes = fragment
                             .node
                             .is_some_and(|node| self.force_property_nodes.contains(&node));
+                        // Spec: CSS Transforms 2 §3 and §4 — see the box path
+                        // above: children of a 3D container always get their
+                        // own flat node.
+                        let in_3d_container =
+                            self.properties.transforms.is_preserve_3d(context.transform)
+                                || self
+                                    .properties
+                                    .transforms
+                                    .perspective_of(context.transform)
+                                    .is_some();
                         let mut installed = effects::install(
                             &plan,
                             context,
                             suppressed,
-                            force_nodes,
+                            force_nodes || in_3d_container,
                             &mut self.properties,
                             &mut self.property_diagnostics,
                         );
@@ -947,6 +1054,9 @@ impl Recorder<'_> {
                         {
                             installed.own.effect = eff_id;
                             installed.children.effect = eff_id;
+                            self.properties
+                                .group_spaces
+                                .insert(eff_id, installed.own.transform);
                             self.property_diagnostics.effect_nodes += 1;
                             group_masked = true;
                         }
@@ -967,6 +1077,10 @@ impl Recorder<'_> {
                         }
                         children_context = installed.children;
                         children_suppressed = suppressed || installed.suppress_children;
+                        if let Some(node) = fragment.node {
+                            self.node_child_transforms
+                                .insert(node, children_context.transform);
+                        }
                         let creates_effect_sc =
                             plan.creates_effect_stacking_context() || group_masked;
                         let (_, is_sc_root) = self.enter_stacking_for_style(
@@ -1066,7 +1180,7 @@ impl Recorder<'_> {
                             grids.push(box_decoration::SharedGridLines::collect(fragment));
                             (Some(grids.len() - 1), true)
                         }
-                        FragmentKind::TableRow => (grid_idx, false),
+                        FragmentKind::TableRowGroup | FragmentKind::TableRow => (grid_idx, false),
                         _ => (None, false),
                     };
                     let child_is_flex_or_grid_item =
@@ -1143,7 +1257,7 @@ impl Recorder<'_> {
         // Spec: CSS Compositing 1 §3.1 — `isolation: isolate` establishes a stacking context.
         let is_isolated = matches!(
             style.get("isolation"),
-            Some(ae_style::computed::PropertyValue::Keyword(kw))
+            Some(PropertyValue::Keyword(kw))
                 if kw.eq_ignore_ascii_case("isolate")
         );
         let creates_sc =
@@ -1440,7 +1554,7 @@ impl Recorder<'_> {
         is_sc_root: bool,
         scroll_container: Option<NodeSlot>,
     ) {
-        if fragment.box_pseudo.is_some() {
+        if !targets_originating_element(fragment) {
             return;
         }
         let Some(dom_node) = fragment.node else {
@@ -1484,7 +1598,7 @@ impl Recorder<'_> {
         context: effects::PropertyContext,
         scroll_container: Option<NodeSlot>,
     ) {
-        if !matches!(fragment.kind, FragmentKind::Text) || fragment.box_pseudo.is_some() {
+        if !matches!(fragment.kind, FragmentKind::Text) || !targets_originating_element(fragment) {
             return;
         }
         let Some(dom_node) = fragment.node else {
@@ -1726,6 +1840,15 @@ fn drain_range<T>(range: Range<usize>, pool: &mut [Option<T>], out: &mut Vec<T>)
     }
 }
 
+/// Whether a hit on `fragment` targets its element. `::before` and `::after`
+/// boxes hit-test as their originating element (CSS Pseudo-Elements 4 §2).
+fn targets_originating_element(fragment: &Fragment) -> bool {
+    matches!(
+        fragment.box_pseudo,
+        None | Some(BoxPseudo::Before | BoxPseudo::After)
+    )
+}
+
 fn is_pointer_events_none(style: &ComputedStyle) -> bool {
     matches!(
         style.get("pointer-events"),
@@ -1893,6 +2016,7 @@ fn is_box(kind: &FragmentKind) -> bool {
         | FragmentKind::Flex
         | FragmentKind::Grid
         | FragmentKind::Table
+        | FragmentKind::TableRowGroup
         | FragmentKind::TableRow
         | FragmentKind::TableCell
         | FragmentKind::Math => true,
@@ -1901,7 +2025,8 @@ fn is_box(kind: &FragmentKind) -> bool {
         | FragmentKind::Text
         | FragmentKind::MathRule
         | FragmentKind::ColumnRule
-        | FragmentKind::Effect => false,
+        | FragmentKind::Effect
+        | FragmentKind::InlineBoundary => false,
     }
 }
 

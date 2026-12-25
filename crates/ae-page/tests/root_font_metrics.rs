@@ -17,7 +17,7 @@ fn near(label: &str, actual: f64, expected: f64) {
     );
 }
 
-fn find_fragment<'a>(fragment: &'a Fragment, slot: ae_base::NodeSlot) -> Option<&'a Fragment> {
+fn find_fragment(fragment: &Fragment, slot: ae_base::NodeSlot) -> Option<&Fragment> {
     if fragment.node == Some(slot) {
         return Some(fragment);
     }

@@ -696,10 +696,10 @@ impl PropertyIdSet {
                     while bits != 0 {
                         let bit = bits.trailing_zeros() as usize;
                         let value = word_index * 64 + bit;
-                        if let Ok(raw) = u16::try_from(value) {
-                            if predicate(PropertyId(raw)) {
-                                return true;
-                            }
+                        if let Ok(raw) = u16::try_from(value)
+                            && predicate(PropertyId(raw))
+                        {
+                            return true;
                         }
                         bits &= bits - 1;
                     }

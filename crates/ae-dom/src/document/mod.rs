@@ -437,11 +437,11 @@ impl Document {
 
     /// Appends `delta` when delta recording is active.
     pub(crate) fn record_delta(&mut self, delta: crate::DomDelta) {
+        const MAX_RETAINED_DELTAS: usize = 4096;
+        const DROP_BATCH: usize = MAX_RETAINED_DELTAS / 2;
         let Some(log) = &mut self.deltas else {
             return;
         };
-        const MAX_RETAINED_DELTAS: usize = 4096;
-        const DROP_BATCH: usize = MAX_RETAINED_DELTAS / 2;
         if self.delta_history.len() >= MAX_RETAINED_DELTAS {
             self.delta_history.drain(..DROP_BATCH);
             self.delta_history_base = self.delta_history_base.saturating_add(DROP_BATCH as u64);

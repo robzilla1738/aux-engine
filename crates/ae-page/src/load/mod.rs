@@ -408,15 +408,18 @@ pub(crate) enum OpenedLoader {
 /// so a changed `<style>` or CSSOM override parses anew while an unchanged
 /// sheet keeps the same [`Arc<Stylesheet>`] identity for the resolver and
 /// incremental style reuse.
+type ParsedSheetKey = (Option<String>, u64, usize);
+type ParsedSheetEntry = (String, Arc<Stylesheet>);
+
 #[derive(Debug, Default)]
 pub(crate) struct ParsedSheetCache {
-    entries: HashMap<(Option<String>, u64, usize), (String, Arc<Stylesheet>)>,
+    entries: HashMap<ParsedSheetKey, ParsedSheetEntry>,
 }
 
 impl ParsedSheetCache {
     const MAX_ENTRIES: usize = 512;
 
-    fn key(base_url: Option<&str>, text: &str) -> (Option<String>, u64, usize) {
+    fn key(base_url: Option<&str>, text: &str) -> ParsedSheetKey {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for &byte in text.as_bytes() {
             hash ^= u64::from(byte);

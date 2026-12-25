@@ -12,15 +12,14 @@ use ae_css::values::RootFontMetrics;
 use ae_dom::{Document, DomError};
 use ae_render_tree::{CascadeCache, RenderTree, ScopedBuildOptions};
 
-fn setup() -> Result<
-    (
-        Document,
-        Vec<Arc<Stylesheet>>,
-        MediaEnvironment,
-        ae_base::NodeSlot,
-    ),
-    DomError,
-> {
+type Setup = (
+    Document,
+    Vec<Arc<Stylesheet>>,
+    MediaEnvironment,
+    ae_base::NodeSlot,
+);
+
+fn setup() -> Result<Setup, DomError> {
     let sheets = vec![Stylesheet::parse(
         "html { font-size: 100px; } \
          div { font-size: 2rex; width: 3rcap; } \
@@ -69,7 +68,7 @@ fn cascade_font_size_uses_measured_root_metrics() -> Result<(), DomError> {
         (size - 25.0).abs() < 0.01,
         "2rex at 100px x-height 12.5% must be 25px, got {size}"
     );
-    let style = map.style(div).expect("div style");
+    let style = map.style(div).ok_or(DomError::InvalidState)?;
     assert_eq!(style.root_metrics(), Some(metrics));
     assert_eq!(
         style.cssom_property_value("width", 100.0, (800.0, 600.0)),
@@ -98,7 +97,7 @@ fn cascade_font_size_uses_measured_root_metrics() -> Result<(), DomError> {
     assert_eq!(
         fallback
             .style(div)
-            .expect("div style")
+            .ok_or(DomError::InvalidState)?
             .cssom_property_value("width", 100.0, (800.0, 600.0)),
         "210px",
         "unmeasured fallback 3rcap at 100px must use the 0.7 ratio"

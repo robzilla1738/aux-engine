@@ -357,7 +357,7 @@ pub(crate) fn resolve_styles<'a, 'b>(
     // ICC color profiles (`@color-profile`) resolve the same way.
     let collected = collect_page_sheets(
         document,
-        loader.as_mut().map(|page_loader| &mut **page_loader),
+        loader.as_deref_mut(),
         cssom_overrides,
         parsed_sheets,
     )?;
@@ -402,7 +402,7 @@ pub(crate) fn resolve_styles<'a, 'b>(
         &sheets,
         &media,
         &charset,
-        loader.as_ref().map(|page_loader| &**page_loader),
+        loader.as_deref(),
         fonts,
     )?;
     let root_metrics = root_style.and_then(|style| ae_layout::root_font_metrics(&style, &fonts));

@@ -585,9 +585,9 @@ fn inherited_color_stops_at_override_and_root_rem_propagates() -> Result<(), Dom
     Ok(())
 }
 
-fn new_document_with_skeleton(
-    css: &str,
-) -> Result<(Document, Vec<Arc<Stylesheet>>, CascadeCache, StyleMap), DomError> {
+type Skeleton = (Document, Vec<Arc<Stylesheet>>, CascadeCache, StyleMap);
+
+fn new_document_with_skeleton(css: &str) -> Result<Skeleton, DomError> {
     let sheets = vec![Stylesheet::parse(css)];
     let media = MediaEnvironment::default();
     let empty = HashMap::new();
@@ -667,7 +667,7 @@ fn has_descendant_removal_restyles_descendant_subject() -> Result<(), DomError> 
     assert!(
         map.style(subject)
             .and_then(|style| style.get("border-right-width"))
-            .is_none_or(|value| !format!("{value:?}").contains("6")),
+            .is_none_or(|value| !format!("{value:?}").contains('6')),
         "subject must lose the :has descendant rule"
     );
     Ok(())
@@ -702,7 +702,7 @@ fn has_negated_child_insertion_restyles_anchor() -> Result<(), DomError> {
         .map(|value| format!("{value:?}"))
         .unwrap_or_default();
     assert!(
-        value.contains("5"),
+        value.contains('5'),
         "anchor must receive :has rule: {value}"
     );
     Ok(())
@@ -797,7 +797,7 @@ fn lang_ancestor_attribute_restyles_descendant() -> Result<(), DomError> {
         .map(|value| format!("{value:?}"))
         .unwrap_or_default();
     assert!(
-        color.contains("1") && color.contains("2"),
+        color.contains('1') && color.contains('2'),
         "lang color: {color}"
     );
     Ok(())

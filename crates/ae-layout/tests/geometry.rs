@@ -17680,3 +17680,97 @@ fn ch_unit_uses_font_zero_glyph_advance() -> Result<(), String> {
     )?;
     Ok(())
 }
+
+#[test]
+fn inline_table_aligns_its_first_row_baseline_not_the_bottom_border() -> Result<(), String> {
+    // Spec: CSS 2.2 §17.5.3 and §10.8.1 — an inline-table sits on the baseline
+    // of its first row's first cell, so the following rows extend below it.
+    let root_style = styles(&[("display", "block"), ("width", "200px")]);
+    let table_style = styles(&[
+        ("display", "inline-table"),
+        ("border-top-width", "3px"),
+        ("border-top-style", "solid"),
+        ("border-bottom-width", "3px"),
+        ("border-bottom-style", "solid"),
+        ("border-spacing", "0"),
+    ]);
+    let row_style = styles(&[("display", "table-row")]);
+    let cell_style = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "16px"),
+    ]);
+    let cell = || Node::Element(element(&cell_style, Vec::new()));
+    let row = || Node::Element(element(&row_style, vec![cell()]));
+    let table = element(&table_style, vec![row(), row()]);
+    let root = element(&root_style, vec![Node::Element(table)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing line")?;
+    near("line height", line.rect.height, 38.0)?;
+    Ok(())
+}
+
+#[test]
+fn a_float_cleared_below_a_tall_inline_block_does_not_shorten_its_line() -> Result<(), String> {
+    // The inline block ends the line's content before the floats are placed;
+    // the strut's descent below its baseline must not let a later float pull
+    // the earlier inline block sideways.
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let inline_style = styles(&[
+        ("display", "inline-block"),
+        ("width", "50px"),
+        ("height", "100px"),
+    ]);
+    let right_style = styles(&[("float", "right"), ("width", "50px"), ("height", "100px")]);
+    let left_style = styles(&[
+        ("float", "left"),
+        ("width", "30px"),
+        ("height", "50px"),
+        ("clear", "both"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&inline_style, Vec::new())),
+            Node::Element(element(&right_style, Vec::new())),
+            Node::Element(element(&left_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let inline_block = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::InlineBlock))
+        .ok_or("missing inline block")?;
+    near("inline block x", inline_block.rect.x, 0.0)?;
+    let floats: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .collect();
+    if floats.len() != 2 {
+        return Err(format!("{} floats", floats.len()));
+    }
+    let right = floats
+        .iter()
+        .find(|fragment| (fragment.rect.x - 50.0).abs() <= 0.01)
+        .ok_or("right float not at inline end")?;
+    near("right float y", right.rect.y, 0.0)?;
+    let cleared = floats
+        .iter()
+        .find(|fragment| fragment.rect.x.abs() <= 0.01)
+        .ok_or("cleared float not at inline start")?;
+    near("cleared float y", cleared.rect.y, 100.0)?;
+    Ok(())
+}

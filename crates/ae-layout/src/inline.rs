@@ -506,6 +506,7 @@ pub(crate) fn layout_lines(
     let line_clamp = ctx.block.line_clamp;
     let mut clamped = false;
     loop {
+        let mut line_exclusions: Option<ExclusionSpace> = None;
         if cursor.item >= runs.len() {
             break;
         }
@@ -589,11 +590,22 @@ pub(crate) fn layout_lines(
             if pending.is_empty() {
                 break;
             }
+            let first_pending = pending[0];
+            // A float that comes after all the content of the line does not
+            // shorten that line: the content was laid out before it. Keep the
+            // exclusions as they stood before those floats for this line.
+            let trailing = !has_content_after(&runs, first_pending, fitted.end, first_line);
+            if trailing {
+                line_exclusions = Some(exclusions.clone());
+            }
             for item in pending {
                 placed_floats.insert(item);
                 let index = runs[item].element.unwrap_or(item);
                 let fragment = place_item_float(items, index, ctx, exclusions, local_y)?;
                 floats.push(fragment);
+            }
+            if trailing {
+                break;
             }
             band = line_band(ctx, exclusions, local_y, probe);
             let band_available = (band.width - indent).max(0.0);
@@ -619,7 +631,12 @@ pub(crate) fn layout_lines(
                 break;
             }
             band_height = next_height;
-            band = line_band(ctx, exclusions, local_y, band_height);
+            band = line_band(
+                ctx,
+                line_exclusions.as_ref().unwrap_or(exclusions),
+                local_y,
+                band_height,
+            );
             let band_available = (band.width - indent).max(0.0);
             let available = max_wrap_width.map_or(band_available, |w| {
                 (w - indent).max(0.0).min(band_available)
@@ -1521,7 +1538,14 @@ fn line_strut(ascent: f64, descent: f64, gap: f64, line_height: Option<f64>) -> 
 /// baseline. Snapping the upper half down keeps glyph ink aligned to the same
 /// pixel rows as box references without changing the total line height.
 fn split_leading(ascent: f64, descent: f64, height: f64) -> (f64, f64) {
-    let extra = height - (ascent + descent);
+    let mut extra = height - (ascent + descent);
+    // Unit conversions and rounded metrics can differ from the exact sum by a
+    // few ulps. Treat that as no leading: flooring a tiny negative half would
+    // otherwise move the baseline a whole pixel.
+    let tolerance = 64.0 * f64::EPSILON * (height.abs() + ascent.abs() + descent.abs()).max(1.0);
+    if extra.abs() <= tolerance {
+        extra = 0.0;
+    }
     let upper = (extra / 2.0).floor();
     (ascent + upper, descent + (extra - upper))
 }
@@ -1806,6 +1830,31 @@ fn fit_line_with_hyphens(
         is_hyphen: broke_hyphen.is_some(),
         hyphen_run: broke_hyphen.map_or(0, |b| b.hyphen_run),
     }
+}
+
+/// Whether the line holds paintable content in a run after `item`.
+fn has_content_after(runs: &[Run], item: usize, end: Cursor, first_line: bool) -> bool {
+    let end = end
+        .item
+        .saturating_add(usize::from(end.cluster > 0))
+        .min(runs.len());
+    runs.iter()
+        .take(end)
+        .skip(item.saturating_add(1))
+        .any(|run| {
+            if run.is_float || run.is_break || run.static_mark.is_some() {
+                return false;
+            }
+            if run.atomic.is_some() || run.is_marker {
+                return true;
+            }
+            shaped_for(run, first_line).is_some_and(|shaped| {
+                shaped
+                    .clusters
+                    .iter()
+                    .any(|cluster| !cluster.is_space && !cluster.is_newline)
+            })
+        })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3262,7 +3311,12 @@ fn layout_atomic(
     // Spec: CSS 2.2 §10.8.1. The baseline of an `inline-block` is the baseline
     // of its last line box unless it has no in-flow line box or its `overflow`
     // is not `visible`; then it is the bottom margin edge.
-    let baseline = if used.overflow == OverflowAxes::NotVisible {
+    let baseline = if used.display == Display::InlineTable {
+        // Spec: CSS 2.2 §17.5.3 — an inline-table's baseline is the baseline of
+        // its first row: the first in-flow line box of its first cell, or the
+        // cell bottom when it has none.
+        table_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom)
+    } else if used.overflow == OverflowAxes::NotVisible {
         border_height + margin_bottom
     } else {
         text_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom)
@@ -3484,6 +3538,57 @@ fn note_baseline(fragment: &Fragment, baseline: &mut Option<f64>) {
     for child in &fragment.children {
         note_baseline(child, baseline);
     }
+}
+
+/// Baseline of an inline-table's first row, relative to its border-box top.
+///
+/// Spec: CSS 2.2 §17.5.3 and §10.8.1.
+fn table_baseline(table: &Fragment) -> Option<f64> {
+    fn first_row(fragment: &Fragment) -> Option<&Fragment> {
+        for child in &fragment.children {
+            match child.kind {
+                FragmentKind::TableRow => return Some(child),
+                FragmentKind::TableRowGroup => {
+                    if let Some(row) = first_row(child) {
+                        return Some(row);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    fn cell_baseline(cell: &Fragment) -> Option<f64> {
+        fn first_line(fragment: &Fragment) -> Option<f64> {
+            if fragment.kind == FragmentKind::Line {
+                return Some(fragment.rect.y + fragment.line_ascent);
+            }
+            for child in &fragment.children {
+                if let Some(baseline) = first_line(child) {
+                    return Some(baseline);
+                }
+            }
+            None
+        }
+        first_line(cell).or_else(|| {
+            let row = first_row(cell)?;
+            row.children
+                .iter()
+                .find(|child| child.kind == FragmentKind::TableCell)
+                .and_then(cell_baseline)
+        })
+    }
+    let row = first_row(table)?;
+    let top = table.rect.y;
+    if let Some(cell) = row
+        .children
+        .iter()
+        .find(|child| child.kind == FragmentKind::TableCell)
+    {
+        let baseline = cell_baseline(cell).unwrap_or(cell.rect.y + cell.rect.height);
+        return Some(baseline - top);
+    }
+    Some(row.rect.y + row.rect.height - top)
 }
 
 /// Result of measuring one text run in an inline formatting context.
@@ -3873,6 +3978,10 @@ mod tests {
         assert_eq!((ascent, descent), (19.0, 11.0));
         let (ascent, descent) = split_leading(12.0, 3.0, 34.0);
         assert_eq!((ascent, descent), (21.0, 13.0));
+        // A unit conversion such as 1.5875cm can land an ulp below 60px.
+        // That tiny deficit is no leading, not a whole pixel of upward shift.
+        let (ascent, descent) = split_leading(48.0, 12.0, 60.0 - f64::EPSILON * 32.0);
+        assert_eq!((ascent, descent), (48.0, 12.0));
     }
 
     // The line's visual order is exercised end-to-end through atomic inline
